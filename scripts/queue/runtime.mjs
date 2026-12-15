@@ -8,6 +8,25 @@ import {promisify} from 'node:util';
 import {createUnityCliClient} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 
+// A launch guard, not a measurement of Unity's peak RSS. The cap is always
+// one recompile per already owned Editor and at most two per paired ticket.
+export function serialReason(roots,{serial=process.env.UNITY_QUEUE_SERIAL_COMPILE==='1',
+  cpus=os.availableParallelism(),free=Math.min(os.freemem(),process.availableMemory())}={}){
+  if(roots.length<2)return '';
+  if(serial)return 'UNITY_QUEUE_SERIAL_COMPILE=1';
+  if(cpus<2)return 'Only one logical CPU is available.';
+  if(free<4*1024**3)return 'Less than 4 GiB of available memory at admission.';
+  for(const [index,root] of roots.entries()){
+    const relative=path.relative(root,roots[1-index]);
+    if(!path.isAbsolute(relative)&&!relative.startsWith('..'+path.sep))return 'Overlapping project directories.';
+  }
+  for(const root of roots)for(const dir of ['Library','Temp','Library/Bee']){
+    if(fs.lstatSync(path.join(root,dir),{throwIfNoEntry:false})?.isSymbolicLink())
+      return 'Linked Unity output directory: '+dir;
+  }
+  return '';
+}
+
 export function createRuntime({roots,masks,names,primary,actions,defaultScope,inspectHost}){
   const unity=path.join(os.homedir(),'AppData/Local/Unity/bin/unity.exe');
   const pause=delay;
@@ -187,7 +206,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
             const check=promisify(execFile)(unity,['--json','--non-interactive','--no-banner','command',
               '--project-path',root,'--timeout','30','script','recompile_status'],
               {windowsHide:true,timeout:35000,maxBuffer:4*1024*1024});
-            child(check.child.pid??null);
+            try{child(check.child.pid??null);}
+            catch(error){await check.catch(()=>{});throw error;}
             const {status,failed,errors,compilationFailed}=JSON.parse((await check).stdout);
             return {before:prior.domains,after:current.domains,status,failed,compilationFailed,
               errors:Array.isArray(errors)?errors.slice(0,1).map(e=>String(e).slice(0,200)):null};
@@ -233,7 +253,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       }
       return out;
     }
-    return JSON.stringify(results.map(({side,reply,postReload})=>{
+    return JSON.stringify(results.map(({side,reply,postReload,issue})=>{
+      if(issue)return {side,issue,truncated:true};
       const data=reply?.data;
       return {side,postReload,truncated:true,reply:{success:reply?.success===true,command:'recompile',
         errors:sample(reply?.errors??reply?.error,data?4500:27000),
@@ -242,10 +263,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           errors:sample(data.errors,21000),warnings:sample(data.warnings,2400)}}};
     }));
   }
-  async function compile(mask,child){
-    const results=[];
-    for(const root of selected(mask)){
+  async function compile(mask,child,{launch=promisify(execFile),resources}={}){
+    const targets=selected(mask);
+    const sequential=serialReason(targets,resources);
+    async function runSide(root){
       const side=nameOf(root),target=masks[side];
+      const report=(phase,pid=null,reason='')=>child(pid,{side,phase,reason});
+      report('preparing');
       let prior;
       if(manualRequested(target)){
         // During first installation the marker may precede the new package.
@@ -255,9 +279,11 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       // A large import can still be reloading at the old three-minute mark.
       // Give each Editor its own deadline. Never replay a timed-out mutation.
       const seconds=600;
-      const request=promisify(execFile)(unity,['--json','--non-interactive','--no-banner','recompile',
+      const request=launch(unity,['--json','--non-interactive','--no-banner','recompile',
         '--project-path',root,'--timeout',String(seconds)],{windowsHide:true,timeout:(seconds+30)*1000,maxBuffer:4*1024*1024});
-      child(request.child.pid??null);
+      // Always drain the spawned process, including when recording its PID fails.
+      try{report('compiling',request.child.pid??null);}
+      catch(error){await request.catch(()=>{});throw error;}
       let raw;
       try{raw=(await request).stdout;}
       catch(error){
@@ -266,13 +292,56 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       }
       const reply=JSON.parse(raw);
       const data=reply?.data;
+      const transportFailure=Array.isArray(reply?.errors)&&reply.errors.some(e=>
+        /TIMEOUT|DEADLINE|UNREACHABLE|LOST_CONNECTION/i.test(e?.code??''));
+      if(!reply||reply.command!=='recompile'||typeof reply.success!=='boolean'||data?.compiling===true||transportFailure){
+        const issue=transportFailure?'CLI timeout or connection lost.':'Unexpected or incomplete recompile response.';
+        report('uncertain',null,issue);
+        return {side,reply,issue};
+      }
+      // The compiler process has exited. Its Editor can still be reloading.
+      // A read-only confirmation has its own tracked PID.
+      if(prior&&data?.compilationFailed===true)report('confirming');
+      const confirm=pid=>report('confirming',pid);
       const postReload=prior&&data?.compilationFailed===true&&
         compilationPassed({...reply,data:{...data,compilationFailed:false}})?
-        await confirmAfterReload(root,target,prior,child):undefined;
-      results.push({side,reply,postReload});
+        await confirmAfterReload(root,target,prior,confirm):undefined;
+      const passed=compilationPassed(reply,postReload);
+      report(passed?'succeeded':'failed',null,passed?'':postReload?.reason??'Unity reported a compilation failure.');
+      return {side,reply,postReload};
     }
-    const passed=results.every(({reply,postReload})=>compilationPassed(reply,postReload));
-    return {code:passed?0:1,output:compilationOutput(results),reason:passed?'':'Unity recompile failed.'};
+    async function attempt(root){
+      try{return await runSide(root);}
+      catch(error){
+        const side=nameOf(root);
+        const issue=error.killed?'CLI process timed out or was killed.':
+          'Cannot confirm the compiler result ('+String(error.code??error.name).slice(0,48)+').';
+        child(null,{side,phase:'uncertain',reason:issue});
+        return {side,issue};
+      }
+    }
+    let settled;
+    if(sequential){
+      const [first,next]=targets;
+      child(null,{side:nameOf(next),phase:'waiting',reason:'Waiting for '+nameOf(first)+'. '+sequential});
+      settled=await Promise.allSettled([attempt(first)]);
+      if(settled[0].status==='rejected'||settled[0].value.issue){
+        const side=nameOf(next),issue='Not dispatched. Earlier compiler outcome is unknown.';
+        child(null,{side,phase:'skipped',reason:issue});
+        settled.push({status:'fulfilled',value:{side,issue}});
+      }else settled.push(...await Promise.allSettled([attempt(next)]));
+    }else{
+      // Start independently, including preflight. No early rejection can
+      // relinquish a ticket while a sibling still owns a live CLI request.
+      settled=await Promise.allSettled(targets.map(attempt));
+    }
+    const results=settled.map((item,i)=>item.status==='fulfilled'?item.value:
+      {side:nameOf(targets[i]),issue:'Failed to record compiler progress.'});
+    const uncertain=results.some(r=>r.issue);
+    const failed=results.filter(r=>!compilationPassed(r.reply,r.postReload)).map(r=>r.side);
+    const reason=uncertain?'Unconfirmed compilation. Check Editor states and compiler processes for '+failed.join(', ')+'.':
+      failed.length?'Unity recompile failed for '+failed.join(', ')+'.':'';
+    return {code:failed.length?1:0,output:compilationOutput(results),reason,uncertain};
   }
 
   async function execute(spec,id,token,child){

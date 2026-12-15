@@ -5,7 +5,7 @@ import {once} from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {createStore,owner,alive,terminal,digest} from './store.mjs';
+import {createStore,owner,terminal,digest} from './store.mjs';
 import {createRuntime} from './runtime.mjs';
 
 const canonical=root=>{
@@ -49,7 +49,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       queuedAt:row.created,startedAt:row.started,finishedAt:row.finished,version:row.version,
       expiresAt:row.state==='ready'?Number(row.requested):undefined,
       loaded:window?.loaded??null,pendingSources:!!window?.pending,
-      workerPid:row.pid,childPid:row.child,blockedBy:blocking?.id,blockingState:blocking?.state};
+      workerPid:row.pid,childPid:row.child,compilers:db.compilers(row.id),
+      blockedBy:blocking?.id,blockingState:blocking?.state};
   }
 
   async function work(db,id,token,spec,runtime={inspectEditors,revision,execute,compile,pause,checkStorage,refreshState,manualRequested:services.manualRequested}){
@@ -116,7 +117,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       if(spec.kind==='migration')loaded=loadedRevision(await runtime.refreshState(job.mask));
       if(!db.start(id,token,version))return; // cancellation won the final race
-      const child=pid=>db.child(id,pid);
+      const child=(pid,progress)=>db.child(id,pid,progress);
+      function requireKnownCompile(result){
+        if(result.uncertain){
+          outcome={...result,output:redact(result.output)};
+          throw Error(result.reason);
+        }
+        return result;
+      }
       async function awaitStable(phase){
         const deadline=Date.now()+180000;
         for(;;){
@@ -152,7 +160,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
           await awaitStable('Migration compile');
           const written=runtime.revision(inputs);
-          const result=await runtime.compile(job.mask,child);
+          const result=requireKnownCompile(await runtime.compile(job.mask,child));
+          outcome=result;
           await awaitStable('Waiting for migration reload');
           if(runtime.revision(inputs)!==written)throw Error('Inputs changed during migration compile.');
           const output=redact(result.output);
@@ -179,7 +188,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(request.requested==='compile'){
           const inputs={kind:'compile',mask:job.mask};
           const written=runtime.revision(inputs);
-          outcome=await runtime.compile(job.mask,child);
+          outcome=requireKnownCompile(await runtime.compile(job.mask,child));
           if(runtime.revision(inputs)!==written)outcome={...outcome,code:1,stale:true};
         }else outcome={code:0};
       }else{
@@ -188,9 +197,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const idleMask=before.reduce((mask,s)=>s.playing?mask&~masks[s.side]:mask,job.mask);
         const build=spec.build??(spec.test?idleMask:0);
         if(build){
-          const compilation=await runtime.compile(build,child);
-          if(compilation.code)outcome=compilation;
-          else{
+          const compilation=requireKnownCompile(await runtime.compile(build,child));
+          outcome=compilation;
+          if(!compilation.code){
             await awaitStable('Waiting for reload after compilation');
             if(spec.test&&runtime.manualRequested?.(job.mask)!==false)
               loaded=loadedRevision(await runtime.refreshState(job.mask));
@@ -206,6 +215,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       outcome.output=redact(outcome.output);
       outcome.errors=redact(outcome.errors);
+      if(spec.kind==='compile')requireKnownCompile(outcome);
       if(outcome.code===75||db.read(id).requested==='native')
         throw Error('Native job outcome is uncertain. Check its original receipt.');
       // Keep ownership until the same Editor instances finish importing and
@@ -220,7 +230,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }catch(error){
       const row=db.read(id);
       if(terminal(row.state))return;
-      db.complete(id,row.started?'review':'failed',{...outcome,code:1,reason:messages(error)},[row.state]);
+      db.complete(id,row.started?'review':'failed',{...outcome,output:redact(outcome?.output),errors:redact(outcome?.errors),
+        code:1,reason:messages(error)},[row.state]);
     }
   }
 
@@ -286,7 +297,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         print(summary);
         return 3; // the ticket remains valid, including when the waiting conversation closes
       }
-      const progress=[row.state,row.reason,summary.blockedBy].join(' ');
+      const progress=[row.state,row.reason,summary.blockedBy,...summary.compilers.map(c=>
+        [c.side,c.phase,c.pid?'pid='+c.pid:'',c.reason].filter(Boolean).join(' '))].filter(Boolean).join(' ');
       if(progress!==last){console.error('Editor queue',id,progress.trim());last=progress;}
       await pause(500);
     }
@@ -413,7 +425,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         case 'resolve':{
           const row=db.read(id);
-          if(row.state!=='review'||args[0]!=='--verified'||alive(row.pid)||alive(row.child))
+          if(row.state!=='review'||args[0]!=='--verified'||db.hasLiveProcess(row))
             throw Error('Only resolve a stopped, manually verified interrupted ticket.');
           const states=await inspectEditors(row.mask);
           const reason=obstacle({kind:'script',test:true,allowHost:true},states);

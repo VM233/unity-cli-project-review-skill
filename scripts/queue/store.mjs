@@ -48,6 +48,11 @@ export function createStore(directory,allMask){
         CREATE TABLE IF NOT EXISTS refresh_windows(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           loaded TEXT, pending INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS editor_compilers(
+          id TEXT REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,
+          phase TEXT NOT NULL,pid INTEGER,started INTEGER,finished INTEGER,reason TEXT NOT NULL,
+          PRIMARY KEY(id,side)
         )`);
       this.queries=new Map();
     }
@@ -220,8 +225,30 @@ export function createStore(directory,allMask){
         started=?,reason='',version=? WHERE id=? AND proof=? AND pid=? AND state='checking'`)
         .run(Date.now(),version,id,digest(token),process.pid).changes===1;
     }
-    child(id,pid){
-      this.sql("UPDATE jobs SET child=? WHERE id=? AND state IN ('running','finishing')").run(pid,id);
+    child(id,pid,progress){
+      if(!progress){
+        this.sql("UPDATE jobs SET child=? WHERE id=? AND state IN ('running','finishing')").run(pid,id);
+        return;
+      }
+      const {side,phase,reason=''}=progress;
+      const now=Date.now(),done=['succeeded','failed','uncertain','skipped'].includes(phase);
+      // One row per selected Editor. Replace the previous migration pass when
+      // this side begins a new one, and retain the final PID for recovery.
+      const result=this.sql(`INSERT INTO editor_compilers(id,side,phase,pid,started,finished,reason)
+        SELECT id,?,?,?,?,?,? FROM jobs WHERE id=? AND pid=? AND state IN ('running','finishing')
+        ON CONFLICT(id,side) DO UPDATE SET phase=excluded.phase,
+          pid=CASE WHEN excluded.phase IN ('waiting','preparing') THEN NULL ELSE COALESCE(excluded.pid,pid) END,
+          started=CASE WHEN excluded.phase IN ('waiting','preparing') THEN excluded.started ELSE started END,
+          finished=excluded.finished,reason=excluded.reason`)
+        .run(side,phase,pid,phase==='waiting'?null:now,done?now:null,reason.slice(0,320),id,process.pid);
+      if(!result.changes)throw Error('Lost Editor ownership during compilation.');
+    }
+    compilers(id){
+      return this.sql(`SELECT side,phase,pid,started AS startedAt,finished AS finishedAt,reason
+        FROM editor_compilers WHERE id=? ORDER BY side`).all(id);
+    }
+    hasLiveProcess(row,isAlive=alive){
+      return [row.pid,row.child,...this.compilers(row.id).map(c=>c.pid)].some(pid=>pid&&isAlive(pid));
     }
     native(id,token,begin){
       const changed=this.sql(`UPDATE jobs SET requested=? WHERE id=? AND proof=? AND owner=?

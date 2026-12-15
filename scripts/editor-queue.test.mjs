@@ -2,30 +2,162 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs';
-import {standalone,bind} from './editor-queue.mjs';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {setImmediate as flush} from 'node:timers/promises';
+import {standalone,bind,createEditorQueue} from './editor-queue.mjs';
+import {serialReason} from './queue/runtime.mjs';
 import {createUnityCliClient} from './unity-cli-client.mjs';
 
 const token='test',ready={side:'project',stable:true,playing:false,paused:false,pid:4};
 const stamp=(meta='a',source='b')=>meta.repeat(64)+'.'+source.repeat(64);
 const state={side:'project',manual:true,imports:3,compilations:2,domains:1};
-function fixture(t){
+function fixture(t,paired=false){
   const root=path.resolve('single-project-fixture');
+  const projects={left:root,right:path.resolve('second-project-fixture')};
+  const dirs=Object.values(projects);
   const real=fs.realpathSync.native,stat=fs.lstatSync;
-  t.mock.method(fs.realpathSync,'native',(file,...args)=>file===root?root:real(file,...args));
-  t.mock.method(fs,'lstatSync',(file,...args)=>path.dirname(file)===root?
-    {isDirectory:()=>['Assets','Packages','ProjectSettings'].includes(path.basename(file))}:stat(file,...args));
-  const api=standalone(root);
+  t.mock.method(fs.realpathSync,'native',(file,...args)=>dirs.includes(file)?file:real(file,...args));
+  t.mock.method(fs,'lstatSync',(file,...args)=>dirs.includes(path.dirname(file))?
+    {isDirectory:()=>['Assets','Packages','ProjectSettings'].includes(path.basename(file)),isSymbolicLink:()=>false}:stat(file,...args));
+  const api=paired?createEditorQueue({projects}):standalone(root);
   const db=new api.Queue(':memory:');
   t.after(()=>db.close());
-  const create=(kind,who=api.owner)=>db.create({kind,who,token,mask:1,version:null});
+  const create=(kind,who=api.owner)=>db.create({kind,who,token,mask:paired?3:1,version:null});
   const runtime={
     inspectEditors:async()=>[ready],revision:spec=>['edit','migration','probe','write'].includes(spec.kind)?null:stamp(),
     refreshState:async()=>[state],
     checkStorage(){},pause:async()=>assert.fail('Unplanned wait'),
     compile:async()=>({code:0,output:'compiled'}),execute:async()=>({code:0,output:'passed'})
   };
-  return {api,db,root,runtime,create};
+  if(paired){
+    runtime.inspectEditors=async()=>[{...ready,side:'left'},{...ready,side:'right',pid:5}];
+    runtime.refreshState=async()=>[{...state,side:'left'},{...state,side:'right'}];
+  }
+  return {api,db,root,runtime,create,projects};
 }
+
+const enough={serial:false,cpus:8,free:8*1024**3};
+const good={command:'recompile',success:true,data:{failed:false,compiling:false,errors:[],summary:{errors:0,warnings:0}}};
+const bad={command:'recompile',success:false,data:null,errors:[{code:'COMMAND_FAILED',message:'CS1061 missing member'}]};
+
+function harness(t,{resources=enough,kind='compile'}={}){
+  const {api,db,create,runtime,projects}=fixture(t,true);
+  const id=create(kind),next=create('compile','second');
+  db.register(next,token);
+  const started=[],left=Promise.withResolvers(),right=Promise.withResolvers();
+  const launch=(_,args,options)=>{
+    assert.equal(args.at(-1),'600');
+    assert.equal(options.timeout,630000);
+    const primary=args.includes(projects.left);
+    started.push(primary?'left':'right');
+    return Object.assign((primary?left:right).promise.then(reply=>({stdout:JSON.stringify(reply)})),
+      {child:{pid:primary?101:102}});
+  };
+  runtime.compile=(mask,child)=>api.services.compile(mask,child,{launch,resources});
+  runtime.execute=async(spec,id,token,child)=>{
+    assert.equal(spec.kind,'compile');
+    return runtime.compile(spec.mask,child);
+  };
+  const run=()=>api.work(db,id,token,{kind,mask:3,test:kind==='script'},runtime);
+  return {db,id,next,runtime,started,left,right,run,projects};
+}
+
+test('two real child PIDs remain distinct and the second result arrives while the first process is held',async t=>{
+  const {db,api,create,projects}=fixture(t,true);
+  const id=create('compile');
+  db.register(id,token);db.claim(id,token);db.start(id,token,null);
+  const tasks=[],finished=Promise.withResolvers();
+  const launch=(_,args)=>{
+    const cmd=promisify(execFile)(process.execPath,['-e',
+      'process.stdin.once("data",()=>{console.log('+JSON.stringify(JSON.stringify(good))+');process.exitCode=0})',
+    ],{windowsHide:true,timeout:10000});
+    tasks.push(cmd);
+    if(args.includes(projects.right))cmd.child.stdin.end('go');
+    return cmd;
+  };
+  const running=api.services.compile(3,(pid,p)=>{
+    db.child(id,pid,p);
+    if(p.side==='right'&&p.phase==='succeeded')finished.resolve();
+  },{launch,resources:enough});
+  try{
+    assert.equal(tasks.length,2);
+    const records=db.compilers(id);
+    assert.deepEqual(records.map(c=>c.pid),tasks.map(p=>p.child.pid));
+    assert.notEqual(records[0].pid,records[1].pid);
+    assert.deepEqual(records.map(c=>c.phase),['compiling','compiling']);
+    await Promise.race([finished.promise,running]);
+    assert.deepEqual(db.compilers(id).map(c=>c.phase),['compiling','succeeded']);
+    assert.equal(tasks[0].child.exitCode,null);
+    assert.equal(db.hasLiveProcess(db.read(id),pid=>pid===records[0].pid),true);
+    assert.equal(db.hasLiveProcess(db.read(id),pid=>pid===records[1].pid),true);
+  }finally{tasks[0]?.child.stdin.end('go');}
+  const result=await running;
+  assert.equal(result.code,0);
+  assert.deepEqual(JSON.parse(result.output).map(r=>r.side),['left','right']);
+  assert.ok(db.compilers(id).every(c=>c.finishedAt>=c.startedAt));
+});
+
+test('a failed paired checkpoint collects both diagnostics, keeps its ticket and then accepts a clean final pass',async t=>{
+  const {db,id,next,run,left,right,runtime,started}=harness(t,{kind:'migration'});
+  let stage=0;
+  runtime.pause=async()=>{
+    assert.equal(db.read(id).state,'held');
+    assert.equal(db.claim(next,token),false);
+    if(stage++===0){db.requestMigration(id,'checkpoint');return;}
+    assert.equal(db.read(id).code,1);
+    const rows=JSON.parse(db.result(id).output);
+    assert.match(rows[0].reply.errors[0].message,/CS1061/);
+    assert.equal(rows[1].reply.success,true);
+    assert.deepEqual(db.compilers(id).map(c=>c.phase),['failed','succeeded']);
+    runtime.compile=async()=>({code:0,output:'fixed'});
+    db.requestMigration(id,'final');
+  };
+  const ticket=run();
+  await flush();
+  assert.deepEqual(started,['left','right']);
+  left.resolve(bad);await flush();
+  assert.equal(db.read(id).state,'finishing');
+  assert.equal(db.claim(next,token),false);
+  right.resolve(good);await ticket;
+  assert.equal(db.read(id).state,'succeeded');
+  assert.equal(db.claim(next,token),true);
+});
+
+test('one CLI deadline never detaches its sibling, starts a test, or silently releases either Editor',async t=>{
+  const {db,id,next,left,right,run,started}=harness(t,{kind:'script'});
+  const ticket=run();await flush();
+  left.reject(Object.assign(new Error('deadline'),{killed:true}));
+  await flush();
+  assert.deepEqual(db.compilers(id).map(s=>s.phase),['uncertain','compiling']);
+  assert.equal(db.read(id).state,'running');
+  assert.equal(db.claim(next,token),false);
+  right.resolve(good);await ticket;
+  assert.deepEqual(started,['left','right']);
+  assert.equal(db.read(id).state,'review');
+  assert.equal(db.claim(next,token),false);
+  const output=JSON.parse(db.result(id).output);
+  assert.match(output[0].issue,/timed out/);
+  assert.equal(output[1].reply.success,true);
+});
+
+test('resource pressure is reported and both known compiler verdicts are still obtained serially',async t=>{
+  const {db,id,left,right,run,projects,started}=harness(t,{resources:{...enough,free:1024}});
+  const roots=Object.values(projects);
+  assert.match(serialReason(roots,{...enough,cpus:1}),/CPU/);
+  assert.match(serialReason(roots,{...enough,serial:true}),/SERIAL/);
+  assert.match(serialReason([roots[0],path.join(roots[0],'nested')],enough),/Overlapping/);
+  const ticket=run();await flush();
+  assert.deepEqual(started,['left']);
+  const waiting=db.compilers(id)[1];
+  assert.equal(waiting.phase,'waiting');
+  assert.match(waiting.reason,/left.*4 GiB/);
+  left.resolve(bad);await flush();
+  assert.deepEqual(started,['left','right']);
+  right.resolve(good);await ticket;
+  assert.equal(db.read(id).state,'failed');
+  assert.deepEqual(db.compilers(id).map(c=>c.phase),['failed','succeeded']);
+});
 
 test('one unregistered project selects its own Editor and no sibling',async t=>{
   const {root,db}=fixture(t);
@@ -35,6 +167,34 @@ test('one unregistered project selects its own Editor and no sibling',async t=>{
   assert.throws(()=>queue.services.describe('compile',['both']));
   assert.throws(()=>db.create({kind:'compile',token,mask:2,version:null}));
   assert.throws(()=>standalone('relative'));
+});
+
+test('loss of the queue worker preserves both compiler PIDs and never hands a live Editor to the next ticket',t=>{
+  const {api,db,create}=fixture(t,true);
+  const id=create('compile'),next=create('script','other');
+  db.register(id,token);db.claim(id,token);db.start(id,token,null);
+  db.child(id,101,{side:'left',phase:'compiling'});
+  db.child(id,102,{side:'right',phase:'compiling'});
+  db.reap(()=>false);
+  const row=db.read(id);
+  assert.equal(row.state,'review');
+  assert.equal(db.hasLiveProcess(row,pid=>pid===102),true);
+  assert.equal(db.hasLiveProcess(row,pid=>pid===101),true);
+  assert.equal(db.hasLiveProcess(row,()=>false),false);
+  assert.equal(db.mine(id).owner,api.owner);
+  db.register(next,token);
+  assert.equal(db.claim(next,token),false);
+});
+
+test('serial fallback stops on an uncertain transport result and preserves the CLI error',async t=>{
+  const {db,id,left,run,started}=harness(t,{resources:{...enough,serial:true}});
+  const ticket=run();
+  left.resolve({...bad,errors:[{code:'CLI_TIMEOUT',message:'Unknown native completion'}]});
+  await ticket;
+  assert.equal(db.read(id).state,'review');
+  assert.deepEqual(started,['left']);
+  assert.deepEqual(db.compilers(id).map(c=>c.phase),['uncertain','skipped']);
+  assert.match(db.result(id).output,/CLI_TIMEOUT/);
 });
 
 test('two writers finish independently, a real refresh seals admission without granting a delayed lease',async t=>{
