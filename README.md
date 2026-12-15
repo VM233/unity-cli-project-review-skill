@@ -1,5 +1,7 @@
 # Unity CLI Project Review
 
+见[多对话队列与手动刷新](references/editor-queue.md)。Node 24 入口 `scripts/editor-queue.mjs --project <Unity 项目绝对路径> help` 支持独立项目和登记的双端组合。
+
 可安装的 Codex skill：通过官方 Unity CLI/Pipeline 操作项目、直接修复 CLI 故障并补齐任务所需能力、处理持久 Job，审查项目自有脚本与资源的目录组织，并验证 package 的正式采用。
 
 安装到 Codex 的 skills 目录：

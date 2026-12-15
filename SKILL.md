@@ -16,6 +16,7 @@ description: "Operate Unity through official CLI/Pipeline, repair CLI faults, ad
 
 ## 先确定入口与所有权
 
+- 可导入文件写入、刷新、编译和测试先按[多对话队列与手动刷新](references/editor-queue.md)提交到对应项目，检查当前票和手动刷新状态。首次采用只修改已获授权的项目。
 - 读取仓库 `AGENTS.md` 及本次命中的安全、代码、资源和 package 规则。确认真正含 `Assets`、`Packages`、`ProjectSettings` 的 Unity 根目录，不能用 monorepo 根或窗口标题代替。
 - 以规范化绝对路径绑定每次调用。先用官方 `unity status --project-path <absolute-project>` 确认当前实例；没有可用 Editor 时按项目已有启动规则处理，不擅自打开额外窗口。
 - 官方 Unity CLI 与 `com.unity.pipeline` 是唯一传输。通用 Automation、framework 领域工具和项目编排分别回到各自 owner；不能用直接 socket/HTTP、鼠标菜单、通用 execute-code 或临时项目脚本补缺失能力。

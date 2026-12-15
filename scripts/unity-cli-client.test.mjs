@@ -3,7 +3,22 @@ import { PassThrough, Writable } from 'node:stream';
 import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createUnityCliClient, redactCapabilities } from './unity-cli-client.mjs';
+import { createUnityCliClient, redactCapabilities, observeUnityDispatch } from './unity-cli-client.mjs';
+
+test('shell preflight reports dispatch only once the request can be sent',async()=>{
+  const {client,child}=fixture();
+  let sends=0;
+  try{
+    await observeUnityDispatch(()=>sends++,async()=>{
+      await assert.rejects(client.command('first',{}, {timeoutMs:90000}),{code:'invalid_deadline'});
+      assert.equal(sends,0);
+      const request=client.command('second');
+      assert.equal(sends,1);
+      child.reply(child.requests[0].id,{done:true});
+      await request;
+    });
+  }finally{client.close();}
+});
 
 class FakeProcess extends EventEmitter {
   constructor() {

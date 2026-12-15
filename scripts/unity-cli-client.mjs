@@ -1,9 +1,17 @@
 import { spawn } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 
 const maximumFrameBytes = 8 * 1024 * 1024;
 const maximumRequestBytes = 4 * 1024 * 1024;
 const maximumPendingRequests = 8;
+
+// Scope dispatch evidence to one operation, including nested asynchronous
+// calls. A poll refers to an earlier submission even if this poll is invalid.
+const dispatchObserver = new AsyncLocalStorage();
+export function observeUnityDispatch(mark, action) {
+  return dispatchObserver.run(mark, action);
+}
 
 export class UnityCliError extends Error {
   constructor(code, message, details = {}) {
@@ -95,6 +103,7 @@ export class UnityCliClient {
     const line = JSON.stringify({ id, argv }) + '\n';
     if (Buffer.byteLength(line) > maximumRequestBytes)
       throw new UnityCliError('client_request_limit', 'Request exceeds 4 MiB; use the published arguments-file contract.');
+    dispatchObserver.getStore()?.();
     if (!this.#child) this.#startProcess();
     const response = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.#retire('cli_deadline',
@@ -118,6 +127,7 @@ export class UnityCliClient {
       throw new UnityCliError('invalid_deadline', 'timeoutMs must be an integer in 1..60000.');
     if (this.#pending.size >= maximumPendingRequests || Buffer.byteLength(JSON.stringify(argv)) > maximumRequestBytes)
       throw new UnityCliError('client_request_limit', 'Too many commands or command arguments too large.');
+    dispatchObserver.getStore()?.();
     const id = String(++this.#sequence);
     return new Promise((resolve, reject) => {
       const child = this.#spawnProcess(this.#executablePath,
@@ -217,6 +227,7 @@ export class UnityCliClient {
   }
 
   async poll(polling, options) {
+    dispatchObserver.getStore()?.();
     if (typeof polling?.command !== 'string' || !polling.arguments || typeof polling.arguments !== 'object')
       throw new UnityCliError('invalid_polling_receipt', 'Keep the original published polling command and arguments.');
     return this.command(polling.command, polling.arguments, options);
