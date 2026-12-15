@@ -87,6 +87,12 @@ try {
 }
 ```
 
+已用只读对照确认当前版本的 shell 缺失动态命令结果时，在创建客户端时显式指定
+`commandMode: 'oneshot'`。后续 command、contract、automation 和 poll 使用官方
+`--json command` 的原生结果。直接 request 仍走 shell。独立命令超时只结束该进程，
+错误的 `details.commandMode` 为 `oneshot` 时无须重连。模式在提交前选择，
+已有回执只轮询原任务，禁止为探测模式试发变更。
+
 实例拥有自己的进程、请求和关闭状态。JS 宿主可能按文件路径缓存模块，不能假设
 不同 query-string 代表新模块。连接退役后可显式 `client.reconnect()`，保留同一
 client 对象，让已持有它的轮询回调继续使用新连接；也可显式创建新实例并同步

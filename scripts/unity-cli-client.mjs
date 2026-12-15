@@ -29,8 +29,12 @@ export class UnityCliClient {
   #failure = null;
   #executablePath;
   #spawnProcess;
+  #commandMode;
 
-  constructor({ executablePath, projectPath, spawnProcess = spawn }) {
+  constructor({ executablePath, projectPath, spawnProcess = spawn, commandMode = 'shell' }) {
+    if (!['shell', 'oneshot'].includes(commandMode))
+      throw new UnityCliError('invalid_command_mode', 'Select shell or oneshot before invoking a command.');
+    this.#commandMode = commandMode;
     if (!path.isAbsolute(projectPath))
       throw new UnityCliError('invalid_project_path', 'Use the absolute Unity project root.');
     if (typeof executablePath !== 'string' || executablePath.length === 0)
@@ -38,7 +42,7 @@ export class UnityCliClient {
     this.projectPath = path.normalize(projectPath);
     this.#executablePath = executablePath;
     this.#spawnProcess = spawnProcess;
-    this.#startProcess();
+    if (commandMode === 'shell') this.#startProcess();
   }
 
   #startProcess() {
@@ -73,7 +77,9 @@ export class UnityCliClient {
   reconnect() {
     if (!this.#failure)
       throw new UnityCliError('client_connected', 'The official CLI connection is still active; pending requests remain owned by it.');
-    this.#startProcess();
+    this.#child = undefined;
+    this.#failure = null;
+    if (this.#commandMode === 'shell') this.#startProcess();
     return this;
   }
 
@@ -89,6 +95,7 @@ export class UnityCliClient {
     const line = JSON.stringify({ id, argv }) + '\n';
     if (Buffer.byteLength(line) > maximumRequestBytes)
       throw new UnityCliError('client_request_limit', 'Request exceeds 4 MiB; use the published arguments-file contract.');
+    if (!this.#child) this.#startProcess();
     const response = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.#retire('cli_deadline',
         'Official CLI response deadline elapsed; preserve receipts and do not replay mutations.', { requestId: id }), timeoutMs);
@@ -105,6 +112,62 @@ export class UnityCliClient {
     return response;
   }
 
+  async #oneShot(argv, { timeoutMs = 15000 } = {}) {
+    if (this.#failure?.code === 'client_closed') throw this.#failure;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
+      throw new UnityCliError('invalid_deadline', 'timeoutMs must be an integer in 1..60000.');
+    if (this.#pending.size >= maximumPendingRequests || Buffer.byteLength(JSON.stringify(argv)) > maximumRequestBytes)
+      throw new UnityCliError('client_request_limit', 'Too many commands or command arguments too large.');
+    const id = String(++this.#sequence);
+    return new Promise((resolve, reject) => {
+      const child = this.#spawnProcess(this.#executablePath,
+        ['--non-interactive', '--no-banner', '--json', ...argv],
+        { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      let output = Buffer.alloc(4096), bytes = 0, stderr = Buffer.alloc(0);
+      const fail = (code, message, details = {}) => {
+        if (!this.#pending.delete(id)) return;
+        clearTimeout(timer);
+        reject(new UnityCliError(code, message, { ...details, commandMode: 'oneshot', stderrTail: stderr.toString('utf8') }));
+        if (child.exitCode === null) child.kill();
+      };
+      const timer = setTimeout(() => fail('cli_deadline',
+        'Official CLI command timed out; preserve receipts and do not replay mutations.', { requestId: id }), timeoutMs);
+      this.#pending.set(id, { reject, timer, child });
+      child.on('error', error => fail('cli_process_error', error.message));
+      child.stdout.on('error', error => fail('cli_process_error', error.message));
+      child.stderr.on('error', error => fail('cli_process_error', error.message));
+      child.stderr.on('data', chunk => { stderr = Buffer.concat([stderr, chunk.subarray(-4096)]).subarray(-4096); });
+      child.stdout.on('data', chunk => {
+        if (!this.#pending.has(id)) return;
+        const needed = bytes + chunk.length;
+        if (needed > maximumFrameBytes) return fail('cli_protocol_limit', 'Official CLI result exceeds 8 MiB.');
+        if (needed > output.length) {
+          const grown = Buffer.alloc(Math.min(maximumFrameBytes, Math.max(needed, output.length * 2)));
+          output.copy(grown, 0, 0, bytes);
+          output = grown;
+        }
+        chunk.copy(output, bytes);
+        bytes = needed;
+      });
+      child.on('close', exitCode => {
+        if (!this.#pending.has(id)) return;
+        let result;
+        try { result = JSON.parse(output.toString('utf8', 0, bytes)); }
+        catch { return fail('cli_protocol_invalid', 'Official command returned no valid JSON.', { exitCode }); }
+        if (exitCode !== 0 || result?.success === false) {
+          const error = result?.errors?.[0];
+          return fail('cli_command_failed', error ? error.code + ': ' + error.message :
+            'Official command exited with code ' + exitCode, { exitCode, result });
+        }
+        if (!result || typeof result !== 'object' || (result.success === true && result.data === null))
+          return fail('cli_protocol_invalid', 'Official command omitted its machine-readable result.', { result });
+        this.#pending.delete(id);
+        clearTimeout(timer);
+        resolve(result);
+      });
+    });
+  }
+
   async command(name, parameters = {}, options) {
     const entries = Object.entries(parameters);
     if (entries.length > 64 || entries.some(([, value]) =>
@@ -113,6 +176,7 @@ export class UnityCliClient {
       throw new UnityCliError('invalid_native_arguments', 'Native parameters must be at most 64 scalar values.');
     const argv = ['command', '--project-path', this.projectPath, name, '--'];
     for (const [key, value] of entries) argv.push('--' + key, String(value));
+    if (this.#commandMode === 'oneshot') return this.#oneShot(argv, options);
     const response = await this.request(argv, options);
     if (!response.envelope.data || !Object.hasOwn(response.envelope.data, 'result'))
       throw new UnityCliError('cli_protocol_invalid', 'Official command response omitted its machine-readable result.', { response });
@@ -190,7 +254,7 @@ export class UnityCliClient {
       }
       this.#frameLength = 0;
       const pending = this.#pending.get(response.id);
-      if (!pending) {
+      if (!pending || pending.child) {
         this.#retire('cli_protocol_invalid', 'Official CLI returned an unknown response identity.');
         return;
       }
@@ -202,16 +266,21 @@ export class UnityCliClient {
   }
 
   #retire(code, message, details = {}) {
-    if (this.#failure) return;
+    if (this.#failure && code !== 'client_closed') return;
     this.#failure = new UnityCliError(code, message, { ...details, stderrTail: this.#stderr.toString('utf8') });
-    for (const pending of this.#pending.values()) {
+    for (const [id, pending] of this.#pending) {
+      if (pending.child && code !== 'client_closed') continue;
+      this.#pending.delete(id);
       clearTimeout(pending.timer);
       pending.reject(this.#failure);
+      if (pending.child?.exitCode === null) pending.child.kill();
     }
-    this.#pending.clear();
     this.#frame = Buffer.alloc(0);
-    this.#child.stdin.end();
-    if (this.#child.exitCode === null) this.#child.kill();
+    if (!this.#child) return;
+    const child = this.#child;
+    this.#child = undefined;
+    child.stdin.end();
+    if (child.exitCode === null) child.kill();
   }
 }
 

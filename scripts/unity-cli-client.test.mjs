@@ -36,6 +36,105 @@ function fixture() {
   return { child, client };
 }
 
+function singleCommands() {
+  const calls = [];
+  const client = createUnityCliClient({ executablePath: 'unity', projectPath: path.resolve('fixture'),
+    commandMode: 'oneshot', spawnProcess: (_file, argv, options) => {
+      assert.deepEqual(argv.slice(0, 4), ['--non-interactive', '--no-banner', '--json', 'command']);
+      assert.equal(options.windowsHide, true);
+      const child = new FakeProcess();
+      calls.push({ child, argv });
+      return child;
+    } });
+  function reply(index, value, code = 0) {
+    const { child } = calls[index];
+    const data = Buffer.from(JSON.stringify(value));
+    child.stdout.write(data.subarray(0, 2));
+    child.stdout.end(data.subarray(2));
+    child.exitCode = code;
+    child.emit('close', code);
+  }
+  return { calls, client, reply };
+}
+
+test('explicit single commands read bare results, preserving native polling metadata', async () => {
+  const { calls, client, reply } = singleCommands();
+  assert.equal(calls.length, 0);
+  const request = client.automation('example', { text: '控制台' });
+  assert.equal(calls[0].argv.at(-1), client.projectPath);
+  const receipt = { ok: true, result: { label: '结果' }, polling: {
+    command: 'vm_job_status', arguments: { job_id: 'original', job_access_token: 'private' }
+  } };
+  reply(0, receipt);
+  const result = await request;
+  assert.deepEqual(result, receipt);
+  const poll = client.poll(result.polling);
+  assert.deepEqual(calls[1].argv.slice(-4), ['--job_id', 'original', '--job_access_token', 'private']);
+  reply(1, { status: 'succeeded' });
+  assert.equal((await poll).status, 'succeeded');
+  client.close();
+});
+
+test('single commands reject null and failures once and close the exact pending process', async () => {
+  const { calls, client, reply } = singleCommands();
+  const missing = client.command('example');
+  reply(0, { success: true, data: null });
+  await assert.rejects(missing, { code: 'cli_protocol_invalid' });
+  const offline = client.command('example');
+  reply(1, { success: false, errors: [{ code: 'offline', message: 'Unavailable' }] }, 12);
+  await assert.rejects(offline, /offline: Unavailable/);
+  const domain = client.automation('example');
+  reply(2, { ok: false, error: { code: 'not_ready', message: 'No selection' } });
+  await assert.rejects(domain, { code: 'automation_failed' });
+  const active = client.command('example');
+  client.close();
+  await assert.rejects(active, { code: 'client_closed' });
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].child.exitCode, -1);
+});
+
+test('single command timeout keeps independent work alive without replay', async () => {
+  const { calls, client, reply } = singleCommands();
+  const slow = client.command('example', {}, { timeoutMs: 20 });
+  const query = client.command('state');
+  await assert.rejects(slow, { code: 'cli_deadline',
+    details: { commandMode: 'oneshot', requestId: '1', stderrTail: '' } });
+  assert.equal(calls[0].child.exitCode, -1);
+  assert.equal(calls[1].child.exitCode, null);
+  assert.equal(calls.length, 2);
+  reply(1, { running: true });
+  assert.equal((await query).running, true);
+  const next = client.command('next');
+  reply(2, { message: '测'.repeat(2000) });
+  assert.equal((await next).message.length, 2000);
+  client.close();
+});
+
+test('shell retirement leaves independent command processes to finish or close explicitly', async () => {
+  const children = [];
+  const client = createUnityCliClient({ executablePath: 'unity', projectPath: path.resolve('fixture'),
+    commandMode: 'oneshot', spawnProcess: () => {
+      const child = new FakeProcess();
+      children.push(child);
+      return child;
+    } });
+  const state = client.request(['status']);
+  const job = client.command('job');
+  children[0].stdout.write('bad frame\n');
+  await assert.rejects(state, { code: 'cli_protocol_invalid' });
+  assert.equal(children[1].exitCode, null);
+  children[1].stdout.write('{"status":"succeeded"}');
+  children[1].emit('close', 0);
+  assert.equal((await job).status, 'succeeded');
+  const overflow = client.command('large');
+  children[2].stdout.write(Buffer.alloc(8 * 1024 * 1024 + 1));
+  await assert.rejects(overflow, { code: 'cli_protocol_limit' });
+  const pending = client.command('pending');
+  client.close();
+  await assert.rejects(pending, { code: 'client_closed' });
+  assert.equal(children[3].exitCode, -1);
+});
+
 test('public receipt redaction preserves the private original and job evidence', () => {
   const privateReceipt = { result: { jobId: 'job', jobAccessToken: 'private' },
     polling: { command: 'vm_job_status', arguments: { job_access_token: 'private' } } };

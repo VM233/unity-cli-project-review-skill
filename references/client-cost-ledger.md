@@ -1,6 +1,19 @@
 # Official CLI client cost and lifecycle
 
-Entry: a caller explicitly creates one client. The client owns only its official
+For CLI builds that lose dynamic command results in the shell, callers may
+select `commandMode: 'oneshot'` before sending anything. This runs the same
+official `--json command` with argument arrays, one process per call. No
+retry or alternate protocol follows a missing result. Only direct request()
+users start a shell in this mode. The shared eight-request limit bounds live
+commands to eight children plus at most one shell, each command reads at most
+8 MiB stdout in one geometrically growing buffer and retains 4 KiB stderr.
+A single UTF-8 decode and JSON parse per result, no cached payload. A deadline
+retires only the affected process. Explicit close owns all pending calls.
+The same 512 MiB client budget applies.
+Check bare native results, missing output, rejection, original job polling,
+deadline and close. Stop on invalid or ambiguous responses without replay.
+
+Default shell mode starts when a caller creates one client. The client owns only its official
 Unity CLI NDJSON shell child, request correlation and decoding; Unity/Pipeline
 retain command validation, jobs and side effects. Importing the module starts
 no process. Each client has one child, at most 8 pending requests, at most 4 MiB
