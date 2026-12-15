@@ -2,20 +2,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import {createHash} from 'node:crypto';
+import {assemblyRevision,entryRevision,inputRevision} from './test-inputs.mjs';
 import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createUnityCliClient} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
+import {availableBytes,minimumFree,recoveredFree,waitForHeadroom} from './compile-budget.mjs';
 
 // A launch guard, not a measurement of Unity's peak RSS. The cap is always
 // one recompile per already owned Editor and at most two per paired ticket.
+const memoryReason='Less than 4 GiB available. Recheck for 5 GiB across three 2-second samples.';
 export function serialReason(roots,{serial=process.env.UNITY_QUEUE_SERIAL_COMPILE==='1',
-  cpus=os.availableParallelism(),free=Math.min(os.freemem(),process.availableMemory())}={}){
+  cpus=os.availableParallelism(),free=availableBytes()}={}){
   if(roots.length<2)return '';
   if(serial)return 'UNITY_QUEUE_SERIAL_COMPILE=1';
   if(cpus<2)return 'Only one logical CPU is available.';
-  if(free<4*1024**3)return 'Less than 4 GiB of available memory at admission.';
   for(const [index,root] of roots.entries()){
     const relative=path.relative(root,roots[1-index]);
     if(!path.isAbsolute(relative)&&!relative.startsWith('..'+path.sep))return 'Overlapping project directories.';
@@ -24,7 +25,7 @@ export function serialReason(roots,{serial=process.env.UNITY_QUEUE_SERIAL_COMPIL
     if(fs.lstatSync(path.join(root,dir),{throwIfNoEntry:false})?.isSymbolicLink())
       return 'Linked Unity output directory: '+dir;
   }
-  return '';
+  return free>=minimumFree?'':memoryReason;
 }
 
 export function createRuntime({roots,masks,names,primary,actions,defaultScope,inspectHost}){
@@ -42,7 +43,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       const task=describe(operation,args);
       return {...task,build:masks[scope],mask:task.mask|masks[scope]};
     }
-    if(['compile','edit','migration','probe','write'].includes(kind)){
+    if(['compile','edit','migration','probe','write','patch'].includes(kind)){
       const offer=['edit','migration'].includes(kind)&&argv.at(-1)==='--wait';
       if(offer)argv=argv.slice(0,-1);
       const side=argv[0]??defaultScope;
@@ -55,49 +56,32 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     const file=fs.realpathSync(kind==='script'?path.resolve(primary,args.shift()??''):path.join(tools,action.file));
     if(!file.startsWith(tools+path.sep)||!['.mjs','.ps1'].includes(path.extname(file))||
        /^EditorQueue.*\.mjs$/i.test(path.basename(file)))throw Error('Select an owned .mjs or .ps1 test under Tools.');
-    const mask=masks[typeof action.scope==='function'?action.scope(args):action.scope??defaultScope];
-    if(!mask)throw Error('Unknown action scope');
+    // Only a registered canonical Tools-relative path can opt into case-level
+    // ownership. verify adds its build scope to the resulting test scope.
+    const key=path.relative(tools,file).split(path.sep).join('/');
+    const cases=kind==='script'?action.caseScopes:null;
+    const specific=cases&&Object.hasOwn(cases,key)?cases[key](Object.freeze([...args])):undefined;
+    const contract=specific&&typeof specific==='object'?specific:{scope:specific};
+    const scope=contract.scope??(typeof action.scope==='function'?action.scope(args):action.scope??defaultScope);
+    if(typeof scope!=='string'||!Object.hasOwn(masks,scope))throw Error('Unknown action scope');
+    const mask=masks[scope];
+    const {release,watch}=contract;
+    if(release&&(mask!==3||!file.endsWith('.mjs')||!Object.hasOwn(roots,release)))
+      throw Error('Early release needs a paired Node script and one registered Editor.');
+    for(const [side,marker] of Object.entries(watch??{})){
+      if(!Object.hasOwn(roots,side)||!(masks[side]&mask)||typeof marker!=='string'||!/^\[[\w.-]{1,64}\]$/.test(marker))
+        throw Error('Invalid Editor log evidence rule.');
+    }
     action.validate?.(args);
-    return {kind,mask,file,args,test:!!action.test,storage:!!action.storage,
+    return {kind,mask,file,args,release,watch,test:!!action.test,storage:!!action.storage,
       allowHost:action.allowHost?.(args)===true,releaseHost:action.releaseHost?.(args)===true};
-  }
-
-  // This is a change detector, not a snapshot or a content hash of the workspace.
-  // Ignore dynamic font atlases, generated .meta and raw test outputs.
-  function entryRevision(spec){
-    if(!spec.file)return null;
-    if(fs.statSync(spec.file).size>2*1024*1024)throw Error('Test script exceeds 2 MiB.');
-    return createHash('sha256').update(fs.readFileSync(spec.file)).digest('hex');
   }
 
   function revision(spec){
     if(['probe','open','edit','migration','write'].includes(spec.kind))return null;
-    const hash=createHash('sha256'),sources=createHash('sha256');
-    if(spec.file)hash.update(entryRevision(spec));
-    let count=0,chars=0;
-    for(const root of selected(spec.mask)){
-      const stack=['Assets','ProjectSettings','Packages'].map(key=>[path.join(root,key),0]);
-      while(stack.length){
-        const [dir,depth]=stack.pop();
-        if(depth>64||fs.lstatSync(dir).isSymbolicLink())throw Error('Unsafe version input '+dir);
-        const stream=fs.opendirSync(dir);
-        try{
-          for(let entry;(entry=stream.readSync());){
-            const file=path.join(dir,entry.name);
-            if(++count>524288||(chars+=file.length)>128000000)throw Error('Editor input inventory exceeds queue budget.');
-            if(entry.isSymbolicLink())throw Error('Link in Editor inputs: '+file);
-            if(entry.isDirectory()){if(entry.name!=='.git')stack.push([file,depth+1]);continue;}
-            if(!/\.(cs|asmdef|asmref|rsp|dll|hlsl|cginc|shader|compute|bytes|unity|prefab|uxml|uss|json)$/i.test(file)&&
-                !file.startsWith(path.join(root,'ProjectSettings')+path.sep))continue;
-            const stat=fs.lstatSync(file,{bigint:true});
-            const destination=/\.(cs|shader|hlsl|cginc|compute)$/i.test(file)?sources:hash;
-            destination.update(file+'\0'+stat.size+'\0'+stat.mtimeNs+'\n');
-          }
-        }finally{stream.closeSync();}
-      }
-    }
-    return hash.digest('hex')+'.'+sources.digest('hex');
+    return inputRevision(selected(spec.mask),spec);
   }
+  const assemblies=mask=>assemblyRevision(selected(mask));
 
   // A Play domain reload alone does not adopt a new source revision. An actual
   // import or compilation between the two observations invalidates the run.
@@ -263,12 +247,28 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           errors:sample(data.errors,21000),warnings:sample(data.warnings,2400)}}};
     }));
   }
-  async function compile(mask,child,{launch=promisify(execFile),resources}={}){
+  async function compile(mask,child,{launch=promisify(execFile),resources={},pendingBytes=()=>0}={}){
     const targets=selected(mask);
-    const sequential=serialReason(targets,resources);
-    async function runSide(root){
+    function freeNow(){
+      try{return (resources.free??availableBytes())-pendingBytes();}
+      catch{return 0;}
+    }
+    const constraints=free=>serialReason(targets,{serial:resources.serial,cpus:resources.cpus,free});
+    // Publish the Editor demand before reading recent offline launches. A
+    // concurrent offline admission either sees us or leaves a short debit.
+    if(targets.length===2)child(null,{side:nameOf(targets[0]),phase:'preparing'});
+    const sequential=targets.length===2?constraints(freeNow()):'';
+    let leader;
+    const unknown=()=>leader&&(leader.status==='rejected'||leader.value.issue);
+    function skip(side){
+      const issue='Not dispatched. Earlier compiler outcome is unknown.';
+      child(null,{side,phase:'skipped',reason:issue});
+      return {side,issue};
+    }
+    async function runSide(root,first){
       const side=nameOf(root),target=masks[side];
       const report=(phase,pid=null,reason='')=>child(pid,{side,phase,reason});
+      if(first&&unknown())return skip(side);
       report('preparing');
       let prior;
       if(manualRequested(target)){
@@ -276,6 +276,16 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         // Without a baseline a flagged result must remain a failure.
         try{[prior]=await refreshState(target);}catch{prior=null;}
       }
+      if(first&&!leader){
+        // The read-only preflight may have been slow. Never rely on a sample
+        // taken before that call to launch the second compiler.
+        const free=freeNow();
+        if(free<recoveredFree||constraints(free)){
+          report('waiting',null,'Headroom changed during preflight. Waiting for '+nameOf(targets[0])+'.');
+          await first;
+        }
+      }
+      if(first&&unknown())return skip(side);
       // A large import can still be reloading at the old three-minute mark.
       // Give each Editor its own deadline. Never replay a timed-out mutation.
       const seconds=600;
@@ -310,8 +320,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       report(passed?'succeeded':'failed',null,passed?'':postReload?.reason??'Unity reported a compilation failure.');
       return {side,reply,postReload};
     }
-    async function attempt(root){
-      try{return await runSide(root);}
+    async function attempt(root,first){
+      try{return await runSide(root,first);}
       catch(error){
         const side=nameOf(root);
         const issue=error.killed?'CLI process timed out or was killed.':
@@ -324,16 +334,15 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     if(sequential){
       const [first,next]=targets;
       child(null,{side:nameOf(next),phase:'waiting',reason:'Waiting for '+nameOf(first)+'. '+sequential});
-      settled=await Promise.allSettled([attempt(first)]);
-      if(settled[0].status==='rejected'||settled[0].value.issue){
-        const side=nameOf(next),issue='Not dispatched. Earlier compiler outcome is unknown.';
-        child(null,{side,phase:'skipped',reason:issue});
-        settled.push({status:'fulfilled',value:{side,issue}});
-      }else settled.push(...await Promise.allSettled([attempt(next)]));
+      const firstDone=Promise.allSettled([attempt(first)]).then(([result])=>leader=result);
+      if(sequential===memoryReason)await waitForHeadroom(firstDone,()=>freeNow()>=recoveredFree);
+      else await firstDone;
+      const secondDone=Promise.allSettled([attempt(next,firstDone)]);
+      settled=[await firstDone,...await secondDone];
     }else{
       // Start independently, including preflight. No early rejection can
       // relinquish a ticket while a sibling still owns a live CLI request.
-      settled=await Promise.allSettled(targets.map(attempt));
+      settled=await Promise.allSettled(targets.map(root=>attempt(root)));
     }
     const results=settled.map((item,i)=>item.status==='fulfilled'?item.value:
       {side:nameOf(targets[i]),issue:'Failed to record compiler progress.'});
@@ -344,12 +353,15 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     return {code:failed.length?1:0,output:compilationOutput(results),reason,uncertain};
   }
 
-  async function execute(spec,id,token,child){
-    if(spec.kind==='compile')return compile(spec.mask,child);
+  async function execute(spec,id,token,child,budget){
+    if(spec.kind==='compile')return compile(spec.mask,child,budget);
     const ps=spec.file.endsWith('.ps1');
     const command=ps?'pwsh.exe':process.execPath;
     const argv=ps?['-NoLogo','-NoProfile','-NonInteractive','-File',spec.file,...spec.args]:[spec.file,...spec.args];
     const processEnv={...process.env,UNITY_QUEUE_TICKET:id,UNITY_QUEUE_PROOF:token};
+    if(budget?.guard)processEnv.UNITY_QUEUE_TEST_INPUTS=JSON.stringify({
+      roots:selected(spec.mask),mask:spec.mask,file:spec.file,...budget.guard
+    });
     return new Promise((resolve,reject)=>{
       const task=spawn(command,argv,{cwd:primary,windowsHide:true,stdio:['ignore','pipe','pipe'],env:processEnv});
       task.once('error',reject);
@@ -367,5 +379,5 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     });
   }
   const manualRequested=mask=>selected(mask).every(root=>fs.existsSync(path.join(root,'ProjectSettings','VMUnityManualRefresh.enabled')));
-  return {describe,revision,entryRevision,loadedRevision,pendingSources,manualRequested,refreshState,inspectEditors,obstacle,compile,execute,pause,compilationPassed,compilationOutput,rejectedResult,pendingEditor};
+  return {describe,revision,entryRevision,assemblies,loadedRevision,pendingSources,manualRequested,refreshState,inspectEditors,obstacle,compile,execute,pause,compilationPassed,compilationOutput,rejectedResult,pendingEditor};
 }

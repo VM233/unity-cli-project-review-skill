@@ -91,10 +91,29 @@ export class UnityCliClient {
     return this;
   }
 
+  // A script can construct both clients before selecting a case. Enforce
+  // ownership at dispatch, including raw status requests with a path override.
+  #checkTestScope(argv) {
+    const guard = process.env.UNITY_QUEUE_TEST_INPUTS;
+    if (!guard) return;
+    const { roots } = JSON.parse(guard);
+    const requireOwned = project => {
+      if (typeof project !== 'string' || !path.isAbsolute(project) ||
+          !roots.some(root => path.relative(root, project) === ''))
+        throw new UnityCliError('outside_test_scope', 'The test ticket does not own this Editor. Check the registered case scope.');
+    };
+    requireOwned(this.projectPath);
+    for (let i = 0; i < argv.length && argv[i] !== '--'; i++) {
+      if (argv[i] === '--project-path') requireOwned(argv[++i]);
+      else if (argv[i].startsWith('--project-path=')) requireOwned(argv[i].slice('--project-path='.length));
+    }
+  }
+
   async request(argv, { timeoutMs = 15000 } = {}) {
     if (this.#failure) throw this.#failure;
     if (!Array.isArray(argv) || argv.length > 256 || argv.some(value => typeof value !== 'string'))
       throw new UnityCliError('invalid_argv', 'Use at most 256 string argv entries.');
+    this.#checkTestScope(argv);
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
       throw new UnityCliError('invalid_deadline', 'timeoutMs must be an integer in 1..60000.');
     if (this.#pending.size === maximumPendingRequests)
@@ -123,6 +142,7 @@ export class UnityCliClient {
 
   async #oneShot(argv, { timeoutMs = 15000 } = {}) {
     if (this.#failure?.code === 'client_closed') throw this.#failure;
+    this.#checkTestScope(argv);
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
       throw new UnityCliError('invalid_deadline', 'timeoutMs must be an integer in 1..60000.');
     if (this.#pending.size >= maximumPendingRequests || Buffer.byteLength(JSON.stringify(argv)) > maximumRequestBytes)
@@ -213,6 +233,11 @@ export class UnityCliClient {
   }
 
   async #automation(command, source, options) {
+    if (command === 'vm_auto_editor_play_mode' && process.env.UNITY_QUEUE_TEST_INPUTS) {
+      const {checkPlayRequest} = await import('./queue/test-inputs.mjs');
+      try { checkPlayRequest(source, process.env.UNITY_QUEUE_TEST_INPUTS); }
+      catch (error) { throw new UnityCliError('stale_test_inputs', error.message); }
+    }
     const owner = await this.command('vm_automation_call', {
       command, ...source,
       expected_project_path: this.projectPath

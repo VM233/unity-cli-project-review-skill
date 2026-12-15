@@ -3,6 +3,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {mkdirSync,lstatSync} from 'node:fs';
 import path from 'node:path';
 import {observeUnityDispatch,UnityCliError} from '../unity-cli-client.mjs';
+import {availableBytes,MiB,offlineGrant} from './compile-budget.mjs';
 
 export const digest=text=>createHash('sha256').update(text).digest('hex');
 export const terminal=state=>['succeeded','failed','cancelled','stale'].includes(state);
@@ -53,6 +54,13 @@ export function createStore(directory,allMask){
           id TEXT REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,
           phase TEXT NOT NULL,pid INTEGER,started INTEGER,finished INTEGER,reason TEXT NOT NULL,
           PRIMARY KEY(id,side)
+        );
+        CREATE TABLE IF NOT EXISTS offline_starts(
+          second INTEGER PRIMARY KEY,bytes INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS test_reports(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          script_code INTEGER,evidence TEXT,plan TEXT,released INTEGER
         )`);
       this.queries=new Map();
     }
@@ -139,7 +147,7 @@ export function createStore(directory,allMask){
         AND (mask & ?)<>0 ORDER BY seq LIMIT 1`).get(mask);
     }
     editAhead(mask){
-      return this.sql(`SELECT id,kind,state FROM jobs WHERE kind IN ('edit','write','migration')
+      return this.sql(`SELECT id,kind,state FROM jobs WHERE kind IN ('edit','write','migration','patch')
         AND finished IS NULL AND (mask & ?)<>0 ORDER BY seq LIMIT 1`).get(mask);
     }
     writeBlocker(mask){
@@ -148,7 +156,7 @@ export function createStore(directory,allMask){
         (j.state IN ('ready','finishing','review') OR (j.state='held' AND j.kind<>'migration') OR (j.state='checking' AND w.id IS NOT NULL)
         OR (j.state='waiting' AND w.id IS NOT NULL AND EXISTS(SELECT 1 FROM jobs source
           WHERE source.kind='write' AND source.finished IS NULL AND (source.mask & j.mask & ?)<>0))
-        OR (j.state='running' AND w.loaded IS NULL)) ORDER BY j.seq LIMIT 1`).get(mask,mask);
+        OR j.state='running') ORDER BY j.seq LIMIT 1`).get(mask,mask);
     }
     window(id){
       return this.sql('SELECT loaded,pending FROM refresh_windows WHERE id=?').get(id);
@@ -156,7 +164,7 @@ export function createStore(directory,allMask){
     sharedMask(){
       let mask=0;
       for(const row of this.sql(`SELECT j.mask FROM jobs j JOIN refresh_windows w ON w.id=j.id
-        WHERE (j.state='running' OR (j.kind='migration' AND j.state='held')) AND w.loaded IS NOT NULL`).all())mask|=row.mask;
+        WHERE j.kind='migration' AND j.state='held' AND w.loaded IS NOT NULL`).all())mask|=row.mask;
       return mask;
     }
     seal(id,token){
@@ -247,12 +255,85 @@ export function createStore(directory,allMask){
       return this.sql(`SELECT side,phase,pid,started AS startedAt,finished AS finishedAt,reason
         FROM editor_compilers WHERE id=? ORDER BY side`).all(id);
     }
+    pendingBytes(now=Date.now()){
+      return this.sql('SELECT COALESCE(SUM(bytes),0) AS bytes FROM offline_starts WHERE second BETWEEN ? AND ?')
+        .get(Math.floor(now/1000)-5,Math.floor(now/1000)).bytes;
+    }
+    admitOffline(active,remaining,workerMiB,free=availableBytes()){
+      return this.transaction(()=>{
+        const now=Date.now(),second=Math.floor(now/1000);
+        const busy=!!this.sql(`SELECT 1 FROM editor_compilers c JOIN jobs j ON j.id=c.id
+          WHERE j.finished IS NULL AND c.phase IN ('preparing','waiting','compiling','confirming') LIMIT 1`).get();
+        const decision=offlineGrant(active,remaining,workerMiB,free-this.pendingBytes(now),busy);
+        if(decision.grant){
+          this.sql('DELETE FROM offline_starts WHERE second NOT BETWEEN ? AND ?').run(second-5,second);
+          this.sql(`INSERT INTO offline_starts(second,bytes) VALUES(?,?)
+            ON CONFLICT(second) DO UPDATE SET bytes=bytes+excluded.bytes`).run(second,decision.grant*workerMiB*MiB);
+        }
+        return decision;
+      });
+    }
     hasLiveProcess(row,isAlive=alive){
       return [row.pid,row.child,...this.compilers(row.id).map(c=>c.pid)].some(pid=>pid&&isAlive(pid));
     }
+    armTest(id,token,plan){
+      const result=this.sql(`INSERT INTO test_reports(id,plan)
+        SELECT id,? FROM jobs WHERE id=? AND proof=? AND pid=? AND state='running'`)
+        .run(plan?JSON.stringify(plan):null,id,digest(token),process.pid);
+      if(!result.changes)throw Error('Lost test before dispatch.');
+    }
+    testReport(id,internal=false){
+      const row=this.sql('SELECT script_code,evidence,plan,released FROM test_reports WHERE id=?').get(id);
+      if(!row)return {};
+      const plan=row.plan&&JSON.parse(row.plan);
+      return {scriptExitCode:row.script_code,evidence:row.evidence?JSON.parse(row.evidence):[],
+        releasedEditor:row.released?plan.side:undefined,releasedAt:row.released??undefined,
+        ...(internal?{plan}:{})};
+    }
+    recordTest(id,code,evidence){
+      this.sql('UPDATE test_reports SET script_code=?,evidence=COALESCE(?,evidence) WHERE id=?')
+        .run(code,evidence?JSON.stringify(evidence):null,id);
+    }
+    reserveRelease(id,token,side){
+      return this.transaction(()=>{
+        const {plan,releasedAt}=this.testReport(id,true);
+        if(!plan||plan.side!==side||releasedAt||!this.owns(id,token,3))
+          throw Error('This paired test has no remaining release for that Editor.');
+        const result=this.sql(`UPDATE jobs SET requested='releasing' WHERE id=? AND proof=? AND child=?
+          AND state='running' AND mask=3 AND requested IS NULL AND kind='script'
+          AND EXISTS (SELECT 1 FROM refresh_windows WHERE id=? AND pending=0 AND loaded IS NOT NULL)`)
+          .run(id,digest(token),process.pid,id);
+        if(!result.changes)throw Error('Release requires the original script, a stable version and no native job.');
+        return plan;
+      });
+    }
+    abortRelease(id,token,drift){
+      this.transaction(()=>{
+        const row=this.sql(`UPDATE jobs SET requested=NULL WHERE id=? AND proof=? AND child=?
+          AND state='running' AND requested='releasing'`).run(id,digest(token),process.pid);
+        if(row.changes&&drift)this.sql('UPDATE refresh_windows SET pending=2 WHERE id=?').run(id);
+      });
+    }
+    releaseSide(id,token,evidence){
+      return this.transaction(()=>{
+        const {plan,releasedAt}=this.testReport(id,true);
+        if(!plan||releasedAt||!this.owns(id,token,3))throw Error('Lost paired test during release.');
+        const {mask,version,loaded,assemblies}=plan.keep;
+        const result=this.sql(`UPDATE jobs SET mask=?,version=?,requested=NULL WHERE id=? AND proof=? AND child=?
+          AND state='running' AND mask=3 AND requested='releasing'`).run(mask,version,id,digest(token),process.pid);
+        if(!result.changes)throw Error('Release no longer owned by this script.');
+        this.sql('UPDATE test_reports SET released=?,evidence=? WHERE id=?').run(Date.now(),JSON.stringify(evidence),id);
+        this.sql('UPDATE refresh_windows SET loaded=? WHERE id=?').run(loaded+'@'+assemblies,id);
+      });
+    }
     native(id,token,begin){
+      // A previously spawned helper cannot keep submitting jobs after its
+      // inherited paired guard has been retired. Polls remain protected.
+      const required=begin&&process.env.UNITY_QUEUE_TEST_INPUTS?
+        JSON.parse(process.env.UNITY_QUEUE_TEST_INPUTS).mask??0:0;
       const changed=this.sql(`UPDATE jobs SET requested=? WHERE id=? AND proof=? AND owner=?
-        AND state='running' AND requested IS ?`).run(begin?'native':null,id,digest(token),owner,begin?null:'native');
+        AND state='running' AND requested IS ? AND (mask & ?)=?`)
+        .run(begin?'native':null,id,digest(token),owner,begin?null:'native',required,required);
       if(!changed.changes)throw Error('Native job ownership is missing or a previous operation is still unresolved.');
     }
     requestMigration(id,stage,who=owner){
@@ -332,7 +413,9 @@ export function createStore(directory,allMask){
         return result;
       }catch(error){
         const rejectedLocally=!dispatched&&error instanceof UnityCliError&&
-          ['invalid_deadline','invalid_argv','invalid_native_arguments','client_request_limit'].includes(error.code);
+          ['invalid_deadline','invalid_argv','invalid_native_arguments','client_request_limit','stale_test_inputs','outside_test_scope'].includes(error.code);
+        if(rejectedLocally&&error.code==='stale_test_inputs')
+          db.sql('UPDATE refresh_windows SET pending=2 WHERE id=?').run(id);
         if(rejectedLocally||error.code==='automation_failed')settled();
         throw error;
       }

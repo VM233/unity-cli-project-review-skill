@@ -38,7 +38,7 @@ if(import.meta.main){
     if(flag!=='--project'||!project)throw Error('Use --project <absolute Unity project path> help.');
     const {queue,scope}=await bind(project);
     if(['begin','manual','refresh'].includes(args[0])&&(!args[1]||args[1].startsWith('--')))args.splice(1,0,scope);
-    if(['run','submit'].includes(args[0])&&['compile','probe'].includes(args[1])&&!args[2])args.push(scope);
+    if(['run','submit'].includes(args[0])&&['compile','probe','patch'].includes(args[1])&&!args[2])args.push(scope);
     await queue.run(args);
   }catch(error){console.error(error.message);process.exitCode=1;}
 }

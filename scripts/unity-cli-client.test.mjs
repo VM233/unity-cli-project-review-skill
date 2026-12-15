@@ -72,6 +72,33 @@ function singleCommands() {
   return { calls, client, reply };
 }
 
+test('a test may bind two clients but cannot send commands or raw path overrides outside its ticket',async t=>{
+  const prior=process.env.UNITY_QUEUE_TEST_INPUTS;
+  t.after(()=>{
+    if(prior===undefined)delete process.env.UNITY_QUEUE_TEST_INPUTS;
+    else process.env.UNITY_QUEUE_TEST_INPUTS=prior;
+  });
+  const project=path.resolve('fixture'),other=path.resolve('other-editor');
+  process.env.UNITY_QUEUE_TEST_INPUTS=JSON.stringify({roots:[project]});
+  const {client,child}=fixture(),single=singleCommands();
+  const outside=createUnityCliClient({executablePath:'unity',projectPath:other,commandMode:'oneshot',
+    spawnProcess:()=>assert.fail('Unowned Editor reached the CLI')});
+  t.after(()=>{client.close();single.client.close();outside.close();});
+  let sends=0;
+  await observeUnityDispatch(()=>sends++,async()=>{
+    const denied={code:'outside_test_scope'};
+    await assert.rejects(outside.automation('vm_auto_editor_state'),denied);
+    await assert.rejects(client.request(['status','--project-path',other]),denied);
+    await assert.rejects(client.request(['status','--project-path='+other]),denied);
+    assert.equal(child.requests.length,0);
+    assert.equal(sends,0);
+    const owned=single.client.command('allowed');
+    assert.equal(sends,1);
+    single.reply(0,{ok:true});
+    assert.deepEqual(await owned,{ok:true});
+  });
+});
+
 test('explicit single commands read bare results, preserving native polling metadata', async () => {
   const { calls, client, reply } = singleCommands();
   assert.equal(calls.length, 0);
