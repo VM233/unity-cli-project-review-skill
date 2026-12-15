@@ -58,14 +58,222 @@ function harness(t,{resources=enough,kind='compile'}={}){
     return Object.assign((primary?left:right).promise.then(reply=>({stdout:JSON.stringify(reply)})),
       {child:{pid:primary?101:102}});
   };
-  runtime.compile=(mask,child)=>api.services.compile(mask,child,{launch,resources,pendingBytes:()=>db.pendingBytes()});
-  runtime.execute=async(spec,id,token,child)=>{
+  runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,launch,resources});
+  runtime.execute=async(spec,id,token,child,budget)=>{
     assert.equal(spec.kind,'compile');
-    return runtime.compile(spec.mask,child);
+    return runtime.compile(spec.mask,child,budget);
   };
   const run=()=>api.work(db,id,token,{kind,mask:3,test:kind==='script'},runtime);
-  return {db,id,next,runtime,started,left,right,run,projects};
+  return {api,db,id,next,runtime,started,left,right,run,projects};
 }
+
+const fakeProcess=(pid,result)=>Object.assign(Promise.resolve(result).then(value=>({stdout:JSON.stringify(value)})),{child:{pid}});
+
+const flagged={...good,data:{...good.data,compilationFailed:true}};
+test('reload confirmation separates drained PIDs, unresolved conditions, nested engine timings and the final idle check',async t=>{
+  const {api,db,create,runtime}=fixture(t);
+  const id=create('compile'),next=create('compile','other');
+  db.register(next,token);
+  const log=editorLog(t,'Editor.log','*** Tundra build failed (81.61 seconds - 0:01:21)\nDomain Reload Profiling: 99ms\n');
+  const cli=Promise.withResolvers(),status=Promise.withResolvers(),idle=Promise.withResolvers();
+  let time=1000,refresh=0,probes=0;
+  const checks=[],launched=[],current=()=>db.compilers(id)[0];
+  runtime.now=()=>time;
+  runtime.execute=(spec,id,token,child,budget)=>api.services.compile(spec.mask,(pid,progress)=>{
+    child(pid,progress);
+    if(progress.timing?.step==='retry_reload')checks.push(current());
+  },{...budget,manual:()=>true,
+    launch(_,args){
+      launched.push(args.at(-1));
+      return args.at(-1)==='600'?fakeProcess(80040,cli.promise):fakeProcess(81041,status.promise);
+    },
+    readEditor:async(_,step)=>{
+      if(++probes===1){time+=20000;return {pending:true,pendingCode:'STATUS_PIPELINE_LOAD_PENDING'};}
+      step('vm_auto_editor_state');
+      time+=5000;
+      return ready;
+    },
+    readRefresh:async()=>{
+      if(!refresh++)return [state];
+      time+=3000;
+      return [{...state,domains:refresh-1,compilations:3}];
+    },
+    sleep:async()=>assert.fail('Slow probes already consumed the interval')
+  });
+  runtime.inspectEditors=async(_,observe)=>{
+    if(observe){
+      observe('project','vm_auto_editor_state');
+      await idle.promise;
+      observe('project','observed',ready);
+    }
+    return [ready];
+  };
+  const work=api.work(db,id,token,{kind:'compile',mask:1},runtime);
+  await flush();
+  assert.equal(current().pid,80040);
+  log.append('*** Tundra build success (38.13 seconds), 6 items updated, 2708 evaluated\n');
+  time+=42000;
+  cli.resolve(flagged);await flush();
+  assert.deepEqual(checks.map(c=>[c.phase,c.pid,c.timing.step]),[
+    ['confirming',null,'retry_reload'],['confirming',null,'retry_reload']]);
+  assert.match(checks[0].timing.lastUnmet,/STATUS_PIPELINE_LOAD_PENDING/);
+  assert.match(checks[1].timing.lastUnmet,/Waiting for domain > 1/);
+  assert.equal(current().timing.step,'recompile_status');
+  assert.equal(current().pid,81041);
+  assert.equal(db.hasLiveProcess(db.read(id),pid=>pid===80040),false);
+  assert.equal(db.hasLiveProcess(db.read(id),pid=>pid===81041),true);
+  assert.equal(db.claim(next,token),false);
+  log.append('Domain Reload Profiling: 26624ms\r\nAsset Pipeline Refresh (id=abc): Total: 31.070 seconds - Initiated by StopAssetImportingV2(ForceSynchronousImport | ForceDomainReload)\n');
+  log.append('Asset Pipeline Refresh (id=xyz): Total: 0.005 seconds - Initiated by RefreshV2\n');
+  time+=9000;
+  status.resolve({status:'completed',failed:false,errors:[],compilationFailed:false});await flush();
+  assert.equal(current().pid,null);
+  assert.equal(current().timing.step,'vm_auto_editor_state');
+  assert.equal(db.hasLiveProcess(db.read(id),pid=>pid===81041),false);
+  assert.equal(db.claim(next,token),false);
+  time+=4000;idle.resolve();await work;
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.equal(db.claim(next,token),true);
+  const {timing}=current();
+  assert.deepEqual(launched,['600','recompile_status']);
+  assert.equal(timing.step,null);
+  assert.equal(timing.cliMs,42000);
+  assert.equal(timing.confirmationMs,45000);
+  assert.equal(timing.exitToStableMs,25000);
+  assert.equal(timing.exitToVerifiedMs,49000);
+  assert.equal(timing.spentMs.retry_reload,0);
+  assert.equal(timing.spentMs.recompile_status,9000);
+  assert.equal(timing.spentMs.vm_auto_editor_state,14000);
+  assert.deepEqual(timing.engine,{file:'Editor.log',tundraMs:38130,domainReloadMs:26624,reloadRefreshMs:31070});
+});
+
+test('transient CLI errors during reload only delay readback, never redispatch the compile',async t=>{
+  const {api,db,create,runtime}=fixture(t);
+  const id=create('compile'),calls=[],waits=[],unmet=[],probes=[];
+  let clock=1000,count=0;
+  runtime.now=()=>clock;
+  runtime.execute=(spec,id,token,child,budget)=>api.services.compile(spec.mask,child,{...budget,
+    manual:()=>true,
+    readRefresh:async()=>[count?{...state,domains:2,compilations:3}:state],
+    readEditor:async()=>{
+      probes.push(clock);
+      clock+=100;
+      const code=['STATUS_ALL_UNREACHABLE','EDITOR_NOT_RUNNING'][count++];
+      if(code)throw Object.assign(Error('Transient'),{details:{result:{errors:[{code}]}}});
+      return count===3?{...ready,stable:false,busy:'isUpdating'}:ready;
+    },
+    sleep:async ms=>{
+      waits.push(ms);clock+=ms;
+      const [c]=db.compilers(id);
+      unmet.push([c.pid,c.timing.lastUnmet]);
+    },
+    launch(_,args){
+      calls.push(args.at(-1));
+      return fakeProcess(150+calls.length,calls.length===1?flagged:
+        {status:'completed',failed:false,compilationFailed:false,errors:[]});
+    }
+  });
+  await api.work(db,id,token,{kind:'compile',mask:1},runtime);
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.deepEqual(calls,['600','recompile_status']);
+  assert.deepEqual(waits,[1900,1900,1900]);
+  assert.deepEqual(probes,[1000,3000,5000,7000]);
+  assert.deepEqual(unmet.map(([pid])=>pid),[null,null,null]);
+  assert.match(unmet[0][1],/STATUS_ALL_UNREACHABLE/);
+  assert.match(unmet[1][1],/EDITOR_NOT_RUNNING/);
+  assert.equal(unmet[2][1],'isUpdating');
+});
+
+for(const phase of ['recompile','recompile_status'])test('an unconfirmed '+phase+' process still blocks recovery',async t=>{
+  const {api,db,create,runtime}=fixture(t);
+  const id=create('compile');
+  let refresh=0;
+  runtime.execute=(spec,id,token,child,budget)=>api.services.compile(spec.mask,child,{...budget,
+    manual:()=>true,readEditor:async()=>ready,readRefresh:async()=>[refresh++?{...state,domains:2,compilations:3}:state],
+    launch(_,args){
+      if(phase==='recompile_status'&&args.at(-1)==='600')return fakeProcess(151,flagged);
+      return Object.assign(Promise.reject(Error('Transport failed before process exit')),
+        {child:{pid:152,exitCode:null,signalCode:null}});
+    }
+  });
+  await api.work(db,id,token,{kind:'compile',mask:1},runtime);
+  const [c]=db.compilers(id);
+  assert.equal(db.read(id).state,'review');
+  assert.equal(c.phase,'uncertain');
+  assert.equal(c.pid,152);
+  assert.equal(c.timing.cliExitedAt!=null,phase==='recompile_status');
+  assert.equal(db.hasLiveProcess(db.read(id),pid=>pid===152),true);
+  assert.equal(db.hasLiveProcess(db.read(id),pid=>pid===151),false);
+});
+
+test('a replacement Editor cannot confirm the original compile or launch a test',async t=>{
+  const {api,db,create,runtime}=fixture(t);
+  const id=create('script'),calls=[];
+  let changed=false;
+  runtime.inspectEditors=async()=>[changed?{...ready,pid:99}:ready];
+  runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,manual:()=>true,
+    readEditor:async()=>{changed=true;return {...ready,pid:99};},readRefresh:async()=>[state],
+    launch(_,args){calls.push(args.at(-1));return fakeProcess(153,flagged);}
+  });
+  runtime.execute=async()=>{calls.push('test');};
+  await api.work(db,id,token,{kind:'script',mask:1,test:true},runtime);
+  assert.equal(db.read(id).state,'review');
+  assert.deepEqual(calls,['600']);
+  assert.match(db.compilers(id)[0].reason,/instance changed/);
+  assert.equal(db.compilers(id)[0].timing.stepElapsedMs,undefined);
+});
+
+test('a slow Editor cannot delay recording its sibling or add a second full delay between readbacks',async t=>{
+  const {db,id,runtime,run,left,right}=harness(t);
+  const gate=Promise.withResolvers(),seen=Promise.withResolvers();
+  const original=runtime.inspectEditors;
+  let now=1000,reads=0;
+  runtime.now=()=>now;
+  runtime.inspectEditors=async(mask,observe)=>{
+    const states=await original(mask);
+    if(!observe)return states;
+    if(++reads===1){
+      now+=300;
+      observe('right','observed',states[1]);
+      seen.resolve();
+      await gate.promise;
+      now+=20000;
+      states[0]={side:'left',pending:true,pendingCode:'EDITOR_NOT_RUNNING'};
+    }
+    return states;
+  };
+  const work=run();
+  left.resolve(good);right.resolve(good);await seen.promise;
+  const [slow,fast]=db.compilers(id);
+  assert.equal(slow.timing.step,'status');
+  assert.equal(fast.timing.exitToVerifiedMs,300);
+  assert.equal(db.read(id).state,'running');
+  gate.resolve();await work;
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.equal(reads,2);
+  assert.deepEqual(db.compilers(id).map(c=>c.timing.exitToVerifiedMs),[20300,300]);
+});
+
+for(const mode of ['unique','rotate','multiple'])test('ordinary compilation records only unambiguous new EditorCli.log events: '+mode,async t=>{
+  const {api,db,create,runtime}=fixture(t);
+  const id=create('compile'),log=editorLog(t,'EditorCli.log','Domain Reload Profiling: 987ms\n');
+  let calls=0;
+  runtime.execute=(spec,id,token,child,budget)=>api.services.compile(spec.mask,child,{...budget,manual:()=>false,launch(){
+    calls++;
+    log.append('*** Tundra build success (61.83 seconds - 0:01:01)\nDomain Reload Profiling: 22297ms\n');
+    if(mode==='multiple')log.append('Domain Reload Profiling: 123ms\n');
+    if(mode==='rotate')log.rotate();
+    return fakeProcess(123,good);
+  }});
+  await api.work(db,id,token,{kind:'compile',mask:1},runtime);
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.equal(calls,1);
+  const [{timing,pid}]=db.compilers(id);
+  assert.equal(pid,null);
+  assert.equal(timing.confirmationMs,undefined);
+  if(mode==='rotate')assert.match(timing.engine.reason,/No verified/);
+  else assert.deepEqual(timing.engine,{file:'EditorCli.log',tundraMs:61830,domainReloadMs:mode==='multiple'?null:22297});
+});
 
 test('two real child PIDs remain distinct and the second result arrives while the first process is held',async t=>{
   const {db,api,create,projects}=fixture(t,true);
@@ -94,7 +302,11 @@ test('two real child PIDs remain distinct and the second result arrives while th
     assert.deepEqual(db.compilers(id).map(c=>c.phase),['compiling','succeeded']);
     assert.equal(tasks[0].child.exitCode,null);
     assert.equal(db.hasLiveProcess(db.read(id),pid=>pid===records[0].pid),true);
-    assert.equal(db.hasLiveProcess(db.read(id),pid=>pid===records[1].pid),true);
+    assert.equal(tasks[1].child.exitCode,0);
+    const right=db.compilers(id)[1];
+    assert.equal(right.pid,null);
+    assert.equal(right.timing.cliPid,records[1].pid);
+    assert.equal(db.hasLiveProcess(db.read(id),pid=>pid===records[1].pid),false);
   }finally{tasks[0]?.child.stdin.end('go');}
   const result=await running;
   assert.equal(result.code,0);
@@ -103,7 +315,7 @@ test('two real child PIDs remain distinct and the second result arrives while th
 });
 
 test('a failed paired checkpoint collects both diagnostics, keeps its ticket and then accepts a clean final pass',async t=>{
-  const {db,id,next,run,left,right,runtime,started}=harness(t,{kind:'migration'});
+  const {api,db,id,next,run,left,right,runtime,started}=harness(t,{kind:'migration'});
   let stage=0;
   runtime.pause=async()=>{
     assert.equal(db.read(id).state,'held');
@@ -114,7 +326,9 @@ test('a failed paired checkpoint collects both diagnostics, keeps its ticket and
     assert.match(rows[0].reply.errors[0].message,/CS1061/);
     assert.equal(rows[1].reply.success,true);
     assert.deepEqual(db.compilers(id).map(c=>c.phase),['failed','succeeded']);
-    runtime.compile=async()=>({code:0,output:'fixed'});
+    let pid=200;
+    runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,resources:enough,
+      launch:()=>fakeProcess(++pid,good)});
     db.requestMigration(id,'final');
   };
   const ticket=run();
@@ -125,6 +339,9 @@ test('a failed paired checkpoint collects both diagnostics, keeps its ticket and
   assert.equal(db.claim(next,token),false);
   right.resolve(good);await ticket;
   assert.equal(db.read(id).state,'succeeded');
+  assert.deepEqual(db.compilers(id).map(c=>c.previousTiming.cliPid),[101,102]);
+  assert.deepEqual(db.compilers(id).map(c=>c.timing.cliPid),[201,202]);
+  assert.ok(db.compilers(id).every(c=>c.timing.verifiedAt&&c.previousTiming.verifiedAt&&c.pid===null));
   assert.equal(db.claim(next,token),true);
 });
 
@@ -434,21 +651,33 @@ for(const problem of ['busy','stopped','dirty','pid','source','reload'])test('re
   assert.equal(db.read(id).state,['source','reload'].includes(problem)?'stale':'failed',db.read(id).reason);
 });
 
-for(const sample of ['four','clean','rotate','truncate','absent'])test('script exit and fresh Editor log evidence remain distinct: '+sample,async t=>{
-  const {db,api,runtime,create}=fixture(t);
-  const id=create('script');
-  let content=Buffer.from('[ForcedWait] before this ticket\n'),inode=1n;
+function editorLog(t,name,initial){
+  let content=Buffer.from(initial),inode=1n;
   t.mock.method(fs,'lstatSync',()=>({isSymbolicLink:()=>false,isFile:()=>true}));
-  t.mock.method(fs,'openSync',()=>42);
+  t.mock.method(fs,'openSync',file=>{
+    if(path.basename(file)!==name)throw Error('Unavailable');
+    return 42;
+  });
   t.mock.method(fs,'closeSync',()=>{});
   t.mock.method(fs,'fstatSync',(_fd,opts)=>({isFile:()=>true,ino:inode,dev:1n,birthtimeNs:1n,
     size:opts?.bigint?BigInt(content.length):content.length}));
   t.mock.method(fs,'readSync',(_fd,buf,offset,n,at)=>content.copy(buf,offset,at,at+n));
+  return {
+    append(text){content=Buffer.concat([content,Buffer.from(text)]);},
+    rotate(){inode++;},
+    truncate(){content=Buffer.from('new log\n');}
+  };
+}
+
+for(const sample of ['four','clean','rotate','truncate','absent'])test('script exit and fresh Editor log evidence remain distinct: '+sample,async t=>{
+  const {db,api,runtime,create}=fixture(t);
+  const id=create('script');
+  const log=editorLog(t,'Editor.log','[ForcedWait] before this ticket\n');
   runtime.execute=async()=>{
     const lines=sample==='four'?'x'.repeat(65530)+'\n'+'[ForcedWait] wait\r\n'.repeat(4):'stack text [ForcedWait] ignored\n';
-    if(sample!=='absent')content=Buffer.concat([content,Buffer.from(lines)]);
-    if(sample==='rotate')inode++;
-    if(sample==='truncate')content=Buffer.from('new log\n');
+    if(sample!=='absent')log.append(lines);
+    if(sample==='rotate')log.rotate();
+    if(sample==='truncate')log.truncate();
     return {code:0,output:'all script callbacks returned'};
   };
   await api.work(db,id,token,{kind:'script',mask:1,test:true,watch:{project:'[ForcedWait]'}},runtime);

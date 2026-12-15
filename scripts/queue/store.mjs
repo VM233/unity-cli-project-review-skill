@@ -55,6 +55,10 @@ export function createStore(directory,allMask){
           phase TEXT NOT NULL,pid INTEGER,started INTEGER,finished INTEGER,reason TEXT NOT NULL,
           PRIMARY KEY(id,side)
         );
+        CREATE TABLE IF NOT EXISTS compiler_times(
+          id TEXT NOT NULL,side TEXT NOT NULL,timing TEXT,previous TEXT,PRIMARY KEY(id,side),
+          FOREIGN KEY(id,side) REFERENCES editor_compilers(id,side) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS offline_starts(
           second INTEGER PRIMARY KEY,bytes INTEGER NOT NULL
         );
@@ -238,22 +242,44 @@ export function createStore(directory,allMask){
         this.sql("UPDATE jobs SET child=? WHERE id=? AND state IN ('running','finishing')").run(pid,id);
         return;
       }
-      const {side,phase,reason=''}=progress;
+      this.transaction(()=>this.compilerProgress(id,pid,progress));
+    }
+    compilerProgress(id,pid,{side,phase,reason='',timing}){
       const now=Date.now(),done=['succeeded','failed','uncertain','skipped'].includes(phase);
-      // One row per selected Editor. Replace the previous migration pass when
-      // this side begins a new one, and retain the final PID for recovery.
+      // NULL explicitly retires a drained process. A lost worker never makes
+      // that transition, so recovery still checks every outstanding PID.
       const result=this.sql(`INSERT INTO editor_compilers(id,side,phase,pid,started,finished,reason)
         SELECT id,?,?,?,?,?,? FROM jobs WHERE id=? AND pid=? AND state IN ('running','finishing')
-        ON CONFLICT(id,side) DO UPDATE SET phase=excluded.phase,
-          pid=CASE WHEN excluded.phase IN ('waiting','preparing') THEN NULL ELSE COALESCE(excluded.pid,pid) END,
+        ON CONFLICT(id,side) DO UPDATE SET phase=excluded.phase,pid=excluded.pid,
           started=CASE WHEN excluded.phase IN ('waiting','preparing') THEN excluded.started ELSE started END,
-          finished=excluded.finished,reason=excluded.reason`)
+          finished=CASE WHEN excluded.finished IS NULL THEN NULL ELSE COALESCE(finished,excluded.finished) END,
+          reason=excluded.reason`)
         .run(side,phase,pid,phase==='waiting'?null:now,done?now:null,reason.slice(0,320),id,process.pid);
       if(!result.changes)throw Error('Lost Editor ownership during compilation.');
+      if(timing||phase==='waiting'||phase==='preparing'){
+        this.sql(`INSERT INTO compiler_times(id,side,timing) VALUES(?,?,?)
+          ON CONFLICT(id,side) DO UPDATE SET previous=CASE WHEN excluded.timing IS NULL
+            THEN COALESCE(timing,previous) ELSE previous END,timing=excluded.timing`)
+          .run(id,side,timing?JSON.stringify(timing):null);
+      }
     }
     compilers(id){
-      return this.sql(`SELECT side,phase,pid,started AS startedAt,finished AS finishedAt,reason
-        FROM editor_compilers WHERE id=? ORDER BY side`).all(id);
+      const rows=this.sql(`SELECT c.side,c.phase,c.pid,c.started AS startedAt,c.finished AS finishedAt,
+        c.reason,t.timing,t.previous,j.state FROM editor_compilers c JOIN jobs j ON j.id=c.id
+        LEFT JOIN compiler_times t ON t.id=c.id AND t.side=c.side
+        WHERE c.id=? ORDER BY c.side`).all(id);
+      return rows.map(({timing,previous,state,...row})=>{
+        if(previous)row.previousTiming=JSON.parse(previous);
+        if(timing){
+          row.timing=JSON.parse(timing);
+          if(row.timing.step&&['running','finishing'].includes(state))
+            row.timing.stepElapsedMs=Math.max(0,Date.now()-row.timing.stepSince);
+        }else if(['succeeded','failed','skipped'].includes(row.phase)||row.phase==='confirming'&&!alive(row.pid)){
+          // Older workers retained the departed recompile PID here.
+          row.pid=null;
+        }
+        return row;
+      });
     }
     pendingBytes(now=Date.now()){
       return this.sql('SELECT COALESCE(SUM(bytes),0) AS bytes FROM offline_starts WHERE second BETWEEN ? AND ?')

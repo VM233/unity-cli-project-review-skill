@@ -8,6 +8,7 @@ import {promisify} from 'node:util';
 import {createUnityCliClient} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {availableBytes,minimumFree,recoveredFree,waitForHeadroom} from './compile-budget.mjs';
+import {clockMs,compilerTiming,editorWait,waitForNextProbe} from './compiler-timing.mjs';
 
 // A launch guard, not a measurement of Unity's peak RSS. The cap is always
 // one recompile per already owned Editor and at most two per paired ticket.
@@ -107,36 +108,45 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     }));
   }
 
-  function pendingEditor(error){
+  function pendingCode(error){
     const code=error.details?.response?.envelope?.errors?.[0]?.code??error.details?.result?.errors?.[0]?.code;
-    return ['STATUS_ALL_UNREACHABLE','STATUS_PIPELINE_LOAD_PENDING','EDITOR_NOT_RUNNING'].includes(code)||
-      ['cli_deadline','cli_pipe_error','cli_eof','cli_exited'].includes(error.code)||
-      /STATUS_PIPELINE_LOAD_PENDING|STATUS_ALL_UNREACHABLE|EDITOR_NOT_RUNNING|No Pipeline instance found/.test(error.message);
+    if(['STATUS_ALL_UNREACHABLE','STATUS_PIPELINE_LOAD_PENDING','EDITOR_NOT_RUNNING'].includes(code))return code;
+    if(['cli_deadline','cli_pipe_error','cli_eof','cli_exited'].includes(error.code))return error.code;
+    return /STATUS_PIPELINE_LOAD_PENDING|STATUS_ALL_UNREACHABLE|EDITOR_NOT_RUNNING|No Pipeline instance found/.exec(error.message)?.[0];
   }
+  const pendingEditor=error=>!!pendingCode(error);
 
-  async function inspect(root){
+  async function inspect(root,step){
 
     const connection=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
     try{
       const status=await connection.request(['status','--project-path',root],{timeoutMs:20000});
       const main=status.envelope.data.instances.filter(i=>i.role==='main'&&!path.relative(root,i.projectPath));
       if(main.length!==1||!Number.isInteger(main[0].pid))throw Error('Expected one bound Editor for '+root);
+      step?.('vm_auto_editor_state');
       const {result:s}=await connection.automation('vm_auto_editor_state',{}, {timeoutMs:30000});
       if(!s?.projectPath||path.relative(root,s.projectPath)||typeof s.isPlaying!=='boolean')
         throw Error('Unconfirmed Editor identity for '+root);
       const state={side:nameOf(root),pid:main[0].pid,playing:s.isPlaying,paused:s.isPaused,
         stable:s.isIdle===true&&s.isCompiling===false&&s.isUpdating===false&&s.isChangingPlayMode===false,
         scene:s.activeScenePath,dirty:s.sceneDirty};
+      if(!state.stable)state.busy=['isCompiling','isUpdating','isChangingPlayMode'].filter(key=>s[key]===true).join(', ')||
+        (s.isIdle===false?'isIdle=false':'Idle state incomplete');
       if(state.playing&&state.stable&&inspectHost)state.idleHost=await inspectHost(connection,state.side);
       return state;
     }catch(error){
       const code=error.details?.response?.envelope?.errors?.[0]?.code;
       if(code==='STATUS_NO_INSTANCES')return {side:nameOf(root),closed:true};
-      if(pendingEditor(error))return {side:nameOf(root),stable:false,pending:true};
+      if(pendingEditor(error))return {side:nameOf(root),stable:false,pending:true,pendingCode:pendingCode(error)};
       throw error;
     }finally{connection.close();}
   }
-  const inspectEditors=mask=>Promise.all(selected(mask).map(inspect));
+  const inspectEditors=(mask,observe)=>Promise.all(selected(mask).map(async root=>{
+    const side=nameOf(root);
+    const editor=await inspect(root,step=>observe?.(side,step));
+    observe?.(side,'observed',editor);
+    return editor;
+  }));
 
   function obstacle(spec,states,before){
     const pending=states.find(s=>s.pending);
@@ -175,32 +185,61 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         postReload.compilationFailed===false&&Array.isArray(postReload.errors)&&postReload.errors.length===0));
   }
 
+  // Drain even if publishing the PID fails. A transport rejection without
+  // an observed exit is not a receipt for terminating the underlying process.
+  async function compilerReply(request,started,exited){
+    const proc=request.child;
+    try{
+      try{started(proc.pid??null);}
+      catch(error){await request.catch(()=>{});throw error;}
+      try{return (await request).stdout;}
+      catch(error){
+        if(!exited||error.killed||!error.stdout)throw error;
+        return error.stdout; // A failed recompile can still carry diagnostics.
+      }
+    }finally{
+      if(proc.pid&&proc.exitCode===null&&proc.signalCode===null)
+        throw Object.assign(Error('Compiler CLI exit not confirmed.'),{unresolvedPid:proc.pid});
+      exited?.();
+    }
+  }
+
   // Pipeline writes the completed result before domain reload. Its native
   // failure flag can still describe the previous compile during that interval.
-  async function confirmAfterReload(root,mask,prior,child){
-    const deadline=Date.now()+180000;
-    while(Date.now()<deadline){
+  async function confirmAfterReload(root,mask,prior,check,{readEditor,readRefresh,launch,sleep,expectedPid,now}){
+    const deadline=now()+180000;
+    while(now()<deadline){
+      const started=now();
+      let unmet;
       try{
-        const editor=await inspect(root);
-        if(editor.closed||editor.playing||editor.paused)break;
-        if(editor.stable){
-          const [current]=await refreshState(mask);
+        check('status');
+        const editor=await readEditor(root,check);
+        unmet=editorWait(editor);
+        if(editor.closed||editor.playing||editor.paused)return {reason:unmet+' during reload confirmation.'};
+        if(!editor.pending&&expectedPid&&editor.pid!==expectedPid)return {reason:'Editor instance changed during reload confirmation.'};
+        if(!unmet){
+          check('vm_pt_queue_refresh_state');
+          const [current]=await readRefresh(mask);
           if(current.domains>prior.domains){
             if(current.compilations!==prior.compilations+1)return {reason:'Unexpected compilation count.'};
-            const check=promisify(execFile)(unity,['--json','--non-interactive','--no-banner','command',
+            const request=launch(unity,['--json','--non-interactive','--no-banner','command',
               '--project-path',root,'--timeout','30','script','recompile_status'],
               {windowsHide:true,timeout:35000,maxBuffer:4*1024*1024});
-            try{child(check.child.pid??null);}
-            catch(error){await check.catch(()=>{});throw error;}
-            const {status,failed,errors,compilationFailed}=JSON.parse((await check).stdout);
+            const raw=await compilerReply(request,pid=>check('recompile_status','',pid));
+            const {status,failed,errors,compilationFailed}=JSON.parse(raw);
             return {before:prior.domains,after:current.domains,status,failed,compilationFailed,
               errors:Array.isArray(errors)?errors.slice(0,1).map(e=>String(e).slice(0,200)):null};
           }
+          unmet='Waiting for domain > '+prior.domains+' (observed '+current.domains+
+            '), compilations '+current.compilations+' expected '+(prior.compilations+1)+'.';
         }
       }catch(error){
+        if(error.unresolvedPid)throw error;
         if(!pendingEditor(error))return {reason:'Failed to confirm the post-reload status.'};
+        unmet='Unity CLI temporarily unreachable ('+pendingCode(error)+')';
       }
-      await pause(2000);
+      check('retry_reload',unmet);
+      await waitForNextProbe(started,2000,deadline,sleep,now);
     }
     return {reason:'No confirmed domain reload after a contradictory compiler result.'};
   }
@@ -247,7 +286,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           errors:sample(data.errors,21000),warnings:sample(data.warnings,2400)}}};
     }));
   }
-  async function compile(mask,child,{launch=promisify(execFile),resources={},pendingBytes=()=>0}={}){
+  async function compile(mask,child,{launch=promisify(execFile),resources={},pendingBytes=()=>0,
+    readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,observers,editors,now=clockMs}={}){
     const targets=selected(mask);
     function freeNow(){
       try{return (resources.free??availableBytes())-pendingBytes();}
@@ -265,16 +305,16 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       child(null,{side,phase:'skipped',reason:issue});
       return {side,issue};
     }
-    async function runSide(root,first){
+    async function runSide(root,first,run){
       const side=nameOf(root),target=masks[side];
       const report=(phase,pid=null,reason='')=>child(pid,{side,phase,reason});
       if(first&&unknown())return skip(side);
       report('preparing');
       let prior;
-      if(manualRequested(target)){
+      if(manual(target)){
         // During first installation the marker may precede the new package.
         // Without a baseline a flagged result must remain a failure.
-        try{[prior]=await refreshState(target);}catch{prior=null;}
+        try{[prior]=await readRefresh(target);}catch{prior=null;}
       }
       if(first&&!leader){
         // The read-only preflight may have been slow. Never rely on a sample
@@ -289,44 +329,40 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       // A large import can still be reloading at the old three-minute mark.
       // Give each Editor its own deadline. Never replay a timed-out mutation.
       const seconds=600;
+      const trace=compilerTiming(root,side,child,now);
       const request=launch(unity,['--json','--non-interactive','--no-banner','recompile',
         '--project-path',root,'--timeout',String(seconds)],{windowsHide:true,timeout:(seconds+30)*1000,maxBuffer:4*1024*1024});
-      // Always drain the spawned process, including when recording its PID fails.
-      try{report('compiling',request.child.pid??null);}
-      catch(error){await request.catch(()=>{});throw error;}
-      let raw;
-      try{raw=(await request).stdout;}
-      catch(error){
-        if(error.killed||!error.stdout)throw error;
-        raw=error.stdout;
-      }
+      run.trace=trace;
+      const raw=await compilerReply(request,trace.started,trace.exited);
       const reply=JSON.parse(raw);
       const data=reply?.data;
       const transportFailure=Array.isArray(reply?.errors)&&reply.errors.some(e=>
         /TIMEOUT|DEADLINE|UNREACHABLE|LOST_CONNECTION/i.test(e?.code??''));
       if(!reply||reply.command!=='recompile'||typeof reply.success!=='boolean'||data?.compiling===true||transportFailure){
         const issue=transportFailure?'CLI timeout or connection lost.':'Unexpected or incomplete recompile response.';
-        report('uncertain',null,issue);
+        trace.verdict('uncertain',issue);
         return {side,reply,issue};
       }
       // The compiler process has exited. Its Editor can still be reloading.
       // A read-only confirmation has its own tracked PID.
-      if(prior&&data?.compilationFailed===true)report('confirming');
-      const confirm=pid=>report('confirming',pid);
+      const expectedPid=editors?.find(editor=>editor.side===side)?.pid;
       const postReload=prior&&data?.compilationFailed===true&&
         compilationPassed({...reply,data:{...data,compilationFailed:false}})?
-        await confirmAfterReload(root,target,prior,confirm):undefined;
+        await confirmAfterReload(root,target,prior,trace.check,{readEditor,readRefresh,launch,sleep,expectedPid,now}):undefined;
       const passed=compilationPassed(reply,postReload);
-      report(passed?'succeeded':'failed',null,passed?'':postReload?.reason??'Unity reported a compilation failure.');
+      trace.verdict(passed?'succeeded':'failed',passed?'':postReload?.reason??'Unity reported a compilation failure.');
+      observers?.set(side,trace.inspect);
       return {side,reply,postReload};
     }
     async function attempt(root,first){
-      try{return await runSide(root,first);}
+      const run={};
+      try{return await runSide(root,first,run);}
       catch(error){
         const side=nameOf(root);
-        const issue=error.killed?'CLI process timed out or was killed.':
+        const issue=error.unresolvedPid?'Compiler CLI exit not confirmed.':error.killed?'CLI process timed out or was killed.':
           'Cannot confirm the compiler result ('+String(error.code??error.name).slice(0,48)+').';
-        child(null,{side,phase:'uncertain',reason:issue});
+        if(run.trace)run.trace.verdict('uncertain',issue,error.unresolvedPid);
+        else child(null,{side,phase:'uncertain',reason:issue});
         return {side,issue};
       }
     }
@@ -372,6 +408,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       });
       task.stderr.setEncoding('utf8').on('data',data=>{errors=(errors+data).slice(-32768);});
       task.once('close',(code,signal)=>{
+        try{child(null);}catch(error){reject(error);return;}
         if(signal||code===null){reject(Error('Test process interrupted. Inspect its original receipts.'));return;}
         resolve({code,output,errors,reason:truncated?'Output tail only. Consult the original report.':''});
       });

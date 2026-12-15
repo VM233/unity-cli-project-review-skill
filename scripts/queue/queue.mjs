@@ -10,6 +10,7 @@ import {createStore,owner,terminal,digest} from './store.mjs';
 import {createRuntime} from './runtime.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
+import {clockMs,waitForNextProbe} from './compiler-timing.mjs';
 
 const canonical=root=>{
   if(!path.isAbsolute(root))throw Error('Specify an absolute Unity project root.');
@@ -179,7 +180,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(spec.kind==='migration')loaded=loadedRevision(await runtime.refreshState(job.mask));
       if(!db.start(id,token,version))return; // cancellation won the final race
       const child=(pid,progress)=>db.child(id,pid,progress);
-      const budget={pendingBytes:()=>db.pendingBytes()};
+      const observers=new Map();
+      const now=runtime.now??clockMs;
+      const budget={pendingBytes:()=>db.pendingBytes(),observers,editors:before,now};
       let logs=[],plan;
       function requireKnownCompile(result){
         if(result.uncertain){
@@ -189,13 +192,33 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return result;
       }
       async function awaitStable(phase){
-        const deadline=Date.now()+180000;
+        const deadline=now()+180000;
         for(;;){
-          const issue=obstacle(spec,await runtime.inspectEditors(job.mask),before);
+          const started=now();
+          // Observe the existing checks, not a second round of CLI calls.
+          // Record each side as it returns even when its sibling is blocked.
+          const pending=new Set(observers.keys());
+          function observe(side,step,state){
+            if(!pending.has(side))return;
+            const record=observers.get(side);
+            if(state){
+              pending.delete(side);
+              const old=before.find(s=>s.side===side);
+              if(old&&!old.closed&&!state.pending&&!state.closed&&state.pid!==old.pid)return;
+            }
+            if(record(step,state))observers.delete(side);
+          }
+          for(const side of pending)observe(side,'status');
+          let states;
+          try{
+            states=await runtime.inspectEditors(job.mask,observe);
+            for(const state of states)observe(state.side,'observed',state);
+          }finally{pending.clear();}
+          const issue=obstacle(spec,states,before);
           if(!issue){db.note(id,'');return;}
           db.note(id,phase+': '+issue);
-          if(Date.now()>=deadline)throw Error(phase+': '+issue);
-          await runtime.pause(checkInterval);
+          if(now()>=deadline)throw Error(phase+': '+issue);
+          await waitForNextProbe(started,checkInterval,deadline,runtime.pause,now);
         }
       }
       if(spec.kind==='probe'){
@@ -425,7 +448,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return 3; // the ticket remains valid, including when the waiting conversation closes
       }
       const progress=[row.state,row.reason,summary.blockedBy,...summary.compilers.map(c=>
-        [c.side,c.phase,c.pid?'pid='+c.pid:'',c.reason].filter(Boolean).join(' '))].filter(Boolean).join(' ');
+        [c.side,c.phase,c.timing?.step,c.pid?'pid='+c.pid:'',c.reason,
+          c.timing?.step&&c.timing.lastUnmet?'last unmet: '+c.timing.lastUnmet:''].filter(Boolean).join(' '))].filter(Boolean).join(' ');
       if(progress!==last){console.error('Editor queue',id,progress.trim());last=progress;}
       await pause(500);
     }

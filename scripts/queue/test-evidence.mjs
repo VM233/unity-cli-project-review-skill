@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 
-function withLog(root,read){
-  const folder=path.join(root,'Logs'),file=path.join(folder,'Editor.log');
+function withLog(root,name,read){
+  if(!['Editor.log','EditorCli.log'].includes(name))throw Error('Unexpected Editor log name.');
+  const folder=path.join(root,'Logs'),file=path.join(folder,name);
   if(fs.lstatSync(folder).isSymbolicLink()||!fs.lstatSync(file).isFile())throw Error('Unexpected log path.');
   const fd=fs.openSync(file,'r');
   try{
@@ -21,18 +22,18 @@ function boundary(fd,offset){
   return {hash:createHash('sha256').update(buffer).digest('hex'),partial:n>0&&buffer[n-1]!==10};
 }
 
-export function startEvidence(root,side,marker){
+export function startEvidence(root,side,marker,name='Editor.log'){
   try{
-    return withLog(root,(fd,offset,identity)=>({side,marker,identity,offset,...boundary(fd,offset)}));
-  }catch{return {side,marker,missing:true};}
+    return withLog(root,name,(fd,offset,identity)=>({side,marker,name,identity,offset,...boundary(fd,offset)}));
+  }catch{return {side,marker,name,missing:true};}
 }
 
-export function finishEvidence(root,start){
+export function readLogDelta(root,start,onLine){
   const {side,marker,identity,offset,partial,hash}=start;
   const incomplete=reason=>({side,marker,state:'incomplete',reason});
   if(start.missing)return incomplete('Editor log was unavailable at the start.');
   try{
-    return withLog(root,(fd,end,key)=>{
+    return withLog(root,start.name??'Editor.log',(fd,end,key)=>{
       if(key!==identity||end<offset||boundary(fd,offset).hash!==hash)
         return incomplete('Editor log was replaced or truncated.');
       if(end===offset)return incomplete('No new Editor log bytes.');
@@ -40,10 +41,10 @@ export function finishEvidence(root,start){
       const buffer=Buffer.allocUnsafe(65536);
       // Only the first 192 bytes of each line are relevant. Ignore a line
       // already in progress at admission and matches inside stack traces.
-      let matches=0,position=offset,head='',skip=partial;
+      let position=offset,head='',skip=partial;
       const line=()=>{
         const message=head.replace(/^(?:\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.\dZ:+-]*\s+)?\s*/,'');
-        if(!skip&&message.startsWith(marker)&&(!message[marker.length]||/\s/.test(message[marker.length])))matches++;
+        if(!skip)onLine(message);
         head='';skip=false;
       };
       while(position<end){
@@ -61,7 +62,16 @@ export function finishEvidence(root,start){
       if(head)line();
       if(fs.fstatSync(fd).size<end||boundary(fd,offset).hash!==hash)
         return incomplete('Editor log changed during readback.');
-      return {side,marker,state:matches?'observed':'clear',matches,offset,end};
+      return {side,marker,state:'clear',offset,end};
     });
   }catch{return incomplete('Editor log readback unavailable.');}
+}
+
+export function finishEvidence(root,start){
+  const {marker}=start;
+  let matches=0;
+  const result=readLogDelta(root,start,message=>{
+    if(message.startsWith(marker)&&(!message[marker.length]||/\s/.test(message[marker.length])))matches++;
+  });
+  return result.state==='clear'?{...result,state:matches?'observed':'clear',matches}:result;
 }
