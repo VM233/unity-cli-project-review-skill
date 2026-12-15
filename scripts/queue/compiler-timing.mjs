@@ -9,6 +9,48 @@ export async function waitForNextProbe(start,interval,deadline,sleep,now){
   if(ms>0)await sleep(ms);
 }
 
+// Poll each Editor on its own clock. When retrying one side, repeat a peer
+// read only if that read has already finished. The final successful reads
+// must overlap. No detached probes and at most one pending call per Editor.
+export async function verifyEditors({sides,read,issue,observers,interval,now,sleep,note}){
+  const deadline=now()+180000;
+  const active=new Set(),ready=new Map(),blocked=new Map();
+  let failure;
+  function launch(side){
+    const task=poll(side).catch(error=>{failure??=error;});
+    active.add(task);
+    task.then(()=>active.delete(task));
+  }
+  async function poll(side){
+    while(!failure){
+      const started=now(),record=observers.get(side);
+      record?.('status');
+      const state=await read(side,step=>record?.(step));
+      if(failure)return;
+      const reason=issue(state);
+      if(record?.('observed',state))observers.delete(side);
+      if(!reason){
+        ready.set(side,state);
+        if(blocked.delete(side))note([...blocked.values()].join(', '));
+        return;
+      }
+      blocked.set(side,reason);
+      note([...blocked.values()].join(', '));
+      if(now()>=deadline)throw Error(reason);
+      await waitForNextProbe(started,interval,deadline,ms=>{
+        record?.('retry_timer');
+        return sleep(ms);
+      },now);
+      if(failure)return;
+      for(const peer of sides)if(ready.delete(peer))launch(peer);
+    }
+  }
+  for(const side of sides)launch(side);
+  while(active.size)await Promise.all(active);
+  if(failure)throw failure;
+  return sides.map(side=>ready.get(side));
+}
+
 function engineTimes(root,starts){
   const observed=[];
   for(const start of starts){

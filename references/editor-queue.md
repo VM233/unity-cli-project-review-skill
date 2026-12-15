@@ -56,6 +56,16 @@ node $q --project $p run compile
 
 两次编译间保护的是同一 checkout 的未完成版本，不能让其他刷新、测试或独占修改采用它。此时仍接受其他对话的独立源码写入，不占用其他项目或无关的 Editor。编译前才暂停新增写入并等已开批次归还。不要持票做长时间调研。迁移中断时先查原票、修复并核实版本，不能直接放行中间版本。
 
+### 双端迁移时临时归还空闲监听
+
+仅当项目登记了 `inspectHost`，且用户已授权临时停止确认空闲的监听时，使用 `begin both --migration --idle-listener <角色> <已保存场景路径>`。例如从双端项目队列运行 `node $q begin both --migration --idle-listener server Assets/Scenes/server.unity`。它自动排队并要求领取。不要拆成先停监听、再申请迁移、最后再排恢复的三张票。
+
+1. 等待和 `ready` 期间保留原监听。60 秒内用 `take <id>` 领取。队列复查两端进程、场景、手动刷新、对端 Edit 状态和本端空闲证明。项目检查须确认监听就绪、没有世界、没有会话。若原本都在 Edit 则不切换 Play。只有返回 `held` 才能写入。
+2. 按上节在原票执行 `checkpoint` 和 `finish <id> compile`。最终编译失败时在原票修复重试。成功后队列只恢复本票停止的监听，确认原实例、原场景和空闲就绪后才交还。禁止另一张票提前恢复。
+3. 若停止后、授予写入前发现对端进入 Play，先恢复原监听再拒绝迁移。人工操作和队列外程序仍可能在两次检查之间改变 Editor，尤其开始写入后不要手动进场。中断、实例变化或原生操作结果不明时保留 `review`，查 `listener.stage`、`nativePending` 和原始原生回执，禁止重发不明操作。私有轮询参数只保存在本地队列库的 `listener_receipts`，随票过期，禁止上传。
+
+`status` 的 `blockingSource` 为 `ticket` 时看 `blockedBySeq` 和 `blockedByKind`。`idle-listener` 表示检测到了空闲监听，提示里的票号只表示最近在同一进程和场景确认过监听的启动或恢复票。`outside-queue-play` 表示检查时未发现其他票占用，但观察到了 Play，不能判定由用户还是队列外脚本发起。任何历史记录都不能代替实时检查。已登记的单独停监听动作执行时也会占用双端复查，单独启动监听仍只需监听端。
+
 ## 测试与恢复
 
 - `submit script Tools/Check.mjs <参数>` 或 .ps1，`run` 同步等待。`verify <角色>` 只指定编译端，票占用脚本所需端与编译端的并集。测试从刷新、编译、重载、进场到退出恢复归同一票。先封住新写入，等已有批次交回，使用当时全项目的输入。`loaded` 记录已启用手动刷新的 Editor 导入及编译计数和程序集摘要，不能凭此直写。
@@ -94,10 +104,21 @@ node $q --project $p run compile
 
 每组最多 16 张活动票与最近 64 条终态。单票参数 16 KiB，最多关联 32 个运行目录。结果和错误各留最多 65,536 和 32,768 字符，长编译结果保留每端判定、统计和诊断样本。每次扫描选中项目的 Assets、Packages、ProjectSettings，每次不超过 524,288 个目录项、128,000,000 个路径字符、深度 64，入口脚本限制 2 MiB。每次测试版本检查使用 1 MiB 缓冲区分块读取普通源码与 Library/ScriptAssemblies 下最多 8192 个 DLL，两类各限 1 GiB。版本检查不遍历其他 Library 数据、Logs 或 Git 历史。离线自测用 `node --test scripts/editor-queue.test.mjs`。
 
+## 测试前置准备
+
+项目可给 `createEditorQueue` 登记 `prepareTest: {check, prepare}`，只作用于测试。两个函数都可异步，接收 `{spec, projects, editors}`。其中 `editors` 是本次占用的角色名数组。`check` 只能只读核对构建输入、版本和正式输出，必须返回布尔值。不涉及本次测试的准备项直接返回 true。
+
+仅在首次核对返回 false 时调用一次 `prepare`。它在正式测试取票前执行，额外收到 `env` 和 `run`。已有独立准备命令时，把 `env` 传给它启动的子进程。该环境移除票据、权限和测试版本，并标记禁止递归测试。准备命令可按正常流程分别申请导出和独占发布，在票外做离线生成。不要在已持票的脚本内再申请票、调用测试或停止 Play。
+
+也可登记 `actions.publishLibrary = {file:'Build/Publish.ps1', scope:'client', prepare:true}` 后，在 `prepare` 中用 `await run('publishLibrary', [])`。独立发布票在所需端稳定 Edit 且先前测试、写入都归还后执行。发布脚本先复核版本，其他对话已发布同版就直接成功退出。只在票内替换正式输入。
+
+准备返回后复查，通过才提交测试。正式测试到号并封闭写入后、编译后进场前均复查，失效则以 `stale` 退回。此时禁止补写或递归排队。`submit` 在需要准备时也会先等准备完成。`plan` 不做准备。
+
 ## 读懂编译等待
 
 `status <id>` 的 `compilers` 和 `wait` 分端显示进展。`pid` 只跟踪尚未返回的 `recompile` 或只读 `recompile_status` 子进程。两者之间的 Editor 状态查询和等待期间为空。已返回的进程号只供追溯，见 `timing.cliPid` 和 `timing.statusPid`。单端编译成功后仍须等整票恢复，不能凭进程退出或 PID 为空接管 Editor。
 
 - 看 `timing.step`、`stepElapsedMs` 和 `lastUnmet` 定位当前操作、持续毫秒数与上次未满足的条件。重载期间的 `STATUS_ALL_UNREACHABLE`、`EDITOR_NOT_RUNNING` 可暂时出现。保留原票，只重查状态。矛盾回执复核间隔 2 秒，稳定性复查间隔 5 秒，均从上次查询开始计算，前一次返回后才重查。两阶段分别以 3 分钟为重试窗口，正在执行的 CLI 另有超时。
+- 双端编译后的稳定检查分端复查，对端还有未返回的查询时，本端到期可继续。每端最多一个在途检查。已结束的旧观察必须更新，使最终两端通过的检查区间有重叠。首次确认时间仍按各端记录。`spentMs.retry_timer` 记录稳定检查等待下次轮询的时间。旧回执中的 `retry_editor_check` 也可能包含等另一端返回的时间。
 - `cliMs` 记录编译命令耗时。从该命令返回起，`exitToProbeMs` 量到第一次查询，`exitToStableMs` 量到首次观察到空闲，`exitToVerifiedMs` 量到该端编译后的稳定检查通过。其间可能包含另一端工作、引擎重载和 CLI 通信。首次空闲时域计数仍可能未变。只有矛盾回执才有 `confirmationMs`。`spentMs` 按步骤累计已结束区间。迁移的 `previousTiming` 保留同端上一轮编译。
 - `timing.engine` 只读该项目 `Logs/Editor.log` 和 `Logs/EditorCli.log` 从派工前到该端稳定检查之间的增量，每文件最多 64 MiB。记录唯一可辨的 Tundra 构建、域重载和强制重载刷新耗时。重复项为 null，缺失、轮转或多份日志均有记录时不推算。刷新可能包含域重载，构建也可能已计入 CLI，不能把它们相加或倒推队列空耗。日志计时不改变编译判定，脚本的 `watch` 仍单独验收。

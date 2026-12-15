@@ -9,6 +9,7 @@ import {createUnityCliClient} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {availableBytes,minimumFree,recoveredFree,waitForHeadroom} from './compile-budget.mjs';
 import {clockMs,compilerTiming,editorWait,waitForNextProbe} from './compiler-timing.mjs';
+import {listenerIssue,outsidePlay,idlePlay} from './listener.mjs';
 
 // A launch guard, not a measurement of Unity's peak RSS. The cap is always
 // one recompile per already owned Editor and at most two per paired ticket.
@@ -37,6 +38,14 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   const tools=path.join(primary,'Tools');
 
   function describe(kind,argv){
+    if(kind==='migration'&&argv.includes('--idle-listener')){
+      const [scope,flag,side,scene,...rest]=argv;
+      if(!inspectHost||scope!=='both'||masks[scope]!==3||flag!=='--idle-listener'||!Object.hasOwn(roots,side)||
+         !scene?.startsWith('Assets/')||!scene.endsWith('.unity')||scene.includes('\\')||
+         scene.split('/').some(part=>!part||part==='.'||part==='..')||rest.length>1||rest.length&&rest[0]!=='--wait')
+        throw Error('Use begin both --migration --idle-listener <role> Assets/...unity on a registered pair.');
+      return {kind,mask:3,offer:true,listener:{side,scene}};
+    }
     if(kind==='verify'){
       const [scope,operation,...args]=argv;
       if(!Object.hasOwn(masks,scope)||!(operation==='script'||Object.hasOwn(actions,operation)&&actions[operation].verify))
@@ -74,11 +83,14 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         throw Error('Invalid Editor log evidence rule.');
     }
     action.validate?.(args);
-    return {kind,mask,file,args,release,watch,test:!!action.test,storage:!!action.storage,
+    if(action.prepare&&(kind==='script'||kind==='open'||action.test||action.verify||action.allowHost||action.releaseHost))
+      throw Error('A preparation action must be a standalone Edit Mode publisher.');
+    return {kind,mask,file,args,release,watch,...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
       allowHost:action.allowHost?.(args)===true,releaseHost:action.releaseHost?.(args)===true};
   }
 
   function revision(spec){
+    if(spec.prepare)return entryRevision(spec);
     if(['probe','open','edit','migration','write'].includes(spec.kind))return null;
     return inputRevision(selected(spec.mask),spec);
   }
@@ -149,6 +161,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   }));
 
   function obstacle(spec,states,before){
+    if(spec.listener)return listenerIssue(spec.listener,states,before);
+    if(spec.guardPeer&&!before)return listenerIssue({side:spec.guardPeer},states,null,true);
     const pending=states.find(s=>s.pending);
     if(pending)return pending.side+' Unity CLI temporarily unreachable';
     if(spec.kind==='probe')return '';
@@ -167,10 +181,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(s.playing){
         const sharedHost=s.idleHost&&spec.allowHost&&!(spec.build&masks[s.side])&&
           (spec.kind==='open'||!old||old.playing);
-        if(!sharedHost)return s.side+' in Play Mode or hosting a world';
+        if(!sharedHost&&s.idleHost===true)return s.side+' '+idlePlay+
+          (s.listenerOrigin?' (last verified by #'+s.listenerOrigin.seq+')':'')+
+          (s.dirty===false&&s.scene?'. For a paired migration use --idle-listener '+s.side+' '+s.scene:'');
+        if(!sharedHost)return s.side+' '+outsidePlay;
       }
       if(old&&!old.closed&&old.playing&&!s.playing&&!spec.releaseHost)throw Error('A pre-existing listener was stopped.');
-      if(!before&&s.dirty&&spec.test)return s.side+' has an unsaved scene';
+      if(!before&&(s.dirty&&spec.test||spec.prepare&&s.dirty!==false))return s.side+' has an unsaved scene';
     }
     return '';
   }
@@ -395,6 +412,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     const command=ps?'pwsh.exe':process.execPath;
     const argv=ps?['-NoLogo','-NoProfile','-NonInteractive','-File',spec.file,...spec.args]:[spec.file,...spec.args];
     const processEnv={...process.env,UNITY_QUEUE_TICKET:id,UNITY_QUEUE_PROOF:token};
+    if(spec.prepare)processEnv.UNITY_QUEUE_PREPARING_TEST='1';
     if(budget?.guard)processEnv.UNITY_QUEUE_TEST_INPUTS=JSON.stringify({
       roots:selected(spec.mask),mask:spec.mask,file:spec.file,...budget.guard
     });
@@ -416,5 +434,6 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     });
   }
   const manualRequested=mask=>selected(mask).every(root=>fs.existsSync(path.join(root,'ProjectSettings','VMUnityManualRefresh.enabled')));
-  return {describe,revision,entryRevision,assemblies,loadedRevision,pendingSources,manualRequested,refreshState,inspectEditors,obstacle,compile,execute,pause,compilationPassed,compilationOutput,rejectedResult,pendingEditor};
+  const listenerClient=side=>createUnityCliClient({commandMode:'oneshot',projectPath:roots[side],executablePath:unity});
+  return {describe,revision,entryRevision,assemblies,loadedRevision,pendingSources,manualRequested,refreshState,inspectEditors,obstacle,compile,execute,pause,compilationPassed,compilationOutput,rejectedResult,pendingEditor,listenerClient};
 }

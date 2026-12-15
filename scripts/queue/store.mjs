@@ -59,6 +59,18 @@ export function createStore(directory,allMask){
           id TEXT NOT NULL,side TEXT NOT NULL,timing TEXT,previous TEXT,PRIMARY KEY(id,side),
           FOREIGN KEY(id,side) REFERENCES editor_compilers(id,side) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS listener_handoffs(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          side TEXT NOT NULL,editor_pid INTEGER NOT NULL,scene TEXT NOT NULL,stage TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS listener_receipts(
+          id TEXT REFERENCES listener_handoffs(id) ON DELETE CASCADE,
+          action TEXT NOT NULL,polling TEXT NOT NULL,PRIMARY KEY(id,action)
+        );
+        CREATE TABLE IF NOT EXISTS listener_origins(
+          side TEXT PRIMARY KEY,id TEXT REFERENCES jobs(id) ON DELETE CASCADE,
+          editor_pid INTEGER NOT NULL,scene TEXT NOT NULL,observed INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS offline_starts(
           second INTEGER PRIMARY KEY,bytes INTEGER NOT NULL
         );
@@ -147,7 +159,7 @@ export function createStore(directory,allMask){
         (p.state==='queued'||p.state==='waiting'&&p.sealed&&!writing(p.mask))&&!busy(p.mask));
     }
     writer(mask){
-      return this.sql(`SELECT id,state,owner FROM jobs WHERE kind='write' AND finished IS NULL
+      return this.sql(`SELECT id,seq,kind,state,owner FROM jobs WHERE kind='write' AND finished IS NULL
         AND (mask & ?)<>0 ORDER BY seq LIMIT 1`).get(mask);
     }
     editAhead(mask){
@@ -236,6 +248,70 @@ export function createStore(directory,allMask){
       return this.sql(`UPDATE jobs SET state=CASE WHEN kind IN ('edit','migration') THEN 'held' ELSE 'running' END,
         started=?,reason='',version=? WHERE id=? AND proof=? AND pid=? AND state='checking'`)
         .run(Date.now(),version,id,digest(token),process.pid).changes===1;
+    }
+    listener(id){
+      return this.sql('SELECT side,editor_pid AS editorPid,scene,stage FROM listener_handoffs WHERE id=?').get(id);
+    }
+    listenerOrigin(s){
+      // A PID and scene identify an Editor, not an uninterrupted Play session.
+      // Invalidate on observed exits. Never use history as proof of idleness.
+      const old=this.sql(`SELECT j.seq,j.id,j.owner,o.editor_pid AS pid,o.scene,o.observed
+        FROM listener_origins o JOIN jobs j ON o.id=j.id WHERE o.side=?`).get(s.side);
+      if(!old||s.pending)return;
+      if(s.closed||s.pid!==old.pid||s.stable&&(!s.playing||s.scene!==old.scene)){
+        this.sql('DELETE FROM listener_origins WHERE side=? AND id=?').run(s.side,old.id);
+      }else if(s.idleHost===true&&s.playing&&s.stable&&s.scene===old.scene)return old;
+    }
+    rememberListener(id,token,s){
+      if(!s.playing||!s.stable||s.idleHost!==true||!Number.isInteger(s.pid)||!s.scene)return;
+      this.sql(`INSERT INTO listener_origins(side,id,editor_pid,scene,observed)
+        SELECT ?,id,?,?,? FROM jobs WHERE id=? AND proof=? AND pid=? AND state='running'
+        AND kind IN ('open','migration') AND requested IS NULL
+        ON CONFLICT(side) DO UPDATE SET id=excluded.id,editor_pid=excluded.editor_pid,
+          scene=excluded.scene,observed=excluded.observed`)
+        .run(s.side,s.pid,s.scene,Date.now(),id,digest(token),process.pid);
+    }
+    listenerReceipt(id,token,action,polling){
+      // Keep the complete private poll route with the ticket, never in status,
+      // logs or stdout. Bounded by two native jobs and normal history expiry.
+      const data=JSON.stringify(polling);
+      if(data.length>65536||!this.sql(`INSERT INTO listener_receipts(id,action,polling)
+          SELECT id,?,? FROM jobs WHERE id=? AND proof=? AND pid=? AND kind='migration'
+          AND state='running' AND requested='native'`).run(action,data,id,digest(token),process.pid).changes)
+        throw Error('Cannot preserve the listener receipt.');
+    }
+    beginListener(id,token,host){
+      return this.transaction(()=>{
+        const changed=this.sql(`UPDATE jobs SET state='running',started=?,reason='Stopping verified idle listener'
+          WHERE id=? AND proof=? AND pid=? AND mask=3 AND kind='migration' AND state='checking'
+          AND requested IS NULL AND EXISTS(SELECT 1 FROM refresh_windows WHERE id=jobs.id)`)
+          .run(Date.now(),id,digest(token),process.pid).changes;
+        if(!changed)return false;
+        this.sql('INSERT INTO listener_handoffs VALUES(?,?,?,?,?)').run(id,host.side,host.pid,host.scene,'stopping');
+        return true;
+      });
+    }
+    listenerStep(id,token,stage){
+      const from={stopped:['stopping'],checking_restore:['stopped'],restoring:['checking_restore','stopped'],
+        restored:['restoring','checking_restore','stopped']}[stage];
+      this.transaction(()=>{
+        const row=this.read(id);
+        const final=stage==='checking_restore';
+        if(!from?.includes(this.listener(id)?.stage)||row.state!==(final?'finishing':'running')||
+           row.requested!==(final?'final':null)||row.child||row.pid!==process.pid||!this.sql(
+          "UPDATE jobs SET state='running',requested=NULL,reason=? WHERE id=? AND proof=?")
+          .run('Listener '+stage,id,digest(token)).changes)throw Error('Listener transition is not owned or still pending.');
+        this.sql('UPDATE listener_handoffs SET stage=? WHERE id=?').run(stage,id);
+      });
+    }
+    admitMigration(id,token,loaded){
+      this.transaction(()=>{
+        if(this.listener(id)?.stage!=='stopped'||!this.sql(`UPDATE jobs SET state='held',reason=''
+            WHERE id=? AND kind='migration' AND state='running' AND proof=? AND pid=?
+            AND child IS NULL AND requested IS NULL`).run(id,digest(token),process.pid).changes)
+          throw Error('Cannot grant migration before the listener is settled.');
+        this.publish(id,token,loaded);
+      });
     }
     child(id,pid,progress){
       if(!progress){
