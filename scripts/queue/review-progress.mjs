@@ -79,11 +79,13 @@ export function watchMine(db,roles,who){
     const repairs=row.kind==='migration'&&row.state==='finishing'&&row.requested==='final'?
       repairInfo(db,db.read(row.id))?.filter(r=>r.state==='open'||r.state==='needs-root'):undefined;
     return {id:row.id,seq:row.seq,kind:row.kind,state:row.state,review,blockingReview,repairs,
+      entryReview:row.requested==='entry-review'?db.entryReview(row.id):undefined,
       expiresAt:row.state==='ready'?Number(row.requested):undefined};
   });
   const waitReason=tickets.some(t=>t.state==='ready')?'ready':tickets.some(t=>t.review)?'review':
     repairWaitReason(tickets.flatMap(t=>t.repairs??[]))??
-    (sectionRequests?'section-request':tickets.some(t=>t.blockingReview)?'blocking-review':tickets.length?undefined:'idle');
+    (tickets.some(t=>t.entryReview)?'entry-review':sectionRequests?'section-request':
+      tickets.some(t=>t.blockingReview)?'blocking-review':tickets.length?undefined:'idle');
   const fileWatch=waitReason==='idle'&&watchesFiles(db,who,roles,Date.now())?['files','watch']:undefined;
   return {waitReason,tickets,sectionRequests,...(fileWatch?{fileWatch}:{})};
 }

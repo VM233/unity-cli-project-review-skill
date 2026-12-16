@@ -6,7 +6,7 @@ import {finished} from 'node:stream/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {createStore,owner,terminal,digest} from './store.mjs';
+import {createStore,owner,terminal,digest,alive} from './store.mjs';
 import {createRuntime} from './runtime.mjs';
 import {idleMemory} from './idle-memory.mjs';
 import {handoff} from './handoff.mjs';
@@ -67,6 +67,25 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const memory=idleMemory({roots,masks,entry,entryArgs,inspectEditors});
   const waitSeconds=3600;
   const checkInterval=5000;
+  function sampleEntry(file){
+    try{
+      if(file.startsWith(path.join(primary,'Tools')+path.sep)&&fs.realpathSync(file)===file&&
+         ['.mjs','.ps1'].includes(path.extname(file))&&fs.statSync(file).isFile())
+        return entryRevision({file});
+    }catch{/* A save or rename in progress is not approval to run new bytes. */}
+    return null;
+  }
+  function reviewEntry(db,id,args){
+    if(!id||args.length!==3||args[2]!=='--verified'||!args.slice(0,2).every(s=>/^[a-f0-9]{64}$/.test(s))||
+       process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+      throw Error('Use review-entry <own ticket> <queued SHA256> <observed SHA256> --verified after inspecting the entry.');
+    const row=db.mine(id),review=db.entryReview(id);
+    if(!review?.confirm||review.queuedSha256!==args[0]||review.observedSha256!==args[1]||!alive(row.pid))
+      throw Error('No matching pending entry review. Inspect status again.');
+    if(sampleEntry(path.resolve(primary,review.path))!==review.observedSha256)
+      throw Error('Entry changed again or unavailable. Inspect the next observation before confirming.');
+    db.confirmEntry(id,row.pid,review);
+  }
   function print(value){
     if(value?.route==='direct'||value?.direct?.length)
       console.error('Direct edit. No Editor ticket, file claim or section approval needed for direct paths. Preserve other edits and stage only your changes.');
@@ -245,6 +264,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       sourceWindow:details&&blocking?db.sourceWindow(row,blocking):undefined,
       after,preparation:preparationView(db,row),
       exclusiveListener:row.kind==='migration'&&db.exclusiveListener(row.id)||undefined,
+      entryReview:row.owner===owner&&row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(row.id):undefined,
       entryChange:ownTest&&row.state==='stale'?db.entryChange(row.id):undefined,
       inputChanges:ownTest&&row.state==='stale'?entry?.inputChanges:undefined,
       prerequisites:details&&row.state==='stale'&&row.owner===owner?db.prerequisiteReport(row.id):undefined,
@@ -425,9 +445,36 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         return false;
       }
+      // Hash only the queued test entry while another job owns the Editor.
+      // A retry of selected cases is pinned to the original script and load.
+      const watchEntry=spec.test&&spec.file&&!spec.retryCases;
+      let waited=false,nextEntryCheck=0;
+      function entryReady(row){
+        nextEntryCheck=Date.now()+checkInterval;
+        const observed=sampleEntry(spec.file);
+        if(row.requested==='entry-review'){
+          if(db.entryReview(id)?.observedSha256===observed&&
+             (row.state==='waiting'||db.verification(id)?.versions===null))return false;
+        }else if(observed!==null&&observed===row.version){
+          // Only the owner's explicit review can advance the queued hash.
+          if(row.state==='checking')job.version=row.version;
+          return true;
+        }
+        db.pauseEntry(id,token,row.version,path.relative(primary,spec.file).split(path.sep).join('/'),observed,limit);
+        return false;
+      }
       async function acquire(){
-        while(!db.claim(id,token,spec.offer)){
-          if(!['queued','waiting'].includes(db.read(id).state))return false;
+        for(;;){
+          const pending=watchEntry&&waited&&db.read(id).requested==='entry-review';
+          if(!pending&&db.claim(id,token,spec.offer)){
+            if(!watchEntry||!waited||entryReady(db.read(id)))break;
+          }
+          const row=db.read(id);
+          if(!['queued','waiting'].includes(row.state))return false;
+          if(watchEntry){
+            waited=true;
+            if(Date.now()>=nextEntryCheck)entryReady(row);
+          }
           if(interactive)throw Error('Editor reserved. Use holds to inspect writers or --wait for an offer. No edit was granted.');
           if(spec.offer&&Date.now()>=limit)limit=offerWindow(db,job)?.deadline??limit;
           if(Date.now()>=limit)throw Error('Queue wait expired before dispatch.');
@@ -509,6 +556,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(interactive)throw Error('Wait for source batch '+writer.id+' before retrying begin. Inspect with holds.');
             if(Date.now()>=limit)throw Error('Refresh waiting for source batch '+writer.id);
             if(!db.park(id,token,'Waiting for source batch '+writer.id))return;
+            waited=true;
             db.reap();
             await runtime.pause(500);
             continue;
@@ -517,6 +565,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(Date.now()>=limit)throw Error('Editor remained unavailable: '+reason);
           db.unseal(id);
           if(!db.park(id,token,reason))return;
+          waited=true;
           await runtime.pause(checkInterval);
           // Restore eligibility before polling a busy Editor. Otherwise a
           // later waiter can win every race after a transient CLI failure.
@@ -977,7 +1026,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
           const prerequisitesChanged=spec.test&&prepareTest&&await preparation.check(spec);
           const shared=spec.test?{sourceNames:new Map(),trace:inputTrace()}:undefined;
-          const versionChanged=!prerequisitesChanged&&(build||spec.test)&&runtime.revision(spec,shared)!==version;
+          // Verify the script used in the full stamp, even if a separate
+          // entry read straddled a save and temporarily saw approved bytes.
+          const versionChanged=!prerequisitesChanged&&(build||spec.test)&&
+            (runtime.revision(spec,shared)!==version||shared?.trace.entry&&shared.trace.entry!==job.version);
           const {conflict,protectedReport}=checkProtected(job.mask,link?.guard,'before-test');
           if(conflict||prerequisitesChanged||versionChanged){
             const reason=conflict||(prerequisitesChanged?'Test prerequisites changed during compilation':
@@ -1129,7 +1181,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(terminal(row.state)||row.state==='review')return;
       // A dependency can disappear halfway through a read-only check.
       // Recheck the imported graph before publishing that obsolete failure.
-      const update=!replacing&&!row.started&&notStarted.includes(row.state)&&outdated();
+      const update=!replacing&&!row.started&&row.requested!=='entry-review'&&notStarted.includes(row.state)&&outdated();
       if(update){
         try{await reload(update);return;}
         catch(reloadError){
@@ -1362,6 +1414,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         console.error('Only for independent existing source edits. Verify file ownership before exchanging this edit.',
           summary.sourceWindow.command);
       }
+      if(summary.entryReview){
+        const notice={...summary,waitReason:'entry-review'};
+        if(raw)console.error(JSON.stringify(notice));else print(notice);
+        return 3;
+      }
       if(summary.review)console.error('Editor queue review',JSON.stringify(summary.review));
       if(done){
         const result=db.result(id);
@@ -1458,6 +1515,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       console.log('Scopes: '+Object.keys(masks).join(', ')+' (default '+defaultScope+')\n'+
         'run|submit compile [scope] [--isolated] | probe [scope] | [verify <scope>] script <Tools file> [args...] '+Object.keys(actions).filter(k=>k!=='script').join(' ')+'\n'+
         'During your final compile or listener restoration, queue distinct tests separately. Each keeps its own position and checks.\n'+
+        'review-entry <own ticket> <queued SHA256> <observed SHA256> --verified (inspect status first, keep position, then wait)\n'+
         'cases <own ticket id> | run|submit verify <scope> --retry-cases <own failed id> script <file> [setup...] <retryKeys...> (same load only)\n'+
         'run|submit verify <scope> --unless-repeat <failed sequence> <registered Play test> (skip only on identical confirmed load)\n'+
         'run|submit verify <scope> --after <finish id> <test> (exact active finish required, otherwise no submission)\n'+
@@ -1611,9 +1669,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
           const row=db.mine(ticket);
           const sectionRequests=requestsForMe(db);
-          const waitReason=row.state==='ready'?'ready':
+          const entryReview=row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(ticket):undefined;
+          const waitReason=entryReview?'entry-review':row.state==='ready'?'ready':
             sectionRequests&&!terminal(row.state)&&row.state!=='review'?'section-request':undefined;
-          return {id:ticket,seq:row.seq,state:row.state,review:reviewView(db,row,roles,owner),
+          return {id:ticket,seq:row.seq,state:row.state,entryReview,review:reviewView(db,row,roles,owner),
             expiresAt:row.state==='ready'?Number(row.requested):undefined,sectionRequests,waitReason};
         };
         const current=store?read(store):Queue.snapshot(read);
@@ -1762,6 +1821,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(args.length>1||!Object.hasOwn(masks,args[0]??defaultScope))throw Error('Invalid native scope.');
         owned(db,masks[args[0]??defaultScope]);
         db.native(process.env.UNITY_QUEUE_TICKET,process.env.UNITY_QUEUE_PROOF,id==='begin');
+        return 0;
+      }
+      if(action==='review-entry'){
+        reviewEntry(db,id,args);
+        print(info(db,db.mine(id)));
         return 0;
       }
       if(action==='source-only'){

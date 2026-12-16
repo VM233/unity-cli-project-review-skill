@@ -4696,6 +4696,255 @@ const burstLine='(0,0): Burst error BC1063: Unsupported parameter in function Ex
 const domainLog=(root,extra='')=>'Begin MonoManager ReloadAssembly\nPipeline: Descriptor written to '+
   path.join(root,'Library','Pipeline','.unity-pipeline-port')+'\n'+extra+'Domain Reload Profiling: 132ms\n';
 
+function queuedEntry(t,{kind='script',linked=false}={}){
+  const {api,db,root,runtime}=fixture(t,true,{actions:{suite:{test:true,file:'Suite.mjs',scope:'left'}}});
+  const file=path.join(root,'Tools','Suite.mjs'),script={body:'original',canonical:file,reads:0};
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  for(const [method,read] of [
+    ['realpathSync',()=>script.canonical],
+    ['statSync',()=>({size:script.body.length,isFile:()=>true})],
+    ['readFileSync',()=>{script.reads++;return Buffer.from(script.body);}]
+  ]){
+    const real=fs[method];
+    t.mock.method(fs,method,(name,...args)=>name===file?read():real(name,...args));
+  }
+  const log=[];
+  t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
+  t.mock.method(console,'error',()=>{});
+  const prior=startBatch(db,linked?'edit':'compile',3,linked?api.owner:'other');
+  if(linked)db.finishEdit(prior,true);
+  const spec={kind,file,mask:1,build:1,test:true,args:['private-case']};
+  const version=api.services.entryRevision(spec);
+  const id=db.create({...spec,token,version,followFinish:linked}),first=db.read(id);
+  return {api,db,runtime,id,prior,first,spec,script,log,advance:ms=>{now+=ms;},
+    run:()=>api.work(db,id,token,spec,runtime)};
+}
+
+for(const kind of ['script','suite'])test('entry review yields early, notifies only the owner and retains FIFO without preemption: '+kind,async t=>{
+  const {api,db,runtime,id,prior,first,spec,script,log,advance,run}=queuedEntry(t,{kind});
+  let step=0,checks=0,dispatches=0,next;
+  const inspect=runtime.inspectEditors;
+  runtime.inspectEditors=async(...args)=>{checks++;return inspect(...args);};
+  runtime.execute=async()=>{
+    assert.equal(db.read(id).state,'running');
+    assert.equal(db.blocker(db.read(next)).id,id);
+    dispatches++;
+    return {code:0,output:'ok'};
+  };
+  runtime.pause=async ms=>{
+    assert.equal(ms,500);
+    assert.equal(checks,0);
+    if(!step++){
+      assert.equal(db.read(id).state,'queued');
+      script.body='changed while blocked';
+      advance(5000);
+      return;
+    }
+    assert.equal(step,2);
+    const row=db.read(id),review=api.info(db,row).entryReview;
+    assert.equal(row.state,'waiting');
+    assert.equal(row.started,null);
+    assert.equal(review.queuedSha256,first.version);
+    assert.equal(review.observedSha256,createHash('sha256').update(script.body).digest('hex'));
+    assert.equal(review.path,'Tools/Suite.mjs');
+    assert.equal(api.info(db,{...row,owner:'other'}).entryReview,undefined);
+    assert.equal(db.read(prior).state,'running');
+    for(const args of [['wait',id,'0'],['reviews','watch',id,'0'],['reviews','watch','--mine','0']]){
+      assert.equal(await api.main(args,db),3);
+      const message=log.at(-1);
+      assert.equal(message.waitReason,'entry-review');
+      assert.deepEqual((message.tickets?.[0]??message).entryReview.confirm,review.confirm);
+      assert.doesNotMatch(JSON.stringify(message),/private-case|single-project-fixture|changed while blocked/);
+    }
+    await api.main(['status'],db);
+    assert.deepEqual(log.at(-1).find(r=>r.id===id).entryReview.confirm,review.confirm);
+    db.complete(prior,'succeeded',{code:0});
+    assert.equal(db.claim(id,token),false);
+    assert.equal(db.writeBlocker(1),undefined);
+    const running=startBatch(db,'compile',1,'peer');
+    next=db.create({kind:'compile',mask:1,token,who:'last',version:null});
+    assert.ok(db.register(next,token));
+    await api.main(review.confirm,db);
+    assert.equal(db.read(running).state,'running');
+    assert.equal(db.claim(id,token),false);
+    const approved=db.read(id);
+    assert.equal(approved.seq,first.seq);
+    assert.equal(approved.created,first.created);
+    assert.equal(approved.version,review.observedSha256);
+    assert.equal(approved.requested,null);
+    assert.equal(db.entryReview(id),undefined);
+    await assert.rejects(api.main(review.confirm,db),/No matching/);
+    db.complete(running,'succeeded',{code:0});
+    assert.equal(db.claim(next,token),false);
+  };
+  await run();
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.equal(dispatches,1);
+  assert.ok(db.claim(next,token));
+});
+
+test('entry review rechecks the last interval, rejects a moved target, replacement, wrong owner, expired or cancelled ticket',async t=>{
+  const {api,db,runtime,id,prior,script,advance,run}=queuedEntry(t);
+  let step=0;
+  runtime.inspectEditors=async()=>assert.fail('unexpected Editor call');
+  runtime.pause=async()=>{
+    if(!step++){
+      script.body='first';
+      db.complete(prior,'succeeded',{code:0});
+      advance(100);
+      return;
+    }
+    const review=db.entryReview(id);
+    if(step===2){
+      assert.equal(db.window(id),undefined);
+      await assert.rejects(api.main(review.confirm.slice(0,-1),db),/verified/);
+      await assert.rejects(api.main([...review.confirm.slice(0,2),'1'.repeat(64),...review.confirm.slice(3)],db),/No matching/);
+      db.sql('UPDATE jobs SET owner=? WHERE id=?').run('other',id);
+      assert.equal(db.entryReview(id),undefined);
+      await assert.rejects(api.main(review.confirm,db),/another conversation/);
+      db.sql('UPDATE jobs SET owner=? WHERE id=?').run(api.owner,id);
+      script.canonical+='-moved';
+      await assert.rejects(api.main(review.confirm,db),/unavailable/);
+      script.canonical=script.canonical.slice(0,-6);
+      script.body='second';
+      await assert.rejects(api.main(review.confirm,db),/changed again/);
+      advance(5000);
+      return;
+    }
+    assert.equal(step,3);
+    assert.equal(review.observedSha256,createHash('sha256').update('second').digest('hex'));
+    advance(review.deadline-Date.now());
+    await assert.rejects(api.main(review.confirm,db),/No matching/);
+    assert.equal(db.entryReview(id).confirm,undefined);
+    db.cancel(id);
+    await assert.rejects(api.main(review.confirm,db),/No matching/);
+  };
+  await run();
+  assert.equal(db.read(id).state,'cancelled',db.read(id).reason);
+  assert.equal(db.read(id).started,null);
+});
+
+for(const success of [false,true])test('entry review preserves parent settlement and exact compiled inputs: '+success,async t=>{
+  const {api,db,runtime,id,prior,script,run}=queuedEntry(t,{linked:true});
+  script.body='new';
+  runtime.compile=runtime.execute=async()=>assert.fail('unexpected dispatch');
+  let waits=0;
+  runtime.pause=async()=>{
+    assert.equal(++waits,1);
+    const review=db.entryReview(id);
+    assert.equal(db.read(id).state,'queued');
+    db.complete(prior,success?'succeeded':'failed',success?{code:0,compiled:{left:stamp('z')}}:{code:1});
+    if(!success){
+      await assert.rejects(api.main(review.confirm,db),/No matching/);
+      return;
+    }
+    assert.equal(db.blocker({state:'queued',seq:999,mask:1}),undefined);
+    await api.main(review.confirm,db);
+    assert.equal(db.verification(id).versions.left,stamp('z'));
+  };
+  await run();
+  const row=db.read(id);
+  assert.equal(row.state,'stale',row.reason);
+  assert.match(row.reason,success?/inputs changed since finish/:/Cannot verify finish/);
+  assert.equal(row.started,null);
+  assert.equal(db.entryReview(id),undefined);
+});
+
+test('entry review releases the sealed writer window and rechecks the approved digest after another save',async t=>{
+  const {api,db,runtime,id,prior,script,advance,run}=queuedEntry(t);
+  db.complete(prior,'succeeded',{code:0});
+  const writer=db.create({kind:'write',mask:1,who:'source',token,version:null});
+  let step=0,checks=0;
+  const inspect=runtime.inspectEditors;
+  runtime.inspectEditors=async(...args)=>{checks++;return inspect(...args);};
+  runtime.pause=async()=>{
+    assert.equal(checks,1);
+    if(!step++){
+      assert.ok(db.window(id));
+      assert.equal(db.writeBlocker(1).id,id);
+      script.body='new';
+      advance(5000);
+      return;
+    }
+    assert.equal(db.window(id),undefined);
+    assert.equal(db.writeBlocker(1),undefined);
+    const review=db.entryReview(id);
+    if(step===2){
+      db.complete(writer,'succeeded',{code:0},['held']);
+      await api.main(review.confirm,db);
+      script.body='changed just after approval';
+      return;
+    }
+    assert.equal(step,3);
+    assert.equal(review.queuedSha256,createHash('sha256').update('new').digest('hex'));
+    assert.equal(review.observedSha256,createHash('sha256').update(script.body).digest('hex'));
+    db.cancel(id);
+  };
+  await run();
+  assert.equal(db.read(id).state,'cancelled',db.read(id).reason);
+  assert.equal(db.read(id).started,null);
+});
+
+test('entry review refuses unreadable bytes and worker loss, permits a fresh readable observation only',async t=>{
+  const {api,db,runtime,id,prior,first,script,advance,run}=queuedEntry(t);
+  const file=script.canonical;
+  script.canonical='moved';
+  let step=0;
+  runtime.pause=async()=>{
+    const review=db.entryReview(id);
+    if(!step++){
+      assert.equal(review.observedSha256,null);
+      assert.equal(review.confirm,undefined);
+      script.canonical=file;
+      script.body='readable';
+      advance(5000);
+      return;
+    }
+    assert.equal(step,2);
+    assert.equal(review.queuedSha256,first.version);
+    assert.ok(review.confirm);
+    db.sql('UPDATE jobs SET pid=NULL WHERE id=?').run(id);
+    await assert.rejects(api.main(review.confirm,db),/No matching/);
+    assert.equal(db.read(prior).state,'running');
+    db.reap(()=>false);
+  };
+  await run();
+  assert.equal(db.read(id).state,'failed',db.read(id).reason);
+  assert.equal(db.read(id).started,null);
+});
+
+test('entry review never rebinds a retry pinned to the original cases',async t=>{
+  const {db,runtime,id,prior,spec,script,run}=queuedEntry(t);
+  spec.retryCases='previous';
+  script.body='different';
+  runtime.pause=async()=>{
+    assert.equal(db.entryReview(id),undefined);
+    db.complete(prior,'succeeded',{code:0});
+  };
+  await run();
+  assert.equal(db.read(id).state,'stale',db.read(id).reason);
+  assert.equal(db.read(id).started,null);
+});
+
+test('entry review rejects a different script inside a matching full stamp before execution',async t=>{
+  const {api,db,runtime,id,prior,script,run}=queuedEntry(t);
+  script.body='approved';
+  runtime.pause=async()=>{
+    await api.main(db.entryReview(id).confirm,db);
+    db.complete(prior,'succeeded',{code:0});
+  };
+  runtime.revision=(_spec,shared)=>{
+    if(shared?.trace)shared.trace.entry=createHash('sha256').update('unapproved').digest('hex');
+    return stamp();
+  };
+  runtime.execute=async()=>assert.fail('unapproved entry executed');
+  await run();
+  assert.equal(db.read(id).state,'stale',db.read(id).reason);
+  assert.match(db.read(id).reason,/during compilation/);
+  assert.equal(db.testEntry(id),undefined);
+});
+
 for(const kind of ['script','suite'])test('changed queued entry reports both hashes only to the owner before dispatch: '+kind,async t=>{
   const {api,db,runtime,root}=fixture(t,true,{actions:{suite:{test:true,file:'Suite.mjs',scope:'left'}}});
   const file=path.join(root,'Tools','Suite.mjs'),spec={kind,test:true,mask:1,file,build:1,args:['private-case']};

@@ -107,6 +107,10 @@ export function createStore(directory,allMask,roots={}){
           side TEXT NOT NULL,path TEXT NOT NULL,id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
           hash TEXT NOT NULL,basis TEXT NOT NULL,PRIMARY KEY(side,path)
         );
+        CREATE TABLE IF NOT EXISTS test_entry_reviews(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,path TEXT NOT NULL,observed TEXT,
+          changed INTEGER NOT NULL,deadline INTEGER NOT NULL,binding TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS test_entry_changes(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,path TEXT NOT NULL,observed TEXT NOT NULL
         );
@@ -679,13 +683,14 @@ export function createStore(directory,allMask,roots={}){
       return !!row&&row.owner===owner&&row.state==='running'&&(row.mask&required)===required&&alive(row.pid);
     }
     blocker(row){
-      if(row.kind==='write'||row.requested==='preparing')return null;
+      if(row.kind==='write'||row.requested==='preparing'||row.requested==='entry-review')return null;
       if((row.state==='checking'&&this.window(row.id))||(row.kind==='migration'&&row.state==='finishing'))return this.writer(row.mask);
       if(!['queued','waiting'].includes(row.state))return null;
       // A blocked multi-Editor request must not reserve the unused side.
       // Inspect at most the active set, never history or result payloads.
       const active=this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.owner,j.reason,w.id AS sealed
-        FROM jobs j LEFT JOIN refresh_windows w ON w.id=j.id WHERE j.finished IS NULL ORDER BY j.seq`).all();
+        FROM jobs j LEFT JOIN refresh_windows w ON w.id=j.id
+        WHERE j.finished IS NULL AND j.requested IS NOT 'entry-review' ORDER BY j.seq`).all();
       const occupied=active.filter(p=>p.kind!=='write'&&!['queued','waiting'].includes(p.state));
       const busy=mask=>occupied.find(p=>p.mask&mask);
       const writing=mask=>active.find(p=>p.kind==='write'&&(p.mask&mask));
@@ -802,7 +807,7 @@ export function createStore(directory,allMask,roots={}){
       // when an older parked ticket wakes up. Never preempt that owner.
       return this.transaction(()=>{
         const row=this.read(id);
-        if(!['queued','waiting'].includes(row.state)||row.requested==='preparing')return false;
+        if(!['queued','waiting'].includes(row.state)||row.requested==='preparing'||row.requested==='entry-review')return false;
         const blocking=this.blocker(row);
         if(offer&&['edit','migration'].includes(row.kind)&&this.ownsWorker(id,token))
           trackReviewWait(this,row,blocking);
@@ -1184,6 +1189,53 @@ export function createStore(directory,allMask,roots={}){
     trimHistory(){
       this.sql('DELETE FROM jobs WHERE seq IN (SELECT seq FROM jobs WHERE finished IS NOT NULL ORDER BY finished DESC,seq DESC LIMIT -1 OFFSET ?)')
         .run(history);
+    }
+    // An unresolved child must remain queued for its parent's settlement,
+    // including when that parent still runs the previous worker. The marker
+    // removes its FIFO reservation. Once settled it can yield as a plain waiter.
+    pauseEntry(id,token,version,path,observed,deadline){
+      return this.transaction(()=>{
+        const row=this.mine(id);
+        if(!this.ownsWorker(id,token)||!['queued','waiting','checking'].includes(row.state)||
+           row.started!==null||row.child!==null||row.version!==version||this.window(id)?.loaded!=null||
+           (row.requested!==null&&row.requested!=='entry-review'))return false;
+        const prior=row.requested==='entry-review'&&this.entryReview(id);
+        if(!prior&&version===observed)return false;
+        const unresolved=this.sql('SELECT 1 FROM verification_links WHERE id=? AND versions IS NULL').get(id);
+        const state=unresolved?'queued':'waiting';
+        this.unseal(id);
+        if(!prior||prior.observedSha256!==observed)
+          this.sql('INSERT OR REPLACE INTO test_entry_reviews VALUES(?,?,?,?,?,?)')
+            .run(id,path,observed,Date.now(),deadline,Queue.projectBinding);
+        if(!prior||prior.observedSha256!==observed||state!==row.state)
+          this.sql("UPDATE jobs SET state=?,requested='entry-review',reason=? WHERE id=?")
+            .run(state,observed?'Test entry changed. Owner review required before admission.':
+              'Test entry unavailable. Waiting for a readable entry and owner review.',id);
+        return true;
+      });
+    }
+    entryReview(id){
+      const review=this.sql(`SELECT e.path,j.version AS queuedSha256,e.observed AS observedSha256,
+        e.changed AS changedAt,e.deadline FROM test_entry_reviews e JOIN jobs j USING(id)
+        WHERE j.id=? AND j.owner=? AND j.state IN ('queued','waiting') AND j.requested='entry-review'
+        AND j.started IS NULL AND j.child IS NULL AND e.binding=?`).get(id,owner,Queue.projectBinding);
+      if(!review)return;
+      if(review.observedSha256&&Date.now()<review.deadline)
+        review.confirm=['review-entry',id,review.queuedSha256,review.observedSha256,'--verified'];
+      return review;
+    }
+    confirmEntry(id,pid,review){
+      // The script was read outside the transaction. The worker checks it
+      // again before any dispatch. No scopes, guard, order or times are reset.
+      this.transaction(()=>{
+        const row=this.mine(id),current=this.entryReview(id);
+        if(!current?.confirm||row.pid!==pid||current.path!==review.path||current.changedAt!==review.changedAt||
+           row.version!==review.queuedSha256||current.observedSha256!==review.observedSha256||this.window(id))
+          throw Error('Entry review changed or expired. Inspect status again.');
+        this.sql("UPDATE jobs SET state='queued',requested=NULL,version=?,reason='' WHERE id=?")
+          .run(current.observedSha256,id);
+        this.sql('DELETE FROM test_entry_reviews WHERE id=?').run(id);
+      });
     }
     entryChange(id){
       if(!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='test_entry_changes'").get())return;

@@ -502,7 +502,9 @@ C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复
 - `cancel <id>` 仅能撤回自己未执行的排队或检查任务。等待准入默认 30 分钟。测试在独立准备期间暂停计算准入时间。仅 `begin --exclusive --wait` 和 `begin --migration --wait` 的等待票可扣除调度器实际观察到、被复核票直接挡住的时间，合计最多扣 30 分钟。见 `admission.reviewExcludedMs`、`deadline` 和 `latestDeadline`。到号后仍须 60 秒内本人 `take`。选择 `wait <id> [秒数] --through-review` 可继续等到号，不改变领取期限。旧工作进程和已结束的票不会补时。
 - 编辑票的可写期限为 30 分钟。迁移从申请检查点或最终编译至重新允许写入期间暂停计时，累计扣除已用编辑时间。各次编译不重置额度。派工中断或超时进入 `review` 时先查 [复核与交接](#对话迁移与超时复核)。只有已核实原进程、原生任务、源码和 Editor 都已停止或恢复，确需按失败结束时才 `resolve <id> --verified`。已交接的票只有现持有人可以结束。保留原原因和已有回执，不清库、不抢占。
 - 只有原对话空闲、末轮已中断、最后一条命令就是该次 begin，且发票晚于中断、没有后续操作，才可用 `recover-write <id> <owner摘要> <中断时UTC秒> --verified` 撤销迟到的普通写票。逐项核对原会话与 status。已开始写入的票不适用。接续者重新申请自己的票。
-- 测试入口脚本在排队期间换版时，原持票人的 `status <id>` 和 `wait <id>` 通过 `entryChange` 返回项目相对路径 `path`、入队摘要 `queuedSha256` 和准入时读到的 `observedSha256`。`run` 在标准错误流给出同一记录。摘要覆盖整个入口脚本，即使只改了其他场景也需重审后再排。此时测试尚未派发，回执不推断哪个场景受影响。
+- 测试票等待其他任务时，工作进程约每 5 秒核对一次入口脚本的完整 SHA256，结束等待时再核一次。入口换版或暂时不可读时原票让行，不占 Editor，也不封闭写入。本人用 `status <id>` 查看 `entryReview`。此时 `wait`、`run` 和下方的只读提醒会返回 3 和 `waitReason=entry-review`，`run` 把提示写到标准错误流。
+- 原申请人按 `entryReview.path` 看当前脚本和实际差异，核对本次参数、用例和使用的端。确认可以继续后，在 `deadline` 前使用 `entryReview.confirm` 给出的 `review-entry <id> <queuedSha256> <observedSha256> --verified`，再 `wait <id>`。不可读时没有确认命令。再次保存后摘要不符，须重新查看。不能确认就 `cancel <id>`。不要自动执行回执中的确认命令。
+- 只更新本票认可的入口摘要。保留原顺位、时限、参数、端、前置编译和保护清单，按原流程重新准入，不打断已经开跑的票。活动票无法换测试范围。固定同版的 `--retry-cases`、已经派发或已经结束的票不能原位更新。若到准入检查才发现入口变化，仍会 `stale`。本人用 `entryChange` 核对路径和两份摘要，确认后另排。
 - 开测至收尾的磁盘版本变动见本人 `status <id>` 或 `wait <id>` 的 `inputChanges`，`run` 同时在标准错误流显示。按端列项目相对路径和变化类别，包含入口脚本 `script`、源码内容 `content`、大小 `size`、修改时间 `mtime`、新增或移除。字节不变但时间戳改变的受检文件仍会影响版本。常规测试不读取 Git 索引、项目根目录下的 Docs 或 Assets 下的 `.meta`。项目显式使用的 `Tools` 测试入口始终参与核对，直接改动正在执行的脚本会使本轮失效。
 - 两次已有扫描各在内存中最多记录 32,768 条、2,097,152 个路径字符，回执只留前 32 项差异。超限查看 `truncated`，路径超过 512 字符标记 `shortened`。只比较收尾仍持有的端与该测试入口。检查间短暂改变又恢复的输入、实际导入计数和程序集变化可能没有路径明细，原有整票判定仍生效。
 - `stale` 的整轮测量不能采信。测试开始与恢复后对照导入和编译计数、入口与普通源码内容、选定路径和时间戳、ScriptAssemblies DLL 内容。仅正常的 Play 域重载可保持有效。共享 JS 客户端的 `vm_auto_editor_play_mode` 每次进场前也复核磁盘版本，变化时在派工前拒绝，退出和清理仍可执行。其他入口依靠整票隔离和收尾检查。`pendingSources` 在运行中尚未判定，收尾发现仅源码部分改变也会作废。DLL 摘要反映编译输出，进程身份及导入、编译计数反映 Editor 会话，无法还原每帧内存或整个工作树。
@@ -535,7 +537,7 @@ C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复
 
 每端单次编译给 CLI 10 分钟。重载时若本次编译明确零错误但原生失败标志仍在，须看到同一实例新增一次编译和域重载，再查 `script recompile_status`。只有 completed 且两项失败标志和错误列表全部清空才放行。CLI 本地校验明确未派发可直接失败，已派发、已有回执或结果未知仍先查原任务。
 
-按提交时版本执行的独立导出和自动化写操作只绑定所选 Editor 的输入，宜在同范围的写票结束后提交。前段摘要含入口和选定配置，后段含普通源码。任何一段改变都会拒绝采用旧请求。编译和常规测试按到号时的项目输入执行，测试入口在排队期间仍须保持一致。
+按提交时版本执行的独立导出和自动化写操作只绑定所选 Editor 的输入，宜在同范围的写票结束后提交。前段摘要含入口和选定配置，后段含普通源码。任何一段改变都会拒绝采用旧请求。编译和常规测试按到号时的项目输入执行，测试入口须与原申请人最近一次明确确认的摘要一致。
 
 每组常规容量 16 张活动票，保留最近 64 条终态。满额时，每张正在独立准备的测试票允许额外容纳一张受该票范围约束的准备任务，活动总数最多 32，仍按顺位派工。单票参数 16 KiB，最多关联 32 个运行目录。结果和错误各留最多 65,536 和 32,768 字符，长编译结果保留每端判定、统计和诊断样本。每次扫描选中项目的 Assets、Packages、ProjectSettings，每次不超过 524,288 个目录项、128,000,000 个路径字符、深度 64，入口脚本限制 2 MiB。每次测试版本检查使用 1 MiB 缓冲区分块读取普通源码与 Library/ScriptAssemblies 下最多 8192 个 DLL，两类各限 1 GiB。版本检查不遍历其他 Library 数据、Logs 或 Git 历史。离线自测用 `node --test scripts/editor-queue.test.mjs scripts/file-sections.test.mjs scripts/publication.test.mjs scripts/unity-cli-client.test.mjs scripts/worker-inputs.test.mjs scripts/shared-files.test.mjs scripts/compiler-errors.test.mjs scripts/review-handoff.test.mjs scripts/idle-memory.test.mjs`。
 
@@ -577,8 +579,8 @@ C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复
 
 - `reviews` 用本地只读快照列出复核票、本人是否持票、直接等待者、监听阶段、进程存活迹象和原生任务标记。遇到阻塞时，等待者的 `blockingReview` 也有这些状态和编译进度。新票记录实际转入复核的时间 `entered`。旧票没有可靠记录时 `ageMs=null`，不能用开工时间或原定复核时刻冒充实际进入时间。
 - 进入复核达到五分钟尚未确认时显示 `long-review`。本人在 `status`、`files`、申请、等待、编译收尾和发布时会收到本地提示。执行 `reviews ack <id>` 表示已看到，五分钟后仍未处理会再次提示。它不续期、不放票，也不证明对话持续在线。缺少报告和 PID 消失都不能作为抢票依据。
-- 多票用 `reviews watch --mine [秒数]`。每秒只读一次本机队列，跨票交接继续检查本人未完事项。本人有待领取票、复核票、[失败端修复许可或待声明私有目录的候选](#双端最终编译期间提前修复失败端)、待确认分段或被复核票直接阻塞时返回 3，`waitReason` 依次优先报告 `ready`、`review`、`repair`、`repair-root`、`section-request` 或 `blocking-review`。同时检查 `tickets` 和 `sectionRequests`，尤其留意 `ready` 的领取期限。没有更高优先级的事项时，运行中的测试命中本人登记文件的异常会返回 3 和 `source-exception`。等待超时返回 3 和 `timeout`，没有本人活动票、待确认申请或当前异常时返回 0 和 `idle`。仍有文件登记时，`fileWatch` 给出跨票等待命令。已结束各票的结果用原 ID 读取。等待不会接票、接受申请或续期。
-- 原对话可在独立终端运行 `reviews watch <id> [秒数]`，默认一小时。每秒只读一次本地状态，待领取、进入复核、有分段请求或等待超时返回 3。`waitReason=section-request` 时原票继续执行，查看 `sectionRequests` 并处理后再等待。票已结束返回 0 并给出实际状态。交接后旧持有人不再可读。命令不联系 Editor，不常驻、不发送聊天消息，不会唤醒已关闭的对话。
+- 多票用 `reviews watch --mine [秒数]`。每秒只读一次本机队列，跨票交接继续检查本人未完事项。本人有待领取票、复核票、[失败端修复许可或待声明私有目录的候选](#双端最终编译期间提前修复失败端)、测试入口变化、待确认分段或被复核票直接阻塞时返回 3，`waitReason` 依次优先报告 `ready`、`review`、`repair`、`repair-root`、`entry-review`、`section-request` 或 `blocking-review`。同时检查 `tickets` 和 `sectionRequests`，尤其留意 `ready` 的领取期限。没有更高优先级的事项时，运行中的测试命中本人登记文件的异常会返回 3 和 `source-exception`。等待超时返回 3 和 `timeout`，没有本人活动票、待确认申请或当前异常时返回 0 和 `idle`。仍有文件登记时，`fileWatch` 给出跨票等待命令。已结束各票的结果用原 ID 读取。等待不会接票、接受申请或续期。
+- 原对话可在独立终端运行 `reviews watch <id> [秒数]`，默认一小时。每秒只读一次本地状态，待领取、进入复核、测试入口变化、有分段请求或等待超时返回 3。`waitReason=section-request` 时原票继续执行，查看 `sectionRequests` 并处理后再等待。票已结束返回 0 并给出实际状态。交接后旧持有人不再可读。命令不联系 Editor，不常驻、不发送聊天消息，不会唤醒已关闭的对话。
 - `files` 和 `files check` 的 `activeContacts` 把登记者与当前活动票并列展示。同一所有者不表示该票写过该文件。`blockedByMe` 仅在调度器确认该联系人被本对话直接挡住时出现。排队、等领取和复核期间，`sectionRequests` 也会提示需要本人答复的分段请求。先在票外核对 `files`、接受或关闭请求，独立部分继续准备。不要先等对方取得被自己挡住的票，也不要因文件登记或分段同意就直接写盘。
 
 ### 系统重启后逐端核验已退出的测试
