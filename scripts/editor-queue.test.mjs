@@ -9079,6 +9079,71 @@ test('tool plans distinguish queued, retry and running entries while leaving adm
   assert.equal(db.sql('SELECT count(*) AS n FROM job_tools WHERE id=?').get(first).n,0);
 });
 
+test('files impact checks the exact queued and executing script outside its read-only snapshot',async t=>{
+  const {api,db,file,files,relative,other,projects}=directTools(t);
+  const digest=createHash('sha256').update(files.get(file)).digest('hex');
+  const make=(who,more={})=>db.create({kind:'script',who,mask:1,token,file,test:true,version:digest,
+    args:['hidden-args'],...more});
+  const running=make('first');
+  db.register(running,token);
+  assert.ok(db.claim(running,token)&&db.start(running,token,stamp()));
+  db.sql('INSERT INTO test_entries VALUES(?,?)').run(running,JSON.stringify({entrySha256:digest}));
+  const queued=make('second');
+  const pending=make('third',{version:'f'.repeat(64)});
+  db.sql("UPDATE jobs SET state='waiting',requested='entry-review' WHERE id=?").run(pending);
+  make('fourth',{retryCases:'previous'});
+  make('other side',{file:path.join(projects.right,relative)});
+  const closed=make('closed');
+  db.cancel(closed,'closed');
+  const before=JSON.stringify(db.list());
+  const output=[],warnings=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',s=>warnings.push(s));
+  t.mock.method(db,'reap',()=>assert.fail('read-only lookup ran maintenance'));
+  db.db.exec('PRAGMA query_only=ON');
+  t.mock.method(api.Queue,'snapshot',read=>{
+    db.db.exec('BEGIN');
+    try{return read(db);}finally{db.db.exec('ROLLBACK');}
+  });
+  const inspect=async()=>{
+    assert.equal(await api.main(['files','impact','left',relative,other]),0);
+    const report=output.at(-1);
+    assert.deepEqual(report.checked,[relative,other]);
+    assert.equal(report.toolActivity.length,1);
+    assert.doesNotMatch(JSON.stringify([report,warnings]),/hidden-args|private input|single-project-fixture|[a-f0-9]{64}/);
+    return report.toolActivity[0].entries;
+  };
+  const entries=await inspect();
+  assert.deepEqual(entries.map(e=>e.seq),[1,2,3,4]);
+  assert.deepEqual(entries.map(e=>e.worktree),['same','same','changed','same']);
+  assert.deepEqual(entries.map(e=>e.impact),['may-invalidate-run','check-before-start','awaiting-entry-review','exact-retry']);
+  assert.match(warnings.at(-1),/#1 running.*#2 queued.*#3 waiting.*#4 queued/);
+  files.set(file,files.get(file).replaceAll('\r\n','\n'));
+  assert.deepEqual((await inspect()).map(e=>e.worktree),Array(4).fill('changed'));
+  files.set(file,Buffer.from([0]));
+  assert.deepEqual((await inspect()).map(e=>e.worktree),Array(4).fill('unknown'));
+  assert.equal(JSON.stringify(db.list()),before);
+  assert.equal(db.read(queued).version,digest);
+});
+
+test('files impact validates direct Tools paths and distinguishes missing and incomplete queue history',async t=>{
+  const {api,relative}=directTools(t);
+  const output=[],warnings=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',s=>warnings.push(s));
+  const inspect=(...args)=>api.main(['files','impact',...args]);
+  for(const input of [['both',relative],['left'],['left','Docs/Table.md'],['left','Assets/Input.cs'],
+    ['left',relative+'.meta'],['left','Tools/../Docs/Note.txt']])await assert.rejects(inspect(...input));
+  const snapshot=t.mock.method(api.Queue,'snapshot',()=>[]);
+  assert.equal(await inspect('left',relative),0);
+  assert.deepEqual(output.at(-1).toolActivity,[]);
+  assert.equal(output.at(-1).usageIncomplete,undefined);
+  snapshot.mock.mockImplementation(read=>read({sql:()=>({get:()=>({n:2})})}));
+  assert.equal(await inspect('left',relative),0);
+  assert.equal(output.at(-1).usageIncomplete,true);
+  assert.match(warnings.at(-1),/Incomplete/);
+});
+
 test('tool plans are optional on the CLI and reject links, non-tools, malformed ranges and binary files',async t=>{
   const {db,api,file,relative,files,plan,command}=directTools(t);
   const output=[],warnings=[];
@@ -9139,6 +9204,7 @@ test('direct edits skip the database, file approvals and Editor even with a busy
   assert.equal(db.list().length,0);
   assert.equal(warnings.length,25);
   assert.ok(warnings.every(w=>w.includes('Direct edit')));
+  assert.equal(warnings.filter(w=>w.includes('files impact')).length,5);
 });
 
 test('inactive document contacts and requests do not interrupt an Editor owner or transfer approval',async t=>{

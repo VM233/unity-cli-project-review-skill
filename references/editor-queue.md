@@ -23,10 +23,11 @@ node $q --project $p manual
 
 ### 共享工具的可选提示
 
-多人同时处理同一个 `Tools/` 文本文件时，用 `files check` 看 `changeReview` 的 Git 差异和 `toolActivity` 的用例入口、改动计划。想让其他人提前看到自己准备修改的位置，可以临时标出工作区行号。例如单项目脚本使用下面的命令，双端项目把 `project` 换成文件所在的单端角色。
+保存共用脚本前可用 `files impact <角色> <Tools/文件...>` 查看依赖当前入口的排队票和运行票。只读本机队列和相应文件，不运行 Git、不调用 Editor、不登记改动。需要同时看 Git 差异时用 `files check`。想让其他人提前看到自己准备修改的位置，可以临时标出工作区行号。例如单项目脚本使用下面的命令，双端项目把 `project` 换成文件所在的单端角色。
 
 ```powershell
 $tool = 'Tools/Verification/Check.mjs'
+node $q --project $p files impact project $tool
 node $q --project $p files check project $tool
 node $q --project $p files plan project $tool '12-15,48' --tag diagnostics
 node $q --project $p files plan project $tool --clear
@@ -34,7 +35,9 @@ node $q --project $p files plan project $tool --clear
 
 - `plans` 只作提醒。每人每文件一条，重新填写会替换本人的计划，`--clear` 只撤回本人计划，1 小时自动过期。支持现有 UTF-8 普通文件，最多 2 MiB，按升序填写至多 32 段，插入时标出相邻行。不会取得写权、建立文件登记或要求批准。无需等待别人的计划过期。
 - 双方计划与当前文件的字节都一致时，`overlapWithMine` 列出相交的闭区间。空数组只表示计划范围分开，不能推断已有差异的作者。文件换版或无法确认时，`worktree` 为 `changed` 或 `unknown`，不再用旧坐标判断重叠。重新读对应段落和 Git 差异，再按最新内容合并。
-- `entries` 列出队列直接使用这个脚本的未结束票。执行中保存新版可能使整轮失效，可以先在票外准备修改。等待中的普通测试可能需要原申请人执行 `review-entry`，严格同版复验仍绑定原入口。测试入队时若入口已有计划，会提示查询。命令不列脚本参数或其他对话的回执。间接调用、队列外进程和升级前缺少入口信息的旧票可能不在列表中。
+- `toolActivity[].entries` 列出直接依赖该入口的未结束票。`files impact`、`files check` 和 `files plan` 也在标准错误流列出票号和状态。`worktree=same` 表示当前内容匹配该票认可的入口，`changed` 表示有差异，`unknown` 表示缺少可核对的摘要或无法可靠读取。即使内容相同，保存新版仍可能使正在执行的整轮测试失效。
+- `check-before-start` 表示等待准入，换版会触发复核或令测试失效。`awaiting-entry-review` 表示正在等入口复核，精确恢复后新版工作进程会重新排队。`exact-retry` 仍绑定原版。`may-invalidate-run` 或 `script-in-use` 表示直接保存有影响当前任务的风险。可先准备改动，保存前再查一次。
+- 这是按需查询，不会拦截保存或锁定文件。结果不含脚本参数、入口摘要或其他对话的回执。间接调用、队列外进程、缺少入口记录的旧票可能不在列表中。`usageIncomplete` 提醒旧库缺少所需记录。测试入队时若入口已有改动计划，会提示查询。
 
 ## 等待期间更新工具
 

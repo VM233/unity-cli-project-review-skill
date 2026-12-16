@@ -52,27 +52,42 @@ export function warnToolPlans(db,file){
   if(count)console.error('Test entry has '+count+' active edit plan(s). Inspect files check before changing this script. Entry checks remain in force.');
 }
 
-export function toolActivity(db,roots,who,direct,at){
-  const targets=direct.filter(t=>/^Tools\//i.test(t.path));
-  if(!targets.length)return {};
+// Read only queue metadata inside the snapshot. Hashing scripts, including
+// a slow or missing file, must never hold up a writer or an Editor handoff.
+function usage(db,at){
   const uses=db.sql(`SELECT j.seq,j.kind,j.state,j.started,j.owner,j.requested,t.tool,t.policy,
+    CASE WHEN t.policy='action' THEN NULL WHEN j.started IS NULL THEN j.version
+      ELSE json_extract(e.context,'$.entrySha256') END AS approved,
     COALESCE(r.path,json_extract(e.context,'$.casePlan.entry')) AS legacy
     FROM jobs j LEFT JOIN job_tools t USING(id) LEFT JOIN test_entry_reviews r USING(id)
     LEFT JOIN test_entries e USING(id) WHERE j.finished IS NULL ORDER BY j.seq`).all();
+  return {uses,live:db.sql('SELECT * FROM tool_plans WHERE expires>? ORDER BY owner').all(at)};
+}
+
+export function toolActivity(store,roots,who,direct,at){
+  const targets=direct.filter(t=>/^Tools\//i.test(t.path));
+  if(!targets.length)return {};
+  const data=store.snapshot?store.snapshot(db=>{
+    const tables=db.sql(`SELECT COUNT(*) AS n FROM sqlite_schema WHERE type='table'
+      AND name IN ('job_tools','test_entry_reviews','test_entries','tool_plans')`).get().n;
+    return tables===4?usage(db,at):null;
+  }):usage(store,at);
+  if(Array.isArray(data))return {}; // No queue database for this checkout.
+  if(!data)return {usageIncomplete:true};
+  const {uses,live}=data;
   const primary=Object.values(roots)[0];
   for(const use of uses)if(!use.tool&&use.legacy)use.tool=toolKey(path.join(primary,use.legacy));
-  const live=db.sql('SELECT * FROM tool_plans WHERE expires>? ORDER BY owner').all(at);
   const result=[],budget={remaining:16*1024*1024};
   for(const {side,path:relative} of targets){
     const file=path.join(roots[side],relative),tool=toolKey(file);
-    const entries=uses.filter(u=>u.tool===tool)
-      .map(u=>({seq:u.seq,kind:u.kind,state:u.state,mine:u.owner===who,
+    const jobs=uses.filter(u=>u.tool===tool),rows=live.filter(r=>r.tool===tool);
+    if(!jobs.length&&!rows.length)continue;
+    let current;
+    try{current=snapshot(file,budget).version;}catch{/* Unknown bytes cannot establish a match. */}
+    const entries=jobs.map(u=>({seq:u.seq,kind:u.kind,state:u.state,mine:u.owner===who,
+        worktree:!current||!/^[a-f0-9]{64}$/.test(u.approved)?'unknown':current===u.approved?'same':'changed',
         impact:u.policy==='action'?'script-in-use':u.started!=null?'may-invalidate-run':
           u.policy==='exact'?'exact-retry':u.requested==='entry-review'?'awaiting-entry-review':'check-before-start'}));
-    const rows=live.filter(r=>r.tool===tool);
-    if(!entries.length&&!rows.length)continue;
-    let current;
-    if(rows.length)try{current=snapshot(file,budget).version;}catch{/* Unknown ranges cannot establish disjointness. */}
     const own=rows.find(r=>r.owner===who&&r.version===current);
     const plans=rows.map(({owner,tag,lines,version,expires})=>({
       owner,mine:owner===who,tag,lines,expires,worktree:!current?'unknown':version===current?'same':'changed',
@@ -80,6 +95,20 @@ export function toolActivity(db,roots,who,direct,at){
     result.push({side,path:relative,entries,plans});
   }
   return result.length?{toolActivity:result}:{};
+}
+
+export function warnToolActivity(value){
+  if(value?.usageIncomplete)console.error('Incomplete script history. Cannot check dependencies in this queue version.');
+  if(!value?.toolActivity?.length)return;
+  const active=value.toolActivity.filter(item=>item.entries.length);
+  if(!active.length){
+    console.error('Check toolActivity for shared edit plans before saving. Plans are advisory.');
+    return;
+  }
+  for(const item of active){
+    const entries=item.entries.map(e=>'#'+e.seq+' '+e.state+' '+e.impact+' ('+e.worktree+')');
+    console.error('Before saving '+item.side+'/'+item.path+' check toolActivity for '+entries.join(', ')+'.');
+  }
 }
 
 export function planTool(db,roots,who,target,args,now){

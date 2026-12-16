@@ -14,8 +14,8 @@ import {resolveReview} from './review-resolution.mjs';
 import {reviewView,reviews,watchMine,watchFiles,acknowledge,pendingSections,fileWaits} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
-import {directPath,fileCommand,fileNotice,patchConflicts} from './file-claims.mjs';
-import {warnToolPlans} from './tool-activity.mjs';
+import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor} from './file-claims.mjs';
+import {toolActivity,warnToolActivity,warnToolPlans} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
 import {checkPendingFiles,inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
@@ -88,9 +88,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     db.confirmEntry(id,row.pid,review);
   }
   function print(value){
-    if(value?.route==='direct'||value?.direct?.length)
-      console.error('Direct edit. No Editor ticket, file claim or section approval needed for direct paths. Preserve other edits and stage only your changes.');
-    if(value?.toolActivity?.length)console.error('Check toolActivity before saving. Changes can invalidate a running test or require entry review while queued. Plans are advisory.');
+    if(value?.route==='direct'||value?.direct?.length){
+      const scripts=!value.toolActivity&&(value.direct??[value]).some(f=>/^Tools\/.+\.(mjs|ps1)$/i.test(f.path));
+      console.error('Direct edit. No Editor ticket, file claim or section approval needed for direct paths. Preserve other edits and stage only your changes.'+
+        (scripts?' Optional before saving a script, use files impact <role> <Tools/file> to see pending and running tickets.':''));
+    }
+    warnToolActivity(value);
     if(value?.sectionOptions?.length)console.error('Another owner has this file. See sectionOptions to preview or request independent lines. Approval is still required.');
     if(value?.changeReview?.length)console.error('Check changeReview for '+value.changeReview.length+
       ' file difference(s). A claim does not identify the author. Review before editing or staging.');
@@ -1611,6 +1614,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'files [check|claim|share|release <scope> [--tag <task>] <file...|->] (advisory, 24h, use - for JSON paths)\n'+
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
         'files pending | files watch [seconds] (read-only incoming section requests, even with no active ticket)\n'+
+        'files impact <role> <Tools/file...> (read-only script dependencies before saving, no Git or Editor calls)\n'+
         'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
         'files claim <role> --tag <task> --lines <selection> <file> [--existing] (request a split only, awaits owners)\n'+
         'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|separate|close <section id> | files recheck <section ids...>\n'+
@@ -1654,6 +1658,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         ...(spec.autoListener?{requiresPairedFinish:true}:{}),
         listenerCandidates:roles.filter(role=>inspectHost&&spec.allowHost&&(masks[role]&spec.mask&~(spec.autoListener?0:spec.build??0))),
         releasable:spec.release,watch:spec.watch});
+      return 0;
+    }
+    if(action==='files'&&id==='impact'){
+      const [side,...files]=args;
+      if(!Object.hasOwn(roots,side)||!files.length||files.some(file=>!/^Tools\//i.test(file)||/\.meta$/i.test(file)))
+        throw Error('Use files impact <role> <Tools/file...>.');
+      const targets=pathsFor(files).map(file=>directEdit(roots,side,file));
+      print({checked:targets.map(t=>t.path),side,toolActivity:[],...toolActivity(store??Queue,roots,owner,targets,Date.now())});
       return 0;
     }
     if(action==='files'&&id==='pending'){
