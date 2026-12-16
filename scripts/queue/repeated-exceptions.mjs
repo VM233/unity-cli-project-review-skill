@@ -13,16 +13,22 @@ function bytes(fd,start,size){
   return data;
 }
 
-export function exceptionReader(root,start){
+// Only extract identifiers from Unity's known Job validation diagnostic.
+// Never pass along arbitrary log arguments, paths from a message or its text.
+function jobField(text){
+  return /^(?:System\.)?InvalidOperationException: ([A-Za-z_]\w{0,63}(?:\.[A-Za-z_]\w{0,63}){1,3}) uses unsafe Pointers which is not allowed\.(?: |$)/.exec(text)?.[1];
+}
+
+export function exceptionReader(root,start,onFirst){
   const {name,side,identity}=start;
   const prefix=path.join(root,'Assets').replaceAll('\\','/')+'/';
-  let offset=start.offset,hash=start.hash,skip=start.partial,tail='',current,prior,finding,broken=false;
+  let offset=start.offset,hash=start.hash,skip=start.partial,tail='',current,prior,finding,first,broken=false;
   function line(raw,at,end,fd){
     const text=Buffer.from(raw,'latin1').toString('utf8').trim()
       .replace(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.\dZ:+-]*\s+/,'');
     const exception=/^([A-Za-z_][\w.]{0,124}Exception):(?:\s|$)/.exec(text);
     if(exception){
-      current=at>=(start.observedAt??start.offset)?{exception:exception[1],header:sha(text),offset:at}:null;
+      current=at>=(start.observedAt??start.offset)?{exception:exception[1],header:sha(text),offset:at,jobField:jobField(text)}:null;
       return;
     }
     if(text==='Begin MonoManager ReloadAssembly'){current=prior=null;return;}
@@ -37,6 +43,7 @@ export function exceptionReader(root,start){
       let file=frame[1];
       if(file.startsWith(prefix))file='Assets/'+file.slice(prefix.length);
       if(!validSource(file))return;
+      current.method=/^(?:at )?([A-Za-z_][\w.+$]{0,180}(?::[\w.$+]{1,64})?)\s*\(/.exec(text)?.[1];
       current.path=file;
       current.line=+frame[2];
       return;
@@ -48,13 +55,18 @@ export function exceptionReader(root,start){
       site.offset-prior.last<128*1024;
     if(!same){
       prior={...site,last:site.offset,count:1,end};
+      if(!first&&onFirst){
+        const {exception,path,line,method,jobField}=site;
+        first={side,exception,path,line,method,jobField,count:1};
+        onFirst(first);
+      }
       return;
     }
     prior.count++;
     prior.last=site.offset;
     if(prior.count===3&&!finding){
-      const {exception,path,line,offset,end}=prior;
-      finding={side,file:name,identity,exception,path,line,offset,end,
+      const {exception,path,line,offset,end,method,jobField}=prior;
+      finding={side,file:name,identity,exception,path,line,method,jobField,offset,end,thirdOffset:site.offset,
         sha256:sha(bytes(fd,offset,end-offset)),count:3,lastOffset:site.offset};
     }else if(finding?.offset===prior.offset){
       finding.count=prior.count;
@@ -108,6 +120,7 @@ export function firstStack(root,report){
 }
 
 export function exceptionMessage(report){
-  return report.side+' repeated '+report.exception+' at '+report.path+':'+report.line+' ('+report.count+
+  return report.side+' repeated '+report.exception+(report.jobField?' '+report.jobField:'')+
+    ' at '+report.path+':'+report.line+' ('+report.count+
     ' occurrences). Stop new cases and finish owned cleanup.';
 }

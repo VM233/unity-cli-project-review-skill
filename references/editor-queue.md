@@ -294,7 +294,7 @@ if ($ticket.waitReason -eq 'repair' -and $offer.pass) {
   - `auto --follow-latest` 仍从标准输入读取保护清单。借用监听时只允许已登记保护且确定重编的对端跟随新输入。双方保护项都要核对。需要双端都能跟随时仍显式用 `both --follow-latest --require-all`，并等监听正常退出。
 - 已单独执行 `finish <id> compile` 时，仍可在最终编译或恢复监听期间用 `submit verify <编译角色> script Tools/Check.mjs <参数>` 预排，或用 `run verify` 等待结果。两种入口都支持已登记为测试且允许 `verify` 的动作。普通并行写票、迁移检查点、未获写权前的监听恢复和纯导出均不能绑定验证。
 - 如果前票会把某端恢复到监听 Play，后继又要求编译该端或需要它处于 Edit，提交时会在标准错误流和 `after.warning` 提示等待原因。`after.listenerConflict` 标出角色及 `compile` 或 `edit-mode`。若该端已由前票编译到所需版本、脚本支持复用空闲监听，可以只要求重编另一端，例如 `verify client`。脚本仍按实际范围占用双端，监听端保持精确绑定，不能跟随更新。需要该端重编时仍须等它正常退出 Play。队列不会替你改编译范围或停止监听。
-- 看后继回执的 `after.id`、`after.seq` 和 `after.editors` 核对前票与共同范围。只关联一张仍在收尾的本对话编辑票。`finish ... --submit-verify` 遇到前票已结束或范围无交集时拒绝提交。单独的 `submit verify` 或 `run verify` 未指定 `--follow-latest`、`--queue-exact` 且没有关联编辑票时走普通验证，没有 `after`。同一次最终编译或监听恢复期间，本人可继续提交不同的独立验证，使用原有队列容量。取消某张验证只影响该票。仍运行旧版本的前票最多接一张，升级不会接管它。
+- 看后继回执的 `after.id`、`after.seq` 和 `after.editors` 核对前票与共同范围。只关联一张仍在收尾的本对话编辑票。`finish ... --submit-verify` 遇到前票已结束或范围无交集时拒绝提交。单独的 `submit verify` 或 `run verify` 未指定 `--follow-latest`、`--queue-exact` 且没有关联编辑票时走普通验证，没有 `after`。同一次最终编译或监听恢复期间，本人可继续提交不同的独立验证，使用原有队列容量。追加验证要明确写出编译角色，不再执行 `finish`。若需跟随新输入，每张分别用 `submit verify <编译角色> --follow-latest <前票 id> <测试> <参数>` 并从标准输入传入该张的保护清单。取消某张验证只影响该票。仍运行旧版本的前票最多接一张，升级不会接管它。
 - 多项测试要核对同一次编译时，第一张可随 `finish` 提交，后续逐张执行 `submit verify <编译角色> --after <前票 id> <测试> <参数>`。使用第一张的 `after.id`，不用验证票自身的 `id`。`--after` 要求本人的指定前票仍在收尾且范围重叠。票号错误、前票已结束或预检期间结束，都不另排普通测试。每张都应使用独立的输出目录。动作、入口和参数都相同的活动验证会提示已有票号。只换编译范围或保护策略不重复派工。
 - 每张后继保留自己的顺序、测试范围、入口摘要和结果。前票成功且恢复完成后才会同时绑定仍在队列中的各张票，回执 `after.bound=true`。前票编译或监听恢复失败、进入 `review` 时，这一轮的待验票全部失效，重试不会接回旧票。取消或执行失败的单张测试不取消其他票。涉及同端的 `review` 仍须先核验归还。
 - `--after` 选明确编译角色，和 `--queue-exact`、`--follow-latest` 分开使用。比如第一张随 `finish` 选择 `auto`，第二张可用 `submit verify client --after <前票 id> script Tools/Check.mjs <不同参数>`，前提是脚本支持复用该空闲监听。各张仍需通过自己的编辑器准入、前置物、输入和官方编译检查，未变端由 Unity 回报 `up_to_date`。中间有写者时不会插队，换版的精确验证会被拦截。需要跟随新输入时用 `--follow-latest <前票 id>` 并单独提供保护清单。
@@ -423,6 +423,7 @@ const prior = editorQueue.startupNotices()
 
 ```js
 'Verification/Check.mjs':()=>({
+  play:'client',
   caseSources:{
     movement:{sources:{client:['Assets/Tests/Movement.cs']}},
     reconnect:{stage:'return',sources:{server:['Assets/Network/Session.cs']}}
@@ -437,8 +438,18 @@ const prior = editorQueue.startupNotices()
 
 使用下文同一份已核实的 Editor 日志，只统计本票新增的完整异常栈。相邻起点间隔小于 128 KiB、异常类型与消息相同、首个项目 C# 路径和行号相同的异常连续出现三次时，记录第一组及次数。每端约每秒增量读取最多 512 KiB，首次命中即提示，持续出现时每 5 秒合并更新，收尾时复核。只读本轮最多 64 MiB。无可靠日志、单栈超过 32 KiB、栈不完整或无法定位项目帧时不能据此排除异常。
 
+- 每端首次读到包含项目帧的完整异常栈，先向本票持有人和该文件当前登记者显示 `first-exception`。单次异常只供排查，票结束或该端交还后撤下。若同一次读取已确认连续异常，直接显示 `exception`。工作进程只记录方法名、位置和能从 Unity Jobs 固定格式提取的字段名。当前文件登记者执行 `reviews watch --mine` 可在该票运行期间收到 `source-exception`。本机命令输出提醒，未运行查询的对话不会被唤醒。
+- 本人回执中的 `repeatedExceptions[].timing` 给出工作进程首次读到项目栈 `firstProjectStack`、首次确认连续异常 `confirmed` 的观察时间和原生任务状态，以及 `scriptReturnedAt` 和 `finalCountAt`。时间为 Unix 毫秒，可能晚于日志写入。比较 `confirmed.count` 和最终 `count` 可以看出确认后新增的次数。读到一个块时可能已经积累多条，安全退出仍须等已派发工作终结。
 - 本人查看 `repeatedExceptions` 的首栈字节区间和摘要，用 `stack <本人票 id> <角色>` 在原日志中核对文件身份和 SHA-256 后读回完整首栈。日志轮换或内容变化后拒绝读回。队列不另存原始栈、不截断或改写 Unity 日志。
 - 连续异常使下一次 `testBoundary()` 或新 Play 在派工前报 `repeated_editor_exception`。保留已完成的结果和未执行项，在原票收尾。已有原生任务继续轮询至终态。不会强停 Editor、主动停止别人的 Play 或修改日志开关。未接入边界的长任务可能继续写日志，最终核验仍会拦截零退出码的假通过。
+
+### 避免同版重复进场
+
+在测试动作或 `caseScopes` 返回值中用 `play` 指定实际进入 Play 的角色，值必须在该测试占用范围内。仅编译、纯 Edit、未登记的入口不订阅这类提醒。此声明不扩大或缩小写入、编译和测试权限。
+
+- `plan`、`submit`、`status`、`wait` 的 `playRisks` 按端和完整首栈摘要合并记录。`fingerprint` 用于关联，`seenIn` 是关联序号，`claims` 是该文件当前的登记人与标签。登记只说明有协作者，不证明正在修复或已经修好。排队时的 `recent` 还没核对版本，该端新的编辑或打开票结束后撤下。进场时只有核对当前实例、场景、监听、导入编译计数、程序集、源码和配置均匹配才报 `same-load`。其他场景成功不能证明这个场景已恢复。
+- 默认继续执行。若确认整张新票依赖此前出错的路径，可执行 `submit verify <编译角色> --unless-repeat <失败序号> <测试> <参数>`，序号用十进制数字。入队时须有 24 小时内该端已失败票的加载记录和连续异常。编译后、脚本派发前若再次确认同版，返回 `stale` 并说明跳过的原因。输入改变或无法确认同版则按正常流程验证。选项只影响新票，不跳过编译，不中断前票。不依赖故障路径的用例可分开提交，主动重试时省略该选项。
+- 需同时保护改动时将 `--unless-repeat <失败序号>` 放在 `--follow-latest` 之前。旧票可以按已有证据匹配，不补写旧回执或展示其他对话原始堆栈。
 
 ### Burst 编译与用例边界
 
@@ -535,7 +546,7 @@ C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复
 
 - `reviews` 用本地只读快照列出复核票、本人是否持票、直接等待者、监听阶段、进程存活迹象和原生任务标记。遇到阻塞时，等待者的 `blockingReview` 也有这些状态和编译进度。新票记录实际转入复核的时间 `entered`。旧票没有可靠记录时 `ageMs=null`，不能用开工时间或原定复核时刻冒充实际进入时间。
 - 进入复核达到五分钟尚未确认时显示 `long-review`。本人在 `status`、`files`、申请、等待、编译收尾和发布时会收到本地提示。执行 `reviews ack <id>` 表示已看到，五分钟后仍未处理会再次提示。它不续期、不放票，也不证明对话持续在线。缺少报告和 PID 消失都不能作为抢票依据。
-- 多票用 `reviews watch --mine [秒数]`。每秒只读一次本机队列，跨票交接继续检查本人未完事项。本人有待领取票、复核票、[失败端修复许可或待声明私有目录的候选](#双端最终编译期间提前修复失败端)、待确认分段或被复核票直接阻塞时返回 3，`waitReason` 依次优先报告 `ready`、`review`、`repair`、`repair-root`、`section-request` 或 `blocking-review`。同时检查 `tickets` 和 `sectionRequests`，尤其留意 `ready` 的领取期限。等待超时返回 3 和 `timeout`，没有本人活动票和待确认申请时返回 0 和 `idle`。已结束各票的结果用原 ID 读取。等待不会接票、接受申请或续期。
+- 多票用 `reviews watch --mine [秒数]`。每秒只读一次本机队列，跨票交接继续检查本人未完事项。本人有待领取票、复核票、[失败端修复许可或待声明私有目录的候选](#双端最终编译期间提前修复失败端)、待确认分段或被复核票直接阻塞时返回 3，`waitReason` 依次优先报告 `ready`、`review`、`repair`、`repair-root`、`section-request` 或 `blocking-review`。同时检查 `tickets` 和 `sectionRequests`，尤其留意 `ready` 的领取期限。没有更高优先级的事项时，运行中的测试命中本人登记文件的异常会返回 3 和 `source-exception`。等待超时返回 3 和 `timeout`，没有本人活动票、待确认申请或当前异常时返回 0 和 `idle`。已结束各票的结果用原 ID 读取。等待不会接票、接受申请或续期。
 - 原对话可在独立终端运行 `reviews watch <id> [秒数]`，默认一小时。每五秒只读一次本地状态，进入复核或等待超时返回 3，票已结束返回 0 并给出实际状态。交接后旧持有人不再可读。命令不联系 Editor，不常驻、不发送聊天消息，不会唤醒已关闭的对话。
 - `files` 和 `files check` 的 `activeContacts` 把登记者与当前活动票并列展示。同一所有者不表示该票写过该文件。`blockedByMe` 仅在调度器确认该联系人被本对话直接挡住时出现。排队、等领取和复核期间，`sectionRequests` 也会提示需要本人答复的分段请求。先在票外核对 `files`、接受或关闭请求，独立部分继续准备。不要先等对方取得被自己挡住的票，也不要因文件登记或分段同意就直接写盘。
 

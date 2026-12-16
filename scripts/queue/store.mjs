@@ -238,6 +238,13 @@ export function createStore(directory,allMask,roots={}){
           id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,entry TEXT NOT NULL,name TEXT NOT NULL,
           passed INTEGER NOT NULL,files TEXT NOT NULL,observed INTEGER NOT NULL,PRIMARY KEY(id,name)
         );
+        CREATE TABLE IF NOT EXISTS test_play_requests(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,mask INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS test_first_exceptions(
+          id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,summary TEXT NOT NULL,
+          PRIMARY KEY(id,side)
+        );
         CREATE TABLE IF NOT EXISTS test_exceptions(
           id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,summary TEXT NOT NULL,
           PRIMARY KEY(id,side)
@@ -457,7 +464,7 @@ export function createStore(directory,allMask,roots={}){
       if(typeof hash==='string'&&/^[a-f0-9]{64}$/.test(hash))
         this.sql('UPDATE verification_reuse SET assemblies=? WHERE id=? AND assemblies IS NULL').run(hash,target.id);
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,build,allowHost,autoListener,latest,guard,finishWith,expectedFinish,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,playMask,build,allowHost,autoListener,latest,guard,finishWith,expectedFinish,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -532,6 +539,11 @@ export function createStore(directory,allMask,roots={}){
           VALUES(?,?,?,?,?,?,?,?)`)
           .run(id,who,kind,mask,digest(token),kind==='write'?'held':'queued',now,version);
         if(exclusiveListener)this.sql('INSERT INTO exclusive_migrations VALUES(?)').run(id);
+        if(test&&playMask){
+          if(!Number.isInteger(playMask)||playMask<1||playMask>mask||(playMask&mask)!==playMask)
+            throw Error('Play notices require a subset of the registered test roles.');
+          this.sql('INSERT INTO test_play_requests VALUES(?,?)').run(id,playMask);
+        }
         if(trackPreparation&&test)this.sql('INSERT INTO test_preparations(id) VALUES(?)').run(id);
         if(preparingFor)this.sql('UPDATE test_preparations SET ticket=? WHERE id=?').run(id,preparingFor);
         if(parent){

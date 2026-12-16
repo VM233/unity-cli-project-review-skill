@@ -529,6 +529,14 @@ for(const scope of ['auto','both','left'])test('finish CLI keeps the paired mani
     if(db.read(id).state!=='held')return pause();
     await api.main(['finish',id,'compile','--submit-verify',scope,'--follow-latest','script',relative],db);
     if(scope==='auto'){
+      await assert.rejects(api.main(['submit','verify','auto','--follow-latest',id,'census','impact-stress'],db),error=>{
+        assert.match(error.message,new RegExp('submit verify left --follow-latest '+id));
+        assert.match(error.message,new RegExp('submit verify both --follow-latest '+id));
+        assert.match(error.message,/JSON manifest on stdin/);
+        assert.match(error.message,/Do not repeat finish/);
+        assert.equal(launches.length,1);
+        return true;
+      });
       await api.main(['submit','verify','left','census','impact-stress'],db);
       await assert.rejects(api.main(['submit','verify','left','--after',id,'census','impact-stress'],db),/already queued/);
       await assert.rejects(api.main(['submit','verify','left','--after',other,'census','unrelated'],db),/active finish/);
@@ -611,6 +619,25 @@ test('auto is restricted to a paired listener-aware verification bound to finish
   for(const args of [['single'],['editOnly'],['--follow-latest','11111111-2222-3333-4444-555555555555','--require-all','trial']])
     assert.throws(()=>api.services.describe('verify',['auto',...args]),/auto/);
   await assert.rejects(api.main(['submit','verify','auto','trial'],db),/finish/);
+  assert.equal(db.list().length,0);
+});
+
+test('Play notices require a declared action role and an existing failure for opt-in avoidance',async t=>{
+  const trial={file:'trial.mjs',verify:true,test:true,scope:'left'};
+  const {api,db}=fixture(t,true,{actions:{trial:{...trial,play:'left'},bad:{...trial,play:'right'},edit:trial}});
+  t.mock.method(fs,'realpathSync',file=>file);
+  const verify=(...args)=>api.services.describe('verify',['both',...args]);
+  assert.throws(()=>verify('bad'),/tested role/);
+  for(const seq of ['0','1.5','+1','1234567890123456','--invalid'])
+    assert.throws(()=>verify('--unless-repeat',seq,'trial'),/sequence/);
+  const spec=verify('--unless-repeat','12','trial','x');
+  assert.equal(spec.mask,3);
+  assert.equal(spec.playMask,1);
+  assert.equal(spec.unlessRepeat,12);
+  assert.deepEqual(spec.args,['x']);
+  const id='11111111-2222-3333-4444-555555555555';
+  assert.equal(verify('--unless-repeat','12','--follow-latest',id,'trial').latest,id);
+  await assert.rejects(api.main(['submit','verify','both','--unless-repeat','12','trial'],db),/No submission/);
   assert.equal(db.list().length,0);
 });
 
@@ -4662,6 +4689,143 @@ test('registered failures reach current contacts while independent cases continu
     await api.work(db,next,token,spec,runtime);
     assert.equal(db.read(next).state,key==='elsewhere'?'failed':'succeeded');
     assert.equal(inbox('successor').length,key==='pane'?0:1);
+  }
+});
+
+const projectStack=root=>'InvalidOperationException: Deliver.Receiver uses unsafe Pointers which is not allowed. Private detail\r\n'+
+  '  at Demo.Render.OnUpdate (string input) [0x00139] in '+path.join(root,'Assets/Drop.cs')+':93 \r\n\r\n';
+
+for(const repeat of [false,true])test('first project stack reaches only its runner and live source contacts before a verdict: '+repeat,async t=>{
+  const {api,db,runtime,root}=fixture(t);
+  const spec={kind:'script',mask:1,test:true,playMask:1};
+  const create=who=>db.create({...spec,who,version:null,token});
+  const id=create(api.owner),next=create(api.owner);
+  const log=editorLog(t,'Editor.log',burstHeader+domainLog(root));
+  const stack=projectStack(root);
+  let tick;
+  t.mock.method(globalThis,'setInterval',fn=>{tick=fn;return {unref(){}};});
+  t.mock.method(globalThis,'clearInterval',()=>{tick=null;});
+  const out=[];
+  t.mock.method(console,'log',s=>out.push(JSON.parse(s)));
+  db.sql('INSERT INTO file_claims(side,name,path,owner,tag,expires) VALUES(?,?,?,?,?,?)')
+    .run('project','assets/drop.cs','Assets/Drop.cs',api.owner,'renderer',Date.now()+60000);
+  const inbox=who=>testNotices(db,['project'],who);
+  runtime.execute=async()=>{
+    db.native(id,token,true);
+    log.append(stack.slice(0,-2));tick();
+    assert.equal(inbox(api.owner).length,0);
+    log.append('\r\n');tick();
+    const [first]=inbox(api.owner);
+    assert.equal(first.kind,'first-exception');
+    assert.equal(first.jobField,'Deliver.Receiver');
+    assert.equal(first.method,'Demo.Render.OnUpdate');
+    assert.equal(first.observed.nativePending,true);
+    assert.equal(first.count,1);
+    assert.equal(first.mine,true);
+    assert.equal(inbox(api.owner)[0].ranByMe,true);
+    assert.equal(inbox('peer').length,0);
+    assert.equal(api.info(db,db.read(next)).playRisks,undefined);
+    assert.doesNotMatch(JSON.stringify(first),/Private|input|sha256|identity|fixture/);
+    assert.equal(await api.main(['reviews','watch','--mine','0'],db),3);
+    assert.equal(out.at(-1).waitReason,'source-exception');
+    assert.equal(out.at(-1).testNotices[0].line,93);
+    db.sql('UPDATE file_claims SET owner=?').run('replacement');
+    assert.equal(inbox(api.owner)[0].mine,false);
+    assert.equal(inbox('replacement')[0].mine,true);
+    if(repeat){
+      log.append(stack.repeat(2));tick();
+      const issues=inbox('replacement');
+      assert.equal(issues.length,1);
+      assert.equal(issues[0].count,3);
+      assert.equal(issues[0].kind,'exception');
+      log.append(stack.repeat(435));
+    }
+    assert.equal(db.read(id).requested,'native');
+    assert.equal(db.blocker(db.read(next)).id,id);
+    db.native(id,token,false);
+    return {code:0};
+  };
+  await api.work(db,id,token,spec,runtime);
+  assert.equal(db.read(id).state,repeat?'failed':'succeeded',db.read(id).reason);
+  assert.equal(inbox('replacement').length,repeat?1:0);
+  if(!repeat)return;
+  const report=JSON.parse(db.sql('SELECT summary FROM test_exceptions WHERE id=?').get(id).summary);
+  assert.equal(report.thirdOffset-report.offset,2*Buffer.byteLength(stack));
+  assert.equal(report.count,438);
+  assert.equal(report.timing.confirmed.count,3);
+  assert.equal(report.timing.confirmed.nativePending,true);
+  assert.ok(report.timing.scriptReturnedAt>=report.timing.confirmed.at);
+  assert.ok(report.timing.finalCountAt>=report.timing.scriptReturnedAt);
+});
+
+for(const mode of ['warn','avoid','different ticket','changed load','no evidence','legacy','expired','stale','edited'])
+test('only an explicitly selected same-load Play failure can prevent dispatch: '+mode,async t=>{
+  const {api,db,runtime,root}=fixture(t);
+  const editor={...ready,scene:'Assets/Main.unity',dirty:false};
+  const spec={kind:'script',mask:1,test:true,playMask:1};
+  const create=who=>db.create({...spec,who,version:null,token});
+  const first=create(api.owner),next=create(api.owner);
+  const log=editorLog(t,'Editor.log',burstHeader+domainLog(root));
+  runtime.inspectEditors=async()=>[editor];
+  runtime.revision=(spec,shared)=>{
+    if(shared)shared.metadata='c'.repeat(64);
+    return stamp();
+  };
+  db.sql('INSERT INTO file_claims(side,name,path,owner,tag,expires) VALUES(?,?,?,?,?,?)')
+    .run('project','assets/drop.cs','Assets/Drop.cs','contact','active',Date.now()+60000);
+  runtime.execute=async()=>{log.append(projectStack(root).repeat(3));return {code:0};};
+  await api.work(db,first,token,spec,runtime);
+  const prior=db.read(first);
+  assert.equal(prior.state,'failed',prior.reason);
+  assert.ok(db.testEntry(first)?.signature,prior.reason);
+  db.sql('UPDATE jobs SET owner=? WHERE id=?').run('runner',first);
+  if(mode==='expired')db.sql('UPDATE jobs SET finished=0 WHERE id=?').run(first);
+  if(mode==='stale')db.sql("UPDATE jobs SET state='stale' WHERE id=?").run(first);
+  if(mode==='legacy')db.sql('DELETE FROM test_play_requests WHERE id=?').run(first);
+  if(mode==='edited'){
+    db.sql("UPDATE jobs SET finished=? WHERE id=?").run(Date.now()-10,first);
+    const edit=db.create({kind:'edit',mask:1,who:'editor',version:null,token});
+    db.sql("UPDATE jobs SET started=?,finished=?,state='succeeded' WHERE id=?").run(Date.now()-5,Date.now(),edit);
+  }
+  const recent=!['expired','stale','edited'].includes(mode);
+  const view=api.info(db,db.read(next));
+  assert.equal(!!view.playRisks,recent);
+  assert.equal(view.testNotices,undefined);
+  if(recent){
+    const [risk]=view.playRisks;
+    assert.equal(risk.match,'recent');
+    assert.equal(risk.claims[0].tag,'active');
+    assert.equal(risk.claims[0].owner,'contact');
+    assert.deepEqual(risk.seenIn,[prior.seq]);
+    assert.doesNotMatch(JSON.stringify(risk),/Private|input|sha256|identity|fixture|runner/);
+    const warnings=[],receipts=[];
+    t.mock.method(console,'log',s=>receipts.push(JSON.parse(s)));
+    t.mock.method(console,'error',(...s)=>warnings.push(s.join(' ')));
+    assert.equal(await api.main(['wait',next,'0'],db),3);
+    assert.equal(receipts.at(-1).playRisks[0].fingerprint,risk.fingerprint);
+    assert.match(warnings.join(' '),/Play risk/);
+  }
+  const editOnly=db.create({kind:'script',test:true,mask:1,token,version:null});
+  assert.equal(api.info(db,db.read(editOnly)).playRisks,undefined);
+  if(mode==='changed load'||mode==='edited')runtime.assemblies=()=>stamp('e');
+  if(mode==='no evidence')runtime.manualRequested=()=>false;
+  let dispatched=false;
+  runtime.execute=async()=>{
+    dispatched=true;
+    const risks=api.info(db,db.read(next)).playRisks;
+    assert.equal(risks?.[0].match,['different ticket','warn'].includes(mode)?'same-load':undefined);
+    return {code:0};
+  };
+  const unlessRepeat=mode==='warn'?undefined:mode==='different ticket'?999:prior.seq;
+  await api.work(db,next,token,{...spec,unlessRepeat},runtime);
+  const result=db.read(next);
+  const avoided=['avoid','legacy'].includes(mode);
+  assert.equal(result.state,avoided?'stale':'succeeded',result.reason);
+  assert.equal(dispatched,!avoided);
+  if(avoided){
+    assert.match(result.reason,/same load as #1 .*Test not started/);
+    assert.equal(db.testEntry(next),undefined);
+    assert.deepEqual(db.testReport(next),{});
   }
 });
 

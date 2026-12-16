@@ -1,5 +1,6 @@
 // Share case names only through a registered project binding. A declaration
 // identifies a contact point, never causality, ownership or permission to edit.
+import {createHash} from 'node:crypto';
 import {validSource,exceptionReader} from './repeated-exceptions.mjs';
 
 const label=name=>typeof name==='string'&&/^[A-Za-z0-9_][\w.-]{0,79}$/.test(name);
@@ -56,7 +57,8 @@ export function recordException(db,id,report,mask){
   db.sql("INSERT INTO test_exceptions(id,side,summary) SELECT id,?,? FROM jobs WHERE id=? AND state='running' AND (mask&?)<>0 "+
     "ON CONFLICT(id,side) DO UPDATE SET summary=excluded.summary "+
     "WHERE json_extract(summary,'$.sha256')=json_extract(excluded.summary,'$.sha256') "+
-    "AND json_extract(summary,'$.count')<json_extract(excluded.summary,'$.count')").run(report.side,JSON.stringify(report),id,mask);
+    "AND (json_extract(summary,'$.count')<json_extract(excluded.summary,'$.count') OR "+
+    "(json_extract(summary,'$.count')=json_extract(excluded.summary,'$.count') AND json_extract(excluded.summary,'$.timing.finalCountAt') IS NOT NULL))").run(report.side,JSON.stringify(report),id,mask);
 }
 export function exceptions(db,id){
   if(!has(db,'test_exceptions'))return;
@@ -68,22 +70,101 @@ export function exceptions(db,id){
 // child exits zero or misses the next safe boundary. Timers never dispatch CLI.
 export function watchExceptions(db,id,logs,masks){
   if(!logs.length)return;
-  const readers=logs.map(({root,cursor})=>({side:cursor.side,poll:exceptionReader(root,cursor)}));
+  let returnedAt;
+  const readers=logs.map(({root,cursor})=>{
+    const entry={side:cursor.side};
+    entry.poll=exceptionReader(root,cursor,first=>{entry.first=first;});
+    return entry;
+  });
   function sample(final){
     const row=db.read(id);
     if(row.state!=='running')return;
     for(const entry of readers){
-      if(!(masks[entry.side]&row.mask))continue;
+      const mask=masks[entry.side];
+      if(!(mask&row.mask))continue;
       const report=entry.poll(final?undefined:512*1024);
-      if(!report||report.count===entry.count||!final&&Date.now()<entry.next)continue;
-      recordException(db,id,report,masks[entry.side]);
+      const now=Date.now();
+      // Read the receipt state after scanning. This is an observation, not
+      // the time of the exception or proof that a native job caused it.
+      const observed=()=>({at:now,nativePending:db.read(id).requested==='native'});
+      if(entry.first&&!entry.observed){
+        entry.observed=observed();
+        if(!report&&!final){
+          const first={...entry.first,observed:entry.observed};
+          db.sql("INSERT OR IGNORE INTO test_first_exceptions SELECT id,?,? FROM jobs WHERE id=? AND state='running' AND (mask&?)<>0")
+            .run(entry.side,JSON.stringify(first),id,mask);
+        }
+      }
+      if(!report||!final&&(report.count===entry.count||now<entry.next))continue;
+      entry.confirmed??={...observed(),count:report.count};
+      report.timing={firstProjectStack:entry.observed,confirmed:entry.confirmed,
+        ...(returnedAt?{scriptReturnedAt:returnedAt,finalCountAt:now}:{})};
+      recordException(db,id,report,mask);
       entry.count=report.count;
-      entry.next=Date.now()+5000;
+      entry.next=now+5000;
     }
   }
   const timer=setInterval(()=>{try{sample(false);}catch{/* Final read remains authoritative. */}},1000);
   timer.unref();
-  return {stop:()=>clearInterval(timer),finish:()=>sample(true)};
+  return {stop:()=>{returnedAt=Date.now();clearInterval(timer);},finish:()=>sample(true)};
+}
+
+// A digest identifies an exact stack, including older receipts. Expose
+// fixed identifiers only. Never reread another owner's log for a warning.
+function exceptionDetail(report){
+  const {exception,line,count,method,jobField,sha256}=report;
+  const fingerprint=sha256?createHash('sha256').update(sha256).digest('hex').slice(0,20):undefined;
+  return {exception,line,count,method,jobField,fingerprint};
+}
+
+function contacts(db,side,path,now){
+  return db.sql('SELECT owner,tag FROM file_claims WHERE side=? AND name=? AND expires>? ORDER BY owner')
+    .all(side,path.toLowerCase(),now);
+}
+
+export function requestedPlay(db,id){
+  return has(db,'test_play_requests')?db.sql('SELECT mask FROM test_play_requests WHERE id=?').get(id)?.mask:undefined;
+}
+
+// A request's registered Play roles can be narrower than its Editor or
+// compile scope. A recent stack in this role is a warning only. Only the
+// full entry signature can establish a match after compilation.
+export function playRisks(db,roles,masks,mask,id,context,now=Date.now()){
+  if(!mask||!has(db,'test_exceptions')||!has(db,'test_entries'))return;
+  if(context&&!context.signature)return;
+  const risks=new Map();
+  for(const side of roles){
+    if(!(mask&masks[side]))continue;
+    const rows=db.sql("SELECT j.id,j.seq,j.state,e.summary,json_extract(t.context,'$.signature') AS signature "+
+      "FROM test_exceptions e JOIN jobs j USING(id) JOIN test_entries t USING(id) "+
+      "WHERE e.side=? AND e.id<>? AND j.state IN ('running','failed') AND (j.finished IS NULL OR j.finished>?) "+
+      "AND (? IS NOT NULL OR NOT EXISTS (SELECT 1 FROM jobs w WHERE (w.mask&?)<>0 AND w.started IS NOT NULL "+
+      "AND w.finished>j.finished AND w.kind IN ('write','edit','patch','migration','open'))) "+
+      "ORDER BY j.seq DESC").all(side,id??'',now-86400000,context?.signature??null,masks[side]);
+    for(const row of rows){
+      if(context&&(row.state!=='failed'||context.signature!==row.signature))continue;
+      const source=requestedPlay(db,row.id);
+      if(source!==undefined&&!(source&masks[side]))continue;
+      const report=JSON.parse(row.summary);
+      const key=side+'/'+report.sha256;
+      const previous=risks.get(key);
+      if(previous){previous.seenIn.push(row.seq);continue;}
+      const claims=contacts(db,side,report.path,now);
+      risks.set(key,{side,seq:row.seq,seenIn:[row.seq],state:row.state,match:context?'same-load':'recent',
+        ...exceptionDetail(report),path:report.path,claims});
+    }
+  }
+  if(risks.size)return [...risks.values()];
+}
+
+export function warnRisks(risks,reported=new Set()){
+  for(const r of risks??[]){
+    const key=JSON.stringify(['play',r.match,r.seq,r.side,r.claims]);
+    if(reported.has(key))continue;
+    reported.add(key);
+    console.error('Editor queue Play risk. Check the source and its current contacts. '+
+      (r.match==='same-load'?'Same recorded load.':'Inputs not yet compared.'),JSON.stringify(r));
+  }
 }
 
 // The original run and the live file registration remain separate facts.
@@ -96,12 +177,13 @@ export function testNotices(db,sides,who,now=Date.now()){
     for(const {side,path} of files){
       if(!sides.includes(side))continue;
       const name=path.toLowerCase(),key=side+'/'+name;
-      if(!cache.has(key))cache.set(key,db.sql('SELECT owner FROM file_claims WHERE side=? AND name=? AND expires>? ORDER BY owner')
-        .all(side,name,now).map(c=>c.owner));
+      if(!cache.has(key))cache.set(key,contacts(db,side,path,now).map(c=>c.owner));
       affected.push({side,path,contacts:cache.get(key)});
     }
-    if(affected.length)output.push({seq:row.seq,state:row.state,ranByMe:row.owner===who,
-      mine:affected.some(f=>f.contacts.includes(who)),...detail,files:affected});
+    if(!affected.length)return;
+    const mine=affected.some(f=>f.contacts.includes(who)),ranByMe=row.owner===who;
+    if(detail.kind==='first-exception'&&!mine&&!ranByMe)return;
+    output.push({seq:row.seq,state:row.state,ranByMe,mine,...detail,files:affected});
   }
   for(const row of db.sql("SELECT j.seq,j.owner,j.state,c.* FROM test_cases c JOIN jobs j USING(id) "+
     "WHERE c.observed>? AND c.files<>'[]' AND j.state IN ('running','failed','succeeded','review') "+
@@ -115,10 +197,21 @@ export function testNotices(db,sides,who,now=Date.now()){
       publish(row,files,{kind:'case',entry:row.entry,key:row.name,stage:files[0]?.stage});
     }
   }
+  // A single complete stack is provisional and visible only to the runner
+  // and its current source contacts, only while that side is still held.
+  if(has(db,'test_first_exceptions')){
+    for(const row of db.sql("SELECT j.seq,j.owner,j.state,e.summary FROM test_first_exceptions e JOIN jobs j USING(id) "+
+      "JOIN test_reports r USING(id) WHERE j.state='running' AND (r.released IS NULL OR json_extract(r.plan,'$.side')<>e.side) "+
+      "AND NOT EXISTS (SELECT 1 FROM test_exceptions x WHERE x.id=e.id AND x.side=e.side)").all()){
+      const report=JSON.parse(row.summary);
+      const {side,path}=report;
+      publish(row,[{side,path}],{kind:'first-exception',...exceptionDetail(report),observed:report.observed});
+    }
+  }
   for(const row of db.sql('SELECT j.seq,j.owner,j.state,e.summary FROM test_exceptions e JOIN jobs j USING(id) '+
     "WHERE (j.finished IS NULL OR j.finished>?) AND j.state<>'stale' ORDER BY j.seq DESC").all(since)){
-    const {side,path,line,exception,count}=JSON.parse(row.summary);
-    publish(row,[{side,path}],{kind:'exception',exception,line,count});
+    const report=JSON.parse(row.summary);
+    publish(row,[{side:report.side,path:report.path}],{kind:'exception',...exceptionDetail(report)});
   }
   return output;
 }
@@ -128,6 +221,7 @@ export function warnTests(notices,reported=new Set()){
     const key=JSON.stringify([n.seq,n.kind,n.key,n.files[0].side]);
     if(reported.has(key))continue;
     reported.add(key);
-    console.error('Editor queue test issue. Confirm the case and source before retrying.',JSON.stringify(n));
+    console.error(n.kind==='first-exception'?'Editor queue first stack. Provisional, no verdict.':
+      'Editor queue test issue. Confirm the case and source before retrying.',JSON.stringify(n));
   }
 }

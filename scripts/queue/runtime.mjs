@@ -72,7 +72,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     }
     if(kind==='verify'){
       const [scope,...tail]=argv;
-      let latest,afterFinish;
+      let latest,afterFinish,unlessRepeat;
+      if(tail[0]==='--unless-repeat'){
+        const seq=tail[1];
+        if(!/^[1-9]\d{0,14}$/.test(seq??''))throw Error('Use --unless-repeat <failed queue sequence>.');
+        unlessRepeat=Number(seq);
+        tail.splice(0,2);
+      }
       const queueExact=tail[0]==='--queue-exact';
       if(queueExact)tail.shift();
       else if(tail[0]==='--follow-latest'||tail[0]==='--after'){
@@ -89,6 +95,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if((!autoListener&&!Object.hasOwn(masks,scope))||!(operation==='script'||Object.hasOwn(actions,operation)&&actions[operation].verify))
         throw Error('Use verify <scope> script <Tools file> [args...], or a registered test action.');
       const task=describe(operation,args);
+      if(unlessRepeat&&!task.playMask)throw Error('--unless-repeat requires a registered Play test.');
       if(latest&&!task.test)throw Error('--follow-latest is only available for registered tests.');
       if(queueExact&&!task.test)throw Error('--queue-exact requires a registered test.');
       if(afterFinish&&(!task.test||autoListener))throw Error('--after requires a registered test and an explicit compile scope.');
@@ -97,7 +104,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(requireAll&&(task.mask&~masks[scope]))
         throw Error('--require-all needs an explicit compile scope covering the full test. No test submitted.');
       return {...task,build:autoListener?3:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{}),
-        ...(autoListener?{autoListener:true}:{}),
+        ...(autoListener?{autoListener:true}:{}),...(unlessRepeat?{unlessRepeat}:{}),
         ...(afterFinish?{afterFinish}:{}),...(queueExact?{queueExact}:{}),...(requireAll?{requireAll}:{})};
     }
     if(['compile','edit','migration','probe','write','patch'].includes(kind)){
@@ -137,8 +144,11 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     action.validate?.(args);
     if(action.prepare&&(kind==='script'||kind==='open'||action.test||action.verify||action.allowHost||action.releaseHost))
       throw Error('A preparation action must be a standalone Edit Mode publisher.');
+    const play=contract.play??action.play;
+    if(play!==undefined&&(!action.test||typeof play!=='string'||!Object.hasOwn(masks,play)||(masks[play]&mask)!==masks[play]))
+      throw Error('Register Play notices for a tested role within the action scope.');
     const plan=casePlan(key,contract.caseSources,roots,masks,mask);
-    return {kind,mask,file,args,release,watch,...(plan?{casePlan:plan}:{}),...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
+    return {kind,mask,file,args,release,watch,...(play?{playMask:masks[play]}:{}),...(plan?{casePlan:plan}:{}),...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
       allowHost:action.allowHost?.(args)===true,releaseHost:action.releaseHost?.(args)===true};
   }
 

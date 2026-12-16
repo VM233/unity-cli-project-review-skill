@@ -23,7 +23,7 @@ import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindo
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs} from './migration-repair.mjs';
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,firstStack} from './repeated-exceptions.mjs';
-import {caseResults,recordCase,exceptions,recordException,testNotices,warnTests,watchExceptions} from './test-notices.mjs';
+import {caseResults,recordCase,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
 import {burstPreflight,burstSince,burstMessage,testBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
@@ -86,7 +86,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
   // Bind the original action, paths and role policy separately from tool
   // implementation bytes. A tool upgrade cannot silently change the request.
-  const contract=spec=>digest(JSON.stringify({roots,folder,entry,entryArgs,spec,prepareTest:!!prepareTest,
+  // Notification-only roles do not invalidate queued work on an upgrade.
+  // Explicit skip policies, including their scope, remain dispatch inputs.
+  const contract=({playMask,...spec})=>digest(JSON.stringify({roots,folder,entry,entryArgs,spec,
+    ...(spec.unlessRepeat?{playMask}:{}),prepareTest:!!prepareTest,
     storage:!!actions[spec.kind]?.storage,inspectHost:!!inspectHost,inspectFailedHost:!!inspectFailedHost}));
   const redact=value=>String(value??'').replace(/("(?:jobAccessToken|job_access_token|buildJobAccessToken|cleanupToken|cleanup_token)"\s*:\s*")[^"]*/gi,'$1[redacted]');
   const messages=error=>redact(error?.message??error).slice(0,1200);
@@ -184,6 +187,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     try{recordCase(db,id,token,key,passed,stage);}
     finally{if(!store)db.close();}
   }
+  function risksFor(db,row,context){
+    if(row.owner!==owner||terminal(row.state))return;
+    return playRisks(db,roles,masks,(requestedPlay(db,row.id)??0)&row.mask,row.id,context);
+  }
   function requestsForMe(db,mask=masks[defaultScope]){
     return pendingSections(db,owner,roles.filter(role=>masks[role]&mask));
   }
@@ -228,6 +235,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       review:reviewView(db,row,roles,owner),
       compileNotices:includeNotices&&row.owner===owner?notices(db,row.mask):undefined,
       testNotices:includeNotices&&row.owner===owner?testInbox(db):undefined,
+      playRisks:ownTest&&includeNotices?risksFor(db,row,entry):undefined,
       caseResults:entry?.casePlan?caseResults(db,row.id):undefined,
       repeatedExceptions:entry?exceptions(db,row.id):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
@@ -968,6 +976,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             // Use the actual final observation, never submission-time
             // assumptions about a listener. No additional CLI round trip.
             const entry=entryContext(atEntry.filter(s=>masks[s.side]&job.mask),loaded,budget.guard,shared.metadata);
+            if(spec.unlessRepeat){
+              const same=playRisks(db,roles,masks,spec.playMask,id,entry)?.find(r=>r.seenIn.includes(spec.unlessRepeat));
+              if(same){
+                db.complete(id,'stale',{code:1,reason:'Explicit --unless-repeat matched the same load as #'+spec.unlessRepeat+
+                  ' ('+same.side+' '+same.path+':'+same.line+', '+same.fingerprint+'). Test not started. Check the source or omit this option for a deliberate retry.'});
+                return;
+              }
+            }
             entry.startupNotices=recentStartups(db,Object.keys(entry.initialEditors),masks,entry);
             budget.guard.initialEditors=entry.initialEditors;
             if(entry.startupNotices)budget.guard.startupNotices=entry.startupNotices;
@@ -1091,7 +1107,23 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       process.env.UNITY_QUEUE_PREPARATION_ID:undefined){
     if(process.env.UNITY_QUEUE_TICKET)throw Error('Nested tickets would deadlock. Use the owned script directly.');
     let spec=dispatchSpec(kind,args);
-    if(spec.autoListener&&!finishWith)throw Error('Use finish <id> compile --submit-verify auto <test>.');
+    if(spec.unlessRepeat){
+      const target=db.sql("SELECT json_extract(context,'$.signature') AS signature FROM test_entries JOIN jobs USING(id) "+
+        "WHERE seq=? AND state='failed' AND finished>?").get(spec.unlessRepeat,Date.now()-86400000);
+      if(!target?.signature||!playRisks(db,roles,masks,spec.playMask,null,target)?.some(r=>r.seenIn.includes(spec.unlessRepeat)))
+        throw Error('--unless-repeat requires a recent failed ticket with verified load and repeated exceptions on the requested Play side. No submission.');
+    }
+    if(spec.autoListener&&!finishWith){
+      const parent=spec.latest??'<finish id>';
+      const registered=spec.latest&&db.sql('SELECT id FROM jobs WHERE id=? AND owner=?').get(parent,owner);
+      const host=registered&&db.listener(parent)?.side;
+      const peer=roles.find(r=>r!==host);
+      throw Error('auto is only available in finish <id> compile --submit-verify auto <test>. Do not repeat finish. '+
+        'During the final compile or listener restoration append a separate test with submit verify '+peer+
+        ' --follow-latest '+parent+' <test> to keep the other side exact and reuse its idle listener, or submit verify both '+
+        '--follow-latest '+parent+' <test> if both can compile in Edit Mode. Supply a protected JSON manifest on stdin for each request. '+
+        'After finish succeeds use standalone submit verify <scope> <test>. No submission.');
+    }
     if(spec.afterFinish&&finishWith)throw Error('Use --after only with submit verify or run verify during the original finish.');
     if((process.env.UNITY_QUEUE_PREPARING_TEST||preparation.inside())&&
        (spec.test||spec.listener||spec.kind==='open'||spec.releaseHost))
@@ -1239,11 +1271,19 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(!Number.isInteger(seconds)||seconds<0||seconds>86400)throw Error('Wait seconds must be in 0..86400.');
     const until=Date.now()+seconds*1000;
     const reported=new Set(),reminders=new Map();
-    let last='',polls=0,nextTiming=0,reviewNotice;
+    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion;
     for(;;){
       if(polls++%10===0)db.reap();
       const row=db.mine(id),done=terminal(row.state)||['review','held','ready'].includes(row.state);
-      const summary=info(db,row,true,done||polls%10===1||Date.now()>=until);
+      const current=db.sql('PRAGMA data_version').get().data_version;
+      const include=done||polls%10===1||Date.now()>=until;
+      const summary=info(db,row,true,include);
+      if(!include&&current!==lastVersion){
+        summary.testNotices=testInbox(db);
+        summary.playRisks=risksFor(db,row,db.testEntry(id));
+      }
+      lastVersion=current;
+      warnRisks(summary.playRisks,reported);
       if(!done||raw)warnNotices(summary.compileNotices,reported);
       warnStartups(summary.startupNotices,reported);
       warnTests(summary.testNotices,reported);
@@ -1348,6 +1388,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       console.log('Scopes: '+Object.keys(masks).join(', ')+' (default '+defaultScope+')\n'+
         'run|submit compile [scope] [--isolated] | probe [scope] | [verify <scope>] script <Tools file> [args...] '+Object.keys(actions).filter(k=>k!=='script').join(' ')+'\n'+
         'During your final compile or listener restoration, queue distinct tests separately. Each keeps its own position and checks.\n'+
+        'run|submit verify <scope> --unless-repeat <failed sequence> <registered Play test> (skip only on identical confirmed load)\n'+
         'run|submit verify <scope> --after <finish id> <test> (exact active finish required, otherwise no submission)\n'+
         '--queue-exact after <scope> keeps a known dirty request for recheck only. No rebuild.\n'+
         'After finish succeeds, ordinary submit script can prepare current inputs. verify adds explicit compilation.\n'+
@@ -1392,7 +1433,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(action==='plan'){
       const spec=describe(id,args);
       if(!spec.test)throw Error('Use plan [verify <scope>] script <Tools file> [args...] or a registered test.');
-      print({kind:spec.kind,editors:scopeName(spec.mask),compile:spec.autoListener?'auto':scopeName(spec.build)??'idle selected Editors',
+      const query=db=>playRisks(db,roles,masks,spec.playMask);
+      const risk=spec.playMask&&(store?query(store):Queue.snapshot(query));
+      print({kind:spec.kind,editors:scopeName(spec.mask),play:scopeName(spec.playMask),playRisks:risk?.length?risk:undefined,
+        unlessRepeat:spec.unlessRepeat,compile:spec.autoListener?'auto':scopeName(spec.build)??'idle selected Editors',
         ...(spec.autoListener?{requiresPairedFinish:true}:{}),
         listenerCandidates:roles.filter(role=>inspectHost&&spec.allowHost&&(masks[role]&spec.mask&~(spec.autoListener?0:spec.build??0))),
         releasable:spec.release,watch:spec.watch});
@@ -1464,7 +1508,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const until=clockMs()+Number(seconds)*1000;
       for(;;){
         const read=db=>{
-          if(ticket==='--mine')return watchMine(db,roles,owner);
+          if(ticket==='--mine'){
+            const view=watchMine(db,roles,owner);
+            const issues=testInbox(db)?.filter(n=>n.state==='running'&&n.mine&&n.kind!=='case');
+            if(issues?.length){
+              view.testNotices=issues;
+              if(!view.waitReason||view.waitReason==='idle')view.waitReason='source-exception';
+            }
+            return view;
+          }
           const row=db.mine(ticket);
           return {id:ticket,seq:row.seq,state:row.state,review:reviewView(db,row,roles,owner),
             sectionRequests:requestsForMe(db)};
@@ -1641,7 +1693,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(['edit','write','migration'].includes(id))throw Error('Use begin to acquire an edit batch.');
           const ticket=await enqueue(db,id,args);
           if(action==='run')return await wait(db,ticket,waitSeconds,{raw:true});
-          print(info(db,db.read(ticket)));
+          const summary=info(db,db.read(ticket));
+          warnRisks(summary.playRisks);
+          print(summary);
           break;
         }
         case 'manual':
@@ -1701,9 +1755,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             const verify=args.slice(2);
             // Use the ordinary verify payload in the worker. The parent is
             // supplied once and manifest data never travels in arguments.
-            if(verify[1]==='--follow-latest')verify.splice(2,0,id);
+            const policy=verify[1]==='--unless-repeat'?3:1;
+            if(verify[policy]==='--follow-latest')verify.splice(policy+1,0,id);
             const ticket=await enqueue(db,'verify',verify,id);
-            print(info(db,db.mine(ticket)));
+            const summary=info(db,db.mine(ticket));
+            warnRisks(summary.playRisks);
+            print(summary);
             break;
           }
           if(args.length&&!(args.length===1&&args[0]==='compile'))throw Error('Use finish <id> [compile [--submit-verify <scope> [--follow-latest] <test>]].');
@@ -1727,7 +1784,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const detail=id&&id!=='--recent'?info(db,db.read(id)):undefined;
           const requests=detail?.mine?detail.sectionRequests:requestsForMe(db);
           if(requests)console.error('Review incoming file requests with files pending.',JSON.stringify(requests));
-          warnTests(detail?.testNotices??testInbox(db));
+          const inbox=detail?.testNotices??testInbox(db);
+          warnTests(inbox);
+          warnRisks(detail?.playRisks);
           if(detail){print(detail);break;}
           warnNotices(notices(db)?.filter(n=>n.mine||n.compiledByMe));
           warnStartups(recentStartups(db,roles,masks));
@@ -1736,6 +1795,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           // our own ticket. Never put personal requests on another owner's row.
           const target=rows.find(r=>r.mine&&!terminal(r.state))??rows.findLast(r=>r.mine);
           if(requests&&target)target.sectionRequests=requests;
+          if(inbox&&target)target.testNotices=inbox;
+          const reported=new Set();
+          for(const item of rows)if(item.mine&&!terminal(item.state)){
+            const row=db.read(item.id);
+            item.playRisks=risksFor(db,row,db.testEntry(item.id));
+            warnRisks(item.playRisks,reported);
+          }
           print(rows);
           break;
         }
