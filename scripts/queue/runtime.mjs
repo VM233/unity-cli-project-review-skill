@@ -72,7 +72,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     }
     if(kind==='verify'){
       const [scope,...tail]=argv;
-      let latest,afterFinish,unlessRepeat;
+      let latest,afterFinish,unlessRepeat,retryCases;
+      if(tail[0]==='--retry-cases'){
+        retryCases=tail[1];
+        if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(retryCases??'')||tail[2]!=='script'||!Object.hasOwn(masks,scope))
+          throw Error('Use verify <scope> --retry-cases <own failed id> script <file> [setup...] <retryKeys...>.');
+        tail.splice(0,2);
+      }
       if(tail[0]==='--unless-repeat'){
         const seq=tail[1];
         if(!/^[1-9]\d{0,14}$/.test(seq??''))throw Error('Use --unless-repeat <failed queue sequence>.');
@@ -95,6 +101,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if((!autoListener&&!Object.hasOwn(masks,scope))||!(operation==='script'||Object.hasOwn(actions,operation)&&actions[operation].verify))
         throw Error('Use verify <scope> script <Tools file> [args...], or a registered test action.');
       const task=describe(operation,args);
+      if(retryCases&&(!task.test||!task.casePlan||task.release))
+        throw Error('--retry-cases requires a registered script reporting cases without early release.');
       if(unlessRepeat&&!task.playMask)throw Error('--unless-repeat requires a registered Play test.');
       if(latest&&!task.test)throw Error('--follow-latest is only available for registered tests.');
       if(queueExact&&!task.test)throw Error('--queue-exact requires a registered test.');
@@ -104,7 +112,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(requireAll&&(task.mask&~masks[scope]))
         throw Error('--require-all needs an explicit compile scope covering the full test. No test submitted.');
       return {...task,build:autoListener?3:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{}),
-        ...(autoListener?{autoListener:true}:{}),...(unlessRepeat?{unlessRepeat}:{}),
+        ...(autoListener?{autoListener:true}:{}),...(unlessRepeat?{unlessRepeat}:{}),...(retryCases?{retryCases}:{}),
         ...(afterFinish?{afterFinish}:{}),...(queueExact?{queueExact}:{}),...(requireAll?{requireAll}:{})};
     }
     if(['compile','edit','migration','probe','write','patch'].includes(kind)){

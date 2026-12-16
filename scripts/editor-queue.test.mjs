@@ -5057,6 +5057,118 @@ test('test contacts require exact roles, source paths and named phases',()=>{
   assert.throws(()=>plan(Object.fromEntries(Array.from({length:65},(_,i)=>['name'+i,{sources:{left:['Assets/A.cs']}}]))),/64/);
 });
 
+function retryFixture(t){
+  const {api,db,runtime,root}=fixture(t,true,{actions:{script:{caseScopes:{
+    'Suite.mjs':()=>({caseSources:{},scope:'left'}),
+    'Different.mjs':()=>({caseSources:{},scope:'left'})
+  }}}});
+  const script=path.join(root,'Tools','Suite.mjs'),log=[];
+  const stat=fs.statSync,read=fs.readFileSync;
+  t.mock.method(fs,'realpathSync',p=>p);
+  t.mock.method(fs,'statSync',(p,...args)=>p===script?{size:4}:stat(p,...args));
+  t.mock.method(fs,'readFileSync',(p,...args)=>p===script?Buffer.from('test'):read(p,...args));
+  t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
+  t.mock.method(console,'error',()=>{});
+  let version=stamp();
+  runtime.revision=(_,shared)=>{
+    if(shared)shared.metadata='c'.repeat(64);
+    return version;
+  };
+  runtime.inspectEditors=async()=>[{...ready,side:'left',scene:'Assets/Main.unity',dirty:false}];
+  runtime.refreshState=async()=>[{...state,side:'left'}];
+  const run=async(spec,execute)=>{
+    const id=db.create({...spec,token,version:api.services.entryRevision(spec)});
+    runtime.execute=async task=>execute((key,passed)=>api.reportCase(key,passed,{},db,id,token),task);
+    await api.work(db,id,token,spec,runtime);
+    return db.read(id);
+  };
+  const wait=ms=>'[ForcedWait] Example.Prepare waited for capture admission (initially preparing a bank), elapsedMs='+ms+
+    ', ticks=2000000, frequency=10000000, request=1, detail=12, resource=0, thread=1';
+  const suite=api.services.describe('script',[script,'original','alpha','beta','gamma']);
+  const fail=()=>run(suite,publish=>{
+    const reports=[{key:'alpha',passed:true},{key:'beta',passed:false,error:wait(201)},{key:'gamma',passed:true}];
+    for(const r of reports)publish(r.key,r.passed);
+    return {code:1,output:'Running Suite\n'+JSON.stringify({passed:false,reports})+'\n'};
+  });
+  const review=async id=>{await api.main(['cases',id],db);return log.at(-1);};
+  const args=id=>['left','--retry-cases',id,'script',script,'fresh','beta'];
+  return {api,db,runtime,run,fail,review,args,suite,wait,log,change:()=>{version=stamp('a','d');}};
+}
+
+for(const mode of ['same','new sources','new assemblies','new pid','lost proof','unexpected','missing','prior pruned'])
+test('a case retry is a separate exact-load ticket: '+mode,async t=>{
+  const {api,db,runtime,run,fail,review,args,change,log}=retryFixture(t);
+  const prior=await fail();
+  assert.equal(prior.state,'failed',prior.reason);
+  const view=await review(prior.id);
+  assert.deepEqual(view.retryKeys,['beta'],JSON.stringify(view));
+  assert.equal(view.passed,2);
+  assert.deepEqual(view.remaining,[]);
+  const request=args(prior.id);
+  await api.main(['plan','verify',...request],db);
+  assert.deepEqual(log.at(-1).caseRetry,{seq:prior.seq,keys:['beta']});
+  const spec=api.services.describe('verify',request);
+  if(mode==='new sources')change();
+  if(mode==='new assemblies')runtime.assemblies=()=>stamp('c');
+  if(mode==='new pid')runtime.inspectEditors=async()=>[{...ready,side:'left',pid:99,scene:'Assets/Main.unity',dirty:false}];
+  if(mode==='lost proof')runtime.manualRequested=()=>false;
+  if(mode==='prior pruned')db.sql('DELETE FROM jobs WHERE id=?').run(prior.id);
+  const sent=[];
+  const row=await run(spec,(publish,task)=>{
+    sent.push(task.args);
+    if(mode!=='missing')publish('beta',true);
+    if(mode==='unexpected')publish('alpha',true);
+    return {code:0};
+  });
+  const dispatch=['same','missing','unexpected'].includes(mode);
+  assert.deepEqual(sent,dispatch?[['fresh','beta']]:[],row.reason);
+  assert.equal(row.state,mode==='same'?'succeeded':dispatch?'failed':'stale',row.reason);
+  if(dispatch)assert.deepEqual(api.info(db,row).caseRetry,{seq:prior.seq,keys:['beta']});
+  if(mode!=='prior pruned')assert.equal(db.read(prior.id).state,'failed');
+});
+
+test('case retry refuses mismatched selections, global failures, invalid receipts and other owners',async t=>{
+  const {api,db,fail,review,args}=retryFixture(t);
+  const {id}=await fail(),request=args(id);
+  for(const change of [
+    {6:'alpha'},{0:'both'},{4:request[4].replace('Suite','Different')},{5:'gamma'}
+  ])await assert.rejects(api.main(['submit','verify',...Object.assign([...request],change)],db),/retryKeys|same registered/);
+  assert.throws(()=>api.services.describe('verify',['left','--retry-cases',id,'--follow-latest',id,...request.slice(3)]));
+  assert.equal(db.list().length,1);
+  const text=db.result(id).output;
+  for(const changed of [text.slice(40),text.replace('"beta"','"other"'),text.replace('"passed":true','"passed":false')]){
+    db.sql('UPDATE jobs SET output=? WHERE id=?').run(changed,id);
+    assert.equal((await review(id)).retryKeys,undefined);
+  }
+  db.sql("UPDATE jobs SET output=?,reason='Other evidence' WHERE id=?").run(text,id);
+  assert.equal((await review(id)).retryKeys,undefined);
+  db.sql("UPDATE jobs SET owner='another' WHERE id=?").run(id);
+  await assert.rejects(review(id),/another conversation/);
+  await assert.rejects(api.main(['submit','verify',...request],db),/another conversation/);
+  assert.equal(api.info(db,db.read(id)).caseReview,undefined);
+});
+
+test('case review correlates a prefixed wait with an earlier case even when the new run is stale',async t=>{
+  const {db,run,fail,review,suite,wait,change}=retryFixture(t);
+  await fail();
+  const foreign=await fail();
+  db.sql("UPDATE jobs SET owner='another' WHERE id=?").run(foreign.id);
+  const current=await run(suite,publish=>{
+    publish('alpha',true);publish('movement',false);change();
+    return {code:1,output:'Running another case',errors:'alpha '+wait(300)+'\nmovement '+JSON.stringify({error:wait(223),message:wait(223),data:'private'})};
+  });
+  const view=await review(current.id);
+  assert.equal(view.state,'stale');
+  assert.equal(view.retryKeys,undefined);
+  assert.equal(view.remaining,undefined);
+  assert.equal(view.waitEvidence,'diagnostic-stderr');
+  assert.equal(view.forcedWaits.length,1);
+  assert.equal(view.forcedWaits[0].key,'movement');
+  assert.equal(view.forcedWaits[0].elapsedMs,223);
+  assert.deepEqual(view.forcedWaits[0].related,[{seq:1,key:'beta',elapsedMs:201,request:'1',sameLoad:null}]);
+  assert.doesNotMatch(JSON.stringify(view),/private/);
+});
+
 test('registered failures reach current contacts while independent cases continue and keep their own verdicts',async t=>{
   const {api,db,create,runtime,root}=fixture(t);
   const source='Assets/Scripts/Fixture.cs';

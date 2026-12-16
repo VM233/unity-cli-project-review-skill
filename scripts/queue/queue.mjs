@@ -23,6 +23,7 @@ import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindo
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs} from './migration-repair.mjs';
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
+import {caseReview,retryScope,failedCasesReason} from './case-retry.mjs';
 import {caseResults,recordCase,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
 import {burstPreflight,burstSince,burstMessage,testBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
@@ -259,6 +260,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       patchListeners:row.kind==='patch'&&row.owner===owner&&!row.started&&!row.finished?
         patchHints(db,row.mask):undefined,
       caseResults:entry?.casePlan?caseResults(db,row.id):undefined,
+      caseRetry:entry?.retry,caseReview:entry?.casePlan&&['failed','stale'].includes(row.state)?['cases',row.id]:undefined,
       repeatedExceptions:entry?exceptions(db,row.id):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
       burst:details&&row.owner===owner?db.burst(row.id):undefined,
@@ -329,7 +331,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const joined=spec.recovery?attachRecovery(db,id,token,spec.recovery.parent,spec.recovery.resume,spec.recovery.pass):
       worker?.nonce?db.adoptReload(id,token,worker.nonce):db.register(id,token);
     if(!joined)return;
-    let outcome,checks,replacing=false,confirmedOffer=worker?.confirmation,burst=[],monitor;
+    let outcome,checks,replacing=false,confirmedOffer=worker?.confirmation,burst=[],monitor,retry;
     function sealedConfirmation(snapshot){
       return spec.offer&&snapshot?.length===roles.filter(side=>masks[side]&spec.mask).length&&
         snapshot.every(s=>s.stable&&s.paused===false&&s.dirty===false&&s.scene&&
@@ -1012,6 +1014,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             // Use the actual final observation, never submission-time
             // assumptions about a listener. No additional CLI round trip.
             const entry=entryContext(atEntry.filter(s=>masks[s.side]&job.mask),loaded,budget.guard,shared.metadata);
+            if(spec.retryCases){
+              // Recheck after compilation and before arming the script. The
+              // original failed ticket remains failed, including on success.
+              try{retry=retryScope(db,spec,binding,{entry:{...entry,binding,casePlan:spec.casePlan},version});}
+              catch(error){
+                db.complete(id,'stale',{reason:messages(error)+' Case retry not started.'});
+                return;
+              }
+            }
             if(spec.unlessRepeat){
               const same=playRisks(db,roles,masks,spec.playMask,id,entry)?.find(r=>r.seenIn.includes(spec.unlessRepeat));
               if(same){
@@ -1023,7 +1034,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             entry.startupNotices=recentStartups(db,Object.keys(entry.initialEditors),masks,entry);
             budget.guard.initialEditors=entry.initialEditors;
             if(entry.startupNotices)budget.guard.startupNotices=entry.startupNotices;
-            db.armTest(id,token,plan,{...entry,binding,casePlan:spec.casePlan});
+            db.armTest(id,token,plan,{...entry,binding,casePlan:spec.casePlan,retry});
           }
           monitor=watchExceptions(db,id,burst,masks,shared?.sourceNames);
           try{outcome=await runtime.execute(spec,id,token,child,budget);}
@@ -1075,8 +1086,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(burstIssue)outcome={...outcome,code:outcome.code||1,reason:burstMessage(burstIssue)+' '+(outcome.reason??'')};
       if(spec.test){
         const first=exceptions(db,id)?.[0];
-        const failed=spec.casePlan&&caseResults(db,id)?.filter(r=>!r.passed);
-        const problems=[first&&exceptionMessage(first),failed?.length&&'Failed cases: '+failed.length+'. See caseResults.'];
+        const cases=spec.casePlan&&caseResults(db,id);
+        const failed=cases?.filter(r=>!r.passed);
+        const incomplete=retry&&(cases?.length!==retry.keys.length||cases.some(c=>!retry.keys.includes(c.key)));
+        const problems=[first&&exceptionMessage(first),failed?.length&&failedCasesReason(failed.length),
+          incomplete&&'Reported cases differ from the requested retry. Check caseResults.'];
         if(problems.some(Boolean))outcome={...outcome,code:outcome.code||1,
           reason:[...problems,outcome.reason].filter(Boolean).join(' ')};
       }
@@ -1143,6 +1157,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       process.env.UNITY_QUEUE_PREPARATION_ID:undefined){
     if(process.env.UNITY_QUEUE_TICKET)throw Error('Nested tickets would deadlock. Use the owned script directly.');
     let spec=dispatchSpec(kind,args);
+    if(spec.retryCases){
+      if(finishWith)throw Error('Use --retry-cases independently after the previous ticket has finished.');
+      retryScope(db,spec,binding);
+    }
     if(spec.unlessRepeat){
       const target=db.sql("SELECT json_extract(context,'$.signature') AS signature FROM test_entries JOIN jobs USING(id) "+
         "WHERE seq=? AND state='failed' AND finished>?").get(spec.unlessRepeat,Date.now()-86400000);
@@ -1344,6 +1362,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(result.output)process.stdout.write(result.output.endsWith('\n')?result.output:result.output+'\n');
           if(result.errors)process.stderr.write(result.errors);
           if(summary.reason)console.error(summary.reason);
+          if(summary.caseReview)console.error('Review individual cases with',...summary.caseReview);
           if(summary.entryChange)console.error(JSON.stringify({entryChange:summary.entryChange}));
           if(summary.protectedChanges)console.error(JSON.stringify({protectedChanges:summary.protectedChanges}));
           if(summary.prerequisites)console.error(JSON.stringify({prerequisites:summary.prerequisites}));
@@ -1431,6 +1450,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       console.log('Scopes: '+Object.keys(masks).join(', ')+' (default '+defaultScope+')\n'+
         'run|submit compile [scope] [--isolated] | probe [scope] | [verify <scope>] script <Tools file> [args...] '+Object.keys(actions).filter(k=>k!=='script').join(' ')+'\n'+
         'During your final compile or listener restoration, queue distinct tests separately. Each keeps its own position and checks.\n'+
+        'cases <own ticket id> | run|submit verify <scope> --retry-cases <own failed id> script <file> [setup...] <retryKeys...> (same load only)\n'+
         'run|submit verify <scope> --unless-repeat <failed sequence> <registered Play test> (skip only on identical confirmed load)\n'+
         'run|submit verify <scope> --after <finish id> <test> (exact active finish required, otherwise no submission)\n'+
         '--queue-exact after <scope> keeps a known dirty request for recheck only. No rebuild.\n'+
@@ -1484,9 +1504,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       if(!spec.test)throw Error('Use plan [verify <scope>] script <Tools file> [args...] or a registered test.');
       const query=db=>playRisks(db,roles,masks,spec.playMask);
+      const prior=db=>retryScope(db,spec,binding);
+      const retry=spec.retryCases?(store?prior(store):Queue.snapshot(prior)):undefined;
+      if(spec.retryCases&&!retry?.keys)throw Error('Missing original case ticket.');
       const risk=spec.playMask&&(store?query(store):Queue.snapshot(query));
       print({kind:spec.kind,editors:scopeName(spec.mask),play:scopeName(spec.playMask),playRisks:risk?.length?risk:undefined,
-        unlessRepeat:spec.unlessRepeat,compile:spec.autoListener?'auto':scopeName(spec.build)??'idle selected Editors',
+        caseRetry:retry,unlessRepeat:spec.unlessRepeat,compile:spec.autoListener?'auto':scopeName(spec.build)??'idle selected Editors',
         ...(spec.autoListener?{requiresPairedFinish:true}:{}),
         listenerCandidates:roles.filter(role=>inspectHost&&spec.allowHost&&(masks[role]&spec.mask&~(spec.autoListener?0:spec.build??0))),
         releasable:spec.release,watch:spec.watch});
@@ -1537,6 +1560,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const report=store?query(store):Queue.snapshot(query);
       if(!report?.sha256)throw Error('No verified repeated exception on this ticket and side.');
       print({side,count:report.count,stack:redact(firstStack(roots[side],report))});
+      return 0;
+    }
+    if(action==='cases'){
+      if(!id||args.length)throw Error('Use cases <own ticket id>.');
+      const query=db=>caseReview(db,id,binding,true);
+      const report=store?query(store):Queue.snapshot(query);
+      if(!report?.seq)throw Error('Missing original case ticket.');
+      print(report);
       return 0;
     }
     if(action==='notices'&&id==='--tests'){
