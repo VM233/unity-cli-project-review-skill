@@ -53,10 +53,13 @@ export class UnityCliClient {
     if (commandMode === 'shell') this.#startProcess();
   }
 
+  // With host-wide discovery unavailable the CLI can still find the
+  // descriptor under its working directory. Pin every child separately,
+  // including reconnects. Never change the coordinator's working directory.
   #startProcess() {
     const child = this.#spawnProcess(this.#executablePath,
       ['--non-interactive', '--no-banner', 'shell', '--protocol', 'ndjson'],
-      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      { cwd: this.projectPath, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     this.#child = child;
     this.#failure = null;
     this.#frame = Buffer.alloc(4096);
@@ -152,7 +155,7 @@ export class UnityCliClient {
     return new Promise((resolve, reject) => {
       const child = this.#spawnProcess(this.#executablePath,
         ['--non-interactive', '--no-banner', '--json', ...argv],
-        { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        { cwd: this.projectPath, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
       let output = Buffer.alloc(4096), bytes = 0, stderr = Buffer.alloc(0);
       const fail = (code, message, details = {}) => {
         if (!this.#pending.delete(id)) return;

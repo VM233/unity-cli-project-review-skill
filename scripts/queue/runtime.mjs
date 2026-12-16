@@ -5,11 +5,13 @@ import os from 'node:os';
 import {assemblyRevision,entryRevision,inputRevision} from './test-inputs.mjs';
 import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
-import {createUnityCliClient} from '../unity-cli-client.mjs';
+import {createUnityCliClient,UnityCliError} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {availableBytes,minimumFree,recoveredFree,waitForHeadroom} from './compile-budget.mjs';
-import {clockMs,compilerTiming,editorWait,waitForNextProbe} from './compiler-timing.mjs';
+import {clockMs,compilerTiming,editorWait,waitForNextProbe,pipelineWait,reloadWait} from './compiler-timing.mjs';
 import {listenerIssue,outsidePlay,idlePlay} from './listener.mjs';
+import {alive} from './store.mjs';
+import {collectCompilerErrors,pipelineStamp} from './compiler-errors.mjs';
 
 // A launch guard, not a measurement of Unity's peak RSS. The cap is always
 // one recompile per already owned Editor and at most two per paired ticket.
@@ -38,6 +40,18 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   const tools=path.join(primary,'Tools');
 
   function describe(kind,argv){
+    if(kind==='migration'&&argv.includes('--repair-root')){
+      const [scope,...args]=argv;
+      const repairRoots={};
+      while(args.includes('--repair-root')){
+        const [,side,dir]=args.splice(args.indexOf('--repair-root'),3);
+        if(scope!=='both'||masks.both!==3||!Object.hasOwn(roots,side)||Object.hasOwn(repairRoots,side)||
+           !dir?.startsWith('Assets/')||dir.split('/').some(p=>!p||/^[. ]|[. ~]$|[\\:*?"<>|\x00-\x1f]/.test(p)))
+          throw Error('Use begin both --migration --repair-root <role> Assets/<private source directory>.');
+        repairRoots[side]=dir;
+      }
+      return {...describe(kind,[scope,...args]),repairRoots};
+    }
     if(kind==='migration'&&argv.includes('--idle-listener')){
       const [scope,flag,side,scene,...rest]=argv;
       if(!inspectHost||scope!=='both'||masks[scope]!==3||flag!=='--idle-listener'||!Object.hasOwn(roots,side)||
@@ -47,18 +61,32 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       return {kind,mask:3,offer:true,listener:{side,scene}};
     }
     if(kind==='verify'){
-      const [scope,operation,...args]=argv;
+      const [scope,...tail]=argv;
+      let latest;
+      if(tail[0]==='--follow-latest'){
+        tail.shift();
+        latest=tail.shift();
+        if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(latest??''))
+          throw Error('Use verify <scope> --follow-latest <finish id> <test> with a JSON manifest on stdin.');
+      }
+      const [operation,...args]=tail;
       if(!Object.hasOwn(masks,scope)||!(operation==='script'||Object.hasOwn(actions,operation)&&actions[operation].verify))
         throw Error('Use verify <scope> script <Tools file> [args...], or a registered test action.');
       const task=describe(operation,args);
-      return {...task,build:masks[scope],mask:task.mask|masks[scope]};
+      if(latest&&!task.test)throw Error('--follow-latest is only available for registered tests.');
+      return {...task,build:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{})};
     }
     if(['compile','edit','migration','probe','write','patch'].includes(kind)){
+      const isolated=['edit','compile'].includes(kind)&&argv.includes('--isolated');
+      if(isolated){
+        argv=[...argv];
+        argv.splice(argv.indexOf('--isolated'),1);
+      }
       const offer=['edit','migration'].includes(kind)&&argv.at(-1)==='--wait';
       if(offer)argv=argv.slice(0,-1);
       const side=argv[0]??defaultScope;
       if(argv.length>1||!Object.hasOwn(masks,side))throw Error('Select '+Object.keys(masks).join(', ')+'.');
-      return offer?{kind,mask:masks[side],offer}:{kind,mask:masks[side]};
+      return {kind,mask:masks[side],...(offer?{offer}:{}),...(isolated?{isolated}:{})};
     }
     if(!Object.hasOwn(actions,kind)&&kind!=='script')throw Error('Unknown queue action '+kind);
     const args=[...argv];
@@ -106,56 +134,207 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       typeof after==='string'&&after.length===129&&before!==after&&before.slice(0,65)===after.slice(0,65);
   }
 
-  async function refreshState(mask){
+  // COMMAND_FAILED alone says nothing about dispatch. Recognize this one
+  // transport response only inside queue-owned, side-effect-free reads.
+  // Neither the native job wrapper nor generic CLI calls may replay it.
+  class UnansweredRead extends Error {}
+  class InactiveRefresh extends Error {}
+  class PendingInstance extends Error {
+    constructor(code,pid,detail){
+      super(code+'. Rechecking original Editor PID '+pid+' ('+detail+').');
+      this.code=code;
+    }
+  }
+  const validPid=pid=>Number.isInteger(pid)&&pid>0&&pid<=0x7fffffff;
+  const boundPid=(before,root)=>before?.find(s=>s.side===nameOf(root)&&!s.closed)?.pid;
+  const statusErrors=error=>error.details?.response?.envelope?.errors??error.details?.result?.errors;
+  const statusCode=error=>statusErrors(error)?.[0]?.code;
+  const notReady=errors=>Array.isArray(errors)&&errors.length===1&&errors[0]?.code==='STATUS_NOT_READY';
+  // Neither temporary absence nor a busy main thread identifies an Editor.
+  // Liveness permits only another read, never a successful check.
+  function pendingInstance(pid,code='STATUS_NO_INSTANCES'){
+    if(!validPid(pid))return;
+    let detail;
+    try{
+      if(!alive(pid))return;
+      detail='still running';
+    }catch{detail='liveness unknown';}
+    return new PendingInstance(code,pid,detail);
+  }
+  function boundReadError(error,pid){
+    if(!validPid(pid))return error;
+    if(statusCode(error)==='STATUS_NO_INSTANCES')return pendingInstance(pid)??error;
+    if(statusCode(error)==='STATUS_NOT_READY'&&pendingCode(error))
+      return pendingInstance(pid,'STATUS_NOT_READY')??Error('Original Editor PID '+pid+' exited during STATUS_NOT_READY.');
+    return error;
+  }
+  function unansweredCommand(error){
+    if(error?.code!=='COMMAND_FAILED'||typeof error.message!=='string')return;
+    return /^Failed to execute command '([^'\r\n]+)': the Editor closed the connection without answering(?:, as it does for an evalToken it doesn['’]t accept)?; the command may not have run\.?$/.exec(error.message)?.[1];
+  }
+  async function readState(root,name,read){
+    try{return await read();}
+    catch(error){
+      const errors=error?.details?.result?.errors;
+      if(error instanceof UnityCliError&&error.code==='cli_command_failed'&&error.details.commandMode==='oneshot'&&
+         Array.isArray(errors)&&errors.length===1&&unansweredCommand(errors[0])==='vm_automation_call')
+        throw new UnansweredRead('EDITOR_NO_REPLY on '+nameOf(root)+' '+name);
+      throw error;
+    }
+  }
 
-    return Promise.all(selected(mask).map(async root=>{
+  async function refreshState(mask,before){
+    const reads=await Promise.allSettled(selected(mask).map(async root=>{
       const connection=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
       try{
-        const {result:s}=await connection.automation('vm_pt_queue_refresh_state',{}, {timeoutMs:30000});
-        if(!s?.project||path.relative(root,s.project)||s.manual!==true||
-           ![s.imports,s.compilations,s.domains].every(Number.isSafeInteger)||s.domains<1)
-          throw Error('Manual refresh is not active for '+root+'. Use an exclusive edit and compile first.');
+        const {result:s}=await readState(root,'vm_pt_queue_refresh_state',()=>
+          connection.automation('vm_pt_queue_refresh_state',{}, {timeoutMs:30000}));
+        if(!s?.project||path.relative(root,s.project))throw Error('Unconfirmed manual refresh project for '+root);
+        if(s.manual===false)throw new InactiveRefresh('Manual refresh is not active for '+root+'. Use an exclusive edit and compile first.');
+        if(s.manual!==true||![s.imports,s.compilations,s.domains].every(Number.isSafeInteger)||s.domains<1)
+          throw Error('Invalid manual refresh counters for '+root);
         return {side:nameOf(root),manual:true,imports:s.imports,compilations:s.compilations,domains:s.domains};
+      }catch(error){
+        throw boundReadError(error,boundPid(before,root));
       }finally{connection.close();}
     }));
+    // Do not retry one side over a live read on the other. A hard failure
+    // (e.g. a different project) must never be hidden by a transport retry.
+    const failures=reads.filter(r=>r.status==='rejected');
+    if(failures.length)throw (failures.find(r=>!pendingEditor(r.reason))??failures[0]).reason;
+    return reads.map(r=>r.value);
   }
 
   function pendingCode(error){
-    const code=error.details?.response?.envelope?.errors?.[0]?.code??error.details?.result?.errors?.[0]?.code;
+    if(error instanceof UnansweredRead)return 'EDITOR_NO_REPLY';
+    if(error instanceof PendingInstance)return error.code;
+    const code=statusCode(error);
+    // Only an unambiguous structured busy reply can defer a status check.
+    if(code==='STATUS_NOT_READY')return notReady(statusErrors(error))&&
+      (!error.code||error.code==='cli_command_failed')?code:undefined;
     if(['STATUS_ALL_UNREACHABLE','STATUS_PIPELINE_LOAD_PENDING','EDITOR_NOT_RUNNING'].includes(code))return code;
     if(['cli_deadline','cli_pipe_error','cli_eof','cli_exited'].includes(error.code))return error.code;
     return /STATUS_PIPELINE_LOAD_PENDING|STATUS_ALL_UNREACHABLE|EDITOR_NOT_RUNNING|No Pipeline instance found/.exec(error.message)?.[0];
   }
   const pendingEditor=error=>!!pendingCode(error);
+  const readDetail=error=>error instanceof UnansweredRead||error instanceof PendingInstance?error.message:
+    pendingCode(error)==='STATUS_NOT_READY'?'STATUS_NOT_READY. Waiting for the Editor main thread.':undefined;
+  const unavailable=error=>readDetail(error)??'Unity CLI temporarily unreachable ('+pendingCode(error)+')';
 
-  async function inspect(root,step){
+  // For snapshots outside an existing polling loop, a lost response
+  // invalidates the preceding idle check. Check the same Editor(s) before
+  // another read. No retry of the compiler, script or another mutation.
+  async function counterSnapshot(read,{recheck,note,now,sleep}){
+    const deadline=now()+180000;
+    let reason;
+    for(;;){
+      const start=now();
+      if(reason){
+        const issue=await recheck();
+        if(now()>=deadline)throw Error('Manual refresh counters unconfirmed. '+(issue||reason));
+        reason=issue;
+      }
+      if(!reason){
+        try{
+          return await read();
+        }catch(error){
+          if(!pendingEditor(error))throw error;
+          reason=unavailable(error);
+        }
+      }
+      note(reason);
+      await waitForNextProbe(start,5000,deadline,sleep,now);
+      if(now()>=deadline)throw Error('Manual refresh counters unconfirmed. '+reason);
+    }
+  }
 
+  // A single polling loop owns one official NDJSON shell per Editor. Only
+  // status runs there. Each request still discovers and validates the main
+  // instance. Dynamic commands keep their separate one-shot envelopes.
+  function statusSession({statusResult,pipelineStopped}={},now=clockMs){
+    let client,root;
+    function close(){client?.close();client=undefined;}
+    async function read(project,expectedPid){
+      if(root&&root!==project)throw Error('Cannot share a status session between Editors.');
+      root=project;
+      const started=now(),fresh=!client;
+      client??=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
+      let outcome='error',rechecking=false,unavailable=false;
+      try{
+        const status=await client.request(['status','--project-path',root],{timeoutMs:20000});
+        const instances=status.envelope.data.instances;
+        if(Array.isArray(instances)&&!instances.length){
+          const missing=pendingInstance(expectedPid);
+          if(missing)throw missing;
+        }
+        const main=instances.filter(i=>i.role==='main'&&!path.relative(root,i.projectPath));
+        if(main.length!==1||!validPid(main[0].pid))throw Error('Expected one bound Editor for '+root);
+        if(validPid(expectedPid)&&expectedPid!==main[0].pid)throw Error(nameOf(root)+' Editor instance changed');
+        outcome=['compiling','reloading'].includes(main[0].state)?main[0].state:'reachable';
+        return main[0];
+      }catch(error){
+        const code=statusCode(error);
+        const errors=statusErrors(error);
+        unavailable=error.code==='cli_command_failed'&&Array.isArray(errors)&&errors.length===1&&
+          ['STATUS_ALL_UNREACHABLE','STATUS_PIPELINE_LOAD_PENDING'].includes(code);
+        const issue=boundReadError(error,expectedPid);
+        rechecking=issue instanceof PendingInstance;
+        outcome=code==='STATUS_NO_INSTANCES'?code:pendingCode(issue)??'error';
+        // A structured busy reply proves that the shell itself answered.
+        // On timeout, EOF or a broken frame discard only this side's shell.
+        if(!rechecking&&(error.code!=='cli_command_failed'||!code))close();
+        throw issue;
+      }finally{statusResult?.(outcome,now()-started,fresh,rechecking,unavailable);}
+    }
+    return {read,close,pipelineStopped};
+  }
+
+  async function inspect(root,step,session,expectedPid){
+    const polling=session??statusSession();
     const connection=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
+    let instance;
     try{
-      const status=await connection.request(['status','--project-path',root],{timeoutMs:20000});
-      const main=status.envelope.data.instances.filter(i=>i.role==='main'&&!path.relative(root,i.projectPath));
-      if(main.length!==1||!Number.isInteger(main[0].pid))throw Error('Expected one bound Editor for '+root);
+      instance=await polling.read(root,expectedPid);
+      // Do not submit another command to a domain the official status
+      // request has already identified as busy or shutting down.
+      if(['compiling','reloading'].includes(instance.state))
+        return {side:nameOf(root),pid:instance.pid,stable:false,pending:true,busy:'Unity status reports '+instance.state};
+      // The Pipeline may have stopped while status itself was in flight.
+      if(polling.pipelineStopped?.())return {side:nameOf(root),pid:instance.pid,stable:false,pending:true,
+        pendingCode:'PIPELINE_STOPPED',busy:pipelineWait};
       step?.('vm_auto_editor_state');
-      const {result:s}=await connection.automation('vm_auto_editor_state',{}, {timeoutMs:30000});
+      const {result:s}=await readState(root,'vm_auto_editor_state',()=>
+        connection.automation('vm_auto_editor_state',{}, {timeoutMs:30000}));
       if(!s?.projectPath||path.relative(root,s.projectPath)||typeof s.isPlaying!=='boolean')
         throw Error('Unconfirmed Editor identity for '+root);
-      const state={side:nameOf(root),pid:main[0].pid,playing:s.isPlaying,paused:s.isPaused,
+      const state={side:nameOf(root),pid:instance.pid,playing:s.isPlaying,paused:s.isPaused,
         stable:s.isIdle===true&&s.isCompiling===false&&s.isUpdating===false&&s.isChangingPlayMode===false,
         scene:s.activeScenePath,dirty:s.sceneDirty};
       if(!state.stable)state.busy=['isCompiling','isUpdating','isChangingPlayMode'].filter(key=>s[key]===true).join(', ')||
         (s.isIdle===false?'isIdle=false':'Idle state incomplete');
-      if(state.playing&&state.stable&&inspectHost)state.idleHost=await inspectHost(connection,state.side);
+      if(state.playing&&state.stable&&inspectHost){
+        // The project can distinguish an explicit startup failure from
+        // ordinary warmup in this same read. Neither can authorize a stop.
+        const failed=()=>{state.failedHost=true;};
+        state.idleHost=(await readState(root,'inspectHost',()=>inspectHost(connection,state.side,failed)))===true;
+        if(state.failedHost&&state.idleHost)throw Error('Conflicting listener observations.');
+      }
       return state;
     }catch(error){
-      const code=error.details?.response?.envelope?.errors?.[0]?.code;
-      if(code==='STATUS_NO_INSTANCES')return {side:nameOf(root),closed:true};
-      if(pendingEditor(error))return {side:nameOf(root),stable:false,pending:true,pendingCode:pendingCode(error)};
+      // A one-shot read can lose readiness after status confirmed the PID.
+      if(instance)error=boundReadError(error,instance.pid);
+      if(statusCode(error)==='STATUS_NO_INSTANCES')return {side:nameOf(root),closed:true};
+      if(pendingEditor(error))return {side:nameOf(root),stable:false,pending:true,pendingCode:pendingCode(error),
+        busy:readDetail(error)};
       throw error;
-    }finally{connection.close();}
+    }finally{
+      connection.close();
+      if(!session)polling.close();
+    }
   }
-  const inspectEditors=(mask,observe)=>Promise.all(selected(mask).map(async root=>{
+  const inspectEditors=(mask,observe,{session,before}={})=>Promise.all(selected(mask).map(async root=>{
     const side=nameOf(root);
-    const editor=await inspect(root,step=>observe?.(side,step));
+    const editor=await inspect(root,step=>observe?.(side,step),session,boundPid(before,root));
     observe?.(side,'observed',editor);
     return editor;
   }));
@@ -164,7 +343,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     if(spec.listener)return listenerIssue(spec.listener,states,before);
     if(spec.guardPeer&&!before)return listenerIssue({side:spec.guardPeer},states,null,true);
     const pending=states.find(s=>s.pending);
-    if(pending)return pending.side+' Unity CLI temporarily unreachable';
+    if(pending)return pending.side+' '+(pending.busy??'Unity CLI temporarily unreachable');
     if(spec.kind==='probe')return '';
     for(const s of states){
       const old=before?.find(item=>item.side===s.side);
@@ -181,9 +360,17 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(s.playing){
         const sharedHost=s.idleHost&&spec.allowHost&&!(spec.build&masks[s.side])&&
           (spec.kind==='open'||!old||old.playing);
-        if(!sharedHost&&s.idleHost===true)return s.side+' '+idlePlay+
-          (s.listenerOrigin?' (last verified by #'+s.listenerOrigin.seq+')':'')+
-          (s.dirty===false&&s.scene?'. For a paired migration use --idle-listener '+s.side+' '+s.scene:'');
+        if(!sharedHost&&s.idleHost===true){
+          const detail=s.side+' '+idlePlay+(s.listenerOrigin?' (last verified by #'+s.listenerOrigin.seq+')':'');
+          if(spec.test){
+            const peer=Object.keys(roots).find(role=>role!==s.side&&(masks[role]&spec.mask));
+            if(peer&&spec.allowHost&&(spec.build&masks[s.side]))return detail+
+              '. Requested compilation includes '+s.side+'. Wait for Edit Mode. If the listener already has the intended inputs, '+
+              'a new verify '+peer+' '+spec.kind+' request can reuse it after an idle check.';
+            return detail+'. This test requires Edit Mode.';
+          }
+          return detail+(s.dirty===false&&s.scene?'. For a paired migration use --idle-listener '+s.side+' '+s.scene:'');
+        }
         if(!sharedHost)return s.side+' '+outsidePlay;
       }
       if(old&&!old.closed&&old.playing&&!s.playing&&!spec.releaseHost)throw Error('A pre-existing listener was stopped.');
@@ -221,39 +408,87 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     }
   }
 
+  // script recompile_status is the one read-only command here that returns
+  // raw stdout. Require a completed process and an explicit busy envelope.
+  async function readCompilerStatus(request,started,expectedPid){
+    let raw,failure;
+    try{raw=await compilerReply(request,started);}
+    catch(error){
+      if(error.unresolvedPid||error.killed||error.signal||!Number.isInteger(error.code)||!error.stdout)throw error;
+      failure=error;
+      raw=error.stdout;
+    }
+    const result=JSON.parse(raw);
+    if(result?.success===false&&result.data==null&&notReady(result.errors))
+      throw boundReadError(new UnityCliError('cli_command_failed','STATUS_NOT_READY',{result}),expectedPid);
+    if(failure)throw failure;
+    return result;
+  }
+
+  async function reloadObservation(mask,prior,readRefresh,trace){
+    let current;
+    try{[current]=await readRefresh(mask);}
+    catch(error){
+      trace.refreshResult(pendingCode(error)??'error');
+      throw error;
+    }
+    trace.refreshResult(current.domains<=prior.domains?'previous_domain':
+      current.compilations!==prior.compilations+1?'unexpected_count':'confirmed');
+    if(current.domains<=prior.domains)return {waiting:'Waiting for domain > '+prior.domains+' (observed '+current.domains+
+      '), compilations '+current.compilations+' expected '+(prior.compilations+1)+'.'};
+    if(current.compilations!==prior.compilations+1)return {reason:'Unexpected compilation count.'};
+    return {after:current.domains};
+  }
+
   // Pipeline writes the completed result before domain reload. Its native
   // failure flag can still describe the previous compile during that interval.
-  async function confirmAfterReload(root,mask,prior,check,{readEditor,readRefresh,launch,sleep,expectedPid,now}){
+  async function confirmAfterReload(root,mask,prior,trace,options){
+    const session=statusSession(trace,options.now);
+    try{return await confirmStatus(root,mask,prior,trace,session,options);}
+    finally{session.close();}
+  }
+
+  async function confirmStatus(root,mask,prior,trace,session,{readEditor,readRefresh,launch,sleep,expectedPid,now}){
+    const {check}=trace;
     const deadline=now()+180000;
+    let paused=false;
     while(now()<deadline){
       const started=now();
+      const hold=session.pipelineStopped?.();
+      if(hold){
+        if(paused!==hold)check(hold,reloadWait(hold));
+        paused=hold;
+        await waitForNextProbe(started,1000,deadline,sleep,now);
+        continue;
+      }
+      paused=false;
       let unmet;
       try{
         check('status');
-        const editor=await readEditor(root,check);
+        const editor=await readEditor(root,check,session,expectedPid);
+        if(editor.pendingCode==='PIPELINE_STOPPED')continue;
         unmet=editorWait(editor);
         if(editor.closed||editor.playing||editor.paused)return {reason:unmet+' during reload confirmation.'};
         if(!editor.pending&&expectedPid&&editor.pid!==expectedPid)return {reason:'Editor instance changed during reload confirmation.'};
         if(!unmet){
           check('vm_pt_queue_refresh_state');
-          const [current]=await readRefresh(mask);
-          if(current.domains>prior.domains){
-            if(current.compilations!==prior.compilations+1)return {reason:'Unexpected compilation count.'};
+          const current=await reloadObservation(mask,prior,readRefresh,trace);
+          if(current.reason)return current;
+          if(!current.waiting){
             const request=launch(unity,['--json','--non-interactive','--no-banner','command',
               '--project-path',root,'--timeout','30','script','recompile_status'],
-              {windowsHide:true,timeout:35000,maxBuffer:4*1024*1024});
-            const raw=await compilerReply(request,pid=>check('recompile_status','',pid));
-            const {status,failed,errors,compilationFailed}=JSON.parse(raw);
-            return {before:prior.domains,after:current.domains,status,failed,compilationFailed,
+              {cwd:root,windowsHide:true,timeout:35000,maxBuffer:4*1024*1024});
+            const {status,failed,errors,compilationFailed}=await readCompilerStatus(request,
+              pid=>check('recompile_status','',pid),expectedPid);
+            return {editor,before:prior.domains,after:current.after,status,failed,compilationFailed,
               errors:Array.isArray(errors)?errors.slice(0,1).map(e=>String(e).slice(0,200)):null};
           }
-          unmet='Waiting for domain > '+prior.domains+' (observed '+current.domains+
-            '), compilations '+current.compilations+' expected '+(prior.compilations+1)+'.';
+          unmet=current.waiting;
         }
       }catch(error){
         if(error.unresolvedPid)throw error;
         if(!pendingEditor(error))return {reason:'Failed to confirm the post-reload status.'};
-        unmet='Unity CLI temporarily unreachable ('+pendingCode(error)+')';
+        unmet=unavailable(error);
       }
       check('retry_reload',unmet);
       await waitForNextProbe(started,2000,deadline,sleep,now);
@@ -267,6 +502,50 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(['passed','Passed','success','Success','ok'].some(key=>value[key]===false))return true;
     }
     return false;
+  }
+
+  const compileStatus=data=>['completed','up_to_date','failed','compiling','triggered','idle'].includes(data?.status)?
+    data.status:undefined;
+
+  // A short read-only preview for the owner. Unity may return data:null
+  // and only outer envelope errors. Never copy arbitrary reply metadata.
+  function compilerDiagnostics(reply){
+    const {data}=reply;
+    const count=value=>Number.isSafeInteger(value)&&value>=0?value:null;
+    const messages=[];
+    let truncated=false,remaining=16384;
+    function collect(errors){
+      if(!Array.isArray(errors))return;
+      for(const item of errors){
+        const message=typeof item==='string'?item:item?.message;
+        if(typeof message!=='string'){truncated=true;continue;}
+        const file=typeof item?.file==='string'?item.file:'';
+        const code=typeof item?.code==='string'?item.code:'';
+        const column=Number.isSafeInteger(item?.column)?','+item.column:'';
+        const location=file&&Number.isSafeInteger(item.line)?'('+item.line+column+')':'';
+        if(file.length>512||code.length>64)truncated=true;
+        const prefix=[file.slice(0,512)+location,code.slice(0,64)].filter(Boolean).join(' ');
+        for(let from=0;from<message.length;){
+          if(messages.length>=32){truncated=true;return;}
+          const newline=message.indexOf('\n',from);
+          const end=newline<0?message.length:newline;
+          const line=message.slice(from,Math.min(end,from+512)).trim();
+          if(end-from>512)truncated=true;
+          from=end+1;
+          if(!line)continue;
+          const text=prefix?prefix+' '+line:line;
+          if(text.length>512)truncated=true;
+          if(/jobAccessToken|job_access_token|cleanupToken|cleanup_token/i.test(text)){truncated=true;continue;}
+          const sample=text.slice(0,512);
+          remaining-=JSON.stringify(sample).length+1;
+          if(remaining<0){truncated=true;return;}
+          messages.push(sample);
+        }
+      }
+    }
+    collect(data?.errors);
+    collect(reply.errors);
+    return {status:compileStatus(data),errors:count(data?.summary?.errors),warnings:count(data?.summary?.warnings),messages,truncated};
   }
 
   function compilationOutput(results){
@@ -298,13 +577,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       const data=reply?.data;
       return {side,postReload,truncated:true,reply:{success:reply?.success===true,command:'recompile',
         errors:sample(reply?.errors??reply?.error,data?4500:27000),
-        data:data==null?null:{summary:{errors:data.summary?.errors,warnings:data.summary?.warnings},
+        data:data==null?null:{status:compileStatus(data),summary:{errors:data.summary?.errors,warnings:data.summary?.warnings},
           compiling:data.compiling,failed:data.failed,compilationFailed:data.compilationFailed,
           errors:sample(data.errors,21000),warnings:sample(data.warnings,2400)}}};
     }));
   }
   async function compile(mask,child,{launch=promisify(execFile),resources={},pendingBytes=()=>0,
-    readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,observers,editors,now=clockMs}={}){
+    readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,onCompiled,editors,now=clockMs}={}){
     const targets=selected(mask);
     function freeNow(){
       try{return (resources.free??availableBytes())-pendingBytes();}
@@ -327,11 +606,35 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       const report=(phase,pid=null,reason='')=>child(pid,{side,phase,reason});
       if(first&&unknown())return skip(side);
       report('preparing');
+      const expectedPid=boundPid(editors,root);
+      const counters=mask=>readRefresh(mask,editors);
       let prior;
       if(manual(target)){
-        // During first installation the marker may precede the new package.
-        // Without a baseline a flagged result must remain a failure.
-        try{[prior]=await readRefresh(target);}catch{prior=null;}
+        // The marker can precede the probe during first installation.
+        // A missing reply or failed identity check is not a missing probe.
+        let last;
+        try{
+          [prior]=await counterSnapshot(()=>counters(target),{now,sleep,
+            note:reason=>{last=reason;report('preparing',null,reason);},
+            recheck:async()=>{
+              const editor=await readEditor(root,undefined,undefined,expectedPid);
+              if(!editor.pending&&(!expectedPid||editor.pid!==expectedPid||editor.closed||editor.playing||
+                 editor.paused||editor.dirty===true)){
+                last='Editor changed before compilation.';
+                throw Error(last);
+              }
+              return editorWait(editor);
+            }});
+        }catch(error){
+          const installing=!last&&(error instanceof InactiveRefresh||
+            error.code==='automation_failed'&&error.details?.owner?.error?.code==='command_not_found'||
+            error.code==='cli_command_failed'&&error.details?.result?.errors?.[0]?.code==='COMMAND_NOT_FOUND');
+          if(!installing){
+            const issue='Not dispatched. Manual refresh baseline unconfirmed. '+(last??'Check the project and probe response.');
+            report('skipped',null,issue);
+            return {side,issue};
+          }
+        }
       }
       if(first&&!leader){
         // The read-only preflight may have been slow. Never rely on a sample
@@ -346,15 +649,16 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       // A large import can still be reloading at the old three-minute mark.
       // Give each Editor its own deadline. Never replay a timed-out mutation.
       const seconds=600;
-      const trace=compilerTiming(root,side,child,now);
+      const trace=compilerTiming(root,side,child,now,()=>validPid(expectedPid)&&alive(expectedPid));
+      const before=pipelineStamp(root);
       const request=launch(unity,['--json','--non-interactive','--no-banner','recompile',
-        '--project-path',root,'--timeout',String(seconds)],{windowsHide:true,timeout:(seconds+30)*1000,maxBuffer:4*1024*1024});
+        '--project-path',root,'--timeout',String(seconds)],{cwd:root,windowsHide:true,timeout:(seconds+30)*1000,maxBuffer:4*1024*1024});
       run.trace=trace;
       const raw=await compilerReply(request,trace.started,trace.exited);
       const reply=JSON.parse(raw);
       const data=reply?.data;
       const transportFailure=Array.isArray(reply?.errors)&&reply.errors.some(e=>
-        /TIMEOUT|DEADLINE|UNREACHABLE|LOST_CONNECTION/i.test(e?.code??''));
+        unansweredCommand(e)||/TIMEOUT|DEADLINE|UNREACHABLE|LOST_CONNECTION/i.test(e?.code??''));
       if(!reply||reply.command!=='recompile'||typeof reply.success!=='boolean'||data?.compiling===true||transportFailure){
         const issue=transportFailure?'CLI timeout or connection lost.':'Unexpected or incomplete recompile response.';
         trace.verdict('uncertain',issue);
@@ -362,13 +666,34 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       }
       // The compiler process has exited. Its Editor can still be reloading.
       // A read-only confirmation has its own tracked PID.
-      const expectedPid=editors?.find(editor=>editor.side===side)?.pid;
-      const postReload=prior&&data?.compilationFailed===true&&
-        compilationPassed({...reply,data:{...data,compilationFailed:false}})?
-        await confirmAfterReload(root,target,prior,trace.check,{readEditor,readRefresh,launch,sleep,expectedPid,now}):undefined;
+      let confirmedEditor,postReload;
+      if(prior&&data?.compilationFailed===true&&compilationPassed({...reply,data:{...data,compilationFailed:false}})){
+        // Keep the bound observation local. Only the counters and compiler
+        // status belong in the durable receipt, never scene or host details.
+        ({editor:confirmedEditor,...postReload}=await confirmAfterReload(root,target,prior,trace,
+          {readEditor,readRefresh:counters,launch,sleep,expectedPid,now}));
+      }
       const passed=compilationPassed(reply,postReload);
-      trace.verdict(passed?'succeeded':'failed',passed?'':postReload?.reason??'Unity reported a compilation failure.');
-      observers?.set(side,trace.inspect);
+      const locations=passed?undefined:collectCompilerErrors(root,reply,before);
+      trace.verdict(passed?'succeeded':'failed',passed?'':postReload?.reason??'Unity reported a compilation failure.',
+        null,compilerDiagnostics(reply),locations);
+      // An idle observation can still come from the previous domain. Require
+      // proof in this Editor's readback, never in the sibling's launch path.
+      const domain=prior&&passed&&!postReload&&data.status==='completed'?async()=>{
+        let observed;
+        try{observed=await reloadObservation(target,prior,counters,trace);}
+        catch(error){
+          if(!pendingEditor(error))throw error;
+          return {waiting:unavailable(error),lost:true};
+        }
+        if(observed.reason)throw Error(side+' '+observed.reason);
+        return observed;
+      }:undefined;
+      onCompiled?.(side,{record:trace.inspect,domain,statusResult:trace.statusResult,recheck:trace.recheck,
+        upToDate:passed&&validPid(expectedPid)&&data.status==='up_to_date'&&data.compilationFailed!==true,
+        confirmedEditor:passed&&validPid(expectedPid)&&confirmedEditor?.pid===expectedPid&&
+          confirmedEditor.side===side&&confirmedEditor.playing===false?confirmedEditor:undefined,
+        pipelineStopped:passed&&!postReload&&data.status==='completed'?trace.pipelineStopped:undefined});
       return {side,reply,postReload};
     }
     async function attempt(root,first){
@@ -435,5 +760,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   }
   const manualRequested=mask=>selected(mask).every(root=>fs.existsSync(path.join(root,'ProjectSettings','VMUnityManualRefresh.enabled')));
   const listenerClient=side=>createUnityCliClient({commandMode:'oneshot',projectPath:roots[side],executablePath:unity});
-  return {describe,revision,entryRevision,assemblies,loadedRevision,pendingSources,manualRequested,refreshState,inspectEditors,obstacle,compile,execute,pause,compilationPassed,compilationOutput,rejectedResult,pendingEditor,listenerClient};
+  return {describe,revision,entryRevision,assemblies,loadedRevision,pendingSources,manualRequested,refreshState,inspectEditors,
+    obstacle,compile,execute,pause,compilationPassed,compilationOutput,rejectedResult,pendingEditor,listenerClient,
+    counterSnapshot,statusSession};
 }

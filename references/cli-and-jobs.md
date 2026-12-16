@@ -11,6 +11,8 @@ unity --json command --project-path <absolute-project> <registered-command> -- <
 
 `--project-path` 属于声明它的子命令，不是 `unity` 的全局 option。命令参数只用当前 help/schema 的拼写，不能从 C# 字段名推断。所有变更命令按 contract 提交精确的 expected project path；dangerous contract 的确认参数也必须显式提供。
 
+将每个官方 CLI 子进程的工作目录设为目标 Unity 项目根目录，同时传递该项目的绝对 `--project-path`。在 Windows 全机枚举报错时，实测从另一项目的目录启动可能漏报仍可达的 Editor。共享客户端分别绑定每个 shell、重连和单次命令的 `cwd`，双端并行时不切换父进程目录。项目脚本仍从协调项目启动，传给 CLI 的文件参数宜使用绝对路径。
+
 可用 `UNITY_NO_CONSENT_PROMPT=1` 避免非交互流程卡住，但不能替用户选择 analytics opt-in/opt-out。项目名、basename、窗口标题和最近连接只供显示，不能代替绝对路径绑定。路径正确仍选错实例时修绑定 owner。
 
 ## 渐进发现

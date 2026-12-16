@@ -10,18 +10,28 @@ export function testPreparation(hook,projects,masks,actions){
     const editors=Object.keys(projects).filter(side=>spec.mask&masks[side]);
     return {spec:structuredClone(spec),projects:{...projects},editors};
   }
-  async function ready(spec){
-    if(!hook||!spec.test)return true;
-    const result=await hook.check(context(spec));
-    if(typeof result!=='boolean')throw Error('prepareTest.check must return true or false.');
-    return result;
+  // Only true admits a test. A project can identify stale products with
+  // short public codes, never an arbitrary diagnostic or filesystem path.
+  async function check(spec){
+    if(!hook||!spec.test)return;
+    const ctx=context(spec),editors=[...ctx.editors];
+    const result=await hook.check(ctx);
+    if(result===true)return;
+    if(result===false)return {issues:[],detail:''};
+    const code=value=>typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$/.test(value);
+    if(result?.ready!==false||!Array.isArray(result.issues)||!result.issues.length||result.issues.length>64||
+        result.issues.some(item=>!editors.includes(item?.side)||!code(item.product)||!code(item.reason)))
+      throw Error('prepareTest.check requires a boolean or a failed check with scoped product and reason codes.');
+    const issues=result.issues.map(({side,product,reason})=>({side,product,reason}));
+    const detail=issues.map(i=>i.side+'/'+i.product+' ('+i.reason+')').join(', ');
+    return {issues,detail:' '+(detail.length>900?detail.slice(0,900)+'…':detail)+'.'};
   }
   async function before(spec,describe,submit){
     if(!hook||!spec.test)return;
     if(preparing.getStore()||process.env.UNITY_QUEUE_PREPARING_TEST)
       throw Error('Test preparation cannot recursively request another test.');
     await preparing.run(true,async()=>{
-      if(await ready(spec))return;
+      if(!await check(spec))return;
       let active=true;
       const pending=[];
       function run(kind,args=[]){
@@ -46,8 +56,16 @@ export function testPreparation(hook,projects,masks,actions){
         const failed=completed.find(r=>r.status==='rejected');
         if(failed)throw failed.reason;
       }
-      if(!await ready(spec))throw Error('Prepared test inputs are still missing or stale. Test not submitted.');
+      const stale=await check(spec);
+      if(stale)throw Error('Prepared test inputs are still missing or stale.'+stale.detail+' Test not submitted.');
     });
   }
-  return {before,ready};
+  async function preview(spec){
+    if(hook?.preview!==true||!spec.test)return;
+    // Called by the submitter only after the independent worker has started.
+    // An advisory check can race an active writer. Never undo a live ticket.
+    try{return await check(spec);}
+    catch{return {issues:[],detail:' Check unavailable while edits are in flight.'};}
+  }
+  return {before,check,preview};
 }

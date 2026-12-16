@@ -28,7 +28,7 @@ export function startEvidence(root,side,marker,name='Editor.log'){
   }catch{return {side,marker,name,missing:true};}
 }
 
-export function readLogDelta(root,start,onLine){
+export function readLogDelta(root,start,onLine,limit=64*1024*1024){
   const {side,marker,identity,offset,partial,hash}=start;
   const incomplete=reason=>({side,marker,state:'incomplete',reason});
   if(start.missing)return incomplete('Editor log was unavailable at the start.');
@@ -38,6 +38,7 @@ export function readLogDelta(root,start,onLine){
         return incomplete('Editor log was replaced or truncated.');
       if(end===offset)return incomplete('No new Editor log bytes.');
       if(end-offset>64*1024*1024)return incomplete('Editor log delta exceeds 64 MiB.');
+      if(end-offset>limit)return incomplete('Editor log delta exceeds capture limit.');
       const buffer=Buffer.allocUnsafe(65536);
       // Only the first 192 bytes of each line are relevant. Ignore a line
       // already in progress at admission and matches inside stack traces.

@@ -40,11 +40,28 @@ export function inputRevision(roots,spec){
           const file=path.join(dir,entry.name);
           if(++count>524288||(chars+=file.length)>128000000)throw Error('Editor input inventory exceeds queue budget.');
           if(entry.isSymbolicLink())throw Error('Link in Editor inputs: '+file);
-          if(entry.isDirectory()){if(entry.name!=='.git')stack.push([file,depth+1]);continue;}
-          if(!/\.(cs|asmdef|asmref|rsp|dll|hlsl|cginc|shader|compute|bytes|unity|prefab|uxml|uss|json)$/i.test(file)&&
+          if(entry.isDirectory()){
+            if(entry.name!=='.git'){
+              stack.push([file,depth+1]);
+              if(spec.ordinaryBoundary)hash.update('directory\0'+file+'\n');
+            }
+            continue;
+          }
+          // A failed migration may replace one diagnosed C# source. Its
+          // expected bytes and metadata are verified separately on readback.
+          if(spec.omitSource===file)continue;
+          if(!spec.ordinaryBoundary&&!/\.(cs|asmdef|asmref|rsp|dll|hlsl|cginc|shader|compute|bytes|unity|prefab|uxml|uss|json)$/i.test(file)&&
               !file.startsWith(path.join(root,'ProjectSettings')+path.sep))continue;
           const stat=fs.lstatSync(file,{bigint:true});
-          const destination=/\.(cs|shader|hlsl|cginc|compute)$/i.test(file)?sources:hash;
+          const source=/\.(cs|shader|hlsl|cginc|compute)$/i.test(file);
+          const destination=source&&(!spec.ordinaryBoundary||file.startsWith(path.join(root,'Assets')+path.sep))?sources:hash;
+          // An exclusive edit can publish plugins, assets or import settings.
+          // Include the entire layout and non-source metadata in its boundary.
+          if(spec.ordinaryBoundary){
+            if(!stat.isFile())throw Error('Unknown Editor input '+file);
+            hash.update('file\0'+file+'\n');
+            destination.update(stat.ino+'\0'+stat.ctimeNs+'\0');
+          }
           destination.update(file+'\0'+stat.size+'\0'+stat.mtimeNs+'\n');
           if(buffer&&destination===sources){
             if(!stat.isFile()||(bytes+=Number(stat.size))>1024**3)throw Error('Invalid or oversized test source inventory.');

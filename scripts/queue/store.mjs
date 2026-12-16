@@ -4,6 +4,11 @@ import {mkdirSync,lstatSync} from 'node:fs';
 import path from 'node:path';
 import {observeUnityDispatch,UnityCliError} from '../unity-cli-client.mjs';
 import {availableBytes,MiB,offlineGrant} from './compile-budget.mjs';
+import {timingView,passTotals} from './compiler-timing.mjs';
+import {recordPublication} from './file-claims.mjs';
+import {compilerSites,recordNotice} from './compile-notices.mjs';
+import {recordCompilerErrors} from './compiler-errors.mjs';
+import {startHold,returnHold,holdLimit,trackReviewWait,endReviewWait} from './hold-progress.mjs';
 
 export const digest=text=>createHash('sha256').update(text).digest('hex');
 export const terminal=state=>['succeeded','failed','cancelled','stale'].includes(state);
@@ -14,14 +19,16 @@ export const alive=pid=>{
   catch(e){if(e.code==='ESRCH')return false;throw e;}
 };
 
-export function createStore(directory,allMask){
-  function databasePath(){
+export function createStore(directory,allMask,roots={}){
+  function databasePath(readOnly=false){
     const folder=directory;
-    mkdirSync(folder,{recursive:true});
+    if(!readOnly)mkdirSync(folder,{recursive:true});
+    else if(!lstatSync(folder,{throwIfNoEntry:false}))return;
     const file=path.join(folder,'EditorQueue.sqlite');
     if(lstatSync(folder).isSymbolicLink())throw Error('Queue folder must be local.');
     for(const suffix of ['','-journal','-wal','-shm']){
       const info=lstatSync(file+suffix,{throwIfNoEntry:false});
+      if(readOnly&&!suffix&&!info)return;
       if(info&&(!info.isFile()||info.nlink!==1))throw Error('Unsafe queue database path.');
     }
     return file;
@@ -30,9 +37,20 @@ export function createStore(directory,allMask){
   const fields='seq,id,owner,kind,mask,state,reason,created,started,finished,pid,child,code,requested,version';
   const maxActive=16,history=64;
   class Queue {
-    constructor(file=databasePath()){
+    static snapshot(read){
+      const file=databasePath(true);
+      if(!file)return [];
+      const db=new Queue(file,true);
+      try{
+        db.db.exec('BEGIN');
+        return read(db);
+      }finally{db.close();}
+    }
+    constructor(file=databasePath(),readOnly=false){
       const {DatabaseSync}=process.getBuiltinModule('node:sqlite');
-      this.db=new DatabaseSync(file,{timeout:5000});
+      this.db=new DatabaseSync(file,{timeout:5000,readOnly});
+      this.queries=new Map();
+      if(readOnly)return;
       this.db.exec(`
         PRAGMA busy_timeout=5000;
         PRAGMA foreign_keys=ON;
@@ -42,6 +60,65 @@ export function createStore(directory,allMask){
           state TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',created INTEGER NOT NULL,
           started INTEGER,finished INTEGER,pid INTEGER,child INTEGER,code INTEGER,
           requested TEXT,version TEXT,output TEXT,errors TEXT
+        );
+        CREATE TABLE IF NOT EXISTS worker_reloads(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          generation INTEGER NOT NULL,source TEXT NOT NULL,at INTEGER NOT NULL,nonce TEXT
+        );
+        CREATE TABLE IF NOT EXISTS edit_holds(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          since INTEGER,reviewAt INTEGER,event TEXT,stage TEXT,reported INTEGER,done INTEGER,total INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS git_publications(
+          id TEXT PRIMARY KEY,owner TEXT NOT NULL,started INTEGER NOT NULL,
+          mask INTEGER NOT NULL,scope TEXT NOT NULL,submodule TEXT,base TEXT
+        );
+        CREATE TABLE IF NOT EXISTS file_claims(
+          side TEXT NOT NULL,name TEXT NOT NULL,path TEXT NOT NULL,owner TEXT NOT NULL,
+          tag TEXT,seq INTEGER,expires INTEGER NOT NULL,PRIMARY KEY(side,name,owner)
+        );
+        CREATE INDEX IF NOT EXISTS file_expiry ON file_claims(expires);
+        CREATE TABLE IF NOT EXISTS file_shares(
+          side TEXT NOT NULL,name TEXT NOT NULL,owner TEXT NOT NULL,baseline TEXT NOT NULL,
+          PRIMARY KEY(side,name,owner),
+          FOREIGN KEY(side,name,owner) REFERENCES file_claims(side,name,owner) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS file_sections(
+          id TEXT PRIMARY KEY,side TEXT NOT NULL,name TEXT NOT NULL,requester TEXT NOT NULL,
+          expires INTEGER NOT NULL,body TEXT NOT NULL,UNIQUE(side,name,requester)
+        );
+        CREATE TABLE IF NOT EXISTS source_receipts(
+          side TEXT NOT NULL,path TEXT NOT NULL,id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          hash TEXT NOT NULL,basis TEXT NOT NULL,PRIMARY KEY(side,path)
+        );
+        CREATE TABLE IF NOT EXISTS test_prerequisites(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,stage TEXT NOT NULL,issues TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS compiler_notices(
+          side TEXT PRIMARY KEY,id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          observed INTEGER NOT NULL,report TEXT
+        );
+        CREATE TABLE IF NOT EXISTS patch_batches(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          parent TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,stage TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS migration_repairs(
+          id TEXT REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,pass TEXT NOT NULL,
+          editor_pid INTEGER NOT NULL,stamp TEXT NOT NULL,paths TEXT NOT NULL,
+          state TEXT NOT NULL,pid INTEGER,guard TEXT,PRIMARY KEY(id,side)
+        );
+        CREATE TABLE IF NOT EXISTS verification_links(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          parent TEXT NOT NULL,seq INTEGER NOT NULL,mask INTEGER NOT NULL,versions TEXT
+        );
+        CREATE TABLE IF NOT EXISTS verification_policies(
+          id TEXT PRIMARY KEY REFERENCES verification_links(id) ON DELETE CASCADE,
+          writers TEXT NOT NULL,guard TEXT,allowed INTEGER NOT NULL,files INTEGER NOT NULL,adopted INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS verification_changes(
+          id TEXT NOT NULL REFERENCES verification_links(id) ON DELETE CASCADE,
+          stage TEXT NOT NULL,observed INTEGER NOT NULL,items TEXT NOT NULL,compilers TEXT NOT NULL,
+          PRIMARY KEY(id,stage)
         );
         CREATE TABLE IF NOT EXISTS job_runs(
           id TEXT REFERENCES jobs(id) ON DELETE CASCADE,run TEXT NOT NULL,PRIMARY KEY(id,run)
@@ -59,9 +136,37 @@ export function createStore(directory,allMask){
           id TEXT NOT NULL,side TEXT NOT NULL,timing TEXT,previous TEXT,PRIMARY KEY(id,side),
           FOREIGN KEY(id,side) REFERENCES editor_compilers(id,side) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS compiler_diagnostics(
+          id TEXT NOT NULL,side TEXT NOT NULL,summary TEXT NOT NULL,PRIMARY KEY(id,side),
+          FOREIGN KEY(id,side) REFERENCES editor_compilers(id,side) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS offer_waits(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,blocker TEXT,since INTEGER,credit INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS migration_editors(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,editors TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS migration_pauses(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,since INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS ticket_handoffs(
+          id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,previous TEXT NOT NULL,successor TEXT NOT NULL,
+          transferred INTEGER NOT NULL,tag TEXT NOT NULL,files INTEGER NOT NULL,requests INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS review_events(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,entered INTEGER,acknowledged INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS compiler_error_sets(
+          id TEXT NOT NULL,side TEXT NOT NULL,pass INTEGER NOT NULL,summary TEXT NOT NULL,records BLOB NOT NULL,
+          PRIMARY KEY(id,side,pass),FOREIGN KEY(id,side) REFERENCES editor_compilers(id,side) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS listener_handoffs(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           side TEXT NOT NULL,editor_pid INTEGER NOT NULL,scene TEXT NOT NULL,stage TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS listener_peers(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          side TEXT NOT NULL,editor_pid INTEGER NOT NULL,scene TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS listener_receipts(
           id TEXT REFERENCES listener_handoffs(id) ON DELETE CASCADE,
@@ -78,7 +183,6 @@ export function createStore(directory,allMask){
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           script_code INTEGER,evidence TEXT,plan TEXT,released INTEGER
         )`);
-      this.queries=new Map();
     }
     sql(query){
       if(!this.queries.has(query))this.queries.set(query,this.db.prepare(query));
@@ -107,22 +211,205 @@ export function createStore(directory,allMask){
       this.mine(id,who);
       return this.sql('SELECT output,errors FROM jobs WHERE id=? AND owner=?').get(id,who);
     }
-    create({kind,mask,version,token,who=owner,args=[]}){
+    // Only an already sealed, non-migration owner can offer its last
+    // pre-refresh window. No patch text or worker proofs cross tickets.
+    pendingPatch(row){
+      return !!this.sql("SELECT 1 FROM jobs WHERE seq>? AND kind='patch' AND mask=? AND state='queued' LIMIT 1")
+        .get(row.seq,row.mask);
+    }
+    batchHost(id){
+      const row=this.read(id);
+      return (row.kind==='edit'&&row.state==='finishing'&&row.requested==='compile'||
+        row.kind==='compile'&&row.state==='running')&&this.window(id)&&!this.writer(row.mask)?row:null;
+    }
+    invitePatches(id,token){
+      return this.transaction(()=>{
+        const host=this.batchHost(id);
+        if(!host||!this.ownsWorker(id,token)||
+           this.sql('SELECT 1 FROM editor_compilers WHERE id=?').get(id))return [];
+        // A registered manifest already pinned the pre-compile revision.
+        // Leave patches in FIFO so independently verified changes can follow it.
+        if(host.kind==='edit'&&this.sql(`SELECT 1 FROM verification_links v
+          JOIN verification_policies p ON p.id=v.id JOIN jobs j ON j.id=v.id
+          WHERE v.parent=? AND p.allowed<>0 AND j.finished IS NULL`).get(id))return [];
+        const active=this.sql(`SELECT seq,id,kind,state,mask,created,pid FROM jobs WHERE finished IS NULL
+          AND (mask & ?)<>0 AND id<>? ORDER BY seq`).all(host.mask,id);
+        const invited=[];
+        for(const row of active){
+          // Never move a patch ahead of an older waiter or across a test.
+          // For an exclusive edit the patch must predate the write grant.
+          if(row.seq<host.seq||row.kind!=='patch'||row.mask!==host.mask||row.state!=='queued'||!row.pid||
+             host.kind==='edit'&&row.created>=host.started)break;
+          this.sql("INSERT INTO patch_batches(id,parent,stage) VALUES(?,?,'offered')").run(row.id,id);
+          invited.push(row.id);
+        }
+        return invited;
+      });
+    }
+    ownsWorker(id,token){
+      return !!this.sql('SELECT 1 FROM jobs WHERE id=? AND pid=? AND proof=?').get(id,process.pid,digest(token));
+    }
+    patchInvitation(id){
+      return this.sql(`SELECT b.parent,b.stage,p.seq,p.pid FROM patch_batches b JOIN jobs p ON p.id=b.parent
+        JOIN jobs j ON j.id=b.id WHERE b.id=? AND j.state='queued' AND p.state IN ('finishing','running')`).get(id);
+    }
+    acknowledgePatch(id,token,parent){
+      return !!this.sql(`UPDATE patch_batches SET stage='ready' WHERE id=? AND parent=? AND stage='offered'
+        AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND pid=? AND proof=? AND state='queued' AND kind='patch')`)
+        .run(id,parent,id,process.pid,digest(token)).changes;
+    }
+    grantPatch(parent,token,id){
+      return this.transaction(()=>{
+        const host=this.batchHost(parent);
+        if(!host||!this.ownsWorker(parent,token))throw Error('Lost pre-compile ownership.');
+        const first=this.sql(`SELECT id FROM jobs WHERE id<>? AND finished IS NULL AND (mask & ?)<>0
+          ORDER BY seq LIMIT 1`).get(parent,host.mask);
+        return first?.id===id&&!!this.sql("UPDATE patch_batches SET stage='granted' WHERE parent=? AND id=? AND stage='ready'")
+          .run(parent,id).changes;
+      });
+    }
+    joinPatch(id,token,parent,version){
+      return this.transaction(()=>{
+        const offer=this.patchInvitation(id);
+        if(offer?.parent!==parent||offer.stage!=='granted'||!this.batchHost(parent)||!alive(offer.pid))return false;
+        const claimed=this.sql(`UPDATE jobs SET state='running',started=?,reason='' WHERE id=? AND pid=? AND proof=?
+          AND kind='patch' AND state='queued' AND version=?`).run(Date.now(),id,process.pid,digest(token),version);
+        if(!claimed.changes)return false;
+        this.sql("UPDATE patch_batches SET stage='joined' WHERE id=?").run(id);
+        return true;
+      });
+    }
+    closeInvitations(parent){
+      // Serialized against joinPatch. Either the publisher owns its file
+      // writes and must be drained, or no late worker can start publishing.
+      this.sql("DELETE FROM patch_batches WHERE parent=? AND stage<>'joined'").run(parent);
+    }
+    patchBatch(id){
+      const patches=this.sql(`SELECT j.id,j.seq,j.state FROM patch_batches b JOIN jobs j ON b.id=j.id
+        WHERE b.parent=? AND b.stage='joined' ORDER BY j.seq`).all(id);
+      const parent=this.sql(`SELECT j.id,j.seq,j.state FROM patch_batches b JOIN jobs j ON b.parent=j.id
+        WHERE b.id=? AND b.stage='joined'`).get(id);
+      return patches.length?{patches}:parent?{compileTicket:parent}:{};
+    }
+    rebindCompile(id,token,version){
+      if(!this.sql(`UPDATE jobs SET version=? WHERE id=? AND pid=? AND proof=? AND state='running' AND kind='compile'
+        AND NOT EXISTS(SELECT 1 FROM editor_compilers WHERE id=?)`).run(version,id,process.pid,digest(token),id).changes)
+        throw Error('Cannot bind the combined compilation inputs.');
+    }
+    verification(id,includeGuard=false){
+      const link=this.sql(`SELECT v.parent AS id,v.seq,v.mask,v.versions,p.writers,p.allowed,p.files,p.adopted,
+        CASE WHEN ? THEN p.guard END AS guard FROM verification_links v
+        LEFT JOIN verification_policies p ON p.id=v.id WHERE v.id=?`).get(Number(includeGuard),id);
+      if(!link)return;
+      for(const key of ['versions','writers','guard'])if(link[key])link[key]=JSON.parse(link[key]);
+      return link;
+    }
+    // Persist manifest indices, optional line ranges and observed ticket relations.
+    // Scanning sources is done before the transaction. A compiler that
+    // used the same Editor is not evidence of authorship of any file.
+    recordChanges(row,report){
+      if(!report?.changes.length)return;
+      const {changes,stage,observed}=report;
+      const link=this.verification(row.id);
+      const sides=new Set(changes.map(c=>c.side)),tickets=new Map();
+      const runs=this.sql(`SELECT j.id,j.seq,j.kind,c.side,c.phase FROM editor_compilers c
+        JOIN jobs j ON c.id=j.id WHERE c.phase IN ('succeeded','failed')
+        AND (j.id=? OR j.id=? OR c.finished BETWEEN ? AND ?) ORDER BY j.seq,c.side`)
+        .all(link.id,row.id,row.created,observed);
+      for(const {id,seq,kind,side,phase} of runs){
+        if(!sides.has(side))continue;
+        if(!tickets.has(id)){
+          const relation=id===link.id?'finish':id===row.id?'verification':
+            link.writers?.some(w=>w.seq===seq)?'prior-writer':'same-editor';
+          const {patches}=this.patchBatch(id);
+          tickets.set(id,{id,seq,kind,relation,patches:patches?.map(p=>p.seq),sides:[]});
+        }
+        tickets.get(id).sides.push({side,phase});
+      }
+      const items=changes.map(c=>[c.index,Number(c.metadata),c.change,...(c.lines?[c.lines]:[])]);
+      this.sql('INSERT INTO verification_changes VALUES(?,?,?,?,?)')
+        .run(row.id,stage,observed,JSON.stringify(items),JSON.stringify([...tickets.values()]));
+    }
+    protectedChanges(id){
+      const reports=this.sql(`SELECT c.stage,c.observed,c.items,c.compilers FROM verification_changes c
+        JOIN jobs j ON j.id=c.id WHERE j.owner=? AND c.id=? ORDER BY c.observed,c.rowid`).all(owner,id);
+      if(!reports.length)return;
+      const {guard}=this.verification(id,true);
+      return reports.map(({stage,observed,items,compilers})=>({
+        stage,observed,compilerTickets:JSON.parse(compilers),
+        files:JSON.parse(items).map(([index,metadata,change,lines])=>{
+          const {side,path}=guard.files[index];
+          return {side,path:path+(metadata?'.meta':''),change,...(lines?{lines}:{})};
+        })
+      }));
+    }
+    finalizing(row){
+      if(row.kind==='edit')return row.state==='finishing'&&row.requested==='compile';
+      if(row.kind!=='migration')return false;
+      if(row.state==='finishing')return row.requested==='final';
+      // A failed acquisition may also be restoring the listener. Only a
+      // migration which actually granted a source window can be finishing.
+      return row.state==='running'&&!!this.window(row.id)?.loaded&&
+        ['checking_restore','restoring','restored'].includes(this.listener(row.id)?.stage);
+    }
+    heldFinish(id,mask,who=owner){
+      const row=this.mine(id,who);
+      if(row.state!=='held'||!['edit','migration'].includes(row.kind)||!(row.mask&mask))
+        throw Error('Combined submission requires a held exclusive edit or migration in the verification scope.');
+      return row;
+    }
+    create({kind,mask,version,token,who=owner,args=[],followFinish=false,test,build,latest,guard,finishWith}){
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       const runs=new Set(JSON.stringify(args).toLowerCase().match(/run-[0-9a-f]{32}/g)??[]);
       if(runs.size>32)throw Error('At most 32 run directories per ticket.');
       const id=randomUUID();
       return this.transaction(()=>{
-        const active=this.sql('SELECT owner,mask,kind FROM jobs WHERE finished IS NULL').all();
+        // The parent worker can only observe the final request together with
+        // its FIFO successor. Any admission or insert error rolls back both.
+        if(finishWith!==undefined){
+          const parent=this.heldFinish(finishWith,mask,who);
+          if(!followFinish||test!==true||!build||latest&&latest!==finishWith)
+            throw Error('Combined submission requires a verification of this finish.');
+          if(parent.kind==='migration')this.#beginMigrationPass(finishWith,'final',who);
+          else this.finishEdit(finishWith,true,who);
+        }
+        const active=this.sql('SELECT id,seq,owner,mask,kind,state,requested FROM jobs WHERE finished IS NULL ORDER BY seq').all();
+        const edits=active.filter(job=>job.owner===who&&['edit','migration','write'].includes(job.kind)&&(job.mask&mask));
+        if((latest||guard)&&(!latest||!followFinish||!guard?.files?.length||!guard.mask||!test||!build||
+           edits.length!==1||edits[0].id!==latest||(guard.mask&mask&build&edits[0].mask)!==guard.mask))
+          throw Error('--follow-latest requires the specified active finish and a protected source manifest. No test submitted.');
+        if(finishWith!==undefined&&(edits.length!==1||edits[0].id!==finishWith))
+          throw Error('Cannot bind this verification to exactly one edit batch.');
+        if(followFinish&&!edits.length)return; // Ordinary verification needs its normal preparation first.
         if(active.length>=maxActive)throw Error('Queue is full. Inspect status before submitting again.');
-        if(active.some(job=>job.owner===who&&['edit','migration','write'].includes(job.kind)&&(job.mask&mask)))
-          throw Error('Finish your existing edit batch before starting another job.');
+        const parent=edits[0];
+        if(parent){
+          if(!followFinish||edits.length!==1||test!==true||!build||!this.finalizing(parent))
+            throw Error('Finish your existing edit batch before starting another job.');
+          const existing=this.sql(`SELECT v.id FROM verification_links v JOIN jobs j ON j.id=v.id
+            WHERE v.parent=? AND j.finished IS NULL`).get(parent.id);
+          if(existing)throw Error('A verification is already queued for this finish. Check '+existing.id+'.');
+        }
         if(kind==='write'&&this.writeBlocker(mask))return null;
         const now=Date.now();
         this.sql(`INSERT INTO jobs(id,owner,kind,mask,proof,state,created,version)
           VALUES(?,?,?,?,?,?,?,?)`)
           .run(id,who,kind,mask,digest(token),kind==='write'?'held':'queued',now,version);
-        if(kind==='write')this.sql('UPDATE jobs SET started=? WHERE id=?').run(now,id);
+        if(parent){
+          const overlap=parent.mask&mask;
+          this.sql('INSERT INTO verification_links(id,parent,seq,mask) VALUES(?,?,?,?)')
+            .run(id,parent.id,parent.seq,overlap);
+          // Snapshot possible writers in the same transaction that reserves
+          // the real queue position. A writer can still cancel or change nothing.
+          const writers=active.filter(p=>p.id!==parent.id&&(p.mask&overlap)&&['edit','migration','patch','write'].includes(p.kind))
+            .map(({seq,kind,mask})=>({seq,kind,mask:mask&overlap}));
+          if(writers.length||guard)this.sql('INSERT INTO verification_policies(id,writers,guard,allowed,files) VALUES(?,?,?,?,?)')
+            .run(id,JSON.stringify(writers),guard?JSON.stringify(guard):null,guard?.mask??0,guard?.files.length??0);
+        }
+        if(kind==='write'){
+          this.sql('UPDATE jobs SET started=? WHERE id=?').run(now,id);
+          startHold(this,id,now);
+        }
         for(const run of runs)this.sql('INSERT INTO job_runs(id,run) VALUES(?,?)').run(id,run);
         return id;
       });
@@ -132,6 +419,30 @@ export function createStore(directory,allMask){
       const row=this.sql(`SELECT j.id FROM jobs j JOIN job_runs r ON j.id=r.id
         WHERE j.finished IS NULL AND r.run=? LIMIT 1`).get(run.toLowerCase());
       if(row)throw Error('Run is still referenced by Editor ticket '+row.id);
+    }
+    reloadInfo(id){
+      const row=this.sql('SELECT generation,source,at,nonce IS NOT NULL AS pending FROM worker_reloads WHERE id=?').get(id);
+      if(row)return {...row,pending:!!row.pending};
+    }
+    reloadable(id,token){
+      return this.sql("SELECT 1 FROM jobs WHERE id=? AND pid=? AND owner=? AND proof=? AND started IS NULL "+
+        "AND child IS NULL AND requested IS NULL AND state IN ('queued','waiting','checking')").get(id,process.pid,owner,digest(token));
+    }
+    reserveReload(id,token,source){
+      return this.transaction(()=>{
+        if(!this.reloadable(id,token))return;
+        const current=this.reloadInfo(id);
+        if(current?.pending)throw Error('A replacement worker already owns this handoff.');
+        if(current?.generation>=2)return {limit:true};
+        const nonce=randomUUID();
+        this.sql('INSERT OR REPLACE INTO worker_reloads(id,generation,source,at,nonce) VALUES(?,?,?,?,?)')
+          .run(id,(current?.generation??0)+1,source.slice(0,128),Date.now(),digest(nonce));
+        return {nonce};
+      });
+    }
+    adoptReload(id,token,nonce){
+      return this.transaction(()=>!!this.reloadable(id,token)&&!!this.sql(
+        'UPDATE worker_reloads SET nonce=NULL WHERE id=? AND nonce=?').run(id,digest(nonce)).changes);
     }
     register(id,token){
       return this.sql("UPDATE jobs SET pid=? WHERE id=? AND proof=? AND state='queued' AND pid IS NULL")
@@ -221,12 +532,16 @@ export function createStore(directory,allMask){
       return this.sql(`UPDATE jobs SET state='waiting',reason=? WHERE id=? AND proof=? AND pid=?
         AND state='checking'`).run(reason,id,digest(token),process.pid).changes===1;
     }
-    claim(id,token){
+    claim(id,token,offer=false){
       // FIFO among eligible jobs. A younger job may already own the Editor
       // when an older parked ticket wakes up. Never preempt that owner.
       return this.transaction(()=>{
         const row=this.read(id);
-        if(!['queued','waiting'].includes(row.state)||this.blocker(row))return false;
+        if(!['queued','waiting'].includes(row.state))return false;
+        const blocking=this.blocker(row);
+        if(offer&&['edit','migration'].includes(row.kind)&&this.ownsWorker(id,token))
+          trackReviewWait(this,row,blocking);
+        if(blocking)return false;
         return this.sql(`UPDATE jobs SET state='checking' WHERE id=? AND proof=? AND pid=?
           AND state IN ('queued','waiting')`).run(id,digest(token),process.pid).changes===1;
       });
@@ -244,10 +559,20 @@ export function createStore(directory,allMask){
           AND state='ready' AND CAST(requested AS INTEGER)>?`).run(id,who,Date.now()).changes)
         throw Error('A current ready ticket from this conversation is required.');
     }
-    start(id,token,version){
-      return this.sql(`UPDATE jobs SET state=CASE WHEN kind IN ('edit','migration') THEN 'held' ELSE 'running' END,
-        started=?,reason='',version=? WHERE id=? AND proof=? AND pid=? AND state='checking'`)
-        .run(Date.now(),version,id,digest(token),process.pid).changes===1;
+    start(id,token,version,adopted=0){
+      if(adopted)return this.transaction(()=>{
+        if(!this.start(id,token,version))return false;
+        if(!this.sql('UPDATE verification_policies SET adopted=? WHERE id=? AND (allowed & ?)=? AND guard IS NOT NULL')
+            .run(adopted,id,adopted,adopted).changes)throw Error('Verification scope changed.');
+        return true;
+      });
+      if(!this.db.isTransaction)return this.transaction(()=>this.start(id,token,version));
+      const at=Date.now();
+      const grant=this.sql(`UPDATE jobs SET state=CASE WHEN kind IN ('edit','migration') THEN 'held' ELSE 'running' END,
+        started=?,reason='',version=? WHERE id=? AND proof=? AND pid=? AND state='checking' RETURNING state`)
+        .get(at,version,id,digest(token),process.pid);
+      if(grant?.state==='held')startHold(this,id,at);
+      return !!grant;
     }
     listener(id){
       return this.sql('SELECT side,editor_pid AS editorPid,scene,stage FROM listener_handoffs WHERE id=?').get(id);
@@ -273,14 +598,17 @@ export function createStore(directory,allMask){
     }
     listenerReceipt(id,token,action,polling){
       // Keep the complete private poll route with the ticket, never in status,
-      // logs or stdout. Bounded by two native jobs and normal history expiry.
+      // logs or stdout. Prior recovery attempts expire with this ticket.
       const data=JSON.stringify(polling);
       if(data.length>65536||!this.sql(`INSERT INTO listener_receipts(id,action,polling)
           SELECT id,?,? FROM jobs WHERE id=? AND proof=? AND pid=? AND kind='migration'
           AND state='running' AND requested='native'`).run(action,data,id,digest(token),process.pid).changes)
         throw Error('Cannot preserve the listener receipt.');
     }
-    beginListener(id,token,host){
+    listenerPeer(id){
+      return this.sql('SELECT side,editor_pid AS pid,scene FROM listener_peers WHERE id=?').get(id);
+    }
+    beginListener(id,token,host,peer){
       return this.transaction(()=>{
         const changed=this.sql(`UPDATE jobs SET state='running',started=?,reason='Stopping verified idle listener'
           WHERE id=? AND proof=? AND pid=? AND mask=3 AND kind='migration' AND state='checking'
@@ -288,6 +616,7 @@ export function createStore(directory,allMask){
           .run(Date.now(),id,digest(token),process.pid).changes;
         if(!changed)return false;
         this.sql('INSERT INTO listener_handoffs VALUES(?,?,?,?,?)').run(id,host.side,host.pid,host.scene,'stopping');
+        if(peer)this.sql('INSERT INTO listener_peers VALUES(?,?,?,?)').run(id,peer.side,peer.pid,peer.scene);
         return true;
       });
     }
@@ -304,13 +633,18 @@ export function createStore(directory,allMask){
         this.sql('UPDATE listener_handoffs SET stage=? WHERE id=?').run(stage,id);
       });
     }
-    admitMigration(id,token,loaded){
+    admitMigration(id,token,loaded,recovered=false){
       this.transaction(()=>{
-        if(this.listener(id)?.stage!=='stopped'||!this.sql(`UPDATE jobs SET state='held',reason=''
+        const listener=this.listener(id);
+        const settled=listener?listener.stage==='stopped':recovered==='resume'&&
+          this.sql("SELECT 1 FROM migration_editors WHERE id=?").get(id);
+        if(!settled||this.writer(this.read(id).mask)||!this.sql(`UPDATE jobs SET state='held',reason='',code=NULL
             WHERE id=? AND kind='migration' AND state='running' AND proof=? AND pid=?
             AND child IS NULL AND requested IS NULL`).run(id,digest(token),process.pid).changes)
           throw Error('Cannot grant migration before the listener is settled.');
+        if(recovered)this.sql('UPDATE refresh_windows SET loaded=NULL WHERE id=?').run(id);
         this.publish(id,token,loaded);
+        startHold(this,id,Date.now(),recovered==='resume'?'migration-resumed':recovered?'listener-recovered':'granted');
       });
     }
     child(id,pid,progress){
@@ -318,9 +652,13 @@ export function createStore(directory,allMask){
         this.sql("UPDATE jobs SET child=? WHERE id=? AND state IN ('running','finishing')").run(pid,id);
         return;
       }
-      this.transaction(()=>this.compilerProgress(id,pid,progress));
+      const {phase,side,diagnostics}=progress;
+      const sample=phase==='failed'&&diagnostics&&Object.hasOwn(roots,side)&&this.read(id).requested!=='checkpoint'?
+        compilerSites(roots[side],diagnostics):undefined;
+      const correlate=this.transaction(()=>this.compilerProgress(id,pid,progress,sample));
+      return correlate?.();
     }
-    compilerProgress(id,pid,{side,phase,reason='',timing}){
+    compilerProgress(id,pid,{side,phase,reason='',timing,diagnostics,locations},sample){
       const now=Date.now(),done=['succeeded','failed','uncertain','skipped'].includes(phase);
       // NULL explicitly retires a drained process. A lost worker never makes
       // that transition, so recovery still checks every outstanding PID.
@@ -332,27 +670,44 @@ export function createStore(directory,allMask){
           reason=excluded.reason`)
         .run(side,phase,pid,phase==='waiting'?null:now,done?now:null,reason.slice(0,320),id,process.pid);
       if(!result.changes)throw Error('Lost Editor ownership during compilation.');
+      // Publish once with the verdict. Probe updates never rewrite the sample.
+      if(diagnostics){
+        if(phase==='failed'&&locations)diagnostics={...diagnostics,locations:recordCompilerErrors(this,id,side,locations)};
+        this.sql('INSERT INTO compiler_diagnostics VALUES(?,?,?)').run(id,side,JSON.stringify(diagnostics));
+      }
       if(timing||phase==='waiting'||phase==='preparing'){
         this.sql(`INSERT INTO compiler_times(id,side,timing) VALUES(?,?,?)
           ON CONFLICT(id,side) DO UPDATE SET previous=CASE WHEN excluded.timing IS NULL
             THEN COALESCE(timing,previous) ELSE previous END,timing=excluded.timing`)
           .run(id,side,timing?JSON.stringify(timing):null);
       }
+      return recordNotice(this,id,side,phase,timing,sample,now,roots[side]);
     }
-    compilers(id){
+    compilers(id,details=true){
       const rows=this.sql(`SELECT c.side,c.phase,c.pid,c.started AS startedAt,c.finished AS finishedAt,
-        c.reason,t.timing,t.previous,j.state FROM editor_compilers c JOIN jobs j ON j.id=c.id
+        c.reason,t.timing,t.previous,j.state,j.kind,
+        CASE WHEN j.owner=? AND ? THEN d.summary END AS diagnostics
+        FROM editor_compilers c JOIN jobs j ON j.id=c.id
         LEFT JOIN compiler_times t ON t.id=c.id AND t.side=c.side
-        WHERE c.id=? ORDER BY c.side`).all(id);
-      return rows.map(({timing,previous,state,...row})=>{
-        if(previous)row.previousTiming=JSON.parse(previous);
+        LEFT JOIN compiler_diagnostics d ON d.id=c.id AND d.side=c.side
+        WHERE c.id=? ORDER BY c.side`).all(owner,Number(details),id);
+      return rows.map(({timing,previous,state,kind,diagnostics,...row})=>{
+        if(diagnostics)row.diagnostics=JSON.parse(diagnostics);
+        if(previous)row.previousTiming=timingView(JSON.parse(previous),false);
         if(timing){
-          row.timing=JSON.parse(timing);
-          if(row.timing.step&&['running','finishing'].includes(state))
-            row.timing.stepElapsedMs=Math.max(0,Date.now()-row.timing.stepSince);
+          const live=['running','finishing'].includes(state);
+          row.timing=timingView(JSON.parse(timing),live);
+          if(row.timing.peerCheck&&!row.timing.peerCheck.verifiedAt)
+            row.editorCheck=live?'rechecking':'unconfirmed';
+          else if(row.timing.exitToResultMs!=null)row.editorCheck=row.timing.verifiedAt!=null?'verified':
+            live?'pending':'unconfirmed';
         }else if(['succeeded','failed','skipped'].includes(row.phase)||row.phase==='confirming'&&!alive(row.pid)){
           // Older workers retained the departed recompile PID here.
           row.pid=null;
+        }
+        if(kind==='migration'&&(previous||timing)){
+          row.totals=passTotals(row.previousTiming,row.timing);
+          if(row.previousTiming)delete row.previousTiming.totals;
         }
         return row;
       });
@@ -376,7 +731,8 @@ export function createStore(directory,allMask){
       });
     }
     hasLiveProcess(row,isAlive=alive){
-      return [row.pid,row.child,...this.compilers(row.id).map(c=>c.pid)].some(pid=>pid&&isAlive(pid));
+      const repairs=this.sql("SELECT pid FROM migration_repairs WHERE id=? AND state='writing'").all(row.id);
+      return [row.pid,row.child,...this.compilers(row.id,false).map(c=>c.pid),...repairs.map(r=>r.pid)].some(pid=>pid&&isAlive(pid));
     }
     armTest(id,token,plan){
       const result=this.sql(`INSERT INTO test_reports(id,plan)
@@ -409,11 +765,14 @@ export function createStore(directory,allMask){
         return plan;
       });
     }
-    abortRelease(id,token,drift){
+    abortRelease(id,token,drift,report){
       this.transaction(()=>{
         const row=this.sql(`UPDATE jobs SET requested=NULL WHERE id=? AND proof=? AND child=?
           AND state='running' AND requested='releasing'`).run(id,digest(token),process.pid);
-        if(row.changes&&drift)this.sql('UPDATE refresh_windows SET pending=2 WHERE id=?').run(id);
+        if(row.changes&&drift){
+          this.sql('UPDATE refresh_windows SET pending=2 WHERE id=?').run(id);
+          this.recordChanges(this.read(id),report);
+        }
       });
     }
     releaseSide(id,token,evidence){
@@ -440,15 +799,51 @@ export function createStore(directory,allMask){
     }
     requestMigration(id,stage,who=owner){
       if(!['checkpoint','final'].includes(stage))throw Error('Invalid migration stage.');
+      this.transaction(()=>this.#beginMigrationPass(id,stage,who));
+    }
+    #beginMigrationPass(id,stage,who){
       if(!this.sql(`UPDATE jobs SET state='finishing',code=NULL,reason='',requested=?
           WHERE id=? AND owner=? AND kind='migration' AND state='held'`).run(stage,id,who).changes)
         throw Error('Only an open migration batch can request compilation.');
+      const at=Date.now(),hold=this.sql('SELECT reviewAt FROM edit_holds WHERE id=?').get(id);
+      if(hold?.reviewAt!=null&&at>=hold.reviewAt)throw Error('Migration edit time expired. Check reviews before continuing.');
+      this.sql('INSERT OR REPLACE INTO migration_pauses VALUES(?,?)').run(id,at);
+      // A new wait can start before the worker sees the request or the
+      // writers finish. Do not present the previous pass as this one.
+      this.sql('DELETE FROM compiler_diagnostics WHERE id=?').run(id);
+      this.sql('DELETE FROM migration_repairs WHERE id=?').run(id);
+      for(const {side,timing,previous} of this.sql('SELECT side,timing,previous FROM compiler_times WHERE id=? AND timing IS NOT NULL').all(id)){
+        const pass=JSON.parse(timing);
+        pass.totals=passTotals(previous&&timingView(JSON.parse(previous),false),timingView(pass,false));
+        this.sql('UPDATE compiler_times SET previous=?,timing=NULL WHERE id=? AND side=?').run(JSON.stringify(pass),id,side);
+      }
+      this.sql(`UPDATE editor_compilers SET phase='pending',started=NULL,finished=NULL,reason='',pid=NULL
+        WHERE id=? AND finished IS NOT NULL`).run(id);
+    }
+    // Resolve the edge atomically with this attempt, including a return to
+    // held for repairs. The bound copy survives expiration of parent history.
+    settleVerification(parent,state,versions){
+      const child=this.sql(`SELECT v.id,v.seq FROM verification_links v JOIN jobs j ON j.id=v.id
+        WHERE v.parent=? AND j.state='queued' AND v.versions IS NULL`).get(parent);
+      if(!child)return;
+      if(state==='succeeded'&&versions){
+        this.sql('UPDATE verification_links SET versions=? WHERE id=?').run(JSON.stringify(versions),child.id);
+      }else{
+        this.sql("UPDATE jobs SET state='stale',code=1,reason=?,finished=? WHERE id=?")
+          .run('Cannot verify finish #'+child.seq+' ('+state+'). No test dispatched.',Date.now(),child.id);
+      }
     }
     resumeMigration(id,token,{code,output,reason}){
-      if(!this.sql(`UPDATE jobs SET state='held',requested=NULL,child=NULL,code=?,output=?,reason=?
-          WHERE id=? AND proof=? AND pid=? AND kind='migration' AND state='finishing'`)
-        .run(code,output.slice(-65536),reason.slice(0,1200),id,digest(token),process.pid).changes)
-        throw Error('Lost migration ticket.');
+      this.transaction(()=>{
+        const {requested}=this.read(id);
+        if(!this.sql(`UPDATE jobs SET state='held',requested=NULL,child=NULL,code=?,output=?,reason=?
+            WHERE id=? AND proof=? AND pid=? AND kind='migration' AND state='finishing'`)
+          .run(code,output.slice(-65536),reason.slice(0,1200),id,digest(token),process.pid).changes)
+          throw Error('Lost migration ticket.');
+        returnHold(this,id,requested);
+        this.settleVerification(id,'final compile failed');
+        this.trimHistory();
+      });
     }
     finishEdit(id,compile,who=owner){
       this.mine(id,who);
@@ -461,16 +856,33 @@ export function createStore(directory,allMask){
       if(!this.complete(id,'cancelled',{reason:'Cancelled before execution.',code:130},['queued','waiting','checking','ready']))
         throw Error('Cancellation is only safe before dispatch. A running job retains ownership through cleanup.');
     }
-    complete(id,state,{reason='',code=1,output='',errors='',pending=false}={},from=['running','finishing']){
+    trimHistory(){
+      this.sql('DELETE FROM jobs WHERE seq IN (SELECT seq FROM jobs WHERE finished IS NOT NULL ORDER BY finished DESC,seq DESC LIMIT -1 OFFSET ?)')
+        .run(history);
+    }
+    prerequisiteReport(id){
+      const row=this.sql('SELECT stage,issues FROM test_prerequisites WHERE id=?').get(id);
+      if(row)return {stage:row.stage,issues:JSON.parse(row.issues)};
+    }
+    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,published,protectedReport,prerequisites,reviewOwner,reviewCheck}={},from=['running','finishing']){
       if(!terminal(state)&&state!=='review')throw Error('Invalid outcome.');
       return this.transaction(()=>{
         const current=this.read(id);
-        if(!from.includes(current.state))return false;
+        if(!from.includes(current.state)||reviewOwner!==undefined&&current.owner!==reviewOwner||
+           reviewCheck&&!reviewCheck(current))return false;
+        this.sql('UPDATE worker_reloads SET nonce=NULL WHERE id=? AND nonce IS NOT NULL').run(id);
+        this.recordChanges(current,protectedReport);
+        if(state==='stale'&&prerequisites)this.sql('INSERT INTO test_prerequisites VALUES(?,?,?)')
+          .run(id,prerequisites.stage,JSON.stringify(prerequisites.issues));
+        if(current.kind==='patch'&&state==='succeeded'&&published)recordPublication(this,current,published);
         if(pending)this.sql('UPDATE refresh_windows SET pending=1 WHERE id=?').run(id);
         this.sql(`UPDATE jobs SET state=?,reason=?,code=?,finished=?,output=?,errors=? WHERE id=?`)
-          .run(state,reason.slice(0,1200),code,terminal(state)?Date.now():null,output.slice(-65536),errors.slice(-32768),id);
-        this.sql('DELETE FROM jobs WHERE seq IN (SELECT seq FROM jobs WHERE finished IS NOT NULL ORDER BY finished DESC,seq DESC LIMIT -1 OFFSET ?)')
-          .run(history);
+          .run(state,reason.slice(0,1200),code,terminal(state)?Date.now():null,(output??'').slice(-65536),(errors??'').slice(-32768),id);
+        if(current.state==='review')endReviewWait(this,id);
+        if(state==='review')this.sql('INSERT OR REPLACE INTO review_events(id,entered) VALUES(?,?)').run(id,Date.now());
+        if(current.kind==='edit'||current.kind==='compile')this.closeInvitations(id);
+        if(current.kind==='migration'||current.kind==='edit')this.settleVerification(id,state,code===0&&compiled);
+        this.trimHistory();
         return true;
       });
     }
@@ -484,7 +896,7 @@ export function createStore(directory,allMask){
           continue;
         }
         if(row.kind==='write'){
-          if(Date.now()-row.created>=1800000)
+          if(Date.now()-row.created>=holdLimit)
             this.complete(row.id,'review',{reason:'Open source batch timed out. Check its writer before refreshing.'},['held']);
           continue;
         }

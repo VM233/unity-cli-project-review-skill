@@ -1,0 +1,137 @@
+// A side's latest actionable C# failure. Queue-local hints only. The
+// compiler, file contact and recorded publisher are independent identities.
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {createHash} from 'node:crypto';
+import {parseCompilerSite} from './compiler-errors.mjs';
+
+const lifetime=24*60*60*1000;
+const has=(db,name)=>!!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+const key=s=>[s.path,s.line,s.column,s.code].join('\0');
+
+// Parse only the location prefix. Never forward messages, absolute paths,
+// native receipts, arbitrary command output or a guessed line author.
+export function compilerSites(root,diagnostics){
+  const sites=new Map();
+  for(const raw of diagnostics?.messages??[]){
+    if(typeof raw!=='string'||raw.length>512||!raw.isWellFormed())continue;
+    const site=parseCompilerSite(root,raw);
+    if(!site)continue;
+    sites.set(key(site),site);
+    if(sites.size>=32)break;
+  }
+  return [...sites.values()];
+}
+
+// Publish locations synchronously. Read file identities independently of the
+// compiler, its sibling and the Editor checks. A late read has no rights over
+// the next pass or even the same ticket after it returns to its writer.
+async function sourceHash(root,relative,budget){
+  const file=path.join(root,relative);
+  if(relative.split('/').length>64||await fs.realpath(file)!==file)return;
+  const before=await fs.lstat(file);
+  if(!before.isFile()||before.nlink!==1||before.size>4*1024*1024||budget.remaining<before.size)return;
+  budget.remaining-=before.size;
+  const handle=await fs.open(file,'r');
+  try{
+    const current=await handle.stat();
+    if(current.ino!==before.ino||current.dev!==before.dev||current.size!==before.size||
+       !current.isFile()||current.nlink!==1)return;
+    const bytes=Buffer.allocUnsafe(current.size);
+    let start=0;
+    while(start<bytes.length){
+      const {bytesRead}=await handle.read(bytes,start,bytes.length-start,start);
+      if(!bytesRead)return;
+      start+=bytesRead;
+    }
+    const after=await fs.lstat(file);
+    if(after.ino===before.ino&&after.dev===before.dev&&after.ctimeMs===before.ctimeMs&&
+       after.size===before.size&&after.nlink===1&&after.isFile())
+      return createHash('sha256').update(bytes).digest('hex');
+  }finally{await handle.close();}
+}
+
+async function correlate(db,root,id,side,at,pass,sample,prior){
+  const budget={remaining:16*1024*1024};
+  const active=()=>db.db.isOpen&&db.sql("SELECT 1 FROM compiler_notices n JOIN jobs j ON j.id=n.id "+
+    "JOIN editor_compilers c ON c.id=n.id AND c.side=n.side WHERE n.id=? AND n.side=? AND n.observed=? "+
+    "AND n.rowid=? AND c.phase='failed' AND c.finished=? AND j.state IN ('running','finishing') "+
+    "AND NOT EXISTS(SELECT 1 FROM migration_repairs r WHERE r.id=n.id AND r.side=n.side AND r.state<>'open')")
+    .get(id,side,at,pass,at);
+  // At most 32 distinct paths. A delayed reader never holds a transaction
+  // or withholds an unrelated publisher's match.
+  await Promise.allSettled([...new Set(sample.map(s=>s.path))].map(async relative=>{
+    const hash=await sourceHash(root,relative,budget);
+    if(!hash||!db.db.isOpen)return;
+    db.transaction(()=>{
+      if(!active())return;
+      const write=db.sql("SELECT r.basis,j.seq,j.owner FROM source_receipts r JOIN jobs j ON j.id=r.id "+
+        "WHERE r.side=? AND r.path=? AND r.hash=? AND j.created>?").get(side,relative,hash,at-lifetime);
+      for(const site of sample)if(site.path===relative){
+        const old=prior.find(s=>s.hash===hash&&key(s)===key(site));
+        site.hash=hash;
+        site.write=write;
+        site.firstSeq=old?.firstSeq??site.firstSeq;
+        site.occurrences=(old?.occurrences??0)+1;
+      }
+      db.sql('UPDATE compiler_notices SET report=? WHERE side=? AND id=? AND observed=?')
+        .run(JSON.stringify(sample),side,id,at);
+    });
+  }));
+}
+
+// Store one bounded bulletin per role. Pass resets must not erase a failed
+// final compile while its owner is repairing or retrying. No checkpoint can
+// generate a bulletin or resolve an earlier one.
+export function recordNotice(db,id,side,phase,timing,sample,at,root){
+  const clear=phase==='succeeded'&&timing?.verifiedAt!=null;
+  if(!clear&&!(phase==='failed'&&sample?.length))return;
+  const job=db.read(id);
+  if(job.kind==='migration'&&job.requested!=='final')return;
+  const previous=db.sql('SELECT id,observed,report FROM compiler_notices WHERE side=?').get(side);
+  if(clear&&previous?.id===id&&!previous.report)return;
+  if(!clear)for(const site of sample){
+    site.firstSeq=job.seq;
+    site.occurrences=1;
+  }
+  const pass=db.sql('INSERT OR REPLACE INTO compiler_notices(side,id,observed,report) VALUES(?,?,?,?)')
+    .run(side,id,at,clear?null:JSON.stringify(sample));
+  if(clear)return;
+  const prior=previous?.report&&previous.observed>at-lifetime?JSON.parse(previous.report):[];
+  // Failure to observe bytes never becomes a compiler failure or author claim.
+  return ()=>correlate(db,root,id,side,at,pass.lastInsertRowid,sample,prior);
+}
+
+// Mixed worker versions are possible. An older compiler has no file
+// fingerprints. Never assign a writer retroactively from the checkout.
+function legacyResult(db,side,since){
+  return db.sql("SELECT j.seq,j.owner,c.finished AS observed,c.phase,d.summary FROM editor_compilers c "+
+    "JOIN jobs j ON j.id=c.id JOIN compiler_times t ON t.id=c.id AND t.side=c.side "+
+    "LEFT JOIN compiler_diagnostics d ON d.id=c.id AND d.side=c.side "+
+    "WHERE c.side=? AND c.finished>? AND (j.kind<>'migration' OR j.state='succeeded') "+
+    "AND ((c.phase='failed' AND d.summary IS NOT NULL) OR "+
+    "(c.phase='succeeded' AND json_extract(t.timing,'$.verifiedAt') IS NOT NULL)) "+
+    "ORDER BY c.finished DESC,j.seq DESC LIMIT 1").get(side,since);
+}
+
+export function compilerNotices(db,roots,sides,who,now=Date.now()){
+  const output=[],current=has(db,'compiler_notices'),claims=has(db,'file_claims');
+  const legacy=['editor_compilers','compiler_times','compiler_diagnostics'].every(table=>has(db,table));
+  for(const side of sides){
+    const stored=current&&db.sql('SELECT j.seq,j.owner,n.observed,n.report FROM compiler_notices n '+
+      'JOIN jobs j ON j.id=n.id WHERE n.side=? AND n.observed>?').get(side,now-lifetime);
+    const older=legacy&&legacyResult(db,side,stored?.observed??now-lifetime);
+    const row=older||stored;
+    if(!row||(older?row.phase!=='failed':!row.report))continue;
+    const sites=older?compilerSites(roots[side],JSON.parse(row.summary)):JSON.parse(row.report);
+    if(!sites.length)continue;
+    const errors=sites.map(({hash,...site})=>{
+      const contacts=claims?db.sql('SELECT owner FROM file_claims WHERE side=? AND name=? AND expires>? ORDER BY owner')
+        .all(side,site.path.toLowerCase(),now).map(c=>c.owner):[];
+      return {...site,contacts,mine:site.write?.owner===who||contacts.includes(who)};
+    });
+    output.push({side,seq:row.seq,observed:row.observed,legacy:!!older,compiledByMe:row.owner===who,
+      mine:errors.some(e=>e.mine),errors});
+  }
+  return output;
+}

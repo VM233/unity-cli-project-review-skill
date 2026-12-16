@@ -1,0 +1,167 @@
+// A follow-up may adopt new inputs only on explicitly compiled Editors.
+// This is a read-only inventory. No source bodies or absolute paths are stored.
+import fs from 'node:fs';
+import {isUtf8} from 'node:buffer';
+import path from 'node:path';
+import {createHash} from 'node:crypto';
+
+export async function readManifest(stream,target='--follow-latest'){
+  if(stream.isTTY)throw Error('Pipe a JSON array of paths into '+target+'.');
+  let length=0;
+  const chunks=[];
+  for await(const chunk of stream){
+    if((length+=chunk.length)>256*1024)throw Error('Path manifest exceeds 256 KiB.');
+    chunks.push(chunk);
+  }
+  try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));}
+  catch{throw Error('Expected a UTF-8 JSON array of paths.');}
+}
+
+function checkPath(relative,hashOnly=false){
+  const extension=hashOnly?/\.(asset|mat|shader|hlsl|cginc|compute|shadergraph|shadersubgraph|shadervariants|meta)$/i:
+    /\.(cs|shader|hlsl|cginc|compute|asmdef|asmref|rsp)$/i;
+  if(typeof relative!=='string'||relative.length>512||!relative.isWellFormed()||!relative.startsWith('Assets/')||
+     !extension.test(relative)||/\.meta\.meta$/i.test(relative)||
+     relative.split('/').some(p=>!p||/^[. ]|[. ~]$|[\\:*?"<>|\x00-\x1f]/.test(p)||
+       /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(p)))
+    throw Error('Expected an Assets-relative source, or a supported hashOnly asset or metadata file.');
+}
+
+const inventoryBytes=256*1024;
+const maxRows=Math.floor(inventoryBytes/47); // 44 base64 characters + JSON framing per SHA-256
+const digest=bytes=>bytes===null?null:createHash('sha256').update(bytes).digest('hex');
+
+// Optional diagnostics only. Hash exactly the bytes used for the whole-file
+// verdict, including a UTF-8 BOM, each LF/CRLF and a missing final newline.
+function lineHashes(bytes,budget){
+  if(bytes===null)return [];
+  if(!isUtf8(bytes)||bytes.includes(0))throw Error('reviewLines requires UTF-8 text.');
+  const rows=[];
+  for(let at=0;at<bytes.length;){
+    if(++budget.rows>maxRows)throw Error('reviewLines exceeds the 256 KiB diagnostic budget. Select fewer files.');
+    const lf=bytes.indexOf(10,at),end=lf<0?bytes.length:lf+1;
+    const row=bytes.subarray(at,end);
+    const cr=row.indexOf(13);
+    if(cr>=0&&cr!==lf-at-1)throw Error('reviewLines requires LF or CRLF endings.');
+    rows.push(createHash('sha256').update(row).digest('base64'));
+    at=end;
+  }
+  return rows;
+}
+
+// Trim equal edges, then align unchanged lines by longest common subsequence.
+// Bound work across the entire check. Large rewrites get an explicitly
+// enclosing interval, never a claim that every line inside it changed.
+export function lineChanges(before,after,budget){
+  let start=0,n=before.length,m=after.length;
+  while(start<n&&start<m&&before[start]===after[start])start++;
+  while(n>start&&m>start&&before[n-1]===after[m-1]){n--;m--;}
+  const range=(i,j,x,y)=>({oldStart:i+1,oldCount:x-i,newStart:j+1,newCount:y-j});
+  const outer=mode=>({mode,ranges:[range(start,start,n,m)]});
+  if(n===start||m===start)return n===m?{mode:'unavailable'}:outer('ranges');
+  const width=m-start+1,cells=(n-start+1)*width;
+  if(cells>budget.cells)return outer('enclosing');
+  budget.cells-=cells;
+  const lengths=new Uint16Array(cells);
+  const offset=(i,j)=>(i-start)*width+j-start;
+  for(let i=n-1;i>=start;i--)for(let j=m-1;j>=start;j--){
+    const k=offset(i,j);
+    lengths[k]=before[i]===after[j]?1+lengths[k+width+1]:Math.max(lengths[k+width],lengths[k+1]);
+  }
+  const ranges=[];
+  for(let i=start,j=start;i<n||j<m;){
+    if(i<n&&j<m&&before[i]===after[j]){i++;j++;continue;}
+    const a=i,b=j;
+    while((i<n||j<m)&&(i===n||j===m||before[i]!==after[j])){
+      const k=offset(i,j);
+      if(j===m||i<n&&lengths[k+width]>=lengths[k+1])i++;
+      else j++;
+    }
+    ranges.push(range(a,b,i,j));
+  }
+  return {mode:'ranges',ranges};
+}
+
+function readInput(root,relative,budget){
+  let file=root,stat;
+  for(const part of relative.split('/')){
+    file=path.join(file,part);
+    stat=fs.lstatSync(file,{throwIfNoEntry:false});
+    if(!stat)return null;
+    if(stat.isSymbolicLink())throw Error('Linked verification input.');
+  }
+  if(!stat.isFile()||stat.nlink!==1||stat.size>8*1024*1024||fs.realpathSync.native(file)!==file)
+    throw Error('Expected a canonical single-link file of at most 8 MiB.');
+  if((budget.bytes+=stat.size)>128*1024*1024)throw Error('Protected inputs exceed 128 MiB.');
+  return fs.readFileSync(file);
+}
+
+export function captureManifest(roots,masks,scope,build,items,stamp){
+  if(!Array.isArray(items)||!items.length||items.length>2048)throw Error('Register 1 to 2048 protected paths within the 256 KiB limit.');
+  const files=[],seen=new Set(),versions={},budget={bytes:0,rows:0};
+  let mask=0;
+  for(const item of items){
+    const {side,path:relative,sha256,absent=false,reviewLines=false,hashOnly=false}=item??{};
+    if(typeof side!=='string'||!Object.hasOwn(roots,side)||!(scope&masks[side])||typeof absent!=='boolean'||
+       typeof reviewLines!=='boolean'||typeof hashOnly!=='boolean'||reviewLines&&(absent||hashOnly)||
+       hashOnly&&!absent&&sha256===undefined||
+       Object.keys(item).some(k=>!['side','path','sha256','absent','reviewLines','hashOnly'].includes(k))||
+       sha256!==undefined&&(absent||typeof sha256!=='string'||!/^[0-9a-f]{64}$/i.test(sha256)))
+      throw Error('Expected side and path in the finishing scope. A hashOnly item needs sha256 or absent and cannot use reviewLines.');
+    checkPath(relative,hashOnly);
+    const key=side+'\0'+relative.toLowerCase();
+    if(seen.has(key))throw Error('Duplicate protected path '+relative);
+    seen.add(key);
+    const bytes=readInput(roots[side],relative,budget),hash=digest(bytes);
+    if((hash===null)!==absent||sha256!==undefined&&sha256.toLowerCase()!==hash)
+      throw Error('Protected input did not match at submission: '+side+'/'+relative);
+    // An exact leaf adds a veto only. It never allows a new scope to
+    // adopt later input, or makes a standalone sidecar a source file.
+    const entry={side,path:relative,hash};
+    if(hashOnly)entry.hashOnly=true;
+    else entry.meta=digest(readInput(roots[side],relative+'.meta',budget));
+    if(reviewLines)entry.rows=lineHashes(bytes,budget);
+    files.push(entry);
+    if(!hashOnly)mask|=masks[side];
+  }
+  if(!(mask&build))throw Error('Protect at least one source on an Editor that this verification will compile.');
+  for(const side of Object.keys(roots))if(mask&masks[side])versions[side]=stamp(side);
+  const guard={files,versions,mask:mask&build};
+  if(Buffer.byteLength(JSON.stringify(guard))>inventoryBytes)throw Error('Protected inventory exceeds 256 KiB.');
+  return guard;
+}
+
+// One bounded pass. Even when the source changed or could not be read,
+// its metadata and all other protected inputs still need their own verdict.
+export function manifestIssue(roots,masks,scope,guard,changes=[]){
+  if(!guard)return '';
+  const budget={bytes:0,rows:0,cells:4*1024*1024};
+  for(const [index,{side,path:relative,hash,meta,rows,hashOnly=false}] of guard.files.entries()){
+    if(Object.hasOwn(roots,side)&&!(scope&masks[side]))continue;
+    let valid=Object.hasOwn(roots,side);
+    try{checkPath(relative,hashOnly);}catch{valid=false;}
+    for(const metadata of hashOnly?[false]:[false,true]){
+      const expected=metadata?meta:hash;
+      let change='unverified',bytes;
+      if(valid)try{
+        bytes=readInput(roots[side],relative+(metadata?'.meta':''),budget);
+        const actual=digest(bytes);
+        if(actual===expected)continue;
+        change=actual===null?'removed':expected===null?'added':'modified';
+      }catch{/* Preserve the failure without exposing local paths or contents. */}
+      const item={index,side,metadata,change};
+      if(!metadata&&rows){
+        try{
+          item.lines=change==='unverified'?{mode:'unavailable'}:lineChanges(rows,lineHashes(bytes,budget),budget);
+        }catch{item.lines={mode:'unavailable'};}
+      }
+      changes.push(item);
+    }
+  }
+  if(!changes.length)return '';
+  const {index,side,metadata,change}=changes[0];
+  const label=change==='unverified'?'Cannot confirm protected input':
+    metadata?'Protected metadata changed':'Protected input changed';
+  return label+': '+side+'/'+guard.files[index].path+(metadata?'.meta':'')+
+    (changes.length>1?' (+'+(changes.length-1)+' more, see protectedChanges)':'');
+}

@@ -6,11 +6,128 @@
 $q = Join-Path $env:USERPROFILE '.codex/skills/unity-cli-project-review/scripts/editor-queue.mjs'
 $p = (Get-Item -LiteralPath '.').FullName # 在 Unity 根目录运行
 node $q --project $p status
+node $q --project $p notices
 node $q --project $p help
 node $q --project $p manual
 ```
 
 没有登记的项目按规范化根路径各用一份本机队列，数据库在用户本地的 `VMUnityAutomation/EditorQueue/<路径摘要>`。脚本从项目根的 `Tools` 选择。若项目提供 `Tools/EditorQueue.json`，其中 `coordinator` 为相对路径，指向本项目或同级协调项目，`scope` 指明当前角色。两边必须共同指向协调方 `Tools/Verification/EditorQueue.mjs` 导出的 `projects` 和 `editorQueue`。使用 [createEditorQueue](../scripts/queue/queue.mjs) 注册角色、领域入口、检查及存储位置。绑定有误须修正，禁止另起影子队列。双端联动选 `both`，本端编译和写入默认只取当前角色。单项目角色为 `project`。独立项目不共享锁。
+
+## 等待期间更新工具
+
+升级后创建的后台进程在取得执行权和派工前比对启动时实际载入的本地 JS 模块及 JSON 模块。项目入口间接导入的准备脚本也在其中。单张票最多跟踪 256 个文件、合计 16 MiB。启动后才动态载入的文件、普通数据文件和外部程序不在这份清单中，仍由相应的输入检查负责。
+
+未派工时发现模块内容改变或消失，进程会在同一 PID 内重新加载入口，用原票、原队位、原所有者、原保护清单和原补丁重新检查准入。检查中碰到旧路径错误也会先复核模块。通过 `status <id>` 查看 `workerReload` 的 `generation`（本票第几次重载）、`source`（发现变更的文件名）、`at`（时间戳）和 `pending`（等待接手）。重载不延长排队时限。
+
+最多重载两次。继续变动、操作范围或项目绑定改变、领取确认期间换版时，票会失效，核对后重新提交。已开始的执行、持票写入及监听恢复不切换执行者。原生操作结果不明时仍按 `review` 处理。升级前已启动的进程和历史终态票不会自动重跑。
+
+## 跨票文件归属
+
+编辑器票管导入和测试。文件登记用于说明哪个对话还在处理哪些路径，写票结束、测试完成或队列清空后仍可查询。拆分、移动时同时列出旧路径与新路径。先在票外查目标与现有改动，再登记要处理的部分。提交前再查一次，逐段核对实际差异和暂存区。只提交本人负责的改动，完成提交或明确交接后归还登记。
+
+```powershell
+# 在项目根目录沿用上文的 $q 和 $p。单项目用 project，已绑定双端的共用路径用 both
+$scope = 'both'
+$paths = @('Assets/Common/Plant.cs','Assets/Common/PlantView.cs')
+node $q --project $p files
+node $q --project $p files check $scope @paths
+if ($LASTEXITCODE) { throw '先核对冲突与既有差异，再选择独立路径' }
+node $q --project $p files claim $scope --tag 植物表现 @paths
+if ($LASTEXITCODE) { throw '查看 changed 与 conflicts，分开处理已登记和待协调的路径' }
+# 按下节取得相应写票。提交前再次执行 files check
+# 交付后另行执行 node $q --project $p files release $scope @paths
+```
+
+- `files` 列出有效登记，含对话的 `owner` 摘要、`mine`、可选任务名 `tag`、最近自动登记的票序号 `seq` 和到期时间 `expires`（UTC 毫秒）。摘要沿用票的标识。未提供 `CODEX_THREAD_ID` 的普通终端共用本机终端身份。写票收到 `fileNotice` 时，可查同端其他对话的登记。
+- `files check` 按目标所在的 Git 仓库或子模块查文件及对应 `.meta`，再读当前登记。看 `files[].changes[].xy` 的两列 Git 状态，前一列是暂存区，后一列是工作树，`??` 为未跟踪，`!!` 为忽略。发现他人登记 `other-owner`、无登记的已有变化 `unclaimed-change` 或无法可靠读取 Git `git-unavailable` 时，列出 `conflicts` 并返回退出码 3。检查目录的导入信息时，明确传 `Assets/目录.meta`，只查所属父仓的这个文件，不展开目录或子模块。目录不存在时也可以按这个精确路径查删除状态。Git 状态只表示本次查询所见，不能证明作者、文件存在或内容未变。历史未登记的差异保留原状，不按最近的票追认。
+- `files claim` 登记或续期。遇他人登记时返回 3，并跳过冲突文件，其余路径照常登记。双端 `both` 对同一相对路径一起决定，两端任一有冲突便都跳过该路径。已协调的共同文件可用 `files share` 并列登记，各自保留记录，按区段核对并错开实际写入。`--tag` 可放在 claim 或 share 的角色后，限 48 个文字、数字、点、下划线或短横线。只写简短任务名。
+- `files release` 只归还当前身份指定的路径。登记自最后一次登记起 24 小时有效，跨日工作可续期。到期只撤下提示，不能据此清理、覆盖或提交该文件。登记独立于票据历史，不申请或归还 Editor，不代替手动刷新、写票、原文匹配、编译和版本复核。
+- 角色必须明确。同一子模块的两个检出用 `both`，单端文件用实际角色。两边相对路径不同时分别登记。每次传 1 到 512 个项目相对文件名，用正斜线，范围为 `Assets`、`Packages`、`ProjectSettings`、`Tools`、`Docs`。文件与其 `.meta` 合并登记，大小写不区分。只匹配精确路径。长清单可将 UTF-8 JSON 字符串数组经标准输入传给 `-`，例如 `ConvertTo-Json -InputObject $paths -Compress | node $q --project $p files check $scope -`。
+- 直接写入前自行登记。提交 `patch` 时若目标已有他人登记，命令会在标准错误流提示，仍按正常队列和原文检查执行。需要避免同文件写入时在提交前查清。补丁及提前修复 `repair` 经写入和读回成功后，按实际写入端自动登记文件，保留已有登记。只读测试、编译和保护清单不登记。自动登记只表明该票写过该路径，同文件其他差异仍需单独核对。
+
+### 共享文件的提交回执
+
+使用 `files share` 时，`sharedBases` 给出所在仓库、当前提交、文件和对应 `.meta` 的 Git 对象号。队列为当时的每个登记者分别保留首次共享的基线。续期不覆盖，另一方归还登记也不会清掉本人的基线。只存路径和版本信息。旧版登记没有历史基线，需要继续协作的文件可重新 `share`，从这次观察开始核对。
+
+本人运行 `files`、`files check`、`files release` 和 `publish begin/check/verify` 时查看 `sharedReview`。发布检查包含所选端上本人仍在共享的文件，即使本次没暂存它。双方分别在自己的命令回执中收到提示。已有的暂存冲突和分段许可仍单独判定。即使 `verified=true` 或已指定 `--reviewed-shared`，推送前也要复查提示，尤其是从工作区验证到提交之间的差异。
+
+- `newly-tracked` 表示原来不在提交中的路径现已进入 HEAD，`head-blob-changed` 和 `removed-from-head` 分别表示内容改变和删除。仅 `head-moved` 表示提交前移，这个文件的对象号仍相同。核对 `baseHead`、`head`，在 `repo` 指向的检出中以完整提交号查依赖。子模块还须核对父仓的 gitlink。
+- `vsHead` 对比当前提交与工作区，`vsIndex` 对比暂存版本与工作区。看 `ranges` 的旧端和工作区起始行、行数。首次提交前出现 `partial-index` 时，先核实暂存版本缺少的行。`worktree-diff` 只表示差异，不能推断作者。区间为 `enclosing`、有省略项、文件过大或 Git 状态不可确认时，逐段人工核实。共享检查的 Git 查询共用 10 秒预算，超出时标为不可确认。每次最多读 32 MiB 工作文件、32 个差异对象，单文件 2 MiB，每项最多显示 32 段。申请发布权前先读共享提示，取得发布权后仍须执行 `publish check` 核对最新版本。
+- 工作区测试通过后，仍要对实际提交做只读检查。用 `git --no-optional-locks show <提交号>:<仓库内路径>` 查看提交内容，用 `git --no-optional-locks grep -n -F -e <旧引用> <提交号> -- <范围>` 查旧路径，再用 `git --no-optional-locks cat-file -e <提交号>:<依赖路径>` 确认新依赖已入库。需要补交时重新核准行和发布范围，不要直接整文件暂存。
+
+### 同文件分段与交接
+
+若一份已有改动的文件还要参与全局迁移，先在票外用 `files lines` 对照工作区与所在仓库的 HEAD。行号从 1 开始，按当前工作区升序指定。例中 `$file` 是待协调的项目相对路径，`$role` 是单端角色，`$lines` 为 `'20,100-102'` 这样的字符串。工具只读文件、Git 工作区及索引，交接记录保存在本地队列。不会自动修改、暂存、提交文件或联系其他聊天。
+
+```powershell
+node $q --project $p files lines $role $file $lines
+# 先查看 route、reason、mapping 和现有登记。已落盘的等行替换在两条命令末尾都加 --existing
+node $q --project $p files propose $role $file $lines --tag include-move
+# 原登记者查看 sections 中 awaitingMe 的项，再用请求 id 确认
+node $q --project $p files check $role $file
+node $q --project $p files accept $requestId
+# 仅发起者在 split 获得全部确认、完成写入后执行
+node $q --project $p files review $requestId
+```
+
+1. `route=split` 表示所选行可以对应到基线行 `baseLine`。默认只提议尚未改动的行。已经完成的独立替换用 `--existing`，要求每个选定行都在等行数的替换区间内。只能在确认实际内容后接受，工具无法判定作者。未跟踪、已有改动重叠、插入删除混杂或无法精确对齐时采用 `route=owner`，由唯一的其他登记者处理请求并负责文件和 `.meta` 的提交。未跟踪文件不能拆成两个首次提交。已有暂存或合并冲突时先核清索引。
+2. 发起者用短任务名说明意图。原登记者在 `files`、`files check` 查 `sections`。待确认的请求也会在 `status` 标准错误流和领票时的 `sectionRequests` 提示。接受前核对工作文件、原差异、任务名和拟提交范围。所有其他有效登记者都接受才进入 `accepted`。交回原登记者的请求进入 `assigned`，发起者不能代提。登记续期、人员或文件版本改变后重新核对，必要时关闭重提。因协作需要等待时先在票外准备，禁止持有发布权等回复。
+3. 确认只表示协作约定。按原规则用 `files share` 并列登记，持相应写票后再写入。未写入时每个目标行只做一对一替换，其他字节、行尾和导入信息保持原样。`--existing` 的双方确认后不再改文件。发起者在暂存前执行 `files review`，按 HEAD 和选定行计算独立提交应有的 Git 对象 `expected`，不写入 Git。若其他人又修改了文件、基线或导入信息，停止复核并重新划分。
+4. 分段发布时先按[多仓发布与暂存冲突](#多仓发布与暂存冲突)取得发布权，手工核清并只暂存本次行。发起者的 `publish check` 和 `publish verify` 会比对源对象、目标对象及模式。整文件夹带他人改动、带入对应的 `.meta`、尚未复核的分段或由发起者提交原登记者负责的文件都不能靠 `--reviewed-shared` 放行。原登记者发布前也要核对共享差异。分段先提交，原登记者再按新的 HEAD 核对自己剩余的改动。
+5. 交接结束、拒绝或需要重提时，参与者用 `files close <请求 id>` 撤下请求。关闭不撤销文件登记、写票或 Git 操作。每组最多 64 条活动请求，同一人同一端同一文件一条，最迟随最早的相关登记在 24 小时内到期。每次 1 至 128 个工作区行，UTF-8、LF 或 CRLF、最多 65,535 行，文件及对应的元数据各限 2 MiB。交接记录保存行号、摘要及关联信息，不保存源码。未通过上述入口的外部操作仍需逐段审查。
+
+## 跨票编译错误
+
+`node $q --project $p notices [scope]` 只读查看各端最近报告的 C# 错误。省略范围查询本组所有角色。即使队列已空也可查，不创建队列库、不回收票、不接触 Editor。先看文件、行列和错误码，核对当前内容、依赖与待执行的修复，再决定是否需要重编。同一位置报错可能来自依赖变化，不能凭它认定哪一行由谁写坏。
+
+- 直接编辑的对话先按上节登记。确认写完实际改动且原票仍为 `held` 时，用 `node $q --project $p files written $edit.id $scope @paths` 记录本批确实写过的 C# 文件。只列现存的 `Assets/*.cs` 及子目录中的源码，按端分开，或在两端都写过同一路径时选 `both`。可用 `-` 传 JSON 数组。限单链接、规范路径、UTF-8、每文件 4 MiB，每次读取共 16 MiB。已由其他人登记的路径先协调，获准共同编辑后用 `files share`。登记不打开新写入窗口，不续票。补丁及提前修复会自动记录实际读回的版本。
+- 普通编译、独占编辑收尾、迁移最终编译及测试前编译会在有明确错误位置时按端提示。迁移 `checkpoint` 不发布也不撤销跨票提示。错误位置先发布，队列独立核对文件内容。每端最多 32 处，核对最多 16 MiB。读不到、内容不符、超限或读回时本轮已结束，就不关联写票。换轮、恢复、原票提前修复后都不接受迟到的旧读数。
+- `seq` 是报告错误的编译票，`compiledByMe` 表示本对话发起该编译。各条 `errors` 只给相对路径、行列、错误码及关联信息。内容摘要与最近写入记录相符时，`write.seq` 和 `write.owner` 指向那次记录。其 `basis` 分为工具读回的 `readback` 和直接编辑者声明的 `self-reported`。同端、同文件字节、同位置和同错误码连续出现时，`firstSeq` 和 `occurrences` 标出初次和次数。旧票只有原始回执时标为 `legacy`，不回推写者。原始错误消息仍只在编译者的回执中。
+- `contacts` 列出当前文件登记者。`mine` 表示本对话有匹配的写入记录或仍在登记中。关联提示随本地命令返回，不向聊天或外部服务发消息。本人 `begin`、`submit`、`wait` 和 `status <id>` 的详细回执用 `compileNotices`，阻塞等待时也在标准错误流提示。列表 `status` 和 `status --recent` 在标准错误流提示与本人相关的错误，`files` 及文件检查可查看与登记或查询路径相关的错误。
+- 每端保留最近一批可定位的失败，后续该端成功且通过稳定检查后清除，最迟在 24 小时或对应票过期时退出。源码可能已被修复，提示只陈述当时所见。不会变更票序、自动重试、跳过编译或授权改动他人文件。
+
+## 多仓发布与暂存冲突
+
+共用工作区的对话在首次暂存前通过同一入口申请短期 Git 发布权。所有命令都只读 Git。登记记录使用队列数据库的独立表，不占用 Editor、写票或编译名额。只有实际遵守此流程的对话相互排斥。外部 Git 和用户手动操作仍可能改变暂存区或分支。常规提交、推送授权及完整差异、体积、字体与临时文件审查继续适用。
+
+1. 在锁外准备好改动、测试和按行提交计划。先用 `files check` 查成员归属。获取远端状态，核对各仓分支、未推送提交和目标版本。不要持有发布权排队等 Editor。确需修改子模块检出的可导入内容时仍按写入规则办理，先协调好可用时段。
+2. `publish status` 查看发布者。`publish scan <scope> [--module <相对路径>]` 仅读本地 Git，查看各端父仓和子模块的 `head`、父仓已提交的 `pin`、暂存明细 `staged` 及检出偏离 `drift`。即使另一端的共享提交已经推送，也不能据此认定消费端已完成。无关任务保持原有指针，禁止顺手把子模块目录一起暂存。
+3. `publish begin` 参数同 `scan`。单项目用 `project`，单端独立提交可用对应角色。两端独立索引可以并行，跨端或共享子模块发布一次申请 `both`。同一个共享模块在双端的路径应当相同，传 `--module` 后同时核对两份检出。已有暂存项、合并中、范围冲突或读取失败都不能开始。只有成功返回 `id` 才获得发布权。冲突返回 3，命令不会后台候补。先查持有人及原有差异，等交还后重新核对基线。禁止清掉他人的暂存内容。
+4. 在授权范围内按清单暂存，逐段核对 `git diff --cached`，运行 `publish check <id>`。输出 `repos[].staged` 包含完整路径、模式和新旧 Git 对象。出现其他对话的有效文件登记时先按实际区段复核，确已分清才在参数末尾加 `--reviewed-shared`。没有登记也不能认定整份文件都可暂存。检查通过才会返回本阶段的 `review`。若审查期间暂存区可能变化，在提交前重查并对比该摘要。
+5. 执行授权的提交后、推送前，用同一组阶段参数运行 `publish verify <id> <review>`。每个发布仓以申请时的分支和 HEAD 为基线，本阶段只接受一个直接后继提交或本来无需改动的原提交。要求索引已清空，路径、模式和对象与复核时一致。错版、漏项或增加额外提交均需重新核查。处理[共享文件回执](#共享文件的提交回执)中的未提交行和依赖。通过只证明本地提交内容匹配，仍须单独核对真实调用、编译、远端关系和推送结果。推送须精确使用已验证的提交，按项目规则读回远端引用。
+6. 发布完成或暂停并核清现场后，原持有人执行 `publish release <id>`。它只归还发布权，不修改 Git，不表示发布成功。需要长时间返工时先明确未完提交、暂存项和当前指针的归属，避免让无关操作等测试。
+
+### 共享模块和两个父仓
+
+下例只演示协调命令。模块路径、消费者及角色按实际工程指定，`$target` 是已核实的共享提交完整 ID。每一步出现非零退出码都先核查，保留现场。
+
+```powershell
+node $q --project $p publish scan both --module Assets/Common
+if ($LASTEXITCODE) { throw '核对各仓现有暂存与操作' }
+$batch = node $q --project $p publish begin both --module Assets/Common | ConvertFrom-Json
+if ($LASTEXITCODE -or !$batch.id) { throw '没有取得本组发布权' }
+
+# 如需发布共享仓，先仅在实际负责提交的检出中暂存并审查
+$core = node $q --project $p publish check $batch.id --core client | ConvertFrom-Json
+if ($LASTEXITCODE -or !$core.review) { throw '复核共享仓' }
+# 执行已授权的共享仓提交
+node $q --project $p publish verify $batch.id $core.review --core client
+if ($LASTEXITCODE) { throw '共享仓提交不匹配' }
+
+# 核准目标提交并按约定同步两份检出，按精确提交 ID 暂存指针与各端消费者
+$intent = @('--pin',$target,'--consumer','server','Assets/Scripts/Host.cs','--no-consumer','client')
+$parents = node $q --project $p publish check $batch.id @intent | ConvertFrom-Json
+if ($LASTEXITCODE -or !$parents.review) { throw '核对目标指针及消费端差异' }
+# 执行已授权的父仓提交
+node $q --project $p publish verify $batch.id $parents.review @intent
+if ($LASTEXITCODE) { throw '父仓提交不匹配' }
+# 获授权推送时先确认共享提交在远端可达，再发布父仓并核对远端
+node $q --project $p publish release $batch.id
+```
+
+- 共享提交已存在时跳过 `--core` 阶段。只在父仓暂存区按已核实的完整 ID 指定 gitlink，避免从可能已变化的检出目录推断目标。`--pin` 要求两份检出及两个父仓本阶段将采用的指针全部一致。每个变更指针的端都要逐个声明同批消费者 `--consumer <角色> <路径>`。确实没有配套变动时才明确指定 `--no-consumer <角色>`。工具只核对声明的文件确有内容变动，不推断语义依赖。普通发布拒绝任何未登记的 gitlink 变动。
+- 一轮支持一个既有共享模块。每个 Git 工作树须位于登记根目录，使用普通索引，单次只读 Git 命令限 10 秒、1 MiB 输出，每份变动清单最多 4096 项。多仓推送本身不能原子完成。部分成功时保留各端实际提交与远端读数，继续处理遗漏端，不能把一端成功当成整组完成。
+- 中断后先查 `publish status`。原持有人可以沿用原 ID。没有按时长自动抢占。仅在核实原回合已中断、没有 Git 操作在途且已获交接权限后，使用 `publish recover <id> <原 owner> --verified`。若已取得发布权的索引仍有暂存项，命令只返回冲突清单和 `handoff`。逐仓核清内容和权限后，原命令追加 `--accept-index <handoff>` 才会按原基线转交并返回新 ID，旧 ID 同时失效。暂存内容再变则拒绝交接。无暂存或旧申请尚未完成时仅解除原登记，再从头申请。交接前的审核摘要不能跨 ID 复用，已有提交需单独核对。
 
 ## 手动刷新与源码写入
 
@@ -29,6 +146,23 @@ node $q --project $p wait $t.id
 - `blocked` 和退出码 3 表示没有写票，查阻塞者状态后重新申请。不能把缺失 id、排队中或 review 当作授权。即使中断也应核对并尽快结束自己的批次。`finish <id> compile` 对普通写票先归还再排编译，防止两个写者互等。写完可直接 `finish <id>` 后提交含编译的整轮测试。单独同步刷新用 `refresh` 或 `run compile`，底层为官方 `unity recompile`。
 - 对场景、Prefab、资产及其元数据、包和程序集、插件、ProjectSettings、原始文件读者、编辑器操作或未确认手动刷新的项目，用 `begin --exclusive`，只在稳定 Edit Mode 或关闭时写，`finish <id> compile` 在原票中完成。已关闭的项目等按本机入口打开后再排编译。不得抢停他人 Play。
 
+## 持票进度与长时间等待
+
+只读查询用 `holds`。它以只读方式打开当前队列，按同一份快照列出 `held` 的普通写票、独占编辑票和迁移票及其直接等待者。不调用 Editor、不读源码、不启动工作进程、不执行超时回收。空数组仅表示当前没有这三类持票者。正在编译、测试、等待领取或需要人工复核的票用常规 `status` 查看。
+
+```powershell
+node $q --project $p holds
+# 原持票人可在实际阶段变化时报告，两个数字分别为已完成和总项数
+node $q --project $p progress $edit.id editing 3 7
+node $q --project $p progress $edit.id reviewing
+```
+
+- `since` 与 `heldMs` 只计当前可写阶段。`event` 表示最近一次取得写权的原因，包括初次取得、检查点完成、最终编译后待修和监听恢复后重新取得写权。迁移回到 `held` 时重新计算这段时长并清除旧报告。检查点和失败重试不重置原迁移期限。
+- `blocking` 按调度器当前实际判定列出票号与排队时间。每张等待票只显示当前直接阻塞者，排队时长可能包括之前等待其他票的时间。常规 `status` 在持票行显示 `hold`，在等待行显示 `blockingHold`。`wait` 遇到持票阻塞时，在阶段变化及持票分钟数变化时向标准错误流提示。已启动的旧版等待进程可另开终端用 `holds` 查。
+- `report` 是原持票人最后一次主动说明。`preparing` 表示仍在准备，`editing` 表示正在改动，`reviewing` 表示写后核对。可选的 `done total` 是同一批次的非负整数计数。用 `reportedAt` 和 `ageMs` 看报告时间与距今多久。没有报告时为 null，无法判断对话当前是否在工作。报告只保留最近一次，不续期、不申请写权、不改变队列顺序。不得按工作进程存活、持票时间或缺少报告认定原对话中断。
+- `reviewAt`、`reviewInMs` 是原复核时间点和剩余毫秒数，时间点均为 UTC 毫秒。新票使用与执行进程相同的期限，`deadlineSource=recorded`。旧独占票按初次写入准入时间估算并标记 `estimated`，旧迁移缺少可靠时间时为 `unknown`。`expiresAt` 只用于 `ready` 领取期限。到达复核时间不会把 Editor 自动交给下一张票。
+- 连续可写阶段达到 5 分钟提示 `long-hold`。若仍在准备则提示 `prepare-outside-hold`，到复核时间提示 `review-due`。这些提示不触发撤票或代为归还。先在票外完成阅读、设计和替换内容准备，再取票落盘。已有普通源码可以用下节的 `submit patch` 排队。独占票若尚未写入，可由本人 `finish <id>` 归还，准备好再申请。已写入时按原流程编译收尾。迁移中的退役入口和消费端必须保持隔离，不能在中间失败版本交票。
+
 ## 测试中并行准备源码
 
 `manual=true` 只确认自动刷新抑制已生效。[Unity 的计数器不阻止显式 Refresh](https://docs.unity.com/en-us/engine/6000.7/script-reference/unityeditor/assetdatabase/disallowautorefresh)。实际退出 Play 时也观察到 RefreshV2 读入源码并触发编译。测试从编译到末次退出及恢复全程封住所占端的直接写入，包含多场之间的 Edit 空档。其他端与其他项目可独立进行。
@@ -42,19 +176,116 @@ if ($LASTEXITCODE -or !$job.id) { throw '补丁未入队' }
 # 可先做其他工作。需要结果时查自己的票
 $result = node $q --project $p wait $job.id | ConvertFrom-Json
 if ($LASTEXITCODE -or $result.state -ne 'succeeded') { throw $result.reason }
-node $q --project $p run compile
+if ($result.compileTicket) {
+    node $q --project $p status $result.compileTicket.id
+} else {
+    node $q --project $p run compile
+}
 ```
 
 - 单端按当前项目选择，登记的双端共改用 `submit patch both`，每项带真实角色 `side`，编译也选 `both`。同一文件按顺序替换，`find` 必须唯一。仅限 Assets 下已有的单链接 UTF-8 普通源码。禁止目录链接、元数据、二进制、创建与删除。一次最多 128 项、1 MiB 请求、4 MiB 单文件、16 MiB 原文。
-- 正文通过管道交给后台进程。到号确认手动刷新和稳定 Edit，复核所有目标原文的 SHA-256。任一目标已变则整批 `stale`，按新原文重做。单文件原子替换并读回，多文件途中 I/O 故障会保留 `review` 供核实，不自动覆盖或回滚。队列外修改文件仍可能产生竞争。成功只表示已落盘，随后提交编译或含编译的整轮验证。迁移用下节专用流程。
+- 正文通过管道交给后台进程。到号确认手动刷新和稳定 Edit，复核所有目标原文的 SHA-256。任一目标已变则整批 `stale`，按新原文重做。单文件原子替换并读回，多文件途中 I/O 故障会保留 `review` 供核实，不自动覆盖或回滚。队列外修改文件仍可能产生竞争。成功只表示已落盘，须核对编译结果或提交含编译的整轮验证。迁移用下节专用流程。
+
+### 编译前合并排队的补丁
+
+同一范围的普通编译会在刷新前尝试接纳紧随其后的连续 `patch`。普通写票 `finish <id> compile` 归还后也走普通编译。独占编辑在 `finish <id> compile` 后仅接纳取得写权前就在排队的补丁，且要求本次写入只改了 Assets 内已有的普通源码。工具在有候选时核对目录、文件名、文件身份、大小和时间等元数据。发现插件、资源、导入配置、包或布局变化，无法确认改动范围，或没有观察到普通源码变化时，独占票自行编译。已登记保护清单的独占编辑会把补丁留在原队位，确保登记的版本能按原样编译。测试前置准备、迁移的两次编译、整轮测试自己的编译都不接纳补丁。
+
+- 只处理相同 Editor 范围的连续票。遇到同端更早的等待者或后面的验证、其他操作、不同范围请求就停止收集。不会为凑批等新票。必须保持独立版本时用 `begin <角色> --exclusive --isolated`（可加 `--wait`），单独编译可用 `submit compile <角色> --isolated`。这只关闭提前纳入后续补丁，不排除已经在磁盘上的内容。
+- 持票者确认稳定 Edit 和手动刷新。各补丁的原进程在检查期间应答，轮到自己才复查原文、领取发布权和落盘。未应答就沿原顺序排队。已应答的补丁获准后，持票者按 250 毫秒窗口检查是否已领取，超时撤回未领取的许可。已领取的发布必须等明确结果，途中中断或等待超过 60 秒会停止这次编译，写票仍保护现场。窗口按工作进程实际获得调度时检查，磁盘、数据库或进程暂停时没有墙钟保证。
+- 原文不匹配时只有该补丁 `stale`，其余合格补丁仍可继续。补丁 `succeeded` 只证明落盘。`wait <补丁 id>` 或 `status <补丁 id>` 中的 `compileTicket` 指向负责本次合并编译的票，编译票的 `patches` 列出已领取的补丁。用 `status <编译票 id>` 查看结果，无须另排相同编译。编译失败时保留已写源码，按合并版本查错。验证仍走自己的编译和同版检查，补丁失败后不能把独立验证结果当作该补丁通过。
 
 ## 两阶段迁移
 
 独占和迁移默认遇忙即返回。希望排队时用 `begin both --migration --wait` 或 `begin --exclusive --wait`。到号的 `ready` 只保留 60 秒，原对话须在期内执行 `take <id>` 并确认已变为 `held` 后才能动笔。无人领取会自动取消，无需其他对话解锁。
 
-分析和准备先在票外完成。需要先删除旧接口、用编译器定位调用者、再迁移时，先确认手动刷新，使用 `begin --migration`。涉及多端显式选 `begin both --migration`。只在拿到 held 后删除旧入口，立即执行 `checkpoint <id>`。它在原票中编译每个目标并保留结果，预期的编译错误会返回非零，状态仍为 held。检查 output，迁完消费者再 `finish <id> compile`。最后一次编译失败仍保留票，修复后再次 finish。成功才归还。
+分析和准备先在票外完成。需要先删除旧接口、用编译器定位调用者、再迁移时，先确认手动刷新，使用 `begin --migration`。涉及多端显式选 `begin both --migration`。只在拿到 held 后删除旧入口，立即执行 `checkpoint <id>`。它在原票中编译每个目标并保留结果，预期的编译错误会返回非零，状态仍为 held。等待时可用 [errors 按端和轮次读取编译错误位置](#读取各轮编译错误位置)，在可导入目录外准备修改。检查点期间必须等本票重新回到 `held` 并核对 `output` 后才能落盘。迁完消费者再 `finish <id> compile`。最后一次编译失败仍保留票，修复后再次 finish。成功才归还。
 
 两次编译间保护的是同一 checkout 的未完成版本，不能让其他刷新、测试或独占修改采用它。此时仍接受其他对话的独立源码写入，不占用其他项目或无关的 Editor。编译前才暂停新增写入并等已开批次归还。不要持票做长时间调研。迁移中断时先查原票、修复并核实版本，不能直接放行中间版本。
+
+### 双端最终编译期间提前修复失败端
+
+双端迁移可在申请时用 `--repair-root <角色> Assets/<私有源码目录>` 声明只归该端、只经 Unity 导入生效的目录。每端至多一个。不得声明共用目录、另一端会读的目录或原始文件读者依赖的路径。队列不能从文件名判断外部读者。无法确认归属时不声明，仍按原流程等 `held`。可以和空闲监听借用、`--wait` 一起使用。
+
+```powershell
+# 申请时增加私有目录，按原流程领取、迁移、检查点和最终编译
+node $q --project $p begin both --migration --repair-root client Assets/Scripts --wait
+
+# 仅在本对话的最终编译等待期间使用。$edit.id 是已领取的迁移票
+$ticket = node $q --project $p status $edit.id | ConvertFrom-Json
+$offer = $ticket.repairs | Where-Object { $_.side -eq 'client' -and $_.state -eq 'open' }
+if (!$offer.pass) { throw '当前没有该端的修复许可，继续等原票' }
+$edits = @(@{path='Assets/Scripts/Example.cs'; find='Call(oldValue)'; replace='Call(newValue)'})
+ConvertTo-Json -InputObject $edits -Compress | node $q --project $p repair $edit.id $offer.pass
+```
+
+- 只有最终编译已明确报错、编译进程已退出、原实例通过稳定 Edit 检查、场景已保存且无原生切换时，原对话的 `status <id>` 和等待提示才可能显示 `repairs`。按 `paths` 中本轮 C# 编译器明确定位的文件选一个。每次最终编译每端最多修一个已有的单链接文件，沿用 `patch` 的唯一原文和容量约束，拒绝链接目录及嵌套 Git 仓库。检查点、未登记的目录和未确认的错误不适用。
+- `repair` 在原票内复核输入、原 PID、稳定 Edit、手动刷新及轮次标识 `pass`。命令只在失败端发布补丁，不排新票，也不调用另一端的 Editor。禁止绕过命令自行写入。若读入补丁或查询期间原票先结束复核，未领取发布权的请求失效。双端复核结束时若仍有已领取的文件替换及读回，原票会等它结束。写入中断或此时再等 60 秒仍未确认，原票保留 `review`，发布进程仍在时不得解除。
+- `applied` 只代表本文件已落盘。原票仍须核对新文件、元数据、同端其余输入、对端完整版本和两端稳定性。原编译失败照常返回非零，关联的预排验证失效。等原票回到 `held` 后核对结果，再执行 `finish <id> compile` 重新编译双端，按需重新登记验证。原监听仍由该迁移票在最终成功后恢复。
+
+### 最终编译期间预排验证
+
+独占编辑或迁移的最后一笔写入完成后，建议在本对话的票仍为 `held` 时执行 `finish <id> compile --submit-verify <编译角色> script Tools/Check.mjs <参数>`。这会在一次事务中关闭写入、请求最终编译并把验证排到队尾。验证票先排好顺位、启动独立进程，启用前置预检的项目还会在提交命令返回前提示当前缺项。回执中的 `id` 是验证票号，`after.id` 是编辑票号。分别用 `wait` 查最终编译与验收结果。提交后禁止自行写入。已声明私有目录时可按[失败端修复](#双端最终编译期间提前修复失败端)使用限定的 `repair` 命令。大批改动需要跟随后续独立写入时，按[保护清单示例](#指定待验证的改动跟随最新稳定输入)在这一步登记。
+
+- 清单、参数或队列容量检查失败时，本次提交不会改变原票。若提示已请求编译但验证进程启动失败，或提交过程中断，先用 `status --recent` 核对两张票，避免重复提交。
+- 已单独执行 `finish <id> compile` 时，仍可在最终编译或恢复监听期间用 `submit verify <编译角色> script Tools/Check.mjs <参数>` 预排，或用 `run verify` 等待结果。两种入口都支持已登记为测试且允许 `verify` 的动作。普通并行写票、迁移检查点、未获写权前的监听恢复和纯导出均不能绑定验证。
+- 看后继回执的 `after.id`、`after.seq` 和 `after.editors` 核对前票与共同范围。只关联一张仍在收尾的本对话编辑票。`finish ... --submit-verify` 遇到前票已结束或范围无交集时拒绝提交。单独的 `submit verify` 或 `run verify` 未指定 `--follow-latest` 且没有关联编辑票时走普通验证，没有 `after`。同一轮最多一张活动后继，取消它不会影响前票。
+- 后继保留提交时的排队位置。前票成功且恢复完成后 `after.bound` 才为 true，仍按正常准入、编译和测试流程执行。最终编译失败、前票进入 `review`、恢复失败或版本不符合约定时，后继失效为 `stale`。迁移最终编译失败后原票回到 `held`，可修复并重新提交。独占编辑编译失败后需重新申请编辑票。
+- 最终编译前后按端核对输入，普通源码计入内容摘要。后继到号时核对共同端的编译版本和提交时的测试入口。其他端按本次测试的正常范围检查。预排只复查测试前置条件，不调用可能改写产物的准备命令。发现缺失或过期时按 `stale` 退回，待前票归还后按普通测试流程重新准备。
+
+### 指定待验证的改动，跟随最新稳定输入
+
+默认预排使用 `after.mode=exact`。提交时如有排在前面的同端编辑、迁移或补丁，标准错误流立即提示票号。回执的 `after.writersAtSubmit` 留下当时的票号、类型和共同范围。前面的票可能取消或没有改动。若共同端在前票编译后换版，精确验证会失效。
+
+只在允许与后续独立改动一起验收时使用 `--follow-latest`。趁编辑票仍为 `held`，列出须原样保留的输入和须保持删除的旧入口。以下示例在申请最终编译时通过标准输入登记清单，票号只传一次。
+
+```powershell
+$protected = @(
+    @{side='client'; path='Assets/Scripts/Example.cs'}
+    @{side='client'; path='Assets/Scripts/Removed.cs'; absent=$true}
+)
+$check = ConvertTo-Json -InputObject $protected -Compress |
+    node $q --project $p finish $edit.id compile --submit-verify client --follow-latest script Tools/Check.mjs |
+    ConvertFrom-Json
+if ($LASTEXITCODE -or !$check.id -or $check.after.id -ne $edit.id) { throw '检查原票及验证票状态' }
+$finish = node $q --project $p wait $edit.id | ConvertFrom-Json
+if ($LASTEXITCODE -or $finish.state -ne 'succeeded') { throw "检查最终编译和恢复结果 $($finish.state)" }
+node $q --project $p wait $check.id
+```
+
+- 清单由提交者划定。普通项按提交时的文件内容和对应 `.meta` 登记 SHA-256，也可传 `sha256` 校对预期内容。删除项用 `absent`。路径使用项目内的正斜杠相对路径，角色用实际登记名。双端各列自己的路径。普通项限定 Assets 下的普通源码、`.asmdef`、`.asmref` 和 `.rsp`，拒绝链接。最多 2048 项，单路径最多 512 个字符，单文件 8 MiB，合计 128 MiB。输入 JSON 和含内容、元数据摘要的登记记录各限 256 KiB，较长路径会先达到字节上限。迁出或删除的源码在每个受影响端都要保留 `absent` 项。相对路径和摘要留在本地队列，随票过期。
+- 另有强关联资产、目录导入信息或旧路径时，可追加 `hashOnly=$true`。现存文件必须给出预期 `sha256`，如 `@{side='client'; path='Assets/Art/Palette.asset'; hashOnly=$true; sha256=(Get-FileHash -LiteralPath 'Assets/Art/Palette.asset' -Algorithm SHA256).Hash}`。应当缺失时用 `@{side='client'; path='Assets/OldFolder.meta'; hashOnly=$true; absent=$true}`。支持 `.asset`、`.mat`、`.shader`、`.hlsl`、`.cginc`、`.compute`、`.shadergraph`、`.shadersubgraph`、`.shadervariants` 和单个 `.meta`。每项只核对这一个文件，要保护资产对应的 `.meta` 就另列一项。目录只列其 `.meta`。常规着色器源码仍建议用普通项自动保护两者。
+- `hashOnly` 项不能做行分析，也不能授权跟随其他端或代替源码项。至少要有一个本次明确重编端的普通项。补充项与源码共用清单上限和各阶段复查，变更、缺失、复现或无法核实都会阻止验收。
+- 已开始最终编译且尚未结束时，另行提交的写法为 `submit verify client --follow-latest $edit.id script Tools/Check.mjs`，同样从标准输入读清单。不能给已提交的精确验证改策略，也不能在编辑票结束后补登记。事后的磁盘内容无法证明前票编译时每个文件及其元数据的状态。
+- 登记时版本须符合前票成功编译的版本。保留原排队位置，到号后只允许普通项覆盖且本次明确重编的共同端采用更新输入。只复用监听或没有登记保护项的共同端仍须精确匹配。
+- 到号、编译后开测前、提前归还端及最终恢复时复查仍持有的端。已登记文件或元数据冲突、旧入口重现、测试入口变化、前置产物过期都会阻止测试或使结果失效。清单外的依赖可能改变行为，仍需完整编译和实际测试。结果适用于本票采用的版本。
+- 看 `after.protectedFiles` 核对登记项数，`after.latestEditors` 是允许跟随的范围，`after.adoptedEditors` 是到号时实际采用了新输入的范围。仍以整票结果判断是否通过。
+
+### 一次查看保护清单中的全部差异
+
+新提交的跟随验证如果发现保护项冲突，原持票人在 `wait <id>` 或 `status <id>` 的 `protectedChanges` 中查看结果。短原因只列首项和其余数量。普通列表和其他对话的状态查询不展开整份清单。回执按发现时的状态保存，随验证票历史清除。旧票缺少当时的完整读数，不用当前磁盘内容补推。
+
+```powershell
+$result = node $q --project $p status $check.id | ConvertFrom-Json
+foreach ($report in $result.protectedChanges) {
+    $report.stage
+    $report.files | Format-Table side,path,change
+    foreach ($file in $report.files) {
+        if ($file.lines) {
+            $file.path
+            $file.lines.mode
+            $file.lines.ranges | Format-Table oldStart,oldCount,newStart,newCount
+        }
+    }
+    $report.compilerTickets | Format-Table seq,kind,relation,sides,patches
+}
+```
+
+- `stage` 标明准入 `admission`、编译后开测前 `before-test`、提前归还 `release` 或收尾 `restore`。每次按当前仍持有的端完整核对保护清单。原文件和 `.meta` 分列。新增、删除、内容变化分别记作 `added`、`removed`、`modified`。读取失败、超限或链接不安全记作 `unverified`，同样拒绝通过。一次检查可能发现多处变化。早先已发现的冲突不会因后来恢复原文而消失。
+- 同一文件有多人改动时，可在该文件的清单项上加 `reviewLines=$true`，例如 `@{side='client'; path='Assets/Scripts/Example.cs'; reviewLines=$true}`。仅适用于登记时存在的 UTF-8 源文件。按字节计算逐行 SHA-256，含 BOM 和 LF 或 CRLF，末行无换行也保留差别。不保存源码。逐行摘要计入原有的 256 KiB 登记上限，建议只选需要合并复核的文件。超限时减少启用行号的项，保留原有的整文件保护清单。
+- `files[].lines.ranges` 用从 1 开始的 `oldStart`、`newStart` 和对应的行数 `oldCount`、`newCount` 表示登记版与发现冲突时的区间。某侧行数为零表示该行之前的插入点，也可能位于末尾后一行。`lines.mode=ranges` 按最长公共子序列对齐，重复行可能有多种对齐方式。整次核对最多使用 4194304 个对齐单元，超出时 `enclosing` 只给出包含所有变动的外层区间，中间可能有未改动的行。读取失败、文本格式不支持或新行摘要超限时显示 `unavailable`。未登记逐行摘要或只有元数据变动时没有行号。
+- 行号只帮助定位。即使本人关心的成员未变，同一保护文件变化仍为 `stale`。按行号对照改动、调用者和影响范围，显式复核合并后的输入再提交验证。旧票不会自动重试。
+- `compilerTickets` 列出受影响端的实际编译记录。`finish` 是本票绑定的最终编译，`prior-writer` 是提交时前方写票的编译，`verification` 是本验证票自己的编译，`same-editor` 是提交至发现冲突期间同端的其他编译。只列当时队列仍有记录的编译。各端 `phase` 是编译判定，整轮测试结论另查对应票。合批时 `patches` 列出编译票接纳的补丁票序号。
+- 按 `side` 对照差异和编译范围。编译记录无法证明文件作者。结合 `after.writersAtSubmit`、[文件登记](#跨票文件归属)与 Git 差异确认归属，再按合并后的版本重验。
 
 ### 双端迁移时临时归还空闲监听
 
@@ -64,13 +295,28 @@ node $q --project $p run compile
 2. 按上节在原票执行 `checkpoint` 和 `finish <id> compile`。最终编译失败时在原票修复重试。成功后队列只恢复本票停止的监听，确认原实例、原场景和空闲就绪后才交还。禁止另一张票提前恢复。
 3. 若停止后、授予写入前发现对端进入 Play，先恢复原监听再拒绝迁移。人工操作和队列外程序仍可能在两次检查之间改变 Editor，尤其开始写入后不要手动进场。中断、实例变化或原生操作结果不明时保留 `review`，查 `listener.stage`、`nativePending` 和原始原生回执，禁止重发不明操作。私有轮询参数只保存在本地队列库的 `listener_receipts`，随票过期，禁止上传。
 
+### 监听启动失败后在原迁移票修复
+
+原对话发现自己的最终编译已通过，但恢复 Play 后监听明确启动失败并进入 `review` 时，保留现场。在原票上执行 `recover-listener <id> --verified`。旧票若未记录对端 PID 和场景，必须附上用户或原持票人已核实的**原对端** PID 和项目相对场景。不能根据当前进程猜测。对端指监听之外的 Editor。
+
+```powershell
+# 在已登记项目用原票的 GUID。旧票提供对端原 PID 和原场景
+node Tools/Verification/EditorQueue.mjs recover-listener $id --peer $originalClientPid Assets/Scenes/main.unity --verified
+# 确认同一 id 返回 held，listener.stage 为 stopped 后才修复源码
+node Tools/Verification/EditorQueue.mjs finish $id compile
+```
+
+- 仅用于已获准临时停止空闲监听的场合。`--verified` 表示原持票人已确认仍是本次恢复的同一场 Play，期间没有外部接管。其他对话、普通外部 Play、仍在派工、终态不明或仅仅启动慢均不能使用。不要先 `resolve` 或另排停止票。
+- 工具核对旧进程退出、双端编译通过、无在途原生操作，并只读回查原始 Play 作业成功、实际切换且终态已确认。双方项目、原 PID、已保存场景和手动刷新必须匹配。对端须空闲 Edit，监听端须稳定 Play。项目必须显式注册 `inspectFailedHost(connection,side)`，只在当前项目明确启动失败、未就绪、无世界、零会话时返回 true。只返回未就绪不够。项目的 `inspectHost(connection,side,reportFailure)` 可在同一次状态查询已查明上述故障时调用可选的 `reportFailure?.()` 并返回 false。原票正常恢复监听时，一旦核实是原实例、原场景、稳定 Play 和该故障，直接转入 `review` 并提示恢复命令，无须等满 180 秒。普通启动中仍按原窗口等待。提前报告既不停止 Play，也不替代恢复时独立重读。
+- 复核通过才停止本次失败监听，确认双端稳定 Edit、场景与手动刷新无误后回到原票 `held`。原票继续占用两端，按正常迁移流程修复并 `finish <id> compile`，两端重编成功且原监听恢复空闲后才放行。上次失效的后继验证需另行提交。任一核验失败保留 `review`，原生切换结果未知时不得重发。原票私有回执按每次尝试分别保留。
+
 `status` 的 `blockingSource` 为 `ticket` 时看 `blockedBySeq` 和 `blockedByKind`。`idle-listener` 表示检测到了空闲监听，提示里的票号只表示最近在同一进程和场景确认过监听的启动或恢复票。`outside-queue-play` 表示检查时未发现其他票占用，但观察到了 Play，不能判定由用户还是队列外脚本发起。任何历史记录都不能代替实时检查。已登记的单独停监听动作执行时也会占用双端复查，单独启动监听仍只需监听端。
 
 ## 测试与恢复
 
 - `submit script Tools/Check.mjs <参数>` 或 .ps1，`run` 同步等待。`verify <角色>` 只指定编译端，票占用脚本所需端与编译端的并集。测试从刷新、编译、重载、进场到退出恢复归同一票。先封住新写入，等已有批次交回，使用当时全项目的输入。`loaded` 记录已启用手动刷新的 Editor 导入及编译计数和程序集摘要，不能凭此直写。
 - 在 `createEditorQueue` 的 `actions.script.caseScopes` 中，用相对于 Tools 的规范路径（以 `/` 分隔）登记脚本。函数接收不含文件名的只读参数数组，只有核实入口、原生调用与清理都只用一端后，才为精确匹配的参数返回该角色。其他参数返回 `undefined`，沿用脚本默认范围。未登记的双端项目脚本默认占两端。直接调用脚本、入队和嵌套验票共用相同判定。共享 JS 客户端在派发测试命令前拒绝访问票外的项目。
-- 用 `plan [verify <角色>] script Tools/Check.mjs <参数>` 离线查看 `editors` 与 `compile`。它不创建票或查询 Editor。省略 `verify` 时由执行时的空闲状态决定实际编译端。
+- 用 `plan [verify <角色>] script Tools/Check.mjs <参数>` 或 `plan verify <角色> <已登记测试> <参数>` 离线查看 `editors`、`compile` 和 `listenerCandidates`。它不创建票或查询 Editor。省略 `verify` 时由执行时的空闲状态决定实际编译端。候选只表示编译范围允许复用，实际角色还须由项目实时确认，可以复用时保留原监听。明确指定编译的角色必须回到 Edit Mode，队列不会自动缩小编译范围或停掉外部 Play。
 
 ### 同一张票提前归还一端
 
@@ -84,13 +330,23 @@ node $q --project $p run compile
 
 `scriptExitCode` 单独记录脚本退出码。登记 `watch` 后，队列从脚本启动前到相应端恢复或提前归还时只检查本端 `Logs/Editor.log` 新增内容。每端最多 64 MiB，分块读取，只保留标记、字节区间、命中数和判定。`evidence` 中 `clear` 表示该区间未见指定行首标记，`observed` 表示命中，`incomplete` 表示日志缺失、无新增、轮转、截断或读回不完整。后两种会让退出码为零的脚本也判为 `failed`。遇到版本变化或原生结果不明时保留 `stale` 或 `review` 的保护。日志观察不替代业务回执，不自行推断故障归属或豁免故意注入的错误。
 - 脚本应等待所有子操作，失败返回非零。使用原生任务前通过绑定的 `nativeJob` 记录执行权，原生结果不明保留私有回执并返回 75。嵌套脚本继承原票并核验范围。不能套排、拆开一个 Play 会话或绕开队列直接刷新。手动操作、外部直接写文件、显式导入和文件直读无法被工具强制拦截。
-- `status` 查活动票，`status --recent` 找回自己的票，`wait <id> [秒数]` 取回结果。等待超时返回 3，保留原票。`cancel <id>` 仅能撤回自己未执行的排队或检查任务。等待准入及持有编辑票的期限各为 30 分钟。派工后中断或编辑票超时进入 `review`，先核对原对话、进程、原生回执和 Editor 实况，确认已经停止并恢复后才 `resolve <id> --verified`。保留历史，不清库、不抢占。
+- 查看测试票时先看 `testStage`。队列在允许启动脚本前写入派工记录。下表只描述这条记录，编译、原生任务和 Editor 恢复各有自己的回执。
+
+| `testStage` | 能确认的范围 |
+| --- | --- |
+| `not-armed` | 还没有脚本派工记录，前置的刷新或编译可能已经执行 |
+| `armed` | 已登记派工，尚未记录脚本退出码。实际执行情况待核对，不能仅凭缺少回执重跑 |
+| `script-exited` | 已有退出码。仍需检查 `nativePending`、证据、版本和整票终态 |
+
+- `status` 查活动票，`status --recent` 找回自己的票，`wait <id> [秒数]` 取回结果。等待超时或遇到阻塞者处于 `review` 时返回 3，等待票保留原位置。后一种情况看 `blockingReview` 中的测试阶段、原生任务标记和分端编译检查进度，用 `status <blockedBy>` 核对阻塞票。解除阻塞后原工作进程继续排队，仍用原 id 取结果。
+- `cancel <id>` 仅能撤回自己未执行的排队或检查任务。等待准入默认 30 分钟。仅 `begin --exclusive --wait` 和 `begin --migration --wait` 的等待票可扣除调度器实际观察到、被复核票直接挡住的时间，合计最多扣 30 分钟。见 `admission.reviewExcludedMs`、`deadline` 和 `latestDeadline`。到号后仍须 60 秒内本人 `take`。选择 `wait <id> [秒数] --through-review` 可继续等到号，不改变领取期限。旧工作进程和已结束的票不会补时。
+- 编辑票的可写期限为 30 分钟。迁移从申请检查点或最终编译至重新允许写入期间暂停计时，累计扣除已用编辑时间。各次编译不重置额度。派工中断或超时进入 `review` 时先查 [复核与交接](#对话迁移与超时复核)。只有已核实原进程、原生任务、源码和 Editor 都已停止或恢复，确需按失败结束时才 `resolve <id> --verified`。已交接的票只有现持有人可以结束。保留原原因和已有回执，不清库、不抢占。
 - 只有原对话空闲、末轮已中断、最后一条命令就是该次 begin，且发票晚于中断、没有后续操作，才可用 `recover-write <id> <owner摘要> <中断时UTC秒> --verified` 撤销迟到的普通写票。逐项核对原会话与 status。已开始写入的票不适用。接续者重新申请自己的票。
 - `stale` 的整轮测量不能采信。测试开始与恢复后对照导入和编译计数、入口与普通源码内容、选定路径和时间戳、ScriptAssemblies DLL 内容。仅正常的 Play 域重载可保持有效。共享 JS 客户端的 `vm_auto_editor_play_mode` 每次进场前也复核磁盘版本，变化时在派工前拒绝，退出和清理仍可执行。其他入口依靠整票隔离和收尾检查。`pendingSources` 在运行中尚未判定，收尾发现仅源码部分改变也会作废。DLL 摘要反映编译输出，进程身份及导入、编译计数反映 Editor 会话，无法还原每帧内存或整个工作树。
 
 ## 排序和开销
 
-当一张票已经同时占有两个 Editor，且两端都要求编译时，普通编译、测试前编译、独占写入收尾和迁移都分别派发两条官方命令。先完成的一端立即记录结果，两个结果按登记顺序返回。只有所有必要编译通过并确认 Editor 稳定，才能启动测试或交还执行权。每端独立计时，普通编译错误仍收集另一端的诊断。超时、断连或工作进程中断时保留原票供核查，禁止重放。恢复会同时核对工作进程、测试脚本与两端编译进程。
+当一张票已经同时占有两个 Editor，且两端都要求编译时，普通编译、测试前编译、独占写入收尾和迁移都分别派发两条官方命令。先完成的一端立即记录结果，两个结果按登记顺序返回。只有所有必要编译通过并确认 Editor 稳定，才能启动测试或交还执行权。每端独立计时，普通编译错误仍收集另一端的诊断。编译命令超时、断连或工作进程中断时保留原票供核查，禁止重放。恢复会同时核对工作进程、测试脚本与两端编译进程。
 
 项目目录嵌套、Library、Library/Bee 或 Temp 使用目录链接、可用逻辑处理器不足 2 或设置 `UNITY_QUEUE_SERIAL_COMPILE=1` 时全程串行。仅因可用内存低于 4 GiB 而串行时，每 2 秒复查，连续 3 次达到 5 GiB 后重新评估派工条件。预检后余量不足则继续等首端。首端先返回就立即处理，无须等齐样本。首端结果不明时不再派发等待端。
 
@@ -102,23 +358,115 @@ node $q --project $p run compile
 
 按提交时版本执行的独立导出和自动化写操作只绑定所选 Editor 的输入，宜在同范围的写票结束后提交。前段摘要含入口和选定配置，后段含普通源码。任何一段改变都会拒绝采用旧请求。编译和常规测试按到号时的项目输入执行，测试入口在排队期间仍须保持一致。
 
-每组最多 16 张活动票与最近 64 条终态。单票参数 16 KiB，最多关联 32 个运行目录。结果和错误各留最多 65,536 和 32,768 字符，长编译结果保留每端判定、统计和诊断样本。每次扫描选中项目的 Assets、Packages、ProjectSettings，每次不超过 524,288 个目录项、128,000,000 个路径字符、深度 64，入口脚本限制 2 MiB。每次测试版本检查使用 1 MiB 缓冲区分块读取普通源码与 Library/ScriptAssemblies 下最多 8192 个 DLL，两类各限 1 GiB。版本检查不遍历其他 Library 数据、Logs 或 Git 历史。离线自测用 `node --test scripts/editor-queue.test.mjs`。
+每组最多 16 张活动票与最近 64 条终态。单票参数 16 KiB，最多关联 32 个运行目录。结果和错误各留最多 65,536 和 32,768 字符，长编译结果保留每端判定、统计和诊断样本。每次扫描选中项目的 Assets、Packages、ProjectSettings，每次不超过 524,288 个目录项、128,000,000 个路径字符、深度 64，入口脚本限制 2 MiB。每次测试版本检查使用 1 MiB 缓冲区分块读取普通源码与 Library/ScriptAssemblies 下最多 8192 个 DLL，两类各限 1 GiB。版本检查不遍历其他 Library 数据、Logs 或 Git 历史。离线自测用 `node --test scripts/editor-queue.test.mjs scripts/file-sections.test.mjs scripts/publication.test.mjs scripts/unity-cli-client.test.mjs scripts/worker-inputs.test.mjs scripts/shared-files.test.mjs scripts/compiler-errors.test.mjs scripts/review-handoff.test.mjs`。
 
 ## 测试前置准备
 
-项目可给 `createEditorQueue` 登记 `prepareTest: {check, prepare}`，只作用于测试。两个函数都可异步，接收 `{spec, projects, editors}`。其中 `editors` 是本次占用的角色名数组。`check` 只能只读核对构建输入、版本和正式输出，必须返回布尔值。不涉及本次测试的准备项直接返回 true。
+项目可给 `createEditorQueue` 登记 `prepareTest: {check, prepare}`，只作用于测试。两个函数都可异步，接收 `{spec, projects, editors}`。其中 `editors` 是本次占用的角色名数组。`check` 只能只读核对构建输入、版本和正式输出。通过或无需准备时返回布尔值 `true`。不满足时返回 `false`，也可返回 `{ready:false,issues:[{side:'client',product:'Renderer',reason:'inputs-changed'}]}`。最多 64 项，角色必须在本次占用范围内。产物和原因各用 1 至 48 个英文字母、数字、点、下划线或短横线，首字符为英文字母或数字。不要传完整路径、日志或参数。
 
-仅在首次核对返回 false 时调用一次 `prepare`。它在正式测试取票前执行，额外收到 `env` 和 `run`。已有独立准备命令时，把 `env` 传给它启动的子进程。该环境移除票据、权限和测试版本，并标记禁止递归测试。准备命令可按正常流程分别申请导出和独占发布，在票外做离线生成。不要在已持票的脚本内再申请票、调用测试或停止 Play。
+对已在最终编译期间预排的后继测试，项目可启用 `prepareTest.preview=true`。提交方在独立工作进程启动后先查一次，在标准错误流提示当时失效的项目。此时前面的写入可能还在继续。即使暂时无法核对也保留原顺位，仍在准入时重新检查。
+
+普通测试在首次检查未通过时调用一次 `prepare`。它在正式测试取票前执行，额外收到 `env` 和 `run`。已有独立准备命令时，把 `env` 传给它启动的子进程。该环境移除票据、权限和测试版本，并标记禁止递归测试。准备命令可按正常流程分别申请导出和独占发布，在票外做离线生成。不要在已持票的脚本内再申请票、调用测试或停止 Play。
 
 也可登记 `actions.publishLibrary = {file:'Build/Publish.ps1', scope:'client', prepare:true}` 后，在 `prepare` 中用 `await run('publishLibrary', [])`。独立发布票在所需端稳定 Edit 且先前测试、写入都归还后执行。发布脚本先复核版本，其他对话已发布同版就直接成功退出。只在票内替换正式输入。
 
-准备返回后复查，通过才提交测试。正式测试到号并封闭写入后、编译后进场前均复查，失效则以 `stale` 退回。此时禁止补写或递归排队。`submit` 在需要准备时也会先等准备完成。`plan` 不做准备。
+准备返回后复查，通过才提交测试。正式测试到号并封闭写入后、编译后进场前均复查，失效则以 `stale` 退回。看 `reason` 里的产品和原因，原对话在详细回执的 `prerequisites.issues` 查完整清单。`prerequisites.stage` 为到号时的 `admission` 或编译后的 `before-test`。源码冲突同时保留在 `protectedChanges`。此时禁止持票补写或递归排队。原票结束后，先检查同一产物是否已有独立准备在进行，待输入稳定再提交。除[最终编译期间预排验证](#最终编译期间预排验证)外，`submit` 在需要准备时也会先等准备完成。`plan` 不做准备。
+
+## 对话迁移与超时复核
+
+对话换了 ID，原票、文件登记和分段请求仍认原持有人。不能根据同一目录、标题、任务名或空闲时长推断接手关系。原对话仍可正常工作时由它完成当前批次。迁移前先查 `reviews`、`holds` 和 `files`。能先结束写入就先结束，告知接手者当前票 ID、原对话 UUID、要移交的任务标签和仍需复核的内容。只移交协调记录，不发送原生凭据。
+
+### 定位复核阻塞与本地提醒
+
+- `reviews` 用本地只读快照列出复核票、本人是否持票、直接等待者、监听阶段、进程存活迹象和原生任务标记。遇到阻塞时，等待者的 `blockingReview` 也有这些状态和编译进度。新票记录实际转入复核的时间 `entered`。旧票没有可靠记录时 `ageMs=null`，不能用开工时间或原定复核时刻冒充实际进入时间。
+- 进入复核达到五分钟尚未确认时显示 `long-review`。本人在 `status`、`files`、申请、等待、编译收尾和发布时会收到本地提示。执行 `reviews ack <id>` 表示已看到，五分钟后仍未处理会再次提示。它不续期、不放票，也不证明对话持续在线。缺少报告和 PID 消失都不能作为抢票依据。
+- 原对话可在独立终端运行 `reviews watch <id> [秒数]`，默认一小时。每五秒只读一次本地状态，进入复核或等待超时返回 3，票已结束返回 0 并给出实际状态。交接后旧持有人不再可读。命令不联系 Editor，不常驻、不发送聊天消息，不会唤醒已关闭的对话。
+- `files` 和 `files check` 的 `activeContacts` 把登记者与当前活动票并列展示。同一所有者不表示该票写过该文件。`blockedByMe` 仅在调度器确认该联系人被本对话直接挡住时出现。排队、等领取和复核期间，`sectionRequests` 也会提示需要本人答复的分段请求。先在票外核对 `files`、接受或关闭请求，独立部分继续准备。不要先等对方取得被自己挡住的票，也不要因文件登记或分段同意就直接写盘。
+
+### 迁移票交接
+
+原持票对话仍可操作且需要提前交接时，在一次已复核的检查点或失败的最终编译返回 `held` 后停止写入，确认没有其他写者，执行 `handoff park <id> --verified`。原票进入 `review` 并保持隔离。等原工作进程退出再接手。已因编辑时间耗尽进入复核的票无需执行此步。
+
+原持票人可直接跳到下节恢复原票。若用户已明确把该任务交给新对话，且确认原对话已停止写入，由**新对话**执行下列命令。原对话 UUID 是聊天链接中的完整 ID，不能用票号、所有者短标识或当前对话 ID 替代。不要修改环境变量冒充原对话。
+
+```powershell
+$plan = node $q --project $p handoff plan $ticket $originalThread $tag | ConvertFrom-Json
+$plan | ConvertTo-Json -Depth 8
+# 核对原票、双方、文件和分段请求后，在同一接手对话中执行
+node $q --project $p handoff accept $ticket $originalThread $tag $plan.review --verified
+```
+
+- `plan` 只读，五分钟有效。选择原对话的一个精确任务标签，清单必须全部属于接手任务。只接票时用 `--ticket-only` 替代两处标签。原对话 UUID 只用于核对队列归属。工具无法自行判断用户意图，`--verified` 表示新对话已核实授权、旧任务停止、文件范围正确。
+- 仅适用于下面允许恢复的单端或双端迁移。未结原生操作、旧工作进程仍在、任一方另有重叠票或 Git 发布、接手方已有同文件登记、双方为同一分段请求两端、复核内容改变时拒绝。不要为接手再申请一张重叠票。
+- 接手后原票原位保持 `review`，原持票身份失效。文件仍按原到期时间和共享基线检查，未选的登记、其他人的票、暂存区和发布权保持原样。所涉分段请求清除旧同意和提交预期，由双方重新核验。此步没有写入许可，不执行编译、停止或恢复监听。
+
+### 继续处理原票
+
+只在迁移检查点或失败的最终编译已经完成，所占端复核均有终态，回到可写阶段后主动暂停或因超时进入 `review` 时使用。借用过监听时必须已确认停止。确认原任务停止、无待确认的原生操作、所占端原实例和原场景均为已保存的稳定 Edit、手动刷新正常。无监听迁移以准入时记录的 PID 和场景为准。缺少原始身份的旧票不猜测。核实文件登记和最近错误后由当前持票人执行。
+
+```powershell
+node $q --project $p errors $ticket
+node $q --project $p files
+node $q --project $p resume-migration $ticket --verified
+```
+
+命令保持原票隔离，再次核对原实例、场景和手动刷新。等状态为 `held` 才继续修复，新获准的编辑时间为 30 分钟。修复后执行 `finish <id> compile`。只在最终编译和全部复核通过后才按原票恢复借用的监听。不会重放上次编译或停止操作。恢复监听时启动失败且仍在 Play 的情况另用 `recover-listener`。任何回执未知、身份变化或现场不符都先查明，不用 `resolve` 把中间失败版本放给下一票。
 
 ## 读懂编译等待
 
-`status <id>` 的 `compilers` 和 `wait` 分端显示进展。`pid` 只跟踪尚未返回的 `recompile` 或只读 `recompile_status` 子进程。两者之间的 Editor 状态查询和等待期间为空。已返回的进程号只供追溯，见 `timing.cliPid` 和 `timing.statusPid`。单端编译成功后仍须等整票恢复，不能凭进程退出或 PID 为空接管 Editor。
+`status <id>` 的 `compilers` 和 `wait` 分端显示进展。`pid` 只跟踪尚未返回的 `recompile` 或只读 `recompile_status` 子进程。两者之间的 Editor 状态查询和等待期间为空。已返回的进程号只供追溯，见 `timing.cliPid` 和 `timing.statusPid`。`phase` 显示编译判定。`editorCheck` 的 `pending`、`verified`、`rechecking`、`unconfirmed` 分别表示等待首次确认、本端已确认、正在与对端共同复核、退出时未获确认。单端编译成功后仍须等整票恢复，不能凭进程退出或 PID 为空接管 Editor。
 
-- 看 `timing.step`、`stepElapsedMs` 和 `lastUnmet` 定位当前操作、持续毫秒数与上次未满足的条件。重载期间的 `STATUS_ALL_UNREACHABLE`、`EDITOR_NOT_RUNNING` 可暂时出现。保留原票，只重查状态。矛盾回执复核间隔 2 秒，稳定性复查间隔 5 秒，均从上次查询开始计算，前一次返回后才重查。两阶段分别以 3 分钟为重试窗口，正在执行的 CLI 另有超时。
-- 双端编译后的稳定检查分端复查，对端还有未返回的查询时，本端到期可继续。每端最多一个在途检查。已结束的旧观察必须更新，使最终两端通过的检查区间有重叠。首次确认时间仍按各端记录。`spentMs.retry_timer` 记录稳定检查等待下次轮询的时间。旧回执中的 `retry_editor_check` 也可能包含等另一端返回的时间。
-- `cliMs` 记录编译命令耗时。从该命令返回起，`exitToProbeMs` 量到第一次查询，`exitToStableMs` 量到首次观察到空闲，`exitToVerifiedMs` 量到该端编译后的稳定检查通过。其间可能包含另一端工作、引擎重载和 CLI 通信。首次空闲时域计数仍可能未变。只有矛盾回执才有 `confirmationMs`。`spentMs` 按步骤累计已结束区间。迁移的 `previousTiming` 保留同端上一轮编译。
-- `timing.engine` 只读该项目 `Logs/Editor.log` 和 `Logs/EditorCli.log` 从派工前到该端稳定检查之间的增量，每文件最多 64 MiB。记录唯一可辨的 Tundra 构建、域重载和强制重载刷新耗时。重复项为 null，缺失、轮转或多份日志均有记录时不推算。刷新可能包含域重载，构建也可能已计入 CLI，不能把它们相加或倒推队列空耗。日志计时不改变编译判定，脚本的 `watch` 仍单独验收。
+每端得出明确判定后，`checkpoint`、`finish` 和 `wait` 等待期间会在标准错误流按端各提示一次只读摘要，标准输出仍留给整票结果。原对话也可随时用 `status <id>` 读 `compilers[].diagnostics`。其他对话和列表查询不展开原始摘要，另有[跨票编译错误](#跨票编译错误)提供位置和关联信息。`errors`、`warnings` 取自 CLI 统计，缺失时为 `null`。`messages` 包含内层和外层报错，最多 32 行，每行 512 字符，编码后合计最多 16,384 字符，省略时标记 `truncated`。新一轮迁移编译请求会清除上一轮摘要，把已有的分端状态切换为 `pending`，上一轮计时移到 `previousTiming`。处于 `finishing` 时仍禁止直接写入，单端诊断不能替代[失败端修复许可](#双端最终编译期间提前修复失败端)或最终结果。
+
+### 读取各轮编译错误位置
+
+迁移票的 `checkpoint`、`finish` 和 `wait` 在返回整票结果时，按失败端在 `compilers[].diagnostics.locations.items` 给出前 128 条 C# 错误的 `path`、`line`、`column`、`code`，缺列号时为 `null`。位置从完整回复提取，保留原序和重复项，不受 32 行消息预览或整票 `output` 截断影响。任一端先返回时，原对话就能按 `locations.command` 读取。查询只读本地队列，不联系 Editor，也不改变持票状态。
+
+| 在队列入口后追加 | 读到的内容 |
+| --- | --- |
+| `errors <id>` | 原对话这张票各端保留的失败轮次、阶段和数量。每端保留最近四个失败结果，随票过期。旧版没有记录时不推断历史。 |
+| `errors <id> <role>` | 该端最近一次失败的首页。即使后来成功也能查，`current=false` 表示已换轮。 |
+| `errors <id> <role> --pass 1 --offset 128 --limit 128` | 指定端的第 1 次编译，从第 129 条读取。按返回的 `pass` 固定轮次，继续传 `nextOffset`，直到它为 `null`。每页 1–512 条。 |
+
+`reported` 是 CLI 报告总数，缺失为 `null`。`received` 是 CLI 实收条数，`located` 是解析到的安全相对路径位置数，`available` 是可分页取回数。仅在 `complete=true` 时才能按本轮总数确认位置取齐。无位置的错误、仅有外层失败、上游明确标记截断（`upstreamTruncated=true`）或本地截断都不能判全。每端每轮最多 8192 条，位置 JSON 最多 1 MiB，压缩后最多 128 KiB，触及容量而舍弃条目时 `capped=true`。仅保留位置，不另外保存报错正文或日志。
+
+`source=cli` 取自编译回复，`envelope` 来自外层失败。若 CLI 只返回部分条目，队列只在对应项目的 `Temp/pipeline_recompile_status.json` 本轮已更新、读前后稳定、明确失败、总数一致，且 CLI 已返回的每条原文均与前缀逐条一致时才补齐，标记 `source=pipeline`。该文件会被下次编译覆盖。若仍缺项，趁换轮前核对本轮状态文件及对应端 `Logs/Editor.log` 同一次编译段。多段可能重复，不能把跨轮日志合并为本轮回执。错误位置只帮助定位，不能替代写票、提前修复许可或后续程序集的真实编译。
+
+### 各端耗时
+
+当前轮次看 `compilers[].timing`。正在等待的命令在状态变化时输出分端耗时。长步骤没有变化时，约每 15 秒更新一次。
+
+| 字段 | 含义 |
+| --- | --- |
+| `cliElapsedMs` | 从启动编译命令起计时，命令结束后固定为 `cliMs` |
+| `postCliElapsedMs` | 命令退出后累计到本端首次复核通过，重试不清零。中断时保留最后一次记录，须同时看 `editorCheck` |
+| `statusElapsedMs` | 历次官方状态查询的累计耗时，含当前查询。CLI 通信和等待引擎应答均计入 |
+| `retryElapsedMs` | 矛盾回执和稳定性复核两类重试间隔的累计时间，含当前间隔 |
+| `statusBreakdown` | 首次确认前已返回的官方状态调用按结果分组。看 `shellStarts`、`shellReuses` 及 `results` 中各组的次数 `calls`、总毫秒 `totalMs` 和最长一次 `maxMs` |
+| `refreshChecks` | 刷新计数查询按结果分组。看 `results` 的次数和耗时。计数未确认后重新查实例与空闲状态的累计时间分别为 `recheckStatusMs`、`recheckEditorMs` |
+| `reusedReloadCheck` | 为 true 时，先完成的一端已在核实矛盾回执时完成首次稳定检查。等待命令显示 `reload-check=reused`，双端交还前仍须共同复核 |
+| `peerCheck` | 首次确认后，为双端共同复核额外发起的查询。记录最近触发端 `trigger`、轮数 `rounds`、实际状态查询次数 `probes`、各步耗时和独立的 `statusBreakdown` |
+| `pipelineWaitMs` | 观察到本轮 Pipeline 停服后暂缓查询的累计毫秒数，含当前等待，单列于普通重试间隔之外 |
+| `finalizingWaitMs` | HTTP 服务启动后，官方查询明确暂不可达、域重载仍在收尾时暂缓下一次查询的毫秒数 |
+| `stepElapsedMs` | 当前单步用时，切换步骤时重计 |
+
+迁移票的 `compilers[].totals` 按端累计以上前四项和计入的轮数 `passes`，含当前轮与已记录的失败轮。每次真正派发的命令只计一次。旧版本已覆盖的轮次无法恢复。状态查询与重试是命令退出后耗时的一部分。两端可能并行，累计值不能相加当作整票墙钟时间。
+
+- 每次迁移检查点和最终编译都通过官方刷新确认各端当前输入。`timing.cliStatus` 保留 Unity 返回的状态，长回执截短时也保留该字段。同票修复一端后重复 `finish <id> compile` 时，仍由 Unity 检查两端。只有本轮成功的 `up_to_date` 才表示该端沿用已有编译产物，无需新域重载。上一轮通过、磁盘摘要相同或仅一端有源码改动都不能代替本轮检查。
+- 官方 `status` 明确报告 `compiling` 或 `reloading` 时不继续发送 Editor 查询。`exitToEditorStateMs` 记录编译命令结束到首次请求 `vm_auto_editor_state` 的时间，`editorStateQueries` 记录请求次数。`completed` 成功回执可能先于域重载。已取得手动刷新基线时，还要确认新域和恰好一次新编译。
+- 编译后的每段连续轮询按端复用官方 `unity shell` 进程。按[CLI 绑定约定](cli-and-jobs.md#绑定与参数)，状态查询、单次命令、`recompile` 和只读 `recompile_status` 都从各自目标项目的根目录启动。每次 `status` 仍指定绝对项目路径并核对主实例。收到 `STATUS_PIPELINE_LOAD_PENDING` 等结构化应答后可以复用进程。单次状态查询超时 20 秒，超时、管道关闭或协议错误时回收该端查询进程。核验收尾时关闭，不跨票共享。动态命令继续单独调用官方 CLI，沿用[命令回执约定](cli-and-jobs.md)。
+- `shellStarts` 与 `shellReuses` 分别统计新建和复用外层官方 shell 的请求。CLI 仍可能为每条 `status` 启动独立进程。这两个数字无法说明内部进程数、Pipeline 重连次数或握手耗时。`reachable` 仅表示能从状态应答识别主实例，仍须核实是否空闲。对照 `spentMs.vm_auto_editor_state`、`spentMs.vm_pt_queue_refresh_state` 和 `timing.engine` 分析同一时间段。
+- `verifiedAt` 和 `exitToVerifiedMs` 保留首次确认时间。`lastUnmet` 是最近一次未满足的条件，确认成功后仍保留。检查当前阻塞时看 `editorCheck`、当前步骤和票的 `reason`。有 `peerCheck` 时，它的 `startedAt`、`step`、`verifiedAt` 反映最近一轮，`elapsedMs` 和 `statusElapsedMs` 只累计额外复查期间的时间。两轮间空闲时间、脚本收尾及另行核验监听的时间单独处理。
+- 本轮唯一日志依次出现域重载开始和 `Pipeline Server stopped`，且能确认原 PID 仍在时，队列每秒检查日志和进程，暂缓状态查询。`step` 显示 `pipeline_stopped`，`reloadProgress` 记录最近阶段、观察时间、暂缓期限与恢复查询的原因。停服、插件刷新、模式初始化、类型初始化依次为 `stopped`、`plugins`、`modes`、`types`。停服时只有新阶段才能从观察时起再暂缓最多 20 秒。没有进展就恢复查询。重复行、普通输出与单独的失联提示均不能续期。停服与重启后收尾共用首次观察停服起的 80 秒观察窗口，计入原复核期限。
+- HTTP 服务启动或 Pipeline 描述文件写入后立即查一次官方状态。服务可能在 InitializeOnLoad 阶段启动，随后 Unity 仍在唤醒对象。只有本轮同一日志已明确出现停服与重启、原 PID 仍在、域重载尚未完成，且重启后的官方状态只返回 `STATUS_ALL_UNREACHABLE` 或 `STATUS_PIPELINE_LOAD_PENDING` 时，才进入 `domain_finalizing`。每次这样的应答最多暂缓下一次查询 20 秒。期间逐秒复查，见到域重置完成、域重载剖析或强制重载刷新结束就恢复查询。仅有错误文本、混合错误或其他故障均不据此延后查询。
+- 原 PID 无法确认、日志轮转或重载区间不明确时，立即恢复官方查询。每份日志仅读本轮新增的最多 512 KiB，超限时直接查 CLI。日志及进程存在性均不能证明服务就绪、批准派工或归还 Editor。
+- 看 `timing.step`、`stepElapsedMs` 和 `lastUnmet` 定位当前操作、持续毫秒数与上次未满足的条件。重载期间的 `STATUS_ALL_UNREACHABLE`、`EDITOR_NOT_RUNNING` 可暂时出现。保留原票，只重查状态。矛盾回执复核间隔 2 秒，稳定性复查间隔 5 秒，均从上次查询开始计算，前一次返回后才重查。矛盾回执和整票稳定性复查各有 3 分钟重试窗口，正在执行的 CLI 另有超时。
+- 官方只读回执单独报告 `STATUS_NOT_READY` 时，表示发现了 Editor，但主线程暂未就绪。状态查询、Editor 状态、手动刷新计数和 `recompile_status` 都沿用当前步骤的复核窗口。状态查询的次数与耗时按原码记入 `statusBreakdown`。首次准入尚未绑定 PID 时继续等待，不按已关闭处理。仅有文本提示、同时报告其他错误、子进程退出未确认时，不能据此重试。
+- 编译复核及测试收尾遇到 `STATUS_NOT_READY` 或 `STATUS_NO_INSTANCES` 时，队列用本票已确认的原 PID 检查进程是否仍存在。原进程仍在或存活状态不明时，保留执行权，按当前步骤的时限重新查询。测试收尾按 5 秒间隔、3 分钟窗口逐端复核，单次 CLI 调用另有超时。只有官方状态重新匹配原项目和原 PID，且 Editor 稳定、原监听按约定恢复、输入复核通过，才能正常结束测试。脚本退出码照原值判定。原进程已退出、恢复时实例更换或超时仍无法确认时，保留 `review`。首次准入没有本票的原 PID 时不能凭进程名猜测实例。
+- 借用空闲监听的迁移在双端最终编译和稳定检查通过后，再核对原监听的 PID、场景和保存状态。恢复前后遇到 `STATUS_NOT_READY` 时只重查状态，每次核验沿用 3 分钟窗口，查询间隔 1 秒。恢复后确认原实例已在 Play 且监听空闲，才归还并绑定后继验证。不会因短暂未就绪重发编译或 Play 切换。恢复不能确认时保留 `review`。
+- `EDITOR_NO_REPLY` 表示官方 CLI 明确报告 Editor 关闭连接且未应答。仅凭错误中的提示无法判断原因或命令是否执行。队列只对读取 Editor 状态、读取手动刷新计数和登记为只读的 `inspectHost` 做限时复查。编译前和测试首尾单独读取计数遇到暂时断连时，按 5 秒间隔、3 分钟窗口复核原实例和状态后再读。重载期间沿用已有窗口。普通 `COMMAND_FAILED` 不适用。编译、测试脚本、Play 切换及原生任务均不自动重发。持续失联、实例变化或操作结果无法确认时，正在执行的票保留 `review`。
+- 无论并行还是低内存串行，每端一有明确编译结果就开始只读检查。该检查和另一端的编译可以同时进行。每端最多一个在途检查。提前检查持续 3 分钟仍未确认且对端尚未返回时，`awaiting_joint_check` 单独记录等对端的时间。整票复核仍保留完整窗口。若本端状态不可达、自动化未应答、编辑器仍忙或域计数不符，已就绪的对端不随每轮重试重复查询。本端恢复后复核需要更新的对端。实际轮询间隔计入 `spentMs.retry_timer`。
+- 双端票的一端收到零错误但 `compilationFailed=true` 的回执，须先核实原项目和 PID、空闲且未暂停的 Edit Mode、新域、恰好一次编译及干净的 `recompile_status`。若对端还在等待首次检查，此次核验可计为本端首次确认，省去紧接着重复的 `status` 和 `vm_auto_editor_state`。对端就绪时必须重新读取本端实例和状态。若对端已完成首次检查，确认了新域或本轮明确成功且无矛盾的 `up_to_date` 可直接触发两端并行查询，无需等一端的 `status` 返回才检查另一端。这里只并行只读检查，编译仍受内存准入约束。两端都须重新核实原实例和稳定状态，最终通过的检查区间必须重叠，归还前仍核验输入与监听。单端票保留原有收尾检查。
+- 刷新计数的 `confirmed` 表示观察到新域和恰好一次编译，`previous_domain` 表示仍在旧域，`unexpected_count` 表示出现意外的编译次数。未应答与超时按实际错误分组。计数读取失败后，原空闲状态不能用于交还。双端检查时，首次计数丢失后重新确认原实例和空闲状态，再让已就绪对端的最终复查与本端下一次计数读取重叠。持续失败时不逐轮唤醒对端。重查耗时已计入 `spentMs`，含引擎响应和 CLI 通信，不能全归入工具开销。
+- `cliMs` 记录编译命令耗时。从该命令退出起，`exitToResultMs` 量到形成分端判定，`exitToProbeMs` 量到第一次查询，`exitToStableMs` 量到首次观察到空闲，`exitToVerifiedMs` 量到该端首次通过稳定检查。矛盾回执先查询后判定，另记 `confirmationMs`。首次空闲时域计数仍可能未变。`spentMs` 按步骤累计已结束区间，`status` 和 `vm_auto_editor_state` 包含 CLI 通信及引擎应答时间。迁移的 `previousTiming` 保留同端上一轮计时。
+- `timing.engine` 只读该项目 `Logs/Editor.log` 和 `Logs/EditorCli.log` 从派工前到该端稳定检查之间的增量，每文件最多 64 MiB。记录唯一可辨的 Tundra 构建、域重载和强制重载刷新耗时。域重载明细中的 `finalizeReloadMs` 表示收尾耗时，`initializeOnLoadMs` 表示其中处理 InitializeOnLoad 特性的耗时，`awakeInstancesMs` 表示其中唤醒还原对象的耗时。重复的耗时项为 null，缺失、轮转或多份日志均有记录时不推算。`disposedExecResponses` 统计同区间 `/api/exec` 响应已释放的异常行，无法据此确定请求归属。刷新可能包含域重载，构建也可能已计入 CLI，不能把它们相加或倒推队列空耗。日志计时不改变编译判定，脚本的 `watch` 仍单独验收。

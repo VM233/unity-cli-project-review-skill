@@ -1,0 +1,255 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createStore} from './queue/store.mjs';
+import {publicationCommand,scanPublication} from './queue/publication.mjs';
+import {parseChanges} from './queue/publication-git.mjs';
+import {fileCommand} from './queue/file-claims.mjs';
+
+const roots={first:'checkout-a',second:'checkout-b'};
+const pick=['both','--module','Assets/Common'];
+const sha=n=>n.toString(16).padStart(40,'0');
+const before=sha(1),next=sha(2),consumer='Assets/Host.cs';
+const plan=['--pin',next,'--no-consumer','first','--consumer','second',consumer];
+const change=(path,from=sha(3),to=sha(4),mode='100644')=>({path,from,to,kind:'M',fromMode:mode,mode});
+const link=()=>change('Assets/Common',before,next,'160000');
+
+function fixture(t){
+  const {Queue}=createStore('unused',3),db=new Queue(':memory:');
+  t.after(()=>db.close());
+  const rows=Object.keys(roots).flatMap((side,i)=>[false,true].map(nested=>({
+    side,nested,head:nested?next:sha(10+i),ref:'refs/heads/main',key:side+Number(nested),
+    pin:nested?undefined:before,staged:[]
+  })));
+  const [a,ac,b,bc]=rows;
+  const context={db,a,ac,b,bc,reads:0};
+  context.read=async(_roots,{sides,submodule})=>{
+    assert.equal(db.db.isTransaction,false);
+    context.reads++;
+    const result=structuredClone(rows.filter(r=>sides.includes(r.side)&&(!r.nested||submodule)));
+    if(!submodule)for(const repo of result)delete repo.pin;
+    return result;
+  };
+  context.run=(who,...args)=>publicationCommand(db,roots,who,args,context.read);
+  context.mine=(...args)=>context.run('one',...args);
+  context.other=(...args)=>context.run('two',...args);
+  context.begin=()=>context.mine('begin',...pick);
+  context.stage=()=>{
+    a.staged=[link()];b.staged=[link(),change(consumer)];
+  };
+  context.commit=(...targets)=>{
+    for(const row of targets){
+      row.committed=row.staged;row.staged=[];row.head=sha(98);
+      if(row.committed.some(file=>file.path==='Assets/Common'))row.pin=next;
+    }
+  };
+  return context;
+}
+
+test('reserving overlapping Git indexes is atomic even during a suspended read and never claims an Editor',async t=>{
+  const ctx=fixture(t),{db,mine,other}=ctx;
+  const read=ctx.read,gate=Promise.withResolvers();
+  ctx.read=async(...args)=>{await gate.promise;return read(...args);};
+  const first=mine('begin','first');
+  const busy=await other('begin',...pick);
+  assert.equal(busy.conflicts[0].reason,'publication-busy');
+  assert.equal(busy.conflicts[0].prepared,0);
+  assert.equal(ctx.reads,0);
+  ctx.read=read;
+  const right=await other('begin','second');
+  assert.ok(right.id);
+  const ticket=db.create({kind:'compile',mask:3,who:'three',token:'test',version:null});
+  db.register(ticket,'test');
+  assert.equal(db.claim(ticket,'test'),true);
+  assert.deepEqual(db.list().map(j=>j.id),[ticket]);
+  await other('release',right.id);
+  assert.equal((await mine('status')).active.length,1);
+  gate.resolve();
+  const left=await first;
+  await mine('release',left.id);
+  const pair=await ctx.begin();
+  assert.ok(pair.id);
+  assert.equal((await other('begin','second')).conflicts[0].id,pair.id);
+  assert.equal((await mine('begin','first')).conflicts[0].id,pair.id);
+  assert.equal(db.read(ticket).state,'checking');
+});
+
+test('pre-existing staged work and failed inspection never grant a reservation or alter the index',async t=>{
+  const f=fixture(t);
+  f.bc.staged=[change('Runtime/Core.cs')];
+  const scan=await scanPublication(roots,pick,f.read);
+  assert.equal(scan.drift.length,2);
+  const result=await f.begin();
+  assert.equal(result.id,undefined);
+  assert.deepEqual(result.conflicts,[{side:'second',nested:true,reason:'preexisting-index'}]);
+  assert.deepEqual(f.bc.staged,[change('Runtime/Core.cs')]);
+  assert.deepEqual((await f.mine('status')).active,[]);
+  f.read=async()=>{throw Error('index.lock');};
+  await assert.rejects(f.begin(),/index.lock/);
+  assert.deepEqual((await f.mine('status')).active,[]);
+});
+
+test('explicit verified recovery never steals staged work or lets a stale holder release its successor',async t=>{
+  const {mine,other,begin,a,db}=fixture(t);
+  const {id}=await begin();
+  db.sql('UPDATE git_publications SET started=1 WHERE id=?').run(id);
+  assert.equal((await other('begin','first')).conflicts[0].id,id);
+  await assert.rejects(other('release',id),/another conversation/);
+  await assert.rejects(other('check',id,...plan),/another conversation/);
+  await assert.rejects(other('recover',id,'one'),/Verify/);
+  await assert.rejects(other('recover',id,'someone','--verified'),/Verify/);
+  a.staged=[link()];
+  assert.equal((await other('recover',id,'one','--verified')).conflicts[0].reason,'preexisting-index');
+  a.staged=[];
+  assert.equal((await other('recover',id,'one','--verified')).released,id);
+  const nextLock=await other('begin','second');
+  await assert.rejects(mine('release',id),/released/);
+  assert.equal((await mine('status')).active[0].id,nextLock.id);
+});
+
+test('a reviewed index handoff rotates the reservation without releasing either scope or rebasing the batch',async t=>{
+  const {mine,other,begin,a,b,stage,commit,db}=fixture(t);
+  const {id}=await begin();
+  const origin=db.sql('SELECT base FROM git_publications WHERE id=?').get(id).base;
+  a.staged=[link()];
+  const take=(...args)=>other('recover',id,'one','--verified',...args);
+  const {handoff}=await take();
+  assert.match(handoff,/^[0-9a-f]{64}$/);
+  stage();
+  await assert.rejects(take('--accept-index',handoff),/changed since handoff/);
+  const latest=await take();
+  const held=await take('--accept-index',latest.handoff);
+  assert.equal(held.previous,id);
+  assert.notEqual(held.id,id);
+  assert.equal(db.sql('SELECT base FROM git_publications WHERE id=?').get(held.id).base,origin);
+  await assert.rejects(mine('release',id),/released/);
+  assert.equal((await mine('begin','second')).conflicts[0].id,held.id);
+  const checked=await other('check',held.id,...plan);
+  commit(a,b);
+  assert.equal((await other('verify',held.id,checked.review,...plan)).verified,true);
+  await other('release',held.id);
+});
+
+test('a delayed recovery cannot remove a reservation granted after inspection started',async t=>{
+  const ctx=fixture(t),read=ctx.read;
+  const gate=Promise.withResolvers(),recover=Promise.withResolvers();
+  ctx.read=async(...args)=>{await gate.promise;return read(...args);};
+  const held=ctx.begin();
+  const [lock]=(await ctx.other('status')).active;
+  ctx.read=async(...args)=>{await recover.promise;return read(...args);};
+  const interrupted=ctx.other('recover',lock.id,'one','--verified');
+  gate.resolve();
+  const result=await held;
+  recover.resolve();
+  await assert.rejects(interrupted,/changed during recovery/);
+  assert.equal((await ctx.other('status')).active[0].id,result.id);
+  await ctx.mine('release',result.id);
+});
+
+test('an unregistered single-project workspace shares the same publication policy',async t=>{
+  const {db,a,read,commit}=fixture(t);
+  const call=(...args)=>publicationCommand(db,{first:'standalone'},'one',args,read);
+  const {id}=await call('begin');
+  a.staged=[change(consumer)];
+  const {review}=await call('check',id);
+  commit(a);
+  assert.equal((await call('verify',id,review)).verified,true);
+  await call('release',id);
+});
+
+test('one reservation covers a shared commit, the exact pin and both parent commits',async t=>{
+  const {mine,begin,stage,commit,a,ac,b,bc}=fixture(t);
+  ac.head=bc.head=before;
+  const {id}=await begin();
+  ac.staged=[change('Runtime/Core.cs')];
+  const core=await mine('check',id,'--core','first');
+  assert.ok(core.review);
+  commit(ac);ac.head=next;
+  assert.equal((await mine('verify',id,core.review,'--core','first')).verified,true);
+  bc.head=next;
+  stage();
+  const check=await mine('check',id,...plan);
+  assert.ok(check.review);
+  commit(a,b);
+  const verified=await mine('verify',id,check.review,...plan);
+  assert.equal(verified.verified,true);
+  assert.equal(verified.repos.find(r=>r.side==='second'&&!r.nested).pin,next);
+  await mine('release',id);
+  assert.equal((await mine('status')).active.length,0);
+});
+
+for(const [issue,reason] of [
+  ['no declaration','declare-consumers'],['no consumer','consumer-not-in-same-change'],
+  ['wrong link','unexpected-gitlink'],['missing parent','parent-gitlink-mismatch'],
+  ['new checkout','module-checkout-mismatch'],['moved branch','branch-changed'],
+  ['changed head','base-changed'],['uncommitted core','module-index-not-empty'],
+  ['unregistered link','unexpected-gitlink'],['wrong phase','outside-publication-phase']
+])test('Git publication refuses '+issue,async t=>{
+  const {mine,begin,stage,a,b,bc}=fixture(t),{id}=await begin();
+  stage();
+  let intent=plan;
+  if(issue==='no declaration')intent=plan.slice(0,4);
+  if(issue==='no consumer')b.staged.pop();
+  if(issue==='wrong link')b.staged[0].to=sha(35);
+  if(issue==='missing parent')a.staged=[];
+  if(issue==='new checkout')bc.head=sha(20);
+  if(issue==='moved branch')a.ref='refs/heads/other';
+  if(issue==='changed head')b.head=sha(30);
+  if(issue==='uncommitted core')bc.staged=[change('Runtime/Core.cs')];
+  if(issue==='unregistered link')a.staged.push(change('Other',before,next,'160000'));
+  if(issue==='wrong phase')intent=['--core','second'];
+  const result=await mine('check',id,...intent);
+  assert.ok(result.conflicts.some(c=>c.reason===reason),JSON.stringify(result.conflicts));
+  assert.equal(result.review,undefined);
+  assert.equal((await mine('status')).active[0].id,id);
+});
+
+for(const kind of ['blob','extra','mode','pending','incomplete'])test('post-commit verification detects '+kind,async t=>{
+  const {mine,begin,stage,commit,a,b}=fixture(t),{id}=await begin();
+  stage();
+  const {review}=await mine('check',id,...plan);
+  if(kind==='blob')b.staged[1].to=sha(456);
+  if(kind==='mode')b.staged[1].mode='100755';
+  if(kind==='extra')a.staged.push(change('Game.cs'));
+  if(kind==='incomplete')b.staged=[];
+  commit(a);
+  if(kind!=='incomplete')commit(b);
+  if(kind==='pending')a.staged=[change('Other.cs')];
+  const result=await mine('verify',id,review,...plan);
+  assert.ok(result.conflicts.length);
+  assert.equal(result.verified,undefined);
+});
+
+test('a shared path requires explicit hunk review, and an ordinary publication cannot silently advance a gitlink',async t=>{
+  const {mine,db,a,commit}=fixture(t);
+  const {id}=await mine('begin','first');
+  a.staged=[link()];
+  assert.equal((await mine('check',id)).conflicts[0].reason,'unexpected-gitlink');
+  a.staged=[change(consumer)];
+  await fileCommand(db,roots,'two',['claim','first',consumer]);
+  const blocked=await mine('check',id);
+  assert.equal(blocked.conflicts[0].reason,'review-shared-hunks');
+  assert.equal(blocked.otherOwners[0].owner,'two');
+  const checked=await mine('check',id,'--reviewed-shared');
+  assert.ok(checked.review);
+  commit(a);
+  assert.equal((await mine('verify',id,checked.review,'--reviewed-shared')).verified,true);
+});
+
+test('scopes, module paths and consumer declarations are explicit and exact',async t=>{
+  const {mine,begin}=fixture(t);
+  for(const args of [['first','--module','Assets/Common'],['both','--module','../../x'],['bad'],['both','--module','C:/x']])
+    await assert.rejects(mine('begin',...args),/scope/);
+  const {id}=await begin();
+  for(const args of [[],['--pin','abcdef0'],['--pin',next,'--consumer','first','../invalid'],
+    ['--pin',next,'--consumer','first',consumer,'--no-consumer','first'],['--core','bad']])
+    await assert.rejects(mine('check',id,...args));
+});
+
+test('raw Git records preserve path bytes and modes and reject truncated and unmerged inputs',()=>{
+  const header=':100644 100644 '+sha(3)+' '+sha(4)+' M\0';
+  const name='Assets/示例 with\ttab.cs';
+  assert.deepEqual(parseChanges(header+name+'\0'),[change(name)]);
+  assert.deepEqual(parseChanges(''),[]);
+  for(const bad of [header+name,'incomplete\0',header.replace(' M',' U')+name+'\0'])
+    assert.throws(()=>parseChanges(bad));
+});

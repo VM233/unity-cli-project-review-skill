@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {verifyFailedListener} from './listener-recovery.mjs';
 
 // A project explicitly registers how to recognize its own saved listener.
 // The queue owns both Editors across the handoff. No nested ticket is created.
@@ -10,7 +11,7 @@ export function listenerIssue({side,scene},states,before,requirePlaying=false){
     throw Error('Check both Editors before changing an idle listener.');
   for(const s of states){
     const old=before?.find(item=>item.side===s.side);
-    if(s.pending)return s.side+' Unity CLI temporarily unreachable';
+    if(s.pending)return s.side+' '+(s.busy??'Unity CLI temporarily unreachable');
     if(s.closed||!Number.isInteger(s.pid))throw Error(s.side+' Editor unavailable for idle listener handoff.');
     if(old&&(old.pid!==s.pid||old.scene!==s.scene))throw Error(s.side+' Editor instance or scene changed.');
     if(s.side!==side&&s.playing)return s.side+' '+outsidePlay;
@@ -69,12 +70,18 @@ export function listenerHandoff({db,id,token,runtime,policy,original,mask,native
   }
 
   async function readHost(expectReady=false){
-    const deadline=Date.now()+180000;
+    const now=runtime.now??Date.now;
+    const deadline=now()+180000;
     for(;;){
-      const [s]=await runtime.inspectEditors(mask);
+      const [s]=await runtime.inspectEditors(mask,undefined,{before:original});
+      if(expectReady&&same(s)&&s.playing&&s.failedHost===true&&s.idleHost===false)
+        throw Error('Listener startup failed with no world or sessions. Check the host failure. '+
+          'Only the original owner may use recover-listener after verification.');
       if(same(s)&&(!expectReady||s.playing&&s.idleHost===true))return s;
-      if(!s||s.closed||!s.pending&&(s.pid!==host.pid||s.stable&&!same(s))||Date.now()>=deadline)
-        throw Error('Cannot verify the original saved listener Editor. Check it before recovery.');
+      const detail=s?.pending&&s.busy?' '+s.busy:'';
+      if(!s||s.closed||!s.pending&&(s.pid!==host.pid||s.stable&&!same(s))||now()>=deadline)
+        throw Error('Cannot verify the original saved listener Editor.'+detail+' Check it before recovery.');
+      if(detail)db.note(id,'Checking '+side+' listener.'+detail);
       await runtime.pause(1000);
     }
   }
@@ -100,15 +107,15 @@ export function listenerHandoff({db,id,token,runtime,policy,original,mask,native
       try{
         if(await inspectHost(probe,side)!==true)throw Error('Listener no longer idle. Migration not granted.');
       }finally{probe.close();}
-      if(!db.beginListener(id,token,host))return;
+      if(!db.beginListener(id,token,host,original.find(s=>s.side!==side)))return;
       // From here on cancellation must not release a possibly dispatched job.
       await invoke('stop');
       db.listenerStep(id,token,'stopped');
       try{
         if((await readHost()).playing)throw Error('Listener did not return to Edit Mode.');
         const expected=original.map(s=>s.side===side?{...s,playing:false,idleHost:false}:s);
-        const states=await runtime.refreshState(3);
-        const editors=await runtime.inspectEditors(3);
+        const states=await runtime.refreshState(3,expected);
+        const editors=await runtime.inspectEditors(3,undefined,{before:expected});
         const issue=listenerIssue(policy,editors,expected);
         if(issue)throw Error(issue);
         return {editors,states};
@@ -118,6 +125,20 @@ export function listenerHandoff({db,id,token,runtime,policy,original,mask,native
         await resume();
         db.complete(id,'failed',{reason:'Migration not granted. Listener restored. '+error.message});
       }
+    },
+    async recover(inspectFailedHost){
+      await verifyFailedListener({db,id,token,runtime,original,host,inspectFailedHost});
+      await invoke('stop');
+      db.listenerStep(id,token,'stopped');
+      if((await readHost()).playing)throw Error('Failed listener did not return to Edit Mode.');
+      const expected=original.map(s=>({...s,playing:false,idleHost:false}));
+      const states=await runtime.refreshState(3,expected);
+      if(!expected.every(s=>states.some(r=>r.side===s.side&&r.manual===true)))
+        throw Error('Manual refresh no longer active after stopping the failed listener.');
+      const editors=await runtime.inspectEditors(3,undefined,{before:expected});
+      const issue=listenerIssue(policy,editors,expected);
+      if(issue)throw Error(issue);
+      return {editors,states};
     },
     async finish(){
       db.listenerStep(id,token,'checking_restore');

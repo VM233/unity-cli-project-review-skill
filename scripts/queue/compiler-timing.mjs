@@ -1,7 +1,65 @@
 // Observations only. Neither an Editor log nor a timer can authorize release.
+import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {startEvidence,readLogDelta} from './test-evidence.mjs';
 
 export const clockMs=()=>Math.round(performance.timeOrigin+performance.now());
+
+// Project durations at read time. Never rewrite a worker's clock, accumulate
+// a polling interval twice, or keep aging an interrupted worker in review.
+export function timingView(timing,live,now=Date.now()){
+  const view={...timing};
+  const ticking=live&&!!timing.step;
+  const end=ticking?now:timing.stepSince;
+  if(ticking)view.stepElapsedMs=Math.max(0,now-timing.stepSince);
+  if(timing.peerCheck){
+    const check=view.peerCheck={...timing.peerCheck};
+    const running=live&&!!check.step;
+    if(running)check.stepElapsedMs=Math.max(0,now-check.stepSince);
+    check.elapsedMs=Object.values(check.spentMs).reduce((sum,value)=>sum+value,0)+(check.stepElapsedMs??0);
+    check.statusElapsedMs=(check.spentMs.status??0)+(check.step==='status'?check.stepElapsedMs??0:0);
+  }
+  if(timing.cliMs!=null)view.cliElapsedMs=timing.cliMs;
+  else if(timing.cliStartedAt!=null&&end!=null)
+    view.cliElapsedMs=Math.max(0,(timing.cliExitedAt??end)-timing.cliStartedAt);
+  if(timing.cliExitedAt!=null){
+    const elapsed=step=>(timing.spentMs?.[step]??0)+(timing.step===step?view.stepElapsedMs??0:0);
+    view.postCliElapsedMs=timing.exitToVerifiedMs??Math.max(0,(timing.verifiedAt??end)-timing.cliExitedAt);
+    view.statusElapsedMs=elapsed('status');
+    if(timing.step==='pipeline_stopped'||timing.spentMs?.pipeline_stopped!=null)
+      view.pipelineWaitMs=elapsed('pipeline_stopped');
+    if(timing.step==='domain_finalizing'||timing.spentMs?.domain_finalizing!=null)
+      view.finalizingWaitMs=elapsed('domain_finalizing');
+    view.retryElapsedMs=elapsed('retry_timer')+elapsed('retry_reload');
+  }
+  return view;
+}
+
+// Fold only completed rows at migration rollover. The current pass is added
+// to a read-only view, so repeated status calls cannot inflate the totals.
+export function passTotals(previous,current){
+  const totals={passes:0,cliElapsedMs:0,postCliElapsedMs:0,statusElapsedMs:0,retryElapsedMs:0,...previous?.totals};
+  for(const pass of [previous?.totals?null:previous,current]){
+    if(pass?.cliStartedAt==null)continue;
+    totals.passes++;
+    for(const key of ['cliElapsedMs','postCliElapsedMs','statusElapsedMs','retryElapsedMs'])
+      totals[key]+=pass[key]??0;
+  }
+  return totals;
+}
+
+export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
+  pipelineWaitMs,finalizingWaitMs,statusBreakdown,reusedReloadCheck,peerCheck}){
+  const seconds=ms=>(ms/1000).toFixed(1)+'s';
+  return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
+    postCliElapsedMs!=null?'after-cli='+seconds(postCliElapsedMs):'',
+    statusElapsedMs!=null?'status='+seconds(statusElapsedMs):'',
+    statusBreakdown?'status-shells='+statusBreakdown.shellStarts+' reused='+statusBreakdown.shellReuses:'',
+    reusedReloadCheck?'reload-check=reused':'',
+    peerCheck?'peer-check='+seconds(peerCheck.elapsedMs)+' probes='+peerCheck.probes:'',
+    pipelineWaitMs!=null?'pipeline-stopped='+seconds(pipelineWaitMs):'',
+    finalizingWaitMs!=null?'domain-finalizing='+seconds(finalizingWaitMs):'',
+    retryElapsedMs!=null?'retry-timer='+seconds(retryElapsedMs):''].filter(Boolean).join(' ');
+}
 
 // A slow read already consumed the polling interval. Never overlap probes.
 export async function waitForNextProbe(start,interval,deadline,sleep,now){
@@ -9,46 +67,248 @@ export async function waitForNextProbe(start,interval,deadline,sleep,now){
   if(ms>0)await sleep(ms);
 }
 
-// Poll each Editor on its own clock. When retrying one side, repeat a peer
-// read only if that read has already finished. The final successful reads
-// must overlap. No detached probes and at most one pending call per Editor.
-export async function verifyEditors({sides,read,issue,observers,interval,now,sleep,note}){
-  const deadline=now()+180000;
+// A verdict starts only that Editor's checks. Never make the next compiler
+// wait for these read-only calls. A confirmed new domain or a successful
+// up_to_date response can start both final reads at once.
+// The final observation intervals must still overlap.
+export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatus,verified}){
+  const waiting=new Map(sides.map(side=>[side,undefined]));
   const active=new Set(),ready=new Map(),blocked=new Map();
-  let failure;
-  function launch(side){
-    const task=poll(side).catch(error=>{failure??=error;});
+  let failure,stopping=false,deadline,order=0;
+  function start(side,observer={}){
+    waiting.delete(side);
+    const session=openStatus?.(observer);
+    const task=poll(side,observer,session).finally(()=>session?.close()).catch(error=>{failure??=error;});
     active.add(task);
     task.then(()=>active.delete(task));
   }
-  async function poll(side){
-    while(!failure){
-      const started=now(),record=observers.get(side);
+  async function poll(side,observer,session){
+    const {record,domain,confirmedEditor}=observer;
+    // A peer which hasn't started its final read yet will necessarily
+    // trigger a later joint check. The new-domain proof can settle this
+    // side's first observation, but cannot supply a state for release.
+    if(confirmedEditor&&waiting.size&&deadline==null&&!stopping&&!failure&&!issue(confirmedEditor)){
+      ready.set(side,{end:++order,recheck:observer.recheck});
+      return record('confirmed_reload',confirmedEditor);
+    }
+    const earlyDeadline=now()+180000;
+    let missing,paused=false,joint=!!confirmedEditor||observer.upToDate===true;
+    while(!stopping&&!failure){
+      const at=now();
+      const until=deadline??earlyDeadline;
+      // A short failed probe can leave the retry timer exactly at the
+      // joint deadline. Drain in-flight reads, never launch another retry.
+      if(deadline!=null&&at>=until&&blocked.has(side)){
+        record?.('verification_timeout');
+        throw Error(blocked.get(side));
+      }
+      const hold=at<until&&observer.pipelineStopped?.();
+      if(hold){
+        if(paused!==hold){
+          paused=hold;
+          record?.(hold);
+          blocked.set(side,side+' '+reloadWait(hold));
+          note([...blocked.values()].join(', '));
+        }
+        await waitForNextProbe(at,1000,until,sleep,now);
+        continue;
+      }
+      paused=false;
       record?.('status');
-      const state=await read(side,step=>record?.(step));
-      if(failure)return;
-      const reason=issue(state);
-      if(record?.('observed',state))observers.delete(side);
+      const began=++order;
+      function refreshPeers(){
+        for(const [peer,observation] of ready){
+          if(observation.end>began)continue;
+          ready.delete(peer);
+          start(peer,observation.recheck?.(side));
+        }
+      }
+      if(joint){
+        // The compiler reported no reload, or we just confirmed the new
+        // domain. Start the peer once, before the potentially slow status
+        // lookup. Neither result can replace a live, paired identity read.
+        joint=false;
+        refreshPeers();
+      }
+      let checkingState=false;
+      const state=await read(side,step=>{
+        record?.(step);
+        if(step==='vm_auto_editor_state'){
+          checkingState=true;
+          if(!missing)refreshPeers();
+        }
+      },session);
+      if(stopping||failure)return;
+      let reason=issue(state);
+      let unmet;
+      if(!reason&&domain){
+        // After a lost reply require a fresh, bound idle observation.
+        // Start the peer *before* the retry, so the two successful reads
+        // can overlap. Repeated misses never wake the peer every interval.
+        if(missing==='state'||missing==='counter')refreshPeers();
+        record('vm_pt_queue_refresh_state');
+        const observation=await domain();
+        if(stopping||failure)return;
+        unmet=observation.waiting;
+        if(unmet){
+          missing=observation.lost&&!missing?'counter':'domain';
+          reason=side+' '+unmet;
+        }
+      }
+      record?.('observed',unmet?{...state,stable:false,busy:unmet}:state);
       if(!reason){
-        ready.set(side,state);
+        // An unanswered read must not wake a verified peer every interval.
+        // If recovery leaves no overlapping observation, publish the end
+        // first. The peer's fresh read will then recheck this side as well.
+        if(!missing)refreshPeers();
+        ready.set(side,{state,end:++order,recheck:observer.recheck});
+        verified?.(state);
+        if(missing)refreshPeers();
         if(blocked.delete(side))note([...blocked.values()].join(', '));
         return;
       }
+      // A reachable endpoint can still report compiling, updating or
+      // changing Play Mode. Do not wake the peer on every busy reply.
+      if(checkingState)missing??='state';
       blocked.set(side,reason);
       note([...blocked.values()].join(', '));
-      if(now()>=deadline)throw Error(reason);
-      await waitForNextProbe(started,interval,deadline,ms=>{
+      // An early read must not spend the other compiler's recovery window.
+      // Pause on exhaustion and resume at the original joint check.
+      if(now()>=(deadline??earlyDeadline)){
+        if(deadline!=null)throw Error(reason);
+        record?.('awaiting_joint_check');
+        waiting.set(side,observer);
+        return;
+      }
+      if(state.pendingCode==='PIPELINE_STOPPED')continue;
+      await waitForNextProbe(at,interval,deadline??earlyDeadline,ms=>{
         record?.('retry_timer');
         return sleep(ms);
       },now);
-      if(failure)return;
-      for(const peer of sides)if(ready.delete(peer))launch(peer);
     }
   }
-  for(const side of sides)launch(side);
-  while(active.size)await Promise.all(active);
-  if(failure)throw failure;
-  return sides.map(side=>ready.get(side));
+  async function drain(){
+    while(active.size)await Promise.all(active);
+  }
+  return {
+    start,
+    async finish(){
+      deadline=now()+180000;
+      for(const [side,observer] of waiting)start(side,observer);
+      await drain();
+      if(failure)throw failure;
+      return sides.map(side=>{
+        const state=ready.get(side)?.state;
+        if(!state)throw Error('Missing joint Editor check for '+side);
+        return state;
+      });
+    },
+    async stop(){stopping=true;await drain();}
+  };
+}
+
+export const pipelineWait='Pipeline stopped during domain reload. Waiting for a fresh status check.';
+export const reloadWait=step=>step==='domain_finalizing'?
+  'Pipeline restarted but status is unavailable. Waiting for domain finalization.':pipelineWait;
+
+// The same stopped server can span a slow assembly load and finalization.
+// Ignore ordinary log growth and repeated lines. Each later Unity milestone
+// can renew one status timeout, never the whole Editor verification deadline.
+const reloadStages=['stopped','plugins','modes','types'];
+const quietMs=20000;
+function watchReload(root,starts,now,originalAlive,observe){
+  let activeLog,first,until,highest=-1,paused=false,done=false,restarted=false,miss;
+  const cache=new Map();
+  // A listener can reopen in InitializeOnLoad, well before Unity finishes
+  // restoring objects. Always probe on restart. Only an explicit negative
+  // answer to that probe can defer its next retry within the original cap.
+  function response(outcome,unavailable){
+    if(done||!restarted)return;
+    if(!unavailable){done=true;return;}
+    miss=outcome;
+  }
+  return {response,poll};
+  function resume(reason){
+    done=true;
+    if(paused)observe({resumedBy:reason});
+    return false;
+  }
+  function poll(){
+    if(done)return false;
+    const at=now();
+    if(activeLog&&at>=first+reloadStages.length*quietMs)return resume('limit');
+    let active;
+    for(const start of starts){
+      if(start.missing)continue;
+      const tail=startEvidence(root,start.side,undefined,start.name);
+      if(tail.identity!==start.identity||tail.offset<start.offset)return resume('log_changed');
+      if(tail.offset===start.offset)continue;
+      let sample=cache.get(start.name);
+      if(!sample||sample.offset!==tail.offset||sample.hash!==tail.hash){
+        let began=false,stage=-1,started=false,ended;
+        const delta=readLogDelta(root,start,line=>{
+          line=line.trimEnd();
+          if(line==='Begin MonoManager ReloadAssembly'){
+            if(began)ended='ambiguous';
+            began=true;
+          }
+          if(!began||ended)return;
+          if(/^(Domain Reload Profiling:|- Finished resetting the current domain,|Asset Pipeline Refresh .*ForceDomainReload)/.test(line)||
+             !started&&line.startsWith('Scripting: successfully reloaded assembly'))ended='reloaded';
+          else if(line==='Pipeline Server stopped'){
+            if(stage>=0)ended='ambiguous';
+            stage=0;
+          }else if(stage>=0){
+            if(/^(Start HTTP server: port:\d+|Pipeline: Descriptor written to )/.test(line))started=true;
+            else if(/^Refreshing native plugins compatible for Editor in /.test(line))stage=Math.max(stage,1);
+            else if(/^\[MODES\] ModeService\[[^\]]*\]\.Initialize$/.test(line))stage=Math.max(stage,2);
+            else if(/^TypeManager\.Initialize took: \d+ms$/.test(line))stage=3;
+          }
+        },512*1024);
+        if(delta.state!=='clear'||delta.end!==tail.offset)return resume('incomplete');
+        sample={name:start.name,offset:tail.offset,hash:tail.hash,stage,ended,started};
+        cache.set(start.name,sample);
+      }
+      if(sample.ended)return resume(sample.ended);
+      if(sample.stage<0)continue;
+      if(active||activeLog&&activeLog!==start.name)return resume('ambiguous');
+      active=sample;
+    }
+    if(!active)return activeLog?resume('log_changed'):false;
+    // A PID check can only shorten the pause. The official project, PID,
+    // idle, domain and compilation-count checks remain mandatory.
+    try{if(!originalAlive())return resume('pid_unconfirmed');}
+    catch{return resume('pid_unconfirmed');}
+    activeLog=active.name;
+    first??=at;
+    if(active.started){
+      if(!restarted){
+        restarted=true;
+        paused=false;
+        observe({serverAt:at,resumedBy:'server_start'});
+        return false;
+      }
+      if(miss){
+        until=Math.min(at+quietMs,first+reloadStages.length*quietMs);
+        paused=true;
+        observe({stage:'finalizing',observedAt:at,until,afterStatus:miss,resumedBy:undefined});
+        miss=undefined;
+      }
+    }else if(restarted)return resume('log_changed');
+    else if(active.stage>highest){
+      highest=active.stage;
+      until=Math.min(at+quietMs,first+reloadStages.length*quietMs);
+      paused=true;
+      observe({stage:reloadStages[highest],observedAt:at,until,resumedBy:undefined});
+    }
+    // A quiet log must yield to another real status probe. No polling
+    // interval, stage or reply can move the overall observation limit.
+    if(paused&&at>=until){
+      paused=false;
+      observe({resumedBy:'no_progress'});
+    }
+    return paused&&(restarted?'domain_finalizing':'pipeline_stopped');
+  }
 }
 
 function engineTimes(root,starts){
@@ -64,18 +324,25 @@ function engineTimes(root,starts){
       let match;
       if((match=/^\*\*\* Tundra build (?:success|failed) \(([\d.]+) seconds/.exec(line)))
         observe('tundraMs',Math.round(Number(match[1])*1000));
+      else if(line.startsWith('Pipeline: unhandled error serving POST /api/exec: System.ObjectDisposedException'))
+        sample.disposedExecResponses=(sample.disposedExecResponses??0)+1;
       else if((match=/^Domain Reload Profiling:\s*(\d+)ms/.exec(line)))
         observe('domainReloadMs',Number(match[1]));
+      else if(sample.domainReloadMs!=null&&(match=/^FinalizeReload \((\d+)ms\)/.exec(line)))observe('finalizeReloadMs',Number(match[1]));
+      else if(sample.finalizeReloadMs!=null&&(match=/^AwakeInstancesAfterBackupRestoration \((\d+)ms\)/.exec(line)))observe('awakeInstancesMs',Number(match[1]));
+      else if(sample.finalizeReloadMs!=null&&(match=/^ProcessInitializeOnLoadAttributes \((\d+)ms\)/.exec(line)))observe('initializeOnLoadMs',Number(match[1]));
       else if((match=/^Asset Pipeline Refresh .*Total:\s*([\d.]+) seconds .*ForceDomainReload/.exec(line)))
         observe('reloadRefreshMs',Math.round(Number(match[1])*1000));
     });
+    if(sample.domainReloadMs==null)delete sample.finalizeReloadMs;
+    if(sample.finalizeReloadMs==null){delete sample.initializeOnLoadMs;delete sample.awakeInstancesMs;}
     if(delta.state==='clear'&&Object.keys(sample).length>1)observed.push(sample);
   }
   return observed.length===1?observed[0]:{reason:observed.length?'Multiple active logs.':'No verified timing lines.'};
 }
 
 export function editorWait(editor){
-  if(editor.pending)return 'Unity CLI temporarily unreachable'+(editor.pendingCode?' ('+editor.pendingCode+')':'');
+  if(editor.pending)return editor.busy??('Unity CLI temporarily unreachable'+(editor.pendingCode?' ('+editor.pendingCode+')':''));
   if(editor.closed)return 'Editor closed';
   if(editor.playing||editor.paused)return 'Editor playing or paused';
   if(!editor.stable)return editor.busy||'Editor not idle';
@@ -83,19 +350,45 @@ export function editorWait(editor){
   return '';
 }
 
+function statusSample(timing,outcome,ms,fresh){
+  const counts=timing.statusBreakdown??={shellStarts:0,shellReuses:0,results:{}};
+  if(fresh)counts.shellStarts++;
+  else counts.shellReuses++;
+  sampleDuration(counts.results,outcome,ms);
+}
+
+function sampleDuration(results,outcome,ms){
+  const result=results[outcome]??={calls:0,totalMs:0,maxMs:0};
+  result.calls++;
+  result.totalMs+=ms;
+  result.maxMs=Math.max(result.maxMs,ms);
+}
+
 // One instance per actual recompile, including independent migration passes.
 // Keep the active child separate from historical process IDs and probe times.
-export function compilerTiming(root,side,child,now=clockMs){
+export function compilerTiming(root,side,child,now,originalAlive){
   const logs=['Editor.log','EditorCli.log'].map(name=>startEvidence(root,side,undefined,name));
   const start=now();
   const timing={cliStartedAt:start,step:'recompile',stepSince:start,spentMs:{}};
-  let phase='compiling',reason='';
-  const send=(pid=null)=>child(pid,{side,phase,reason,timing});
+  let phase='compiling',reason='',afterMiss=false;
+  function refreshResult(outcome){
+    const checks=timing.refreshChecks??={results:{},recheckStatusMs:0,recheckEditorMs:0};
+    sampleDuration(checks.results,outcome,Math.max(0,now()-timing.stepSince));
+    afterMiss=outcome!=='confirmed';
+  }
+  const send=(pid=null,diagnostics,locations)=>child(pid,{side,phase,reason,timing,diagnostics,locations});
   function move(step,at){
     const {step:prior,stepSince,spentMs}=timing;
     spentMs[prior]=(spentMs[prior]??0)+at-stepSince;
+    if(afterMiss&&prior==='status')timing.refreshChecks.recheckStatusMs+=at-stepSince;
+    if(afterMiss&&prior==='vm_auto_editor_state')timing.refreshChecks.recheckEditorMs+=at-stepSince;
     timing.step=step;
     timing.stepSince=at;
+    if(step==='pipeline_stopped'||step==='domain_finalizing')timing.lastUnmet=reloadWait(step);
+    if(step==='vm_auto_editor_state'){
+      timing.exitToEditorStateMs??=at-timing.cliExitedAt;
+      timing.editorStateQueries=(timing.editorStateQueries??0)+1;
+    }
     if(step==='status'){
       timing.firstProbeAt??=at;
       timing.exitToProbeMs=timing.firstProbeAt-timing.cliExitedAt;
@@ -117,13 +410,17 @@ export function compilerTiming(root,side,child,now=clockMs){
     move(step,at);
     send(pid);
   }
-  function verdict(result,message='',unresolvedPid=null){
+  function verdict(result,message='',unresolvedPid=null,diagnostics,locations){
     const at=now();
     phase=result;
     reason=message;
     if(timing.confirmingAt!=null)timing.confirmationMs=at-timing.confirmingAt;
     move(result==='uncertain'?null:'awaiting_editor_check',at);
-    send(unresolvedPid);
+    if(diagnostics){
+      timing.exitToResultMs=at-timing.cliExitedAt;
+      if(diagnostics.status)timing.cliStatus=diagnostics.status;
+    }
+    send(unresolvedPid,diagnostics,locations);
   }
   function inspect(step,editor){
     const at=now();
@@ -137,13 +434,69 @@ export function compilerTiming(root,side,child,now=clockMs){
         timing.verifiedAt=at;
         timing.exitToVerifiedMs=at-timing.cliExitedAt;
         move(null,at);
+        if(step==='confirmed_reload'){
+          timing.reusedReloadCheck=true;
+          send();
+          // Let the next compiler start preflight before the optional
+          // log scan. The polling task still drains it before shutdown.
+          return yieldTurn().then(()=>{timing.engine=engineTimes(root,logs);send();});
+        }
         timing.engine=engineTimes(root,logs);
       }
-    }else move(step,at);
+    }else{
+      if(step==='vm_pt_queue_refresh_state')stable(at);
+      move(step,at);
+    }
     send();
-    return timing.verifiedAt!=null;
   }
+  // A later read of this already verified Editor is not part of its first
+  // recovery time. Keep it visible without repeating domain verification
+  // or charging the inactive gap to either check.
+  function recheck(trigger){
+    const peer=timing.peerCheck??={rounds:0,probes:0,spentMs:{}};
+    peer.rounds++;
+    peer.trigger=trigger;
+    peer.startedAt=now();
+    delete peer.verifiedAt;
+    delete peer.lastUnmet;
+    function record(step,editor){
+      const at=now();
+      if(peer.step)peer.spentMs[peer.step]=(peer.spentMs[peer.step]??0)+Math.max(0,at-peer.stepSince);
+      if(step==='status')peer.probes++;
+      if(editor){
+        const unmet=editorWait(editor);
+        if(unmet)peer.lastUnmet=unmet;
+        else peer.verifiedAt=at;
+        step=unmet?'retry_editor_check':null;
+      }
+      peer.step=step;
+      peer.stepSince=at;
+      send();
+    }
+    return {record,recheck,statusResult(outcome,ms,fresh,rechecking){
+      statusSample(peer,outcome,ms,fresh);
+      if(outcome==='error'||outcome==='STATUS_NO_INSTANCES'&&!rechecking){
+        peer.lastUnmet='Official status failed ('+outcome+')';
+        record('status_failed');
+      }
+    }};
+  }
+  const reload=watchReload(root,logs,now,originalAlive,progress=>{
+    timing.reloadProgress={...timing.reloadProgress,...progress};
+    if(timing.step==='pipeline_stopped'&&progress.stage)send();
+  });
   return {
+    recheck,pipelineStopped:reload.poll,
+    statusResult(outcome,ms,fresh,rechecking,unavailable){
+      reload.response(outcome,unavailable);
+      statusSample(timing,outcome,ms,fresh);
+      // A hard failure can leave the normal observation loop immediately.
+      if(outcome==='error'||outcome==='STATUS_NO_INSTANCES'&&!rechecking){
+        timing.lastUnmet='Official status failed ('+outcome+')';
+        move('status_failed',now());
+        send();
+      }
+    },
     started(pid){timing.cliPid=pid;send(pid);},
     exited(){
       const at=now();
@@ -152,6 +505,6 @@ export function compilerTiming(root,side,child,now=clockMs){
       move('read_result',at);
       send();
     },
-    check,verdict,inspect
+    check,verdict,inspect,refreshResult
   };
 }

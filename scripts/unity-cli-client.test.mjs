@@ -39,6 +39,47 @@ class FakeProcess extends EventEmitter {
   }
 }
 
+test('a paired queue binds each CLI child to its own project when only local discovery works',async t=>{
+  const caller=process.cwd();
+  const projects=[path.resolve('client fixture'),path.resolve('server fixture')];
+  const instances=projects.map((projectPath,index)=>{
+    const launched=[];
+    const client=createUnityCliClient({executablePath:'unity',projectPath,commandMode:'oneshot',
+      spawnProcess:(_,args,options)=>{
+        assert.equal(options.cwd,projectPath);
+        assert.equal(options.windowsHide,true);
+        const child=new FakeProcess();
+        launched.push({child,args});
+        return child;
+      }});
+    t.after(()=>client.close());
+    return {client,launched,projectPath,pid:index+1};
+  });
+  const reads=instances.map(async({client,launched,projectPath,pid})=>{
+    for(let round=0;round<2;round++){
+      const status=client.request(['status','--project-path',projectPath]);
+      const {child:shell,args}=launched.at(-1);
+      assert.ok(args.includes('shell'));
+      const [{argv,id}]=shell.requests;
+      assert.deepEqual(argv,['status','--project-path',projectPath]);
+      shell.stdout.write(JSON.stringify({id,envelope:{success:true,data:{instances:[{role:'main',projectPath,pid}]}}})+'\n');
+      assert.equal((await status).envelope.data.instances[0].pid,pid);
+      const command=client.automation('vm_auto_editor_state');
+      const single=launched.at(-1);
+      assert.equal(single.args[single.args.indexOf('--project-path')+1],projectPath);
+      assert.equal(single.args.at(-1),projectPath);
+      single.child.stdout.end(JSON.stringify({ok:true,result:{projectPath}}));
+      single.child.exitCode=0;
+      single.child.emit('close',0);
+      assert.equal((await command).result.projectPath,projectPath);
+      if(!round){shell.kill();client.reconnect();}
+    }
+    assert.equal(launched.length,4);
+  });
+  await Promise.all(reads);
+  assert.equal(process.cwd(),caller);
+});
+
 function fixture() {
   const child = new FakeProcess();
   const client = createUnityCliClient({ executablePath: 'unity', projectPath: path.resolve('fixture'),
@@ -46,6 +87,7 @@ function fixture() {
       assert.equal(executable, 'unity');
       assert.deepEqual(argv, ['--non-interactive', '--no-banner', 'shell', '--protocol', 'ndjson']);
       assert.equal(options.windowsHide, true);
+      assert.equal(options.cwd,path.resolve('fixture'));
       return child;
     } });
   return { child, client };
@@ -57,6 +99,7 @@ function singleCommands() {
     commandMode: 'oneshot', spawnProcess: (_file, argv, options) => {
       assert.deepEqual(argv.slice(0, 4), ['--non-interactive', '--no-banner', '--json', 'command']);
       assert.equal(options.windowsHide, true);
+      assert.equal(options.cwd,path.resolve('fixture'));
       const child = new FakeProcess();
       calls.push({ child, argv });
       return child;

@@ -1,0 +1,347 @@
+// Offline only. A stopped worker, two fake Editors and private SQLite stores.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {randomUUID} from 'node:crypto';
+
+process.env.CODEX_THREAD_ID??=randomUUID();
+const {createEditorQueue}=await import('./editor-queue.mjs');
+const {owner,digest}=await import('./queue/store.mjs');
+const {handoff}=await import('./queue/handoff.mjs');
+const {reviews,acknowledge,fileWaits}=await import('./queue/review-progress.mjs');
+const {reserveResume}=await import('./queue/listener-recovery.mjs');
+const {heldView}=await import('./queue/hold-progress.mjs');
+const {sectionList}=await import('./queue/file-sections.mjs');
+const roles=['one','two'],scope=n=>['','one','two','both'][n],token='old',fresh='new';
+const reason='Migration incomplete. Verify the source and repair before resolving.';
+const source='Assets/Shared/S.cs',name=source.toLowerCase();
+function fixture(t,from=owner){
+  let time=100000;
+  t.mock.method(Date,'now',()=>time);
+  const projects={one:path.resolve('first'),two:path.resolve('second')};
+  t.mock.method(fs.realpathSync,'native',p=>p);
+  t.mock.method(fs,'lstatSync',()=>({isDirectory:()=>true}));
+  const api=createEditorQueue({projects,inspectHost:async()=>true});
+  const db=new api.Queue(':memory:');
+  t.after(()=>db.close());
+  const id=db.create({kind:'migration',mask:3,token,who:from,version:null});
+  const next=db.create({kind:'migration',mask:3,token,who:'waiting',version:null});
+  const left={side:'one',scene:'Assets/Main.unity',pid:41,dirty:false,stable:true,playing:false,paused:false};
+  const right={...left,side:'two',scene:'Assets/Host.unity',pid:42};
+  const old=2147483640;
+  t.mock.method(process,'kill',(pid,signal)=>{
+    assert.equal(signal,0);
+    if(pid===old)throw Object.assign(Error('gone'),{code:'ESRCH'});
+    return true;
+  });
+  db.register(id,token);db.claim(id,token);db.seal(id,token);
+  db.beginListener(id,token,right,left);
+  db.listenerStep(id,token,'stopped');db.admitMigration(id,token,'before');
+  time+=500000;
+  db.requestMigration(id,'checkpoint',from);
+  time+=1400000;
+  for(const side of roles)db.child(id,null,{side,phase:side==='one'?'failed':'succeeded',
+    timing:{cliStartedAt:1,exitToResultMs:12,verifiedAt:13},diagnostics:{messages:['private']}});
+  db.resumeMigration(id,token,{code:1,reason:'errors',output:'private'});
+  const remaining=heldView(db,id).reviewInMs;
+  function expire(){
+    time+=remaining;
+    assert.throws(()=>db.requestMigration(id,'final',from),/expired/);
+    db.complete(id,'review',{reason},['held']);
+    db.sql('UPDATE jobs SET pid=? WHERE id=?').run(old,id);
+  }
+  return {db,api,id,next,left,right,remaining,expire,advance:n=>time+=n};
+}
+
+test('only writable time counts across checkpoints, late finishes cannot outrun the deadline',t=>{
+  const {db,id,remaining,advance}=fixture(t);
+  assert.equal(remaining,1300000);
+  advance(1299999);
+  db.requestMigration(id,'final');
+  advance(600000);
+  db.resumeMigration(id,token,{code:1,reason:'fix',output:''});
+  assert.equal(heldView(db,id).reviewInMs,1);
+  advance(1);
+  assert.throws(()=>db.requestMigration(id,'final'),/expired/);
+  assert.equal(db.read(id).state,'held');
+});
+
+for(const mode of ['ok','native','live worker','new PID','scene changed','manual disabled','late play','dirty','another owner',
+  'unconfirmed','no peer','unknown reason','listener restoring','interrupted repair','active writer'])
+test('expired migration retains exclusion and never retries a stop: '+mode,async t=>{
+  const {db,id,next,left,right,api,expire}=fixture(t);
+  expire();
+  const reserve=()=>reserveResume(db,id,fresh,['--verified'],roles,()=>true);
+  assert.throws(()=>reserveResume(db,id,fresh,[],roles,()=>true));
+  if(mode==='native')db.sql("UPDATE jobs SET requested='native' WHERE id=?").run(id);
+  if(mode==='live worker')db.sql('UPDATE jobs SET pid=? WHERE id=?').run(process.pid,id);
+  if(mode==='another owner')db.sql("UPDATE jobs SET owner='other' WHERE id=?").run(id);
+  if(mode==='unconfirmed')db.sql("UPDATE editor_compilers SET phase='uncertain' WHERE id=?").run(id);
+  if(mode==='no peer')db.sql('DELETE FROM listener_peers WHERE id=?').run(id);
+  if(mode==='unknown reason')db.sql("UPDATE jobs SET reason='lost' WHERE id=?").run(id);
+  if(mode==='listener restoring')db.sql("UPDATE listener_handoffs SET stage='restoring' WHERE id=?").run(id);
+  if(mode==='interrupted repair')db.sql("INSERT INTO migration_repairs VALUES(?,'one','p',41,'stamp','[]','interrupted',NULL,NULL)").run(id);
+  if(mode==='active writer')db.sql("UPDATE jobs SET kind='write',state='held' WHERE id=?").run(next);
+  if(!['ok','new PID','scene changed','manual disabled','late play','dirty'].includes(mode)){
+    assert.throws(reserve);
+    assert.equal(db.read(id).state,'review');
+    return;
+  }
+  const recovery=reserve();
+  assert.throws(reserve);
+  assert.equal(db.ownsWorker(id,token),false);
+  if(mode==='new PID')right.pid++;
+  if(mode==='scene changed')left.scene='Assets/Other.unity';
+  if(mode==='dirty')right.dirty=true;
+  const calls=[];
+  const runtime={
+    revision:()=>null,checkStorage(){},
+    inspectEditors:async mask=>[left,right].filter((_,i)=>mask&(1<<i)).map(e=>({...e})),
+    refreshState:async()=>{
+      if(mode==='late play')left.playing=true;
+      return roles.map(side=>({side,imports:2,compilations:1,manual:mode!=='manual disabled'}));
+    },
+    listenerClient:()=>({
+      async automation(_,args){
+        calls.push(args.action);
+        right.playing=right.idleHost=true;
+        return {result:{isPlaying:true,changed:true}};
+      },close(){}
+    }),
+    pause:async()=>{
+      assert.equal(db.read(id).state,'held');
+      assert.equal(heldView(db,id).event,'migration-resumed');
+      assert.equal(db.blocker(db.read(next)).id,id);
+      assert.equal(db.listener(id).stage,'stopped');
+      calls.push('repair');
+      db.requestMigration(id,'final');
+    },
+    compile:async()=>{calls.push('compile');return {code:0,output:'ok'};}
+  };
+  await api.work(db,id,fresh,{kind:'migration',mask:3,recovery},runtime);
+  assert.equal(db.read(id).state,mode==='ok'?'succeeded':'review',db.read(id).reason);
+  assert.equal(db.listener(id).stage,mode==='ok'?'restored':'stopped');
+  assert.deepEqual(calls,mode==='ok'?['repair','compile','play']:[]);
+});
+
+for(const mask of [1,2,3])test('a recorded migration without a listener resumes only its original scope '+mask,async t=>{
+  const {db,id,next,api,left,right,advance}=fixture(t);
+  db.cancel(next,'waiting');
+  db.complete(id,'failed',{reason:'fixture completed'},['held']);
+  const ticket=db.create({kind:'migration',mask,token,version:null});
+  const selected=[left,right].filter((_,i)=>mask&(1<<i));
+  const calls=[];
+  let step=0;
+  const runtime={
+    revision:()=>null,inspectEditors:async requested=>{assert.equal(requested,mask);return selected;},
+    refreshState:async requested=>{
+      assert.equal(requested,mask);
+      return selected.map(({side})=>({side,manual:true,imports:1,compilations:1}));
+    },
+    pause:async()=>{
+      assert.equal(db.read(ticket).state,'held');
+      if(step===0)db.requestMigration(ticket,'checkpoint');
+      else if(step===1)advance(1800001);
+      else if(step===2)db.requestMigration(ticket,'final');
+      else assert.fail('Unexpected wait');
+      step++;
+    },
+    compile:async (requested,child)=>{
+      assert.equal(requested,mask);
+      calls.push(step);
+      for(const {side} of selected)child(null,{side,phase:step===1?'failed':'succeeded',
+        timing:{cliStartedAt:1,exitToResultMs:12,verifiedAt:13}});
+      return {code:step===1?1:0,output:'done'};
+    }
+  };
+  await api.work(db,ticket,token,{kind:'migration',mask},runtime);
+  assert.equal(db.read(ticket).state,'review',db.read(ticket).reason);
+  db.sql('UPDATE jobs SET pid=2147483640 WHERE id=?').run(ticket);
+  const recovery=reserveResume(db,ticket,fresh,['--verified'],roles);
+  assert.equal(recovery.mask,mask);
+  assert.deepEqual(recovery.original.map(e=>e.side),selected.map(e=>e.side));
+  await api.work(db,ticket,fresh,{kind:'migration',mask,recovery},runtime);
+  assert.equal(db.read(ticket).state,'succeeded',db.read(ticket).reason);
+  assert.deepEqual(calls,[1,3]);
+  assert.equal(db.listener(ticket),undefined);
+});
+
+test('the original holder can close the write window for transfer, without waking another worker or releasing a waiter',async t=>{
+  const {db,api,id,next}=fixture(t);
+  const log=[];
+  t.mock.method(console,'error',()=>{});
+  t.mock.method(console,'log',value=>log.push(JSON.parse(value)));
+  await assert.rejects(api.main(['handoff','park',id],db),/verified/);
+  await assert.rejects(api.main(['handoff','park',next,'--verified'],db),/another conversation/);
+  assert.equal(await api.main(['reviews','watch',id,'0'],db),3);
+  assert.equal(log.pop().state,'held');
+  assert.equal(await api.main(['handoff','park',id,'--verified'],db),0);
+  assert.equal(log.pop().state,'review');
+  assert.equal(db.blocker(db.read(next)).id,id);
+  assert.throws(()=>db.requestMigration(id,'final'));
+  assert.equal(await api.main(['reviews','watch',id,'10'],db),3);
+  assert.equal(log.pop().review.hint,'check-worker-first');
+  assert.throws(()=>reserveResume(db,id,fresh,['--verified'],roles,()=>true));
+  db.sql('UPDATE jobs SET pid=2147483640 WHERE id=?').run(id);
+  assert.equal(await api.main(['reviews'],db),0);
+  assert.equal(log.pop()[0].hint,'resume-migration');
+  assert.equal(await api.main(['reviews','ack',id],db),0);
+  assert.equal(log.pop().state,'review');
+  assert.equal(db.blocker(db.read(next)).id,id);
+  await assert.rejects(api.main(['reviews','watch',next,'0'],db),/another conversation/);
+  assert.equal(await api.main(['wait',id,'0','--through-review'],db),1);
+  assert.equal(log.pop().review.warning,'review-acknowledged');
+});
+
+test('a migration cannot park while compiling or before an ordinary writer drains',async t=>{
+  const {db,api,id}=fixture(t);
+  const writer=db.create({kind:'write',who:'writer',token,mask:1,version:null});
+  await assert.rejects(api.main(['handoff','park',id,'--verified'],db),/settled compiler pass/);
+  db.releaseWrite(writer,'writer');
+  db.requestMigration(id,'checkpoint');
+  await assert.rejects(api.main(['handoff','park',id,'--verified'],db),/held migration/);
+  assert.equal(db.read(id).state,'finishing');
+});
+
+function claimed(t){
+  const original=randomUUID(),from=digest(original).slice(0,16);
+  const data=fixture(t,from),{db,id,expire}=data;
+  expire();
+  const expires=Date.now()+800000;
+  const item={id:'request',side:'one',path:source,selection:'7-9',route:'split',requester:'waiting',state:'accepted',
+    owners:[{owner:from,tag:'unit',seq:null,expires}],accepted:[from],expected:'private',expires};
+  for(const side of roles)db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run(side,name,source,from,'unit',expires);
+  db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run('one','assets/z.cs','Assets/Z.cs',from,'other',expires);
+  db.sql('INSERT INTO file_shares VALUES(?,?,?,?)').run('one',name,from,'private');
+  db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(item.id,item.side,name,item.requester,expires,JSON.stringify(item));
+  const run=(action,...args)=>handoff(db,roles,[action,id,original,'unit',...args]);
+  return {...data,from,original,plan:()=>run('plan'),accept:stamp=>run('accept',stamp,'--verified')};
+}
+
+test('confirmed handover changes just the reviewed scope and requires fresh line approvals before resuming',t=>{
+  const {db,id,next,from,plan,accept}=claimed(t);
+  const report=plan();
+  assert.equal(report.claims.length,2);
+  assert.equal(report.requests.length,1);
+  assert.doesNotMatch(JSON.stringify(report),/private/);
+  assert.throws(()=>accept('broken'));
+  const result=accept(report.review);
+  assert.equal(db.mine(id).state,'review');
+  assert.equal(db.read(next).state,'queued');
+  assert.equal(db.blocker(db.read(next)).id,id);
+  assert.equal(result.files,2);
+  assert.throws(()=>db.mine(id,from));
+  assert.throws(()=>accept(report.review));
+  assert.equal(db.sql('SELECT owner FROM file_shares').get().owner,owner);
+  assert.equal(db.sql("SELECT owner FROM file_claims WHERE tag='other'").get().owner,from);
+  const [request]=sectionList(db,owner);
+  assert.equal(request.awaitingMe,true);
+  assert.equal(request.expected,undefined);
+  assert.equal(request.state,'pending');
+  assert.equal(db.sql('SELECT previous FROM ticket_handoffs').get().previous,from);
+  assert.ok(reserveResume(db,id,fresh,['--verified'],roles,()=>true).resume);
+});
+
+for(const mode of ['changed claims','new ticket','changed request','wrong identity','active publication','expired'])
+test('handover refuses inconsistent or stale acceptance: '+mode,t=>{
+  const {db,id,from,plan,accept,advance}=claimed(t);
+  const {review}=plan();
+  if(mode==='changed claims')db.sql("UPDATE file_claims SET expires=expires+1 WHERE tag='unit'").run();
+  if(mode==='new ticket')db.create({kind:'compile',mask:1,token,version:null});
+  if(mode==='changed request')db.sql("UPDATE file_sections SET body=json_set(body,'$.state','pending')").run();
+  if(mode==='active publication')db.sql("INSERT INTO git_publications VALUES('git',?,1,1,'one',NULL,NULL)").run(owner);
+  if(mode==='expired')advance(300001);
+  if(mode==='wrong identity')assert.throws(()=>handoff(db,roles,['accept',id,randomUUID(),'unit',review,'--verified']));
+  else assert.throws(()=>accept(review));
+  assert.equal(db.read(id).owner,from);
+  assert.equal(db.sql('SELECT owner FROM file_shares').get().owner,from);
+  assert.equal(db.sql('SELECT count(*) n FROM ticket_handoffs').get().n,0);
+});
+
+test('review age and acknowledgment distinguish an older deadline, include real waiters and omit private payloads',t=>{
+  const {db,api,id,next,expire,advance}=fixture(t);
+  expire();advance(310000);
+  const read=()=>reviews(db,roles,scope,owner)[0];
+  assert.equal(read().warning,'long-review');
+  assert.equal(read().hint,'resume-migration');
+  assert.deepEqual(read().blocking.map(b=>b.seq),[db.read(next).seq]);
+  assert.doesNotMatch(JSON.stringify(read()),/private|\\.unity/);
+  assert.equal(api.info(db,db.read(next)).blockingReview.ageMs,310000);
+  assert.throws(()=>acknowledge(db,id,'someone'));
+  acknowledge(db,id,owner);
+  assert.equal(read().warning,'review-acknowledged');
+  assert.equal(db.blocker(db.read(next)).id,id);
+  advance(300000);
+  assert.equal(read().warning,'review-update-due');
+  db.db.exec('DROP TABLE review_events');
+  assert.equal(read().entered,null);
+  assert.equal(read().warning,'review-time-unknown');
+  assert.equal(read().elapsedSinceDeadlineMs,610000);
+  const links=fileWaits(db,roles,owner,{files:[{side:'one',claims:[{owner:'waiting'}]}]});
+  assert.equal(links[0].blockedByMe,true);
+  assert.equal(links[0].blockedBySeq,db.read(id).seq);
+});
+
+for(const mode of ['just late','hard limit','automatic','ordinary wait'])
+test('only a confirmed offer gets bounded credit for a direct review blocker: '+mode,async t=>{
+  const {db,api,id,next,left,right,advance,expire}=fixture(t,'another');
+  db.cancel(next,'waiting');
+  if(mode!=='ordinary wait')expire();
+  const automatic=mode==='automatic';
+  const kind=automatic?'compile':'edit';
+  const ticket=db.create({kind,mask:3,token,version:null});
+  let steps=0;
+  const runtime={
+    inspectEditors:async()=>[left,right],revision:()=>null,
+    pause:async()=>{
+      if(++steps>2)throw Error('unexpected pause');
+      const row=db.read(ticket);
+      if(row.state==='ready'){
+        // A late offer must never be a write grant. Leave it unclaimed.
+        assert.equal(row.started,null);
+        advance(60001);
+        return;
+      }
+      assert.equal(row.state,'queued');
+      const view=api.info(db,row);
+      if(mode==='just late'){
+        assert.equal(view.admission.paused,true);
+        advance(10*60000);
+        assert.equal(db.complete(id,'failed',{reason:'simulated recovery'},['review']),true);
+        // Suspend the waiter past its former absolute deadline.
+        advance(20*60000+12000);
+      }else{
+        assert.equal(!!view.admission?.paused,mode==='hard limit');
+        advance(mode==='hard limit'?3600001:1800001);
+      }
+    }
+  };
+  const spec=api.services.describe(kind,automatic?['both']:['both','--wait']);
+  await api.work(db,ticket,token,spec,runtime);
+  const row=db.read(ticket);
+  if(mode==='just late'){
+    assert.equal(row.state,'cancelled',row.reason);
+    assert.equal(steps,2);
+    assert.equal(db.sql('SELECT credit FROM offer_waits WHERE id=?').get(ticket).credit,600000);
+  }else{
+    assert.equal(row.state,'failed',row.reason);
+    assert.match(row.reason,/Queue wait expired/);
+  }
+  assert.equal(row.started,null);
+});
+
+test('a pending request is visible to the waiting declarer before admission',t=>{
+  const {db,api,next}=fixture(t,'another');
+  db.sql('UPDATE jobs SET owner=? WHERE id=?').run(owner,next);
+  const expires=Date.now()+90000;
+  db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run('one',name,source,owner,'unit',expires);
+  const request={id:'section',side:'one',path:source,requester:'another',selection:'1',route:'split',state:'pending',
+    owners:[{owner,tag:'unit',seq:null,expires}],accepted:[],expires};
+  db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run('section','one',name,'another',expires,JSON.stringify(request));
+  const view=api.info(db,db.read(next));
+  assert.equal(view.blockingState,'held');
+  assert.equal(view.sectionRequests[0].path,source);
+  assert.equal(view.sectionRequests[0].requester,'another');
+  assert.equal(view.state,'queued');
+});
