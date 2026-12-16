@@ -331,6 +331,35 @@ test('only a confirmed offer gets bounded credit for a direct review blocker: '+
   assert.equal(row.started,null);
 });
 
+for(const phase of ['running','finishing'])test('pending file requests can end just the wait during '+phase,async t=>{
+  const {db,api,id}=fixture(t);
+  db.sql('UPDATE jobs SET state=?,kind=? WHERE id=?').run(phase,phase==='running'?'script':'migration',id);
+  const expires=Date.now()+90000;
+  db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run('one',name,source,owner,'unit',expires);
+  const request={id:'section',side:'one',path:source,requester:'another',selection:'after:1+1',route:'split',state:'pending',
+    anchored:true,owners:[{owner,tag:'unit',seq:null,expires}],accepted:[],expires};
+  const insert=db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)');
+  insert.run('section','one',name,'another',expires,JSON.stringify(request));
+  const log=[],errors=[];
+  t.mock.method(console,'log',value=>log.push(JSON.parse(value)));
+  t.mock.method(console,'error',(...value)=>errors.push(value.join(' ')));
+  const before=db.read(id);
+  assert.equal(await api.main(['files','pending'],db),0);
+  assert.equal(log[0].length,1);
+  assert.equal(log[0][0].selection,request.selection);
+  assert.equal(log[0][0].anchored,true);
+  assert.equal(await api.main(['wait',id,'100','--until-request'],db),3);
+  assert.equal(log[1].waitReason,'section-request');
+  assert.equal(log[1].state,phase);
+  assert.deepEqual(log[1].sectionRequests,log[0]);
+  assert.equal(errors.filter(line=>line.includes('files pending')).length,1);
+  assert.deepEqual(db.read(id),before);
+  assert.equal(sectionList(db,owner)[0].state,'pending');
+  assert.equal(await api.main(['wait',id,'0'],db),3);
+  assert.equal(log[2].waitReason,undefined);
+  assert.equal(log[2].state,phase);
+});
+
 test('a pending request is visible to the waiting declarer before admission',t=>{
   const {db,api,next}=fixture(t,'another');
   db.sql('UPDATE jobs SET owner=? WHERE id=?').run(owner,next);

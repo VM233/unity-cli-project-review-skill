@@ -1,6 +1,7 @@
 // Used at ticket admission, before entering Play, and after restoration.
 // Input stamps intentionally exclude generated output and dynamic fonts.
 import fs from 'node:fs';
+import {testBoundary} from './burst-evidence.mjs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 
@@ -24,7 +25,10 @@ function addContent(hash,name,expected,buffer){
   }finally{fs.closeSync(fd);}
 }
 
-export function inputRevision(roots,spec){
+export function inputRevision(roots,spec,shared){
+  // Collect only the project metadata. Never drop it along with the test
+  // script prefix when comparing loads across different consumers.
+  const metadata=shared&&spec.test&&!spec.ordinaryBoundary?createHash('sha256'):undefined;
   const hash=createHash('sha256'),sources=createHash('sha256');
   if(spec.file)hash.update(entryRevision(spec));
   const buffer=spec.test?Buffer.allocUnsafe(1024*1024):null;
@@ -62,7 +66,9 @@ export function inputRevision(roots,spec){
             hash.update('file\0'+file+'\n');
             destination.update(stat.ino+'\0'+stat.ctimeNs+'\0');
           }
-          destination.update(file+'\0'+stat.size+'\0'+stat.mtimeNs+'\n');
+          const identity=file+'\0'+stat.size+'\0'+stat.mtimeNs+'\n';
+          destination.update(identity);
+          if(metadata&&destination===hash)metadata.update(identity);
           if(buffer&&destination===sources){
             if(!stat.isFile()||(bytes+=Number(stat.size))>1024**3)throw Error('Invalid or oversized test source inventory.');
             addContent(sources,file,Number(stat.size),buffer);
@@ -71,6 +77,7 @@ export function inputRevision(roots,spec){
       }finally{stream.closeSync();}
     }
   }
+  if(metadata)shared.metadata=metadata.digest('hex');
   return hash.digest('hex')+'.'+sources.digest('hex');
 }
 
@@ -106,5 +113,8 @@ export function checkPlayInputs(text){
 export function checkPlayRequest(source,text){
   const json=source.arguments_json??fs.readFileSync(source.arguments_file,'utf8');
   const {action}=JSON.parse(json.replace(/^\uFEFF/,''));
-  if(String(action??'play').trim().toLowerCase()==='play')checkPlayInputs(text);
+  if(String(action??'play').trim().toLowerCase()==='play'){
+    testBoundary(text);
+    checkPlayInputs(text);
+  }
 }

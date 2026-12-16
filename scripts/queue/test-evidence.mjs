@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 
-function withLog(root,name,read){
+export function withLog(root,name,read){
   if(!['Editor.log','EditorCli.log'].includes(name))throw Error('Unexpected Editor log name.');
   const folder=path.join(root,'Logs'),file=path.join(folder,name);
   if(fs.lstatSync(folder).isSymbolicLink()||!fs.lstatSync(file).isFile())throw Error('Unexpected log path.');
@@ -16,7 +16,7 @@ function withLog(root,name,read){
   }finally{fs.closeSync(fd);}
 }
 
-function boundary(fd,offset){
+export function boundary(fd,offset){
   const n=Math.min(offset,256),buffer=Buffer.allocUnsafe(n);
   if(fs.readSync(fd,buffer,0,n,offset-n)!==n)throw Error('Log changed during capture.');
   return {hash:createHash('sha256').update(buffer).digest('hex'),partial:n>0&&buffer[n-1]!==10};
@@ -28,7 +28,7 @@ export function startEvidence(root,side,marker,name='Editor.log'){
   }catch{return {side,marker,name,missing:true};}
 }
 
-export function readLogDelta(root,start,onLine,limit=64*1024*1024){
+export function readLogDelta(root,start,onLine,limit=64*1024*1024,headBytes=192){
   const {side,marker,identity,offset,partial,hash}=start;
   const incomplete=reason=>({side,marker,state:'incomplete',reason});
   if(start.missing)return incomplete('Editor log was unavailable at the start.');
@@ -40,12 +40,12 @@ export function readLogDelta(root,start,onLine,limit=64*1024*1024){
       if(end-offset>64*1024*1024)return incomplete('Editor log delta exceeds 64 MiB.');
       if(end-offset>limit)return incomplete('Editor log delta exceeds capture limit.');
       const buffer=Buffer.allocUnsafe(65536);
-      // Only the first 192 bytes of each line are relevant. Ignore a line
+      // Bound each line independently of the total delta. Ignore a line
       // already in progress at admission and matches inside stack traces.
-      let position=offset,head='',skip=partial;
+      let position=offset,lineOffset=offset,head='',skip=partial;
       const line=()=>{
         const message=head.replace(/^(?:\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.\dZ:+-]*\s+)?\s*/,'');
-        if(!skip)onLine(message);
+        if(!skip)onLine(message,lineOffset);
         head='';skip=false;
       };
       while(position<end){
@@ -54,9 +54,9 @@ export function readLogDelta(root,start,onLine,limit=64*1024*1024){
         const text=buffer.toString('latin1',0,n);
         for(let from=0;from<n;){
           const at=text.indexOf('\n',from);
-          head+=text.slice(from,Math.min(at<0?n:at,from+192-head.length));
+          head+=text.slice(from,Math.min(at<0?n:at,from+headBytes-head.length));
           if(at<0)break;
-          line();from=at+1;
+          line();from=at+1;lineOffset=position+from;
         }
         position+=n;
       }

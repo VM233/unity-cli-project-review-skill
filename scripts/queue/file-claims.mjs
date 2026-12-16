@@ -90,7 +90,7 @@ export function patchConflicts(db,who,files,now=Date.now()){
   return files.flatMap(({side,relative})=>current(db,side,relative,now).filter(c=>c.owner!==who));
 }
 
-function register(db,who,action,sides,files,tag,now,shared){
+function register(db,who,action,sides,files,tag,now,shared,samples,observed){
   return db.transaction(()=>{
     db.sql('DELETE FROM file_claims WHERE expires<=?').run(now);
     const conflicts=[],changed=[];
@@ -105,7 +105,14 @@ function register(db,who,action,sides,files,tag,now,shared){
         if(action==='release'){
           if(!db.sql('DELETE FROM file_claims WHERE side=? AND name=? AND owner=?')
             .run(side,key(relative),who).changes)continue;
-        }else put(db,who,side,relative,now,tag);
+        }else{
+          const first=!current(db,side,relative,now).some(c=>c.owner===who);
+          put(db,who,side,relative,now,tag);
+          // Never backdate a renewal of an older claim or overwrite a
+          // first observation after another writer has edited the file.
+          if(first)db.sql('INSERT INTO claim_baselines VALUES(?,?,?,?,?)')
+            .run(side,key(relative),who,observed,JSON.stringify(samples.get(slot(side,relative))));
+        }
         changed.push({side,path:relative});
       }
     }
@@ -187,16 +194,104 @@ async function gitState(root,files,run=promisify(execFile),metadata=new Set()){
   return result;
 }
 
-export async function sharedNotices(db,roots,who,options){
-  const notes=await sharedReview(db,roots,who,repository,options);
-  return notes.length?{sharedReview:notes}:{};
+// A claim records contact information. Even the sole claimant cannot
+// infer who wrote an existing difference. Keep only bounded observations.
+const document=file=>/^Docs\/|\.mdx?$/i.test(file);
+const slot=(side,file)=>side+'\0'+key(file);
+const lookupBase=(db,side,file,who)=>db.sql(
+  'SELECT observed,baseline FROM claim_baselines WHERE side=? AND name=? AND owner=?').get(side,key(file),who);
+
+async function sampleChanges(roots,targets,run,observe,states){
+  if(!states){
+    const sides=[...new Set(targets.map(t=>t.side))];
+    const groups=await Promise.all(sides.map(async side=>{
+      const items=targets.filter(t=>t.side===side);
+      const meta=new Set(items.filter(t=>t.metaOnly).map(t=>key(t.path)));
+      return [side,await gitState(roots[side],items.map(t=>t.path),run,meta)];
+    }));
+    states=new Map(groups);
+  }
+  const state=t=>states.get(t.side).get(t.path);
+  const dirty=targets.filter(t=>state(t).changes?.some(c=>c.xy!=='!!'));
+  const observed=dirty.length?await observe(roots,dirty,repository,'claim'):new Map();
+  const samples=new Map();
+  for(const item of targets){
+    const {side,path:file,metaOnly}=item,{git,changes}=state(item);
+    const snap=observed.get(item);
+    const entries=(changes??[]).map(({path,xy})=>{
+      const entry=snap?.entries.find(e=>(snap.repo==='.'?e.name:snap.repo+'/'+e.name)===path);
+      if(!entry||entry.unavailable||xy==='!!')return {path,xy,unavailable:true};
+      const {blob,staged,working,vsHead,vsIndex}=entry;
+      return {path,xy,blob,staged,working,vsHead,...(blob!==staged?{vsIndex}:{})};
+    });
+    samples.set(slot(side,file),{git,metaOnly,entries});
+  }
+  return samples;
+}
+
+function claimContext(db,who,side,file,at){
+  const claims=current(db,side,file,at);
+  const contact=claims.find(c=>c.owner===who)??(claims.length===1?claims[0]:undefined);
+  return {claims,contact,row:contact&&lookupBase(db,side,file,contact.owner)};
+}
+function observations(db,who,targets,live,at,contacts){
+  const notes=[];
+  for(const {side,path:file} of targets){
+    const {claims,contact,row}=contacts?.get(slot(side,file))??claimContext(db,who,side,file,at);
+    const prior=row&&JSON.parse(row.baseline),now=live.get(slot(side,file));
+    const doc=document(file);
+    if(now.git==='unknown'&&(doc||prior?.git==='changed')){
+      notes.push({side,path:file,reason:'change-review-unavailable',authorship:'unknown'});
+      continue;
+    }
+    for(const entry of now.entries){
+      const before=prior?.entries.find(c=>c.path===entry.path);
+      const reason=before?'pre-existing-change':contact&&(!prior||prior.git==='unknown')?'unknown-at-claim':
+        doc?'document-diff':!claims.length?'unclaimed-change':null;
+      if(!reason)continue;
+      const changedSinceClaim=prior?.git==='clean'?true:
+        before&&before.working!==undefined&&entry.working!==undefined?before.working!==entry.working:undefined;
+      notes.push({side,path:entry.path,reason,document:doc,authorship:'unknown',claimOwner:contact?.owner,
+        observed:row?.observed,changedSinceClaim,atClaim:before&&{xy:before.xy,vsHead:before.vsHead,
+          vsIndex:before.vsIndex,unavailable:before.unavailable},
+        xy:entry.xy,vsHead:entry.vsHead,vsIndex:entry.vsIndex,unavailable:entry.unavailable});
+    }
+  }
+  return notes.length?{changeReview:notes}:{};
+}
+
+function watched(db,who,sides,files,at){
+  return db.sql('SELECT c.side,c.path,b.baseline FROM file_claims c LEFT JOIN claim_baselines b USING(side,name,owner) '+
+    'WHERE c.owner=? AND c.expires>? ORDER BY c.side,c.name').all(who,at)
+    .filter(c=>(!sides||sides.includes(c.side))&&(!files||files.some(f=>c.side===f.side&&key(c.path)===key(f.path))))
+    .flatMap(({side,path,baseline})=>{
+      const saved=baseline&&JSON.parse(baseline);
+      return document(path)||saved?.git==='changed'?[{side,path,metaOnly:saved?.metaOnly}]:[];
+    });
+}
+
+export function hasReviewFiles(db,who,sides){
+  return db.sql('SELECT 1 FROM file_shares WHERE owner=? LIMIT 1').get(who)||
+    watched(db,who,sides,undefined,Date.now()).length>0;
+}
+
+export async function sharedNotices(db,roots,who,options={}){
+  const {files,sides,run,now=Date.now,observe=observeShares,skipClaims}=options;
+  const at=now(),targets=skipClaims?[]:watched(db,who,sides,files,at);
+  // Release removes the contact and its first observation immediately.
+  // Snapshot those facts before awaiting any potentially slow Git reader.
+  const contacts=options.releasing?new Map(targets.map(({side,path:file})=>
+    [slot(side,file),claimContext(db,who,side,file,at)])):undefined;
+  const [notes,live]=await Promise.all([sharedReview(db,roots,who,repository,options),
+    targets.length?sampleChanges(roots,targets,run,observe):undefined]);
+  return {...(notes.length?{sharedReview:notes}:{}),...(live?observations(db,who,targets,live,now(),contacts):{})};
 }
 
 export async function fileCommand(db,roots,who,[action='list',scope,...args],
   {input=process.stdin,run,now=Date.now,observe=observeShares}={}){
   if(action==='list'&&!scope){
     const claims=db.sql('SELECT '+columns+' FROM file_claims WHERE expires>? ORDER BY side,name,owner').all(now());
-    return {owner:who,claims:claims.map(identify(who)),...await sharedNotices(db,roots,who,{now,observe})};
+    return {owner:who,claims:claims.map(identify(who)),...await sharedNotices(db,roots,who,{now,observe,run})};
   }
   const ticket=action==='written'?scope:undefined;
   if(action==='written')scope=args.shift();
@@ -215,7 +310,7 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
   const metadata=new Set(supplied.filter(file=>/\.meta$/i.test(file)).map(key));
   for(const file of supplied)if(!/\.meta$/i.test(file))metadata.delete(key(file));
   const targets=sides.flatMap(side=>paths.map(path=>({side,path,metaOnly:metadata.has(key(path))})));
-  const notices=()=>sharedNotices(db,roots,who,{now,observe,files:targets});
+  const notices=()=>sharedNotices(db,roots,who,{now,observe,run,files:targets,skipClaims:action==='check',releasing:action==='release'});
   if(action!=='check'){
     if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
       throw Error('Manage file declarations from the owning conversation.');
@@ -223,14 +318,22 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
       if(supplied.some(p=>!/^Assets\/.+\.cs$/i.test(p)))throw Error('Report only written Assets C# sources.');
       return written(db,roots,who,ticket,sides,paths,now);
     }
-    const shared=action==='share'?{targets,snapshots:await observe(roots,targets,repository)}:undefined;
-    // Read the participant's baseline before releasing their declaration.
-    // Never hold the claim open while waiting for an external Git process.
-    const report=action==='release'?notices():undefined;
-    const result=register(db,who,action,sides,paths,tag,now(),shared);
-    return {...result,...await report};
+    // Read before the transaction. A slow Git reader cannot hold an Editor,
+    // a publication lock or a claim on behalf of this request.
+    if(action==='release'){
+      const report=notices();
+      const result=register(db,who,action,sides,paths,tag,now());
+      return {...result,...await report};
+    }
+    const observed=now();
+    const [samples,snapshots]=await Promise.all([sampleChanges(roots,targets,run,observe),
+      action==='share'?observe(roots,targets,repository):undefined]);
+    const at=now(),shared=snapshots?{targets,snapshots}:undefined;
+    const result=register(db,who,action,sides,paths,tag,at,shared,samples,observed);
+    return {...result,...observations(db,who,targets,samples,at)};
   }
   const [states,report]=await Promise.all([Promise.all(sides.map(side=>gitState(roots[side],paths,run,metadata))),notices()]);
+  const live=await sampleChanges(roots,targets,run,observe,new Map(sides.map((s,i)=>[s,states[i]])));
   const at=now(),conflicts=[];
   const files=sides.flatMap((side,i)=>paths.map(file=>{
     const claims=current(db,side,file,at).map(identify(who));
@@ -240,5 +343,5 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
     if(reason)conflicts.push({side,path:file,reason});
     return {side,path:file,git,changes,claims};
   }));
-  return {owner:who,files,conflicts,...report};
+  return {owner:who,files,conflicts,...report,...observations(db,who,targets,live,at)};
 }

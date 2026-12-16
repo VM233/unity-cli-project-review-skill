@@ -14,7 +14,7 @@ const source=Buffer.from('first\nold include\nlast\n');
 const work=Buffer.from('first\r\nnew include\r\nlast\r\n');
 const blob=bytes=>createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex');
 const owner='paint',second='migration';
-function fixture(t){
+function fixture(t,file='Assets/Surface/Example.shader'){
   const root=path.resolve('share-fixture'),roots={project:root};
   const {Queue}=createStore('unused',1),db=new Queue(':memory:');
   t.after(()=>db.close());
@@ -48,7 +48,7 @@ function fixture(t){
     return [f.base,f.index].find(bytes=>bytes&&blob(bytes)===args[1]);
   };
   const observe=(roots,items,repo,details)=>observeShares(roots,items,repo,details,git);
-  f.files=(who,...args)=>fileCommand(db,roots,who,args,{observe,now:()=>f.time,run:async()=>({stdout:''})});
+  f.files=(who,...args)=>fileCommand(db,roots,who,args,{observe,now:()=>f.time,run:async()=>({stdout:f.status??''})});
   f.share=async()=>{
     await f.files(owner,'claim',side,file);
     return f.files(second,'share',side,file);
@@ -58,6 +58,53 @@ function fixture(t){
   }],observe);
   return f;
 }
+
+test('a sole contact cannot attribute an existing diff to itself by claiming or renewing',async t=>{
+  const f=fixture(t);
+  f.base=f.index=source;
+  f.status=' M '+file+'\0';
+  const first=await f.files(owner,'claim',side,file);
+  const [note]=first.changeReview;
+  assert.equal(note.reason,'pre-existing-change');
+  assert.equal(note.authorship,'unknown');
+  assert.equal(note.changedSinceClaim,false);
+  assert.deepEqual(note.atClaim.vsHead.ranges,[{oldStart:2,oldCount:1,newStart:2,newCount:1}]);
+  const baseline=()=>f.db.sql('SELECT baseline FROM claim_baselines').get()?.baseline;
+  const prior=baseline();
+  assert.doesNotMatch(prior,/new include|old include/);
+  f.working=Buffer.from('first\nnew include\nlast changed\n');
+  f.time+=100;
+  for(const method of ['check','claim']){
+    const current=(await f.files(owner,method,side,file)).changeReview[0];
+    assert.equal(current.changedSinceClaim,true);
+    assert.equal(current.observed,note.observed);
+    assert.deepEqual(current.atClaim,note.atClaim);
+    assert.equal(baseline(),prior);
+  }
+  assert.equal((await f.files(owner)).changeReview[0].reason,'pre-existing-change');
+  const released=await f.files(owner,'release',side,file);
+  assert.equal(baseline(),undefined);
+  assert.equal(released.changeReview[0].reason,'pre-existing-change');
+  assert.equal((await f.files(second,'check',side,file)).changeReview[0].reason,'unclaimed-change');
+});
+
+test('a new document diff is flagged even with one owner and an older large JSON document stays unattributed',async t=>{
+  const doc='Docs/PerformanceEvidence.json',f=fixture(t,doc);
+  f.base=f.index=f.working=Buffer.from('a long row of formal performance evidence data\n'.repeat(115000));
+  const clean=await f.files(owner,'claim',side,doc);
+  assert.equal(clean.changeReview,undefined);
+  f.status=' M '+doc+'\0';
+  f.working=Buffer.from(f.working.toString().replace('formal','modified'));
+  const [notice]=(await f.files(owner,'check',side,doc)).changeReview;
+  assert.equal(notice.reason,'document-diff');
+  assert.equal(notice.changedSinceClaim,true);
+  assert.deepEqual(notice.vsHead.ranges,[{oldStart:1,oldCount:1,newStart:1,newCount:1}]);
+  f.db.sql('DELETE FROM claim_baselines').run();
+  const [legacy]=(await f.files(owner,'claim',side,doc)).changeReview;
+  assert.equal(legacy.reason,'unknown-at-claim');
+  assert.equal(legacy.changedSinceClaim,undefined);
+  assert.equal(f.db.sql('SELECT count(*) n FROM claim_baselines').get().n,0);
+});
 
 test('a partial first commit remains visible to both owners and to a later unrelated publication',async t=>{
   const f=fixture(t);

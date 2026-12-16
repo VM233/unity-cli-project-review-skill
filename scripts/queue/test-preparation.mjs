@@ -1,7 +1,57 @@
-// The test has no ticket during preparation. Only the separately admitted
-// publisher may change importable inputs. The check also runs under the seal.
+// Preparation owns no Editor. Its parked test keeps its identity and guard.
+// Only a separately admitted publisher may change importable inputs.
 import {AsyncLocalStorage} from 'node:async_hooks';
 const preparing=new AsyncLocalStorage();
+
+const code=value=>typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$/.test(value);
+
+// Status is advisory. No progress report grants admission or changes a version.
+export function preparationProgress(db,id,phase,product,...counts){
+  if(!['waiting','building','publishing'].includes(phase)||!code(product)||
+     counts.length&&!(phase==='building'&&counts.length===2&&counts.every(n=>/^(0|[1-9]\d{0,8})$/.test(n))&&
+       +counts[1]>0&&+counts[0]<=+counts[1]))throw Error('Invalid preparation progress.');
+  return db.transaction(()=>{
+    const p=db.activePreparation(id);
+    if(!p)return false;
+    const issues=JSON.parse(p.issues);
+    if(issues.length&&!issues.some(i=>i.product===product))return false;
+    const keep=phase==='publishing'&&product===p.product&&p.total!=null;
+    db.sql('UPDATE test_preparations SET phase=?,product=?,observed=?,total=?,updated=? WHERE id=?')
+      .run(phase,product,keep?p.observed:counts.length?+counts[0]:null,keep?p.total:counts.length?+counts[1]:null,
+        keep?p.updated:Date.now(),id);
+    return true;
+  });
+}
+
+export function preparationView(db,row){
+  const p=db.preparation(row.id);
+  if(!p)return;
+  const prior=db.preparationRecheck(row.id);
+  const recheck=prior?{ticket:prior.ticket,seq:prior.seq,kind:prior.kind,elapsedMs:prior.elapsed,
+    reason:'source-changed-before-dispatch'}:undefined;
+  if(p.began==null){
+    if(!prior)return;
+    return {phase:row.started!=null?'reused':row.finished!=null?row.state:'rechecking',
+      began:prior.began,ended:prior.began+prior.elapsed,elapsedMs:prior.elapsed,recheck,issues:JSON.parse(p.issues)};
+  }
+  const ticket=p.ticket&&db.sql('SELECT id,seq,kind,state FROM jobs WHERE id=?').get(p.ticket);
+  const view={phase:p.phase,product:p.product??undefined,began:prior?.began??p.began,ended:p.ended??undefined,
+    recheck,elapsedMs:(prior?.elapsed??0)+Math.max(0,(p.ended??Date.now())-p.began),issues:JSON.parse(p.issues),ticket:ticket||undefined};
+  const other=p.phase==='waiting'&&db.sql(`SELECT j.seq,p.observed,p.total,p.updated FROM test_preparations p
+    JOIN jobs j ON j.id=p.id WHERE j.state='waiting' AND j.requested='preparing' AND p.phase='building'
+    AND p.product=? AND (p.mask & ?)<>0 AND p.total IS NOT NULL ORDER BY p.updated DESC LIMIT 1`).get(p.product,p.mask);
+  if(other)view.relatedBuild=other;
+  if(p.total)view.progress={observed:p.observed,total:p.total,updated:p.updated};
+  return view;
+}
+
+export function preparationLabel(view){
+  if(!view||view.ended!=null)return '';
+  const p=view.relatedBuild??view.progress,t=view.ticket;
+  return [view.phase,view.product,view.recheck&&'rechecked after #'+view.recheck.seq,
+    view.relatedBuild&&'same product #'+p.seq,p&&p.observed+'/'+p.total,
+    t&&'#'+t.seq+' '+t.kind+' '+t.state].filter(Boolean).join(' ');
+}
 
 export function testPreparation(hook,projects,masks,actions){
   if(hook&&(!['check','prepare'].every(key=>typeof hook[key]==='function')))
@@ -18,7 +68,6 @@ export function testPreparation(hook,projects,masks,actions){
     const result=await hook.check(ctx);
     if(result===true)return;
     if(result===false)return {issues:[],detail:''};
-    const code=value=>typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$/.test(value);
     if(result?.ready!==false||!Array.isArray(result.issues)||!result.issues.length||result.issues.length>64||
         result.issues.some(item=>!editors.includes(item?.side)||!code(item.product)||!code(item.reason)))
       throw Error('prepareTest.check requires a boolean or a failed check with scoped product and reason codes.');
@@ -26,12 +75,25 @@ export function testPreparation(hook,projects,masks,actions){
     const detail=issues.map(i=>i.side+'/'+i.product+' ('+i.reason+')').join(', ');
     return {issues,detail:' '+(detail.length>900?detail.slice(0,900)+'…':detail)+'.'};
   }
-  async function before(spec,describe,submit){
+  function scope(spec,link,issues){
+    if(!link)return spec.mask;
+    // Only follow inputs covered by both the saved manifest and the requested rebuild.
+    if(!spec.latest||!issues.length||issues.some(i=>i.reason!=='inputs-changed'||
+      !(masks[i.side]&link.allowed&spec.build)||!link.guard?.versions[i.side]))return 0;
+    return issues.reduce((mask,i)=>mask|masks[i.side],0);
+  }
+  async function before(spec,describe,submit,options={}){
     if(!hook||!spec.test)return;
     if(preparing.getStore()||process.env.UNITY_QUEUE_PREPARING_TEST)
       throw Error('Test preparation cannot recursively request another test.');
     await preparing.run(true,async()=>{
-      if(!await check(spec))return;
+      const current=await check(spec);
+      if(!current)return;
+      // Another publisher can win after the seal opens. Any new problem on
+      // a protected successor must be assessed again under the original seal.
+      if(options.allowed&&(!current.issues.length||current.issues.some(i=>
+        !options.allowed.some(a=>i.side===a.side&&i.product===a.product&&i.reason===a.reason))))return;
+      if(options.active&&!options.active())return;
       let active=true;
       const pending=[];
       function run(kind,args=[]){
@@ -45,9 +107,12 @@ export function testPreparation(hook,projects,masks,actions){
         return result;
       }
       const env={...process.env,UNITY_QUEUE_PREPARING_TEST:'1'};
-      for(const name of ['UNITY_QUEUE_TICKET','UNITY_QUEUE_PROOF','UNITY_QUEUE_WORK','UNITY_QUEUE_TEST_INPUTS'])
+      for(const name of ['UNITY_QUEUE_TICKET','UNITY_QUEUE_PROOF','UNITY_QUEUE_WORK','UNITY_QUEUE_TEST_INPUTS',
+          'UNITY_QUEUE_PREPARATION_ID','UNITY_QUEUE_PREPARATION_INPUTS'])
         delete env[name];
-      try{await hook.prepare({...context(spec),env,run});}
+      if(options.id)env.UNITY_QUEUE_PREPARATION_ID=options.id;
+      if(options.allowed)env.UNITY_QUEUE_PREPARATION_INPUTS=JSON.stringify(options.allowed);
+      try{await hook.prepare({...context(spec),env,run,report:options.report,issues:current.issues});}
       finally{
         active=false;
         // Even an accidentally unawaited publication has to finish before
@@ -56,16 +121,23 @@ export function testPreparation(hook,projects,masks,actions){
         const failed=completed.find(r=>r.status==='rejected');
         if(failed)throw failed.reason;
       }
+      if(options.id)return; // The ticket will recheck every role after it has reacquired the seal.
       const stale=await check(spec);
       if(stale)throw Error('Prepared test inputs are still missing or stale.'+stale.detail+' Test not submitted.');
     });
   }
   async function preview(spec){
     if(hook?.preview!==true||!spec.test)return;
-    // Called by the submitter only after the independent worker has started.
-    // An advisory check can race an active writer. Never undo a live ticket.
-    try{return await check(spec);}
-    catch{return {issues:[],detail:' Check unavailable while edits are in flight.'};}
+    // The preview is never proof of readiness. An unavailable or slow
+    // asynchronous read must not turn an exact request into an ordinary one.
+    const unknown={issues:[],detail:' Check unavailable while edits are in flight.'};
+    let timer;
+    try{
+      return await Promise.race([check(spec),new Promise(resolve=>{
+        timer=setTimeout(()=>resolve(unknown),2500);
+      })]);
+    }catch{return unknown;}
+    finally{clearTimeout(timer);}
   }
-  return {before,check,preview};
+  return {before,check,preview,scope,inside:()=>!!preparing.getStore()};
 }

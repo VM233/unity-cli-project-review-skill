@@ -1,6 +1,6 @@
 // Voluntary file-level coordination. No Editor, index or object-store writes.
-// Project a one-for-one replacement on the original Git blob after reviewing
-// every other working-copy byte. Never retain source text in the queue.
+// Project only accepted replacements or anchored edits on the original Git
+// blob after reviewing every other working byte. Never retain source text.
 import fs from 'node:fs';
 import path from 'node:path';
 import {isUtf8} from 'node:buffer';
@@ -10,6 +10,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {pathsFor,repository} from './file-claims.mjs';
 import {lineChanges} from './verification-inputs.mjs';
 import {oid} from './publication-git.mjs';
+import {anchoredEdits,appliedSelection,anchorOverlap} from './section-anchors.mjs';
 
 const max=2*1024*1024;
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -51,6 +52,24 @@ function blob(bytes,length){
   return createHash(length===40?'sha1':'sha256').update('blob '+bytes.length+'\0').update(bytes).digest('hex');
 }
 
+// HEAD can advance independently. Bind the actual checkout, file and
+// committed sidecar at an immutable revision instead of the whole tree.
+async function contextAt(root,relative,commit){
+  const cwd=repository(root,relative);
+  if(!cwd||!oid(commit))throw Error('Cannot bind the section repository.');
+  const name=path.relative(cwd,path.join(root,relative)).split(path.sep).join('/');
+  const {stdout}=await promisify(execFile)('git',['--no-optional-locks','--literal-pathspecs','--no-replace-objects',
+    'ls-tree','-z',commit,'--',name+'.meta'],{cwd,windowsHide:true,timeout:10000,encoding:'buffer',maxBuffer:8192,
+    env:{...process.env,GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'}});
+  if(stdout.length&&!/^(100644|100755) blob [a-f0-9]+\t[^\0]+\0$/.test(stdout.toString()))
+    throw Error('Unexpected tracked metadata entry.');
+  return digest([cwd,name,sha(stdout)]);
+}
+
+function sameBase(previous,current){
+  return previous.binding?previous.binding===current.binding:previous.commit===current.commit;
+}
+
 async function observe(root,relative){
   const cwd=repository(root,relative);
   if(!cwd)throw Error('Could not identify the source repository.');
@@ -66,7 +85,8 @@ async function observe(root,relative){
   }
   const tree=async()=>(await git('ls-tree','-z','HEAD','--',name)).toString();
   const index=async()=>(await git('ls-files','--stage','-z','--',name)).toString();
-  const [entry,staged]=await Promise.all([tree(),index()]);
+  const head=async()=>(await git('rev-parse','--verify','HEAD')).toString().trim();
+  const [entry,staged,commit]=await Promise.all([tree(),index(),head()]);
   let base=null,mode=null,original=null;
   if(entry){
     const match=/^(100644|100755) blob ([a-f0-9]+)\t/.exec(entry);
@@ -79,26 +99,53 @@ async function observe(root,relative){
     const status=await git('status','--porcelain=v1','-z','--no-renames','--untracked-files=all','--ignored=matching','--',name);
     if(staged||status.toString()!=='?? '+name+'\0')throw Error('Expected an untracked, non-ignored file.');
   }
-  const [finalEntry,finalStage]=await Promise.all([tree(),index()]);
-  if(entry!==finalEntry||staged!==finalStage)throw Error('Git base or index changed. Inspect again.');
+  const [finalEntry,finalStage,tip,binding]=await Promise.all([tree(),index(),head(),base?contextAt(root,relative,commit):null]);
+  if(!oid(commit)||entry!==finalEntry||staged!==finalStage||commit!==tip&&
+      (!base||binding!==await contextAt(root,relative,tip)||(await git('ls-tree','-z',tip,'--',name)).toString()!==entry))
+    throw Error('Git base or index changed. Inspect again.');
   const bytes=readFile(file),meta=readFile(file+'.meta',true);
-  return {base,mode,original,bytes,meta:meta===null?null:sha(meta)};
+  return {commit:tip,base,mode,original,bytes,binding,meta:meta===null?null:sha(meta)};
 }
 
-export async function inspectLines(roots,[side,file,selection,...extra],read=observe){
+export async function inspectLines(roots,[side,file,selection,...extra],read=observe,priorMapping){
   const existing=extra.length===1&&extra[0]==='--existing';
   if(!Object.hasOwn(roots,side)||extra.length&&!existing||pathsFor([file])[0]!==file)
-    throw Error('Use files lines <one role> <exact file> <line numbers> [--existing].');
-  const selected=numbers(selection),wanted=new Set(selected);
-  const {base,mode,original,bytes,meta}=await read(roots[side],file);
+    throw Error('Use files lines <one role> <exact file> <lines or after:N+K,after:M-K> [--existing].');
+  const anchored=typeof selection==='string'&&selection.startsWith('after:');
+  let selected=anchored?null:numbers(selection);
+  const {base,mode,original,bytes,meta,commit,binding}=await read(roots[side],file);
   const working=rows(bytes),head=original===null?[]:rows(original);
+  if(anchored){
+    if(!base||!commit)throw Error('Anchors require a tracked file and a known HEAD.');
+    const plan=anchoredEdits(head,working,selection,existing,priorMapping);
+    const {mapping,lines,outside}=plan,version=sha(bytes);
+    const expected=existing?blob(plan.bytes,base.length):undefined;
+    if(existing&&expected===base)throw Error('No independent anchored change to publish.');
+    return {side,path:file,selection:plan.selection,commit,binding,base,mode,existing,version,outside,meta,
+      anchored:true,route:'split',reason:'anchored',mapping,lines,
+      project(previous){
+        if(!existing||!previous.anchored||!sameBase(previous,{commit,binding})||previous.base!==base||previous.mode!==mode||
+           previous.meta!==meta||previous.outside!==outside||previous.existing&&previous.version!==version||
+           previous.mapping.length!==mapping.length||previous.mapping.some((m,i)=>
+             ['baseAfter','insert','remove','context'].some(k=>m[k]!==mapping[i][k])))
+          throw Error('HEAD, anchor context, metadata or another worktree line changed. Review again.');
+        return expected;
+      }};
+  }
+  const a=head.map(normalized),b=working.map(normalized);
+  const delta=base?lineChanges(a,b,{cells:2_000_000}):null;
+  if(priorMapping){
+    if(!delta)throw Error('Tracked file changed.');
+    selected=locateReplacements(delta,priorMapping);
+    selection=selected.join(',');
+    numbers(selection);
+  }
+  const wanted=new Set(selected);
   if(selected.at(-1)>working.length)throw Error('Line outside working file.');
   const outside=digest(working.map((row,i)=>wanted.has(i+1)?[ending(row),row.startsWith('\uFEFF')]:row));
   const hashes={version:sha(bytes),outside,meta};
-  const info={side,path:file,selection,base,mode,existing,...hashes};
+  const info={side,path:file,selection,commit,binding,base,mode,existing,...hashes};
   if(!base)return {...info,route:'owner',reason:'untracked',mapping:[]};
-  const a=head.map(normalized),b=working.map(normalized);
-  const delta=lineChanges(a,b,{cells:2_000_000});
   const ranges=delta.ranges??[],mapping=[];
   for(const line of selected){
     let origin=line,changed=false;
@@ -115,13 +162,14 @@ export async function inspectLines(roots,[side,file,selection,...extra],read=obs
     mapping.push({line,baseLine:origin,changed});
   }
   const overlap=mapping.some(m=>!m.baseLine||m.changed!==existing);
-  return {...info,mapping,route:overlap?'owner':'split',reason:overlap?
+  const lines=digest(mapping.map(({line,baseLine})=>[baseLine,head[baseLine-1],working[line-1]]));
+  return {...info,mapping,lines,route:overlap?'owner':'split',reason:overlap?
     delta.mode==='enclosing'?'alignment-limit':existing?'not-a-replacement':'existing-change':
     existing?'existing-replacement':'disjoint',
     changes:ranges.slice(0,64),omitted:Math.max(0,ranges.length-64),
     // In memory only, for projecting just the accepted replacements.
     project(previous){
-      if(previous.base!==base||previous.mode!==mode||previous.outside!==outside||previous.meta!==meta)
+      if(previous.binding&&previous.binding!==binding||previous.base!==base||previous.mode!==mode||previous.outside!==outside||previous.meta!==meta)
         throw Error('Base, metadata or another worktree line changed. Review again.');
       if(previous.existing&&previous.version!==hashes.version)throw Error('The agreed replacement changed.');
       if(!previous.existing&&previous.version===hashes.version)throw Error('No change on the agreed lines.');
@@ -139,7 +187,7 @@ const contacts=(db,side,name,who,now)=>db.sql('SELECT owner,tag,seq,expires FROM
 const table=(db,name)=>db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 
 function display(item,who){
-  const {outside,project,owners,accepted,requester,...summary}=item;
+  const {outside,project,approval,owners,accepted,requester,...summary}=item;
   return {...summary,requester,owners,accepted,mine:requester===who,
     awaitingMe:item.state==='pending'&&owners.some(c=>c.owner===who)&&!accepted.includes(who)};
 }
@@ -150,7 +198,9 @@ export function sectionList(db,who,now=Date.now(),targets){
   return rows.flatMap(({side,name,body})=>{
     if(targets&&!targets.some(f=>f.side===side&&key(f.path??f.relative)===name))return [];
     const item=JSON.parse(body);
-    if(stringify(contacts(db,side,name,item.requester,now))!==stringify(item.owners))item.state='recheck-owners';
+    if(stringify(contacts(db,side,name,item.requester,now))!==stringify(item.owners)||
+       item.approval&&(!table(db,'section_registrations')||
+         stringify(registrationKeys(db,item,false))!==stringify(item.approval.contacts)))item.state='recheck-owners';
     return [display(item,who)];
   });
 }
@@ -161,9 +211,70 @@ export function linePreview(db,who,plan,now=Date.now()){
   return {...summary,owners,sections:db?sectionList(db,who,now,[plan]):[]};
 }
 
+// Recompute previously agreed one-for-one replacements. A shifted
+// worktree line is usable only when it maps to the very same HEAD line.
+function locateReplacements(delta,mapping){
+  if(delta.mode!=='ranges')throw Error('No exact line alignment.');
+  return mapping.map(({baseLine})=>{
+    const range=delta.ranges.find(r=>baseLine>=r.oldStart&&baseLine<r.oldStart+r.oldCount);
+    if(!range||range.oldCount!==range.newCount)throw Error('A protected replacement was deleted, reverted or merged.');
+    return range.newStart+baseLine-range.oldStart;
+  });
+}
+
+function registrationKeys(db,item,create){
+  return item.owners.map(({owner})=>{
+    const args=[item.side,key(item.path),owner];
+    if(create)db.sql('INSERT OR IGNORE INTO section_registrations VALUES(?,?,?,?)').run(...args,randomUUID());
+    return db.sql('SELECT identity FROM section_registrations WHERE side=? AND name=? AND owner=?').get(...args)?.identity;
+  });
+}
+
+async function recheckOne(db,roots,who,id,read,now){
+  const saved=db.sql('SELECT body FROM file_sections WHERE id=? AND requester=? AND expires>?').get(id,who,now());
+  if(!saved)throw Error('Unknown, expired or foreign section.');
+  const item=JSON.parse(saved.body),{side,path:file,approval}=item;
+  if(item.state!=='reviewed'||item.route!=='split'||!item.expected||!approval?.commit||!approval.lines||
+     !item.owners.every(c=>item.accepted.includes(c.owner)))throw Error('Requires a reviewed split with its original commit and line hashes.');
+  const current=await inspectLines(roots,[side,file,item.selection,'--existing'],read,item.mapping);
+  if(current.route!=='split'||!sameBase({...item,commit:approval.commit},current)||current.base!==item.base||current.mode!==item.mode||
+     current.meta!==item.meta||current.lines!==approval.lines||current.project(current)!==item.expected)
+    throw Error('HEAD, metadata, protected lines or projected Git object changed.');
+  return db.transaction(()=>{
+    const at=now(),row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
+    if(row?.body!==saved.body)throw Error('The original request changed or expired during review.');
+    const owners=contacts(db,side,key(file),who,at);
+    if(owners.length!==item.owners.length||!owners.every((c,i)=>{
+      const prior=item.owners[i];
+      return c.owner===prior.owner&&c.tag===prior.tag&&c.seq===prior.seq&&c.expires>=prior.expires;
+    })||stringify(registrationKeys(db,item,false))!==stringify(approval.contacts))
+      throw Error('File registration changed. Obtain new approval.');
+    const previous=item.selection;
+    Object.assign(item,current,{owners});
+    db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
+    return {id,side,path:file,previous,selection:item.selection,expected:item.expected,expires:item.expires};
+  });
+}
+
+async function recheckSections(db,roots,who,ids,read,now){
+  if(!ids.length||ids.length>64||new Set(ids).size!==ids.length)throw Error('Use files recheck <1 to 64 distinct section ids>.');
+  const checked=[],conflicts=[];
+  let next=0;
+  async function run(){
+    while(next<ids.length){
+      const id=ids[next++];
+      try{checked.push(await recheckOne(db,roots,who,id,read,now));}
+      catch(error){conflicts.push({id,reason:error.message.slice(0,256)});}
+    }
+  }
+  await Promise.all([run(),run()]);
+  return {checked,conflicts};
+}
+
 export async function sectionCommand(db,roots,who,[action,...args],{read=observe,now=Date.now}={}){
   if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
     throw Error('Coordinate file sections outside Editor jobs.');
+  if(action==='recheck')return recheckSections(db,roots,who,args,read,now);
   if(action==='propose'){
     const existing=args.at(-1)==='--existing';
     if(existing)args.pop();
@@ -181,6 +292,8 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
       if(db.sql('SELECT 1 FROM file_sections WHERE side=? AND name=? AND requester=?').get(side,name,who))
         throw Error('Check and close your previous request for this file first.');
       if(db.sql('SELECT count(*) AS n FROM file_sections').get().n>=64)throw Error('Review outstanding file requests.');
+      if(sectionList(db,who,at,[plan]).some(other=>anchorOverlap(plan,other)))
+        throw Error('Overlapping file request or anchor context. Coordinate the existing section first.');
       const expires=Math.min(at+86400000,...owners.map(c=>c.expires));
       const item={...plan,id:randomUUID(),requester:who,tag,owners,accepted:[],expires,state:'pending'};
       db.sql('INSERT INTO file_sections(id,side,name,requester,expires,body) VALUES(?,?,?,?,?,?)')
@@ -207,21 +320,35 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     return {id,closed:true};
   }
   const {side,path:file,selection}=original;
-  const current=await inspectLines(roots,[side,file,selection,...(original.existing?['--existing']:[])],read);
+  const applied=original.anchored&&action==='review'&&!original.existing;
+  const current=await inspectLines(roots,[side,file,applied?appliedSelection(original.mapping):selection,
+    ...(applied||original.existing?['--existing']:[])],read);
   return db.transaction(()=>{
     const item=lookup();
+    if(item.requester!==original.requester||item.selection!==original.selection||item.version!==original.version)
+      throw Error('Section identity changed during inspection.');
     if(stringify(contacts(db,side,key(file),item.requester,now()))!==stringify(item.owners))
       throw Error('File owners changed. Review and propose again.');
     if(action==='accept'){
       if(item.state!=='pending'||item.accepted.includes(who))throw Error('Already answered.');
-      if(['base','mode','version','meta','route'].some(k=>current[k]!==item[k]))
+      if(['base','mode','version','meta','route'].some(k=>current[k]!==item[k])||
+         (item.binding||item.anchored)&&!sameBase(item,current)||item.anchored&&current.lines!==item.lines)
         throw Error('File or Git base changed since proposal.');
+      if(item.binding)item.commit=current.commit;
       item.accepted.push(who);
       if(item.accepted.length===item.owners.length)item.state=item.route==='split'?'accepted':'assigned';
     }else{
       if(item.route!=='split'||item.state!=='accepted'||!current.project)
         throw Error('Review only an accepted split on the original tracked file.');
       item.expected=current.project(item);
+      // Future rechecks refer to the resulting working gaps, including
+      // the cumulative shift at each anchor, and the approved HEAD gaps.
+      if(item.anchored)Object.assign(item,current);
+      else item.version=current.version;
+      if(item.commit&&sameBase(item,current)){
+        item.commit=current.commit;
+        item.approval={commit:current.commit,lines:current.lines,contacts:registrationKeys(db,item,true)};
+      }
       item.state='reviewed';
     }
     db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
@@ -231,12 +358,48 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
 
 // Bind only a proposer's opt-in split to its exact projected Git object.
 // The original author's untracked file and sidecar stay with that author.
-export function publicationSections(db,who,files,conflicts){
+export async function publicationBindings(db,who,roots,lock,repos,verified,read=contextAt){
+  const files=repos.flatMap(r=>(verified?r.committed??[]:r.staged).map(entry=>({side:r.side,
+    relative:r.nested?lock.submodule+'/'+entry.path:entry.path,
+    commit:lock.base.find(b=>b.side===r.side&&b.nested===r.nested)?.head})));
+  const plans=sectionList(db,who,Date.now(),files).filter(p=>p.mine&&p.binding&&p.state==='reviewed');
+  const observed=new Map();
+  let next=0;
+  async function worker(){
+    while(next<plans.length){
+      const item=plans[next++];
+      const file=files.find(f=>f.side===item.side&&f.relative===item.path);
+      if(!file||file.commit===item.commit)continue;
+      try{
+        const root=roots[item.side],source=path.join(root,item.path);
+        const binding=await read(root,item.path,file.commit);
+        const meta=readFile(source+'.meta',true);
+        if(binding===item.binding&&sha(readFile(source))===item.version&&
+           (meta===null?null:sha(meta))===item.meta)
+          observed.set(item.id,{commit:file.commit,binding,version:item.version});
+      }catch{/* The original approval cannot follow an unconfirmed base. */}
+    }
+  }
+  await Promise.all([worker(),worker()]);
+  return observed;
+}
+
+export function publicationSections(db,who,files,conflicts,observed){
   const plans=sectionList(db,who,Date.now(),files);
-  for(const plan of plans)if(plan.mine){
+  for(const plan of plans){
     for(const file of files)if(plan.side===file.side&&key(file.relative)===key(plan.path)){
-      const entry=file.entry;
+      if(!plan.mine){
+        // A reviewed independent split can publish its own exact object
+        // first. A whole-file commit would also pick up the new lines.
+        if(plan.anchored&&plan.state!=='pending'&&!plans.some(p=>p.mine&&p.route==='split'&&p.state==='reviewed'&&
+           p.side===plan.side&&key(p.path)===key(plan.path)))
+          conflicts.push({side:file.side,path:file.relative,section:plan.id,reason:'pending-anchored-split'});
+        continue;
+      }
+      const entry=file.entry,checked=observed?.get(plan.id);
+      const bound=checked&&checked.commit===file.commit&&checked.binding===plan.binding&&checked.version===plan.version;
       const reason=plan.route==='owner'?'handoff-to-file-owner':plan.state!=='reviewed'?'review-file-section':
+        (plan.anchored||plan.binding)&&plan.commit!==file.commit&&!bound?'section-head-changed':
         file.relative!==plan.path||entry.kind!=='M'||entry.from!==plan.base||entry.to!==plan.expected||
         entry.mode!==plan.mode||entry.fromMode!==plan.mode?'section-blob-mismatch':null;
       if(reason)conflicts.push({side:file.side,path:file.relative,section:plan.id,reason});

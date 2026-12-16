@@ -53,6 +53,8 @@ export function handoff(db,roles,[action,id,previous,tag,review,flag,...extra]){
       db.sql('DELETE FROM file_claims WHERE side=? AND name=? AND owner=? AND expires<=?').run(side,name,to,now);
       db.sql('INSERT INTO file_claims SELECT side,name,path,?,tag,seq,expires FROM file_claims WHERE side=? AND name=? AND owner=?')
         .run(to,side,name,from);
+      db.sql('INSERT INTO claim_baselines SELECT side,name,?,observed,baseline FROM claim_baselines WHERE side=? AND name=? AND owner=?')
+        .run(to,side,name,from);
       db.sql('INSERT INTO file_shares SELECT side,name,?,baseline FROM file_shares WHERE side=? AND name=? AND owner=?')
         .run(to,side,name,from);
       db.sql('DELETE FROM file_claims WHERE side=? AND name=? AND owner=?').run(side,name,from);
@@ -62,7 +64,7 @@ export function handoff(db,roles,[action,id,previous,tag,review,flag,...extra]){
       for(const partner of item.owners)if(partner.owner===from)partner.owner=to;
       item.owners.sort((a,b)=>a.owner<b.owner?-1:a.owner>b.owner?1:0);
       if(item.requester===from)item.requester=to;
-      item.accepted=[];item.state='pending';delete item.expected;
+      item.accepted=[];item.state='pending';delete item.expected;delete item.approval;
       db.sql('UPDATE file_sections SET requester=?,body=? WHERE id=?').run(item.requester,JSON.stringify(item),r.id);
     }
     if(!db.sql("UPDATE jobs SET owner=?,proof=? WHERE id=? AND owner=? AND state='review' AND proof=?")

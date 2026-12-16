@@ -15,9 +15,9 @@ const slash=name=>name.split(path.sep).join('/');
 const key=name=>name.toLowerCase();
 const gitBlob=(bytes,length)=>createHash(length===40?'sha1':'sha256')
   .update('blob '+bytes.length+'\0').update(bytes).digest('hex');
-async function git(cwd,timeout,...args){
+async function git(cwd,timeout,limit,...args){
   const {stdout}=await execute('git',['--no-optional-locks','--literal-pathspecs','--no-replace-objects',
-    '-c','core.fsmonitor=false',...args],{cwd,encoding:'buffer',windowsHide:true,maxBuffer:max,timeout,
+    '-c','core.fsmonitor=false',...args],{cwd,encoding:'buffer',windowsHide:true,maxBuffer:limit,timeout,
     env:{...process.env,GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'}});
   return stdout;
 }
@@ -44,7 +44,7 @@ async function difference(cwd,id,bytes,budget,read){
   const lines=data=>{
     if(!isUtf8(data)||data.includes(0))throw Error('Binary input.');
     const result=data.toString().replaceAll('\r\n','\n').split('\n');
-    if(result.length>65535)throw Error('Too many lines.');
+    if(result.length>budget.lines)throw Error('Too many lines.');
     return result;
   };
   const a=lines(original),b=lines(bytes);
@@ -56,12 +56,12 @@ async function difference(cwd,id,bytes,budget,read){
 async function detail(cwd,file,base,index,budget,read){
   try{
     const stat=fs.lstatSync(file,{throwIfNoEntry:false});
-    if(stat&&(!stat.isFile()||stat.nlink!==1||stat.size>max||fs.realpathSync.native(file)!==file||
+    if(stat&&(!stat.isFile()||stat.nlink!==1||stat.size>budget.max||fs.realpathSync.native(file)!==file||
        (budget.bytes-=stat.size)<0))throw Error('Unsafe or oversized file.');
     const bytes=stat?fs.readFileSync(file):null;
     const vsHead=await difference(cwd,base,bytes,budget,read);
     const vsIndex=base===index?vsHead:await difference(cwd,index,bytes,budget,read);
-    return {vsHead,vsIndex};
+    return {vsHead,vsIndex,...(budget.claim?{working:bytes===null?null:createHash('sha256').update(bytes).digest('hex')}:{})};
   }catch{return {unavailable:true};}
 }
 
@@ -73,9 +73,13 @@ export async function observeShares(roots,targets,repository,details=false,run){
   async function read(cwd,...args){
     const timeout=Math.floor(until-performance.now());
     if(timeout<1)throw Error('Shared file inspection timed out.');
-    return run?run(cwd,...args):git(cwd,timeout,...args);
+    return run?run(cwd,...args):git(cwd,timeout,args[0]==='cat-file'?budget.max:max,...args);
   }
-  const result=new Map(),groups=new Map(),budget={cells:2_000_000,bytes:32*1024*1024,reads:32};
+  // Large evidence documents need only a bounded advisory read. No
+  // expansion of the limits used by section approval or staging checks.
+  const claim=details==='claim';
+  const result=new Map(),groups=new Map(),budget={cells:2_000_000,bytes:32*1024*1024,reads:32,
+    claim,max:claim?8*1024*1024:max,lines:claim?262144:65535};
   if(['GIT_DIR','GIT_COMMON_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_PREFIX','GIT_OBJECT_DIRECTORY']
     .some(k=>process.env[k]))return result;
   for(const item of targets){

@@ -48,9 +48,11 @@ export function passTotals(previous,current){
 }
 
 export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
-  pipelineWaitMs,finalizingWaitMs,statusBreakdown,reusedReloadCheck,peerCheck}){
+  pipelineWaitMs,finalizingWaitMs,statusBreakdown,reusedReloadCheck,peerCheck,admission}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
   return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
+    admission?'launch='+admission.mode+' initial='+admission.availableMiB+'MiB'+
+      (admission.peer?' dispatch='+admission.dispatchMiB+'MiB':''):'',
     postCliElapsedMs!=null?'after-cli='+seconds(postCliElapsedMs):'',
     statusElapsedMs!=null?'status='+seconds(statusElapsedMs):'',
     statusBreakdown?'status-shells='+statusBreakdown.shellStarts+' reused='+statusBreakdown.shellReuses:'',
@@ -140,7 +142,7 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
       },session);
       if(stopping||failure)return;
       let reason=issue(state);
-      let unmet;
+      let unmet,snapshot;
       if(!reason&&domain){
         // After a lost reply require a fresh, bound idle observation.
         // Start the peer *before* the retry, so the two successful reads
@@ -150,6 +152,7 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
         const observation=await domain();
         if(stopping||failure)return;
         unmet=observation.waiting;
+        if(!unmet&&observation.snapshot)snapshot={at:now(),counters:observation.snapshot};
         if(unmet){
           missing=observation.lost&&!missing?'counter':'domain';
           reason=side+' '+unmet;
@@ -161,7 +164,7 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
         // If recovery leaves no overlapping observation, publish the end
         // first. The peer's fresh read will then recheck this side as well.
         if(!missing)refreshPeers();
-        ready.set(side,{state,end:++order,recheck:observer.recheck});
+        ready.set(side,{state,snapshot,end:++order,recheck:observer.recheck});
         verified?.(state);
         if(missing)refreshPeers();
         if(blocked.delete(side))note([...blocked.values()].join(', '));
@@ -192,14 +195,17 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
   }
   return {
     start,
-    async finish(){
+    async finish(useSnapshot){
       deadline=now()+180000;
       for(const [side,observer] of waiting)start(side,observer);
       await drain();
       if(failure)throw failure;
       return sides.map(side=>{
-        const state=ready.get(side)?.state;
+        const {state,snapshot}=ready.get(side)??{};
         if(!state)throw Error('Missing joint Editor check for '+side);
+        // Only the final overlapping observations qualify. A later peer
+        // check displaces a previous sample, even on the same PID.
+        if(snapshot&&now()>=snapshot.at&&now()-snapshot.at<=interval)useSnapshot?.(state,snapshot.counters);
         return state;
       });
     },
@@ -366,10 +372,11 @@ function sampleDuration(results,outcome,ms){
 
 // One instance per actual recompile, including independent migration passes.
 // Keep the active child separate from historical process IDs and probe times.
-export function compilerTiming(root,side,child,now,originalAlive){
+export function compilerTiming(root,side,child,now,originalAlive,admission){
   const logs=['Editor.log','EditorCli.log'].map(name=>startEvidence(root,side,undefined,name));
   const start=now();
   const timing={cliStartedAt:start,step:'recompile',stepSince:start,spentMs:{}};
+  if(admission)timing.admission=admission;
   let phase='compiling',reason='',afterMiss=false;
   function refreshResult(outcome){
     const checks=timing.refreshChecks??={results:{},recheckStatusMs:0,recheckEditorMs:0};

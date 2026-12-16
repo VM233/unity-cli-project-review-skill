@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createStore} from './queue/store.mjs';
-import {publicationCommand,scanPublication} from './queue/publication.mjs';
+import {sectionCommand} from './queue/file-sections.mjs';
+import {publicationCommand,publicationOrder,scanPublication} from './queue/publication.mjs';
 import {parseChanges} from './queue/publication-git.mjs';
 import {fileCommand} from './queue/file-claims.mjs';
 
@@ -44,6 +45,63 @@ function fixture(t){
   };
   return context;
 }
+
+async function agreed(db,who,owner,side,file){
+  await fileCommand(db,roots,owner,['claim',side,file]);
+  const read=async()=>({base:sha(6),mode:'100644',original:Buffer.from('original\n'),
+    bytes:Buffer.from('replacement\n'),commit:sha(7),meta:null});
+  const run=(author,...args)=>sectionCommand(db,roots,author,args,{read});
+  const {id}=await run(who,'propose',side,file,'1','--tag','move','--existing');
+  await run(owner,'accept',id);
+  await run(who,'review',id);
+  return id;
+}
+
+test('a mutual split is visible before reserving, while busy and at verification without creating a new lock',async t=>{
+  const f=fixture(t),{db,mine,other}=f;
+  const a=await agreed(db,'one','two','second','Assets/Common/Data.cs');
+  assert.deepEqual((await other('status')).sectionOrder.cycles,[]);
+  const b=await agreed(db,'two','one','first','Assets/Test.cs');
+  await agreed(db,'three','two','second','Assets/Common/Independent.cs');
+  const scan=await scanPublication(roots,pick,f.read,plan=>publicationOrder(db,'one',plan));
+  const order=scan.sectionOrder;
+  assert.deepEqual(order.cycles[0].sections.map(s=>s.id),[a,b]);
+  assert.deepEqual(order.cycles[0].owners,['one','two']);
+  assert.equal(order.first[0].phase,'module');
+  assert.equal(order.after[0].phase,'parent');
+  assert.equal(order.cycles[0].mine,true);
+  assert.equal((await mine('status')).active.length,0);
+  const lock=await f.begin();
+  assert.ok(lock.id);
+  assert.deepEqual(lock.sectionOrder,order);
+  const denied=await other('begin',...pick);
+  assert.equal(denied.conflicts[0].reason,'publication-busy');
+  assert.equal(denied.sectionOrder.cycles.length,1);
+  f.stage();
+  const checked=await mine('check',lock.id,...plan);
+  assert.ok(checked.review);
+  f.commit(f.a,f.b);
+  const verified=await mine('verify',lock.id,checked.review,...plan);
+  assert.equal(verified.verified,true);
+  assert.deepEqual(verified.sectionOrder,order);
+  await mine('release',lock.id);
+  await sectionCommand(db,roots,'two',['close',b]);
+  assert.deepEqual((await mine('status')).sectionOrder.cycles,[]);
+  assert.deepEqual(db.list(),[]);
+});
+
+test('longer cycles are reported without merging unrelated groups, canceled or lapsed approvals',async t=>{
+  const {db,mine}=fixture(t);
+  for(const [i,[a,b]] of [['one','two'],['two','three'],['three','one'],['three','four'],['four','five'],['five','four']].entries())
+    await agreed(db,a,b,'first','Assets/File'+i+'.cs');
+  const snapshot=async()=>(await mine('status')).sectionOrder.cycles;
+  const groups=await snapshot();
+  assert.deepEqual(groups.map(g=>[g.mine,g.sections.length]),[[true,3],[false,2]]);
+  db.sql("UPDATE file_sections SET expires=0 WHERE requester='two'").run();
+  assert.deepEqual((await snapshot()).map(g=>g.owners),[['five','four']]);
+  await fileCommand(db,roots,'five',['release','first','Assets/File4.cs']);
+  assert.deepEqual(await snapshot(),[]);
+});
 
 test('reserving overlapping Git indexes is atomic even during a suspended read and never claims an Editor',async t=>{
   const ctx=fixture(t),{db,mine,other}=ctx;

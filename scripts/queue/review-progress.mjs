@@ -25,8 +25,15 @@ export function reviewView(db,row,roles,who,now=Date.now()){
 }
 
 export function pendingSections(db,who,sides){
-  const pending=sectionList(db,who).filter(r=>r.awaitingMe&&sides.includes(r.side))
-    .map(({id,side,path,selection,route,tag,requester})=>({id,side,path,selection,route,tag,requester}));
+  // Most long-running waits have no requests. Do not deserialize every
+  // unrelated agreement on each poll.
+  const at=Date.now();
+  if(!has(db,'file_sections')||!db.sql(`SELECT 1 FROM file_sections s JOIN file_claims c USING(side,name)
+    WHERE c.owner=? AND s.requester<>? AND c.expires>? AND s.expires>? AND json_extract(s.body,'$.state')='pending'
+    LIMIT 1`).get(who,who,at,at))return;
+  const pending=sectionList(db,who,at).filter(r=>r.awaitingMe&&sides.includes(r.side))
+    .map(({id,side,path,selection,route,tag,requester,anchored,existing,expires})=>
+      ({id,side,path,selection,route,tag,requester,anchored,existing,expires}));
   return pending.length?pending:undefined;
 }
 

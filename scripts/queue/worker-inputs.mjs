@@ -57,21 +57,21 @@ export function workerContext(entry,entryArgs,id,token,payload){
   const restart=workerData?.queueRestart;
   return {
     nonce:restart?.nonce,
-    bytes:restart?.bytes,
+    bytes:restart?.bytes,confirmation:restart?.confirmation,
     changed:inputs.changed,
-    reload:(nonce,bytes)=>restartWorker({entry,entryArgs,id,token,payload,nonce,bytes})
+    reload:(nonce,bytes,confirmation)=>restartWorker({entry,entryArgs,id,token,payload,nonce,bytes,confirmation})
   };
 }
 
 // A fresh JS isolate reloads the whole graph. Same OS process, same PID and
 // lifetime. The parked caller has no live transactions and never runs the
 // ticket again. Only one new worker can consume the database handoff.
-export function restartWorker({entry,entryArgs,id,token,payload,nonce,bytes}){
+export function restartWorker({entry,entryArgs,id,token,payload,nonce,bytes,confirmation}){
   return new Promise((resolve,reject)=>{
     const worker=new Worker(entry,{
       execArgv:['--import',preload],argv:[...entryArgs,'_worker',id],
       env:{...process.env,UNITY_QUEUE_WORK:JSON.stringify(payload),UNITY_QUEUE_PROOF:token},
-      workerData:{queueRestart:{nonce,bytes}}
+      workerData:{queueRestart:{nonce,bytes,confirmation}}
     });
     worker.once('error',reject);
     worker.once('exit',code=>code?reject(Error('Updated queue worker exited with code '+code+'.')):resolve());

@@ -1,8 +1,8 @@
 // Cooperative reservation for a registered set of worktrees. It neither
 // submits an Editor job nor runs a mutating Git command.
 import {createHash,randomUUID} from 'node:crypto';
-import {patchConflicts,sharedNotices} from './file-claims.mjs';
-import {publicationSections} from './file-sections.mjs';
+import {patchConflicts,sharedNotices,hasReviewFiles} from './file-claims.mjs';
+import {publicationSections,publicationBindings,sectionList} from './file-sections.mjs';
 import {oid,readPublication} from './publication-git.mjs';
 
 const fingerprint=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -28,8 +28,39 @@ function inventory(repos){
   return {repos,drift,conflicts};
 }
 
-export async function scanPublication(roots,args,read=readPublication){
-  return inventory(await read(roots,selection(roots,args)));
+// A participant may be the first publisher on one path and the last on
+// another. Only active reviewed replacements establish this ordering.
+// No dependency here is a reason to hold an index open or reject a lock.
+export function publicationOrder(db,who,{submodule}={}){
+  const edges=sectionList(db,who).filter(s=>s.route==='split'&&s.state==='reviewed')
+    .map(({id,side,path,requester,owners})=>({id,side,path,
+      phase:submodule?(path.startsWith(submodule+'/')?'module':'parent'):undefined,
+      first:requester,then:owners.map(c=>c.owner)}));
+  if(!edges.length)return {};
+  const reachable=new Map(edges.map(e=>[e.first,new Set()]));
+  for(const {first,then} of edges)for(const next of then)
+    if(reachable.has(next))reachable.get(first).add(next);
+  for(const [via,after] of reachable)for(const peers of reachable.values())
+    if(peers.has(via))for(const other of after)peers.add(other);
+  const cycles=[],seen=new Set();
+  for(const [first,after] of reachable){
+    if(seen.has(first)||!after.has(first))continue;
+    const owners=[...after].filter(peer=>reachable.get(peer).has(first)).sort();
+    for(const peer of owners)seen.add(peer);
+    const sections=edges.filter(e=>owners.includes(e.first)&&e.then.some(p=>owners.includes(p)));
+    cycles.push({owners,mine:owners.includes(who),sections});
+  }
+  const first=edges.filter(e=>e.first===who),after=edges.filter(e=>e.then.includes(who));
+  if(!cycles.length&&!first.length&&!after.length)return {};
+  return {sectionOrder:{cycles,first,after,
+    advice:'Review and publish agreed replacements separately. '+(submodule?
+      'Check module changes first, then coordinate the exact pin and its consumers. ':'')+
+      'Release clean indexes before waiting for another owner. Recheck HEAD and outstanding sections before continuing.'}};
+}
+
+export async function scanPublication(roots,args,read=readPublication,order){
+  const plan=selection(roots,args);
+  return {...inventory(await read(roots,plan)),...order?.(plan)};
 }
 
 function intent({sides,submodule},argv){
@@ -53,7 +84,7 @@ function intent({sides,submodule},argv){
   return {pin:value,consumers,noConsumer,shared};
 }
 
-function assess(db,who,lock,repos,plan,expected){
+function assess(db,who,lock,repos,plan,expected,bindings){
   const conflicts=[],changes=[],files=[];
   for(const row of repos){
     const {side,nested,head,staged,ref,key,pin}=row;
@@ -81,7 +112,7 @@ function assess(db,who,lock,repos,plan,expected){
       if(links(entry)){
         if(!plan.pin||entry.path!==lock.submodule||entry.mode!=='160000'||entry.fromMode!=='160000'||
            entry.from!==original.pin||entry.to!==plan.pin)reject('unexpected-gitlink',entry.path);
-      }else files.push({side,entry,relative:nested?lock.submodule+'/'+entry.path:entry.path});
+      }else files.push({side,entry,commit:original.head,relative:nested?lock.submodule+'/'+entry.path:entry.path});
     }
     if(plan.pin){
       const update=diff.find(c=>c.path===lock.submodule&&links(c));
@@ -94,10 +125,11 @@ function assess(db,who,lock,repos,plan,expected){
   }
   if(!changes.length)conflicts.push({reason:'no-changes'});
   const otherOwners=patchConflicts(db,who,files);
-  const sections=publicationSections(db,who,files,conflicts);
+  const sections=publicationSections(db,who,files,conflicts,bindings);
   if(!plan.shared&&(otherOwners.length||sections.some(s=>s.route==='split')))
     conflicts.push({reason:'review-shared-hunks'});
-  const review=fingerprint({id:lock.id,plan,changes});
+  const anchors=sections.filter(s=>s.anchored&&s.mine).map(s=>[s.id,s.commit,s.lines,s.expected]);
+  const review=fingerprint({id:lock.id,plan,changes,...(anchors.length?{anchors}:{})});
   if(expected&&review!==expected)conflicts.push({reason:'review-mismatch'});
   return {id:lock.id,repos,otherOwners,conflicts,...(sections.length?{sections}:{}),...(!conflicts.length?{review,verified:!!expected}:{})};
 }
@@ -105,18 +137,18 @@ function assess(db,who,lock,repos,plan,expected){
 const list=db=>db.sql('SELECT id,owner,started,mask,scope,submodule,base IS NOT NULL AS prepared FROM git_publications ORDER BY started').all();
 
 export async function publicationCommand(db,roots,who,[action='status',...args],read=readPublication,observe){
-  if(action==='status'&&!args.length)return {owner:who,active:list(db)};
+  if(action==='status'&&!args.length)return {owner:who,active:list(db),...publicationOrder(db,who)};
   if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
     throw Error('Coordinate Git publication outside Editor jobs.');
   const remove=(id,owner)=>db.sql('DELETE FROM git_publications WHERE id=? AND owner=?').run(id,owner).changes;
   if(action==='begin'){
     const plan=selection(roots,args),id=randomUUID();
     const overlapping=()=>list(db).filter(lock=>lock.mask&plan.mask);
-    const denied=rows=>({conflicts:rows.map(row=>({...row,reason:'publication-busy'}))});
+    const denied=rows=>({...publicationOrder(db,who,plan),conflicts:rows.map(row=>({...row,reason:'publication-busy'}))});
     // An advisory read is never grounds to occupy an otherwise free index.
     // Check again atomically when requesting the actual reservation.
     let report={};
-    if(db.sql('SELECT 1 FROM file_shares WHERE owner=? LIMIT 1').get(who)){
+    if(hasReviewFiles(db,who,plan.sides)){
       const existing=overlapping();
       if(existing.length)return denied(existing);
       report=await sharedNotices(db,roots,who,{sides:plan.sides,observe});
@@ -132,7 +164,7 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
     // removes only this ungranted reservation, never a new holder's.
     let granted=false;
     try{
-      const result={...inventory(await read(roots,plan)),...report};
+      const result={...inventory(await read(roots,plan)),...report,...publicationOrder(db,who,plan)};
       if(result.conflicts.length)return result;
       const base=result.repos.map(({side,nested,key,ref,head,pin})=>({side,nested,key,ref,head,pin}));
       if(!db.sql('UPDATE git_publications SET base=? WHERE id=? AND owner=? AND base IS NULL')
@@ -183,6 +215,7 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
   // target is verified independently of how many upstream commits arrived.
   const [repos,report]=await Promise.all([read(roots,{...lock,adopt:plan.pin},!!expected),
     sharedNotices(db,roots,who,{sides:lock.sides,observe})]);
+  const bindings=await publicationBindings(db,who,roots,lock,repos,!!expected);
   if(!db.sql('SELECT 1 FROM git_publications WHERE id=? AND owner=?').get(id,who))throw Error('Lost Git reservation.');
-  return {...assess(db,who,lock,repos,plan,expected),...report};
+  return {...assess(db,who,lock,repos,plan,expected,bindings),...report,...publicationOrder(db,who,lock)};
 }

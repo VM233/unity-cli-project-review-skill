@@ -7,7 +7,7 @@ import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createUnityCliClient,UnityCliError} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
-import {availableBytes,minimumFree,recoveredFree,waitForHeadroom} from './compile-budget.mjs';
+import {MiB,availableBytes,minimumFree,recoveredFree,waitForHeadroom} from './compile-budget.mjs';
 import {clockMs,compilerTiming,editorWait,waitForNextProbe,pipelineWait,reloadWait} from './compiler-timing.mjs';
 import {listenerIssue,outsidePlay,idlePlay} from './listener.mjs';
 import {alive} from './store.mjs';
@@ -40,6 +40,15 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   const tools=path.join(primary,'Tools');
 
   function describe(kind,argv){
+    if(kind==='edit'&&argv.includes('--idle-listener')){
+      const [scope,...flags]=argv;
+      if(flags[0]==='--wait')flags.push(flags.shift());
+      if(flags[0]!=='--idle-listener'||flags.includes('--repair-root'))
+        throw Error('Use begin both --exclusive --idle-listener <role> <saved scene> [--wait].');
+      // Use the same atomic stop, compile, repair and restore transaction.
+      // The durable exclusive flag also blocks ordinary writers when held.
+      return {...describe('migration',[scope,...flags]),exclusiveListener:true};
+    }
     if(kind==='migration'&&argv.includes('--repair-root')){
       const [scope,...args]=argv;
       const repairRoots={};
@@ -63,18 +72,26 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     if(kind==='verify'){
       const [scope,...tail]=argv;
       let latest;
-      if(tail[0]==='--follow-latest'){
+      const queueExact=tail[0]==='--queue-exact';
+      if(queueExact)tail.shift();
+      if(!queueExact&&tail[0]==='--follow-latest'){
         tail.shift();
         latest=tail.shift();
         if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(latest??''))
           throw Error('Use verify <scope> --follow-latest <finish id> <test> with a JSON manifest on stdin.');
       }
+      const requireAll=!!latest&&tail[0]==='--require-all';
+      if(requireAll)tail.shift();
       const [operation,...args]=tail;
       if(!Object.hasOwn(masks,scope)||!(operation==='script'||Object.hasOwn(actions,operation)&&actions[operation].verify))
         throw Error('Use verify <scope> script <Tools file> [args...], or a registered test action.');
       const task=describe(operation,args);
       if(latest&&!task.test)throw Error('--follow-latest is only available for registered tests.');
-      return {...task,build:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{})};
+      if(queueExact&&!task.test)throw Error('--queue-exact requires a registered test.');
+      if(requireAll&&(task.mask&~masks[scope]))
+        throw Error('--require-all needs an explicit compile scope covering the full test. No test submitted.');
+      return {...task,build:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{}),
+        ...(queueExact?{queueExact}:{}),...(requireAll?{requireAll}:{})};
     }
     if(['compile','edit','migration','probe','write','patch'].includes(kind)){
       const isolated=['edit','compile'].includes(kind)&&argv.includes('--isolated');
@@ -117,10 +134,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       allowHost:action.allowHost?.(args)===true,releaseHost:action.releaseHost?.(args)===true};
   }
 
-  function revision(spec){
+  function revision(spec,shared){
     if(spec.prepare)return entryRevision(spec);
     if(['probe','open','edit','migration','write'].includes(spec.kind))return null;
-    return inputRevision(selected(spec.mask),spec);
+    return inputRevision(selected(spec.mask),spec,shared);
   }
   const assemblies=mask=>assemblyRevision(selected(mask));
 
@@ -369,6 +386,9 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
               'a new verify '+peer+' '+spec.kind+' request can reuse it after an idle check.';
             return detail+'. This test requires Edit Mode.';
           }
+          if(spec.kind==='edit'&&spec.mask===3&&s.dirty===false&&s.scene&&inspectHost)
+            return detail+'. If authorized, use begin both --exclusive --idle-listener '+s.side+' '+s.scene+
+              ' and finish <id> compile. Never stop a listener from a pending edit.';
           return detail+(s.dirty===false&&s.scene?'. For a paired migration use --idle-listener '+s.side+' '+s.scene:'');
         }
         if(!sharedHost)return s.side+' '+outsidePlay;
@@ -437,7 +457,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     if(current.domains<=prior.domains)return {waiting:'Waiting for domain > '+prior.domains+' (observed '+current.domains+
       '), compilations '+current.compilations+' expected '+(prior.compilations+1)+'.'};
     if(current.compilations!==prior.compilations+1)return {reason:'Unexpected compilation count.'};
-    return {after:current.domains};
+    return {after:current.domains,snapshot:current};
   }
 
   // Pipeline writes the completed result before domain reload. Its native
@@ -586,15 +606,26 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,onCompiled,editors,now=clockMs}={}){
     const targets=selected(mask);
     function freeNow(){
-      try{return (resources.free??availableBytes())-pendingBytes();}
-      catch{return 0;}
+      try{
+        const free=(resources.free??availableBytes())-pendingBytes();
+        return Number.isFinite(free)?Math.max(0,free):0;
+      }catch{return 0;}
     }
     const constraints=free=>serialReason(targets,{serial:resources.serial,cpus:resources.cpus,free});
     // Publish the Editor demand before reading recent offline launches. A
     // concurrent offline admission either sees us or leaves a short debit.
     if(targets.length===2)child(null,{side:nameOf(targets[0]),phase:'preparing'});
-    const sequential=targets.length===2?constraints(freeNow()):'';
-    let leader;
+    const paired=targets.length===2,admittedAt=paired?now():null;
+    const initial=paired?freeNow():0;
+    const sequential=paired?constraints(initial):'';
+    const mib=n=>Math.floor(n/MiB);
+    let leader,firstLaunch,samples=0,minimum=initial;
+    function recovered(){
+      const bytes=freeNow();
+      minimum=Math.min(minimum,bytes);
+      samples++;
+      return bytes>=recoveredFree;
+    }
     const unknown=()=>leader&&(leader.status==='rejected'||leader.value.issue);
     function skip(side){
       const issue='Not dispatched. Earlier compiler outcome is unknown.';
@@ -636,20 +667,36 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           }
         }
       }
-      if(first&&!leader){
-        // The read-only preflight may have been slow. Never rely on a sample
-        // taken before that call to launch the second compiler.
-        const free=freeNow();
-        if(free<recoveredFree||constraints(free)){
-          report('waiting',null,'Headroom changed during preflight. Waiting for '+nameOf(targets[0])+'.');
-          await first;
+      // Both baselines can run independently. The first side to actually
+      // launch gets the single lane, even if its peer is still probing.
+      let admission;
+      if(paired){
+        const peer=firstLaunch;
+        let reason=sequential,free=peer?freeNow():initial;
+        minimum=Math.min(minimum,free);
+        if(peer&&!peer.done&&!first&&free<minimumFree){
+          reason='Low memory after parallel preflight.';
+          report('waiting',null,reason+' '+mib(free)+' MiB available. Waiting for '+peer.side+'. '+memoryReason);
+          await waitForHeadroom(peer.settled.promise,recovered);
+          free=freeNow();
         }
+        if(peer&&!peer.done&&(first||reason)){
+          if(free<recoveredFree||constraints(free)){
+            report('waiting',null,'Headroom changed during preflight. Waiting for '+peer.side+'.');
+            await peer.settled.promise;
+            free=freeNow();
+          }
+        }
+        if(first&&unknown()||peer?.done&&peer.issue)return skip(side);
+        admission={mode:!peer?'first':peer.done?'serial':reason?'recovered':'parallel',
+          peer:peer?.side,reason:reason||undefined,availableMiB:mib(initial),minimumMiB:mib(Math.min(minimum,free)),
+          ...(peer?{dispatchMiB:mib(free),samples}:{}),sinceAdmissionMs:Math.max(0,now()-admittedAt)};
+        firstLaunch??=run;
       }
-      if(first&&unknown())return skip(side);
       // A large import can still be reloading at the old three-minute mark.
       // Give each Editor its own deadline. Never replay a timed-out mutation.
       const seconds=600;
-      const trace=compilerTiming(root,side,child,now,()=>validPid(expectedPid)&&alive(expectedPid));
+      const trace=compilerTiming(root,side,child,now,()=>validPid(expectedPid)&&alive(expectedPid),admission);
       const before=pipelineStamp(root);
       const request=launch(unity,['--json','--non-interactive','--no-banner','recompile',
         '--project-path',root,'--timeout',String(seconds)],{cwd:root,windowsHide:true,timeout:(seconds+30)*1000,maxBuffer:4*1024*1024});
@@ -697,8 +744,12 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       return {side,reply,postReload};
     }
     async function attempt(root,first){
-      const run={};
-      try{return await runSide(root,first,run);}
+      const run={side:nameOf(root),settled:Promise.withResolvers(),issue:true};
+      try{
+        const result=await runSide(root,first,run);
+        run.issue=!!result.issue;
+        return result;
+      }
       catch(error){
         const side=nameOf(root);
         const issue=error.unresolvedPid?'Compiler CLI exit not confirmed.':error.killed?'CLI process timed out or was killed.':
@@ -706,14 +757,17 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         if(run.trace)run.trace.verdict('uncertain',issue,error.unresolvedPid);
         else child(null,{side,phase:'uncertain',reason:issue});
         return {side,issue};
+      }finally{
+        run.done=true;
+        run.settled.resolve();
       }
     }
     let settled;
     if(sequential){
       const [first,next]=targets;
-      child(null,{side:nameOf(next),phase:'waiting',reason:'Waiting for '+nameOf(first)+'. '+sequential});
+      child(null,{side:nameOf(next),phase:'waiting',reason:'Waiting for '+nameOf(first)+'. '+sequential+' '+mib(initial)+' MiB at admission.'});
       const firstDone=Promise.allSettled([attempt(first)]).then(([result])=>leader=result);
-      if(sequential===memoryReason)await waitForHeadroom(firstDone,()=>freeNow()>=recoveredFree);
+      if(sequential===memoryReason)await waitForHeadroom(firstDone,recovered);
       else await firstDone;
       const secondDone=Promise.allSettled([attempt(next,firstDone)]);
       settled=[await firstDone,...await secondDone];

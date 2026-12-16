@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createStore} from './queue/store.mjs';
 import {fileCommand} from './queue/file-claims.mjs';
-import {inspectLines,linePreview,sectionList,sectionCommand} from './queue/file-sections.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import {inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
 import {publicationCommand} from './queue/publication.mjs';
 
 const side='project',roots={project:'local'},file='Assets/Surface/Example.shader';
@@ -149,4 +151,355 @@ test('line requests reject ambiguous or unsafe selections, unknown or unregister
   await assert.rejects(ask(mover,...args),/owners/);
   source.bytes=Buffer.from([0,1]);
   await assert.rejects(inspectLines(roots,plan,read),/UTF-8/);
+});
+
+
+const beforeGaps='after:6+2,after:16-2,after:25+1';
+const afterGaps='after:6+2,after:18-2,after:25+1';
+const textRows=Array.from({length:32},(_,i)=>'base '+(i+1));
+const encode=(rows,eol='\n')=>Buffer.from('\uFEFF'+rows.join(eol)+eol);
+function applyGaps(rows){
+  const result=rows.slice();
+  result.splice(25,0,'added three');
+  result.splice(16,2);
+  result.splice(6,0,'added one','added two');
+  return result;
+}
+
+async function anchorFixture(t,existingChange=false){
+  const f=await fixture(t),base=encode(textRows);
+  const other=textRows.slice();
+  other[10]='unrelated uncommitted';
+  other[29]='another unrelated line';
+  const initial=encode(other,'\r\n'),updated=encode(applyGaps(other),'\r\n');
+  const projected=encode(applyGaps(textRows));
+  Object.assign(f.source,{commit:'1'.repeat(40),base:blob(base),original:base,bytes:existingChange?updated:initial});
+  const flags=existingChange?['--existing']:[];
+  const start=()=>f.ask(mover,'propose',side,file,existingChange?afterGaps:beforeGaps,'--tag','anchored',...flags);
+  const stage=(to,path=file)=>f.stage(to,path)[0].from=f.source.base;
+  const review=async()=>{
+    const {id}=await start();
+    await f.ask(existing,'accept',id);
+    f.source.bytes=updated;
+    return f.ask(mover,'review',id);
+  };
+  return {...f,initial,updated,projected,start,stage,review,fixture:f};
+}
+
+for(const late of [false,true])
+test('anchored additions and deletions publish only approved bytes across multiple remote gaps, existing = '+late,async t=>{
+  const {ask,source,review,projected,db,stage,publish,commit,list,updated}=await anchorFixture(t,late);
+  const receipt=await review();
+  assert.equal(receipt.route,'split');
+  assert.equal(receipt.state,'reviewed');
+  assert.equal(receipt.selection,afterGaps);
+  assert.deepEqual(receipt.mapping.map(m=>[m.after,m.baseAfter,m.insert,m.remove]),[[6,6,2,0],[18,16,0,2],[25,25,1,0]]);
+  assert.equal(receipt.expected,blob(projected));
+  assert.notEqual(receipt.expected,blob(updated));
+  assert.equal(source.bytes,updated);
+  assert.doesNotMatch(db.sql('SELECT body FROM file_sections').get().body,/added one|base 17|unrelated/);
+  assert.equal(list(existing)[0].expected,receipt.expected);
+  const lock=await publish('begin',side),check=['check',lock.id,'--reviewed-shared'];
+  stage(blob(updated));
+  assert.equal((await publish(...check)).conflicts[0].reason,'section-blob-mismatch');
+  stage(receipt.expected,file+'.meta');
+  assert.equal((await publish(...check)).conflicts[0].reason,'section-blob-mismatch');
+  stage(receipt.expected);
+  assert.equal((await publish('check',lock.id)).conflicts[0].reason,'review-shared-hunks');
+  const proof=await publish(...check);
+  assert.ok(proof.review);
+  commit();
+  const verify=['verify',lock.id,proof.review,'--reviewed-shared'];
+  assert.ok((await publish(...verify)).verified);
+  await ask(mover,'close',receipt.id);
+  assert.equal((await publish(...verify)).conflicts[0].reason,'review-mismatch');
+  await publish('release',lock.id);
+  assert.deepEqual(db.list(),[]);
+});
+
+test('anchored split rejects altered context, counts, outside bytes, metadata, file mode and a changed HEAD',async t=>{
+  const {ask,start,source,updated,initial}=await anchorFixture(t);
+  const {id}=await start();
+  source.commit='2'.repeat(40);
+  await assert.rejects(ask(existing,'accept',id),/base changed/);
+  source.commit='1'.repeat(40);
+  await ask(existing,'accept',id);
+  const saved={...source,bytes:updated};
+  const changed=(from,to)=>({bytes:Buffer.from(updated.toString().replace(from,to))});
+  for(const attempt of [{bytes:initial},changed('base 5','different'),changed('unrelated','other'),
+    changed('added two\r\n',''),changed('added one\r\n','added one\n'),changed('base 29','extra\r\nbase 29'),
+    changed('base 6\r\n','base 6\n'),changed('\uFEFF',''),{meta:'b'},{mode:'100755'},{commit:'9'.repeat(40)}]){
+    Object.assign(source,saved,attempt);
+    await assert.rejects(ask(mover,'review',id));
+  }
+  Object.assign(source,saved);
+  assert.equal((await ask(mover,'review',id)).state,'reviewed');
+});
+
+test('unrelated commits cannot invalidate a bound request, but its metadata, base and worktree still do',async t=>{
+  const {ask,start,source,updated,initial,projected}=await anchorFixture(t);
+  source.binding='a'.repeat(64);
+  const {id}=await start();
+  source.commit='2'.repeat(40);
+  const saved={...source};
+  for(const attempt of [{binding:'b'.repeat(64)},{meta:'b'},{mode:'100755'},{base:'9'.repeat(40)},
+    {bytes:Buffer.from(initial.toString().replace('unrelated','unapproved'))}]){
+    Object.assign(source,saved,attempt);
+    await assert.rejects(ask(existing,'accept',id));
+  }
+  Object.assign(source,saved);
+  assert.equal((await ask(existing,'accept',id)).state,'accepted');
+  source.bytes=updated;
+  source.commit='3'.repeat(40);
+  const result=await ask(mover,'review',id);
+  assert.equal(result.expected,blob(projected));
+  source.commit='4'.repeat(40);
+  assert.equal((await ask(mover,'recheck',id)).checked[0].expected,result.expected);
+  source.binding='c'.repeat(64);
+  assert.equal((await ask(mover,'recheck',id)).conflicts.length,1);
+});
+
+for(const anchored of [false,true])test('independent publication checks the reviewed worktree against the locked repository after an unrelated commit, anchored = '+anchored,async t=>{
+  const {db,source,ask,updated}=await (anchored?anchorFixture(t):fixture(t));
+  const metadata=Buffer.from('guid: sample');
+  const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
+  source.meta=digest(metadata);
+  source.binding='a'.repeat(64);
+  source.commit='1'.repeat(40);
+  const {id}=await ask(mover,'propose',side,file,anchored?beforeGaps:plan[2],'--tag','independent');
+  await ask(existing,'accept',id);
+  source.bytes=anchored?updated:edited;
+  const {expected}=await ask(mover,'review',id);
+  const target=path.join(roots[side],file),working=new Map([[target,source.bytes],[target+'.meta',metadata]]);
+  t.mock.method(fs,'lstatSync',file=>({isFile:()=>working.has(file),nlink:1,size:working.get(file)?.length}));
+  t.mock.method(fs.realpathSync,'native',file=>file);
+  t.mock.method(fs,'readFileSync',file=>working.get(file));
+  const commit='2'.repeat(40),entry={path:file,kind:'M',from:source.base,to:expected,mode:source.mode,fromMode:source.mode};
+  const lock={base:[{side,nested:false,head:commit}]},repos=[{side,nested:false,staged:[entry],committed:[entry]}];
+  async function conflicts(binding=source.binding,verified=false){
+    const proof=await publicationBindings(db,mover,roots,lock,repos,verified,async(root,name,base)=>{
+      assert.equal(db.db.isTransaction,false);
+      assert.equal(base,commit);
+      assert.equal(name,file);
+      return binding;
+    });
+    const issues=[];
+    publicationSections(db,mover,[{side,relative:file,entry,commit}],issues,proof);
+    return issues.map(i=>i.reason);
+  }
+  assert.deepEqual(await conflicts(),[]);
+  assert.deepEqual(await conflicts(source.binding,true),[]);
+  assert.deepEqual(await conflicts('b'.repeat(64)),['section-head-changed']);
+  entry.to=source.base;
+  assert.deepEqual(await conflicts(),['section-blob-mismatch']);
+  entry.to=expected;
+  for(const name of working.keys()){
+    const saved=working.get(name);
+    working.set(name,Buffer.from('different'));
+    assert.deepEqual(await conflicts(),['section-head-changed']);
+    working.set(name,saved);
+  }
+});
+
+test('anchor recheck follows shifts without trusting changed context or extending approval',async t=>{
+  const {ask,source,updated,review,fixture:f}=await anchorFixture(t);
+  const {id,expires,expected}=await review();
+  f.now+=1000;
+  await f.files(existing,'claim');
+  source.bytes=Buffer.from(updated.toString().replace('base 2\r\n','base 2\r\nextra\r\n'));
+  const again=await ask(mover,'recheck',id);
+  assert.deepEqual(again.checked,[{id,side,path:file,previous:afterGaps,
+    selection:'after:7+2,after:19-2,after:26+1',expected,expires}]);
+  const valid=source.bytes;
+  for(const [a,b] of [['added one','new'],['base 7','changed'],['base 15','changed'],
+    ['added one\r\n','added one\n'],['base 19','base 17\r\nbase 18\r\nbase 19']]){
+    source.bytes=Buffer.from(valid.toString().replace(a,b));
+    assert.equal((await ask(mover,'recheck',id)).conflicts.length,1);
+  }
+  source.bytes=valid;
+  assert.equal((await ask(mover,'recheck',id)).checked[0].expected,expected);
+});
+
+test('anchors cannot claim prior changes, cross another anchor, overlap an accepted range or select a repeated block',async t=>{
+  const {ask,read,start,source}=await anchorFixture(t);
+  const inspect=selection=>inspectLines(roots,[side,file,selection],read);
+  for(const bad of ['after:1+0','after:2-0','after:3+129','after:7+1,after:5-2','after:5-2,after:9+1',
+    'after:2+1,after:2+2','after:33+1','after:31-2','after:2+1,10','after:10-1','after:20--1',
+    'after:0-32','after:1+1,'.repeat(33)+'after:4+1'])await assert.rejects(inspect(bad));
+  const request=await start();
+  await assert.rejects(ask('other','propose',side,file,'after:7+1','--tag','another'),/Overlapping/);
+  await assert.rejects(ask('other','propose',side,file,'16','--tag','another'),/Overlapping/);
+  await ask(existing,'close',request.id);
+  const repeated=Buffer.from('one\ntwo\nthree\nfour\nfive\nsix\n'.repeat(3));
+  Object.assign(source,{base:blob(repeated),original:repeated,bytes:repeated});
+  await assert.rejects(inspect('after:3+2'),/Ambiguous/);
+  Object.assign(source,{original:null,base:null,mode:null});
+  await assert.rejects(inspect('after:3+2'),/tracked/);
+});
+
+test('a repeated boundary cannot simulate an existing insertion or deletion in an unchanged file',async t=>{
+  const {source,read}=await anchorFixture(t);
+  const original=Buffer.from('same\n'.repeat(6)+'different\n');
+  Object.assign(source,{original,bytes:original,base:blob(original)});
+  for(const step of ['after:0-1','after:0+1'])
+    await assert.rejects(inspectLines(roots,[side,file,step,'--existing'],read),/Ambiguous/);
+});
+
+test('an independent owner cannot publish another anchored split through a whole-file acknowledgment',async t=>{
+  const {db,review,source,projected}=await anchorFixture(t);
+  await review();
+  const repo={side,nested:false,head:source.commit,key:'root',ref:'refs/heads/main',staged:[]};
+  const run=(who,...args)=>publicationCommand(db,roots,who,args,async()=>[structuredClone(repo)]);
+  const lock=await run(existing,'begin',side);
+  repo.staged=[{path:file,kind:'M',from:source.base,to:blob(source.bytes),mode:source.mode,fromMode:source.mode}];
+  const res=await run(existing,'check',lock.id,'--reviewed-shared');
+  assert.equal(res.conflicts[0].reason,'pending-anchored-split');
+  await run(existing,'release',lock.id);
+  repo.head='3'.repeat(40);
+  const stage=repo.staged;
+  repo.staged=[];
+  const mine=await run(mover,'begin',side);
+  repo.staged=[{...stage[0],to:blob(projected)}];
+  assert.equal((await run(mover,'check',mine.id,'--reviewed-shared')).conflicts[0].reason,'section-head-changed');
+});
+
+test('anchored edits span a large file without whole-file alignment and preserve the BOM and line endings',async t=>{
+  const {source,ask}=await anchorFixture(t);
+  const rows=Array.from({length:5000},(_,i)=>'source '+i);
+  const original=encode(rows),other=rows.slice();
+  other[3]='first foreign change';
+  other.splice(2200,0,'unrelated insertion');
+  other[4990]='last foreign change';
+  Object.assign(source,{original,base:blob(original),bytes:encode(other,'\r\n')});
+  const {id}=await ask(mover,'propose',side,file,'after:0+1,after:400+1,after:4001-1,after:5001+1','--tag','wide');
+  await ask(existing,'accept',id);
+  other.push('end');
+  other.splice(4001,1);
+  other.splice(400,0,'middle');
+  other.unshift('start');
+  source.bytes=encode(other,'\r\n');
+  rows.push('end');
+  rows.splice(4000,1);
+  rows.splice(400,0,'middle');
+  rows.unshift('start');
+  const result=await ask(mover,'review',id);
+  assert.equal(result.expected,blob(encode(rows)));
+  assert.deepEqual(result.mapping.map(x=>x.baseAfter),[0,400,4000,5000]);
+});
+
+async function reviewed(t){
+  const f=await fixture(t);
+  f.source.commit='1'.repeat(40);
+  const {id,expires}=await f.ask(mover,...args);
+  await f.ask(existing,'accept',id);
+  f.source.bytes=edited;
+  assert.equal((await f.ask(mover,'review',id)).expected,expected);
+  f.source.bytes=Buffer.from(edited.toString().replace('new color','new line\r\nnew color'));
+  return {...f,id,expires,renew:async()=>{f.now+=1000;await f.files(existing,'claim');}};
+}
+
+test('batch recheck tolerates renewal and maps identical replacements to the original HEAD lines',async t=>{
+  const {id,expires,renew,ask,list,db,stage,publish}=await reviewed(t);
+  await renew();
+  assert.equal(list(mover)[0].state,'recheck-owners');
+  const {checked,conflicts}=await ask(mover,'recheck',id,'unknown');
+  assert.deepEqual(checked,[{id,side,path:file,previous:'4,6',selection:'5,7',expected,expires}]);
+  assert.equal(conflicts.length,1);
+  assert.equal(conflicts[0].id,'unknown');
+  assert.equal(list(existing)[0].state,'reviewed');
+  assert.deepEqual(list(existing)[0].mapping.map(m=>m.baseLine),[3,5]);
+  assert.equal((await ask(mover,'recheck',id)).checked[0].expected,expected);
+  assert.doesNotMatch(db.sql('SELECT body FROM file_sections').get().body,/new color|new line|old path|new path/);
+  const lock=await publish('begin',side);
+  stage(blob(edited));
+  assert.equal((await publish('check',lock.id,'--reviewed-shared')).conflicts[0].reason,'section-blob-mismatch');
+  stage(expected);
+  assert.ok((await publish('check',lock.id,'--reviewed-shared')).review);
+  await publish('release',lock.id);
+  await assert.rejects(ask(mover,'recheck',id,id),/distinct/);
+  await assert.rejects(ask(mover,'recheck',...Array.from({length:65},(_,i)=>String(i))),/distinct/);
+  assert.equal((await ask(existing,'recheck',id)).conflicts.length,1);
+});
+
+test('recheck never substitutes a new base, content, EOL, metadata, ambiguous alignment or projected object',async t=>{
+  const {ask,id,source,db,renew,list}=await reviewed(t);
+  await renew();
+  const prior={...source};
+  for(const change of [{commit:'2'.repeat(40)},{mode:'100755'},{base:'9'.repeat(40)},{meta:'b'},
+    {bytes:Buffer.from(edited.toString().replace('new path','other'))},
+    {bytes:Buffer.from(edited.toString().replace('new path','old path'))},
+    {bytes:Buffer.from(edited.toString().replace('new path\r\n','new path\n'))},
+    {bytes:Buffer.from(edited.toString().replace('new path','new path\r\ninserted'))}]){
+    Object.assign(source,prior,change);
+    const result=await ask(mover,'recheck',id);
+    assert.equal(result.checked.length,0);
+    assert.equal(result.conflicts.length,1);
+    assert.equal(list(existing)[0].state,'recheck-owners');
+  }
+  Object.assign(source,prior);
+  db.sql("UPDATE file_sections SET body=json_set(body,'$.expected',?)").run('9'.repeat(40));
+  assert.match((await ask(mover,'recheck',id)).conflicts[0].reason,/projected/);
+  db.sql("UPDATE file_sections SET body=json_remove(body,'$.approval')").run();
+  assert.match((await ask(mover,'recheck',id)).conflicts[0].reason,/original commit/);
+});
+
+test('release and reclaim is not a renewal even with an identical name, tag and deadline',async t=>{
+  const {files,ask,id,list}=await reviewed(t);
+  await files(existing,'release');
+  await files(existing,'claim');
+  assert.equal(list(mover)[0].state,'recheck-owners');
+  assert.match((await ask(mover,'recheck',id)).conflicts[0].reason,/registration/);
+});
+
+test('bulk recheck commits other files while a slow read is suspended and never revives a closed request',async t=>{
+  const f=await fixture(t),{ask,source,db,list}=f;
+  source.commit='1'.repeat(40);
+  source.bytes=edited;
+  const names=[file,'Assets/Other.shader','Assets/Last.shader'],ids=[];
+  for(const path of names){
+    if(path!==file)await fileCommand(db,roots,existing,['claim',side,path],{now:()=>f.now});
+    const {id}=await ask(mover,'propose',side,path,'4,6','--tag','move','--existing');
+    await ask(existing,'accept',id);
+    await ask(mover,'review',id);
+    ids.push(id);
+  }
+  source.bytes=Buffer.from(edited.toString().replace('new color','other\r\nnew color'));
+  const resume=Promise.withResolvers(),third=Promise.withResolvers();
+  f.read=async(_root,path)=>{
+    assert.equal(db.db.isTransaction,false);
+    if(path===file)await resume.promise;
+    if(path===names[2])third.resolve();
+    return source;
+  };
+  const run=ask(mover,'recheck',...ids);
+  await third.promise;
+  try{
+    assert.equal(list(existing).find(s=>s.path===names[1]).selection,'5,7');
+    await ask(existing,'close',ids[0]);
+  }finally{resume.resolve();}
+  const result=await run;
+  assert.deepEqual(result.checked.map(c=>c.id),ids.slice(1));
+  assert.deepEqual(result.conflicts.map(c=>c.id),[ids[0]]);
+  assert.equal(list(existing).length,2);
+});
+
+test('a suspended recheck neither holds the database nor admits a new co-owner during the read',async t=>{
+  const f=await fixture(t),{ask,files,source,db}=f;
+  source.commit='1'.repeat(40);
+  source.bytes=edited;
+  const {id}=await ask(mover,...args,'--existing');
+  await ask(existing,'accept',id);
+  await ask(mover,'review',id);
+  const paused=Promise.withResolvers(),resume=Promise.withResolvers();
+  f.read=async()=>{paused.resolve();await resume.promise;return source;};
+  const delayed=ask(mover,'recheck',id);
+  await paused.promise;
+  try{
+    assert.equal(db.db.isTransaction,false);
+    await files('third','share');
+    const ticket=db.create({kind:'compile',mask:1,token:'token',version:null});
+    db.register(ticket,'token');
+    assert.ok(db.claim(ticket,'token'));
+  }finally{resume.resolve();}
+  assert.match((await delayed).conflicts[0].reason,/registration/);
 });

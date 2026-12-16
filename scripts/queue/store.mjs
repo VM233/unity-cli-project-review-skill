@@ -78,8 +78,18 @@ export function createStore(directory,allMask,roots={}){
           tag TEXT,seq INTEGER,expires INTEGER NOT NULL,PRIMARY KEY(side,name,owner)
         );
         CREATE INDEX IF NOT EXISTS file_expiry ON file_claims(expires);
+        CREATE TABLE IF NOT EXISTS claim_baselines(
+          side TEXT NOT NULL,name TEXT NOT NULL,owner TEXT NOT NULL,observed INTEGER NOT NULL,
+          baseline TEXT NOT NULL,PRIMARY KEY(side,name,owner),
+          FOREIGN KEY(side,name,owner) REFERENCES file_claims(side,name,owner) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS file_shares(
           side TEXT NOT NULL,name TEXT NOT NULL,owner TEXT NOT NULL,baseline TEXT NOT NULL,
+          PRIMARY KEY(side,name,owner),
+          FOREIGN KEY(side,name,owner) REFERENCES file_claims(side,name,owner) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS section_registrations(
+          side TEXT NOT NULL,name TEXT NOT NULL,owner TEXT NOT NULL,identity TEXT NOT NULL,
           PRIMARY KEY(side,name,owner),
           FOREIGN KEY(side,name,owner) REFERENCES file_claims(side,name,owner) ON DELETE CASCADE
         );
@@ -102,10 +112,22 @@ export function createStore(directory,allMask,roots={}){
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           parent TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,stage TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS exclusive_migrations(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS migration_repairs(
           id TEXT REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,pass TEXT NOT NULL,
           editor_pid INTEGER NOT NULL,stamp TEXT NOT NULL,paths TEXT NOT NULL,
           state TEXT NOT NULL,pid INTEGER,guard TEXT,PRIMARY KEY(id,side)
+        );
+        CREATE TABLE IF NOT EXISTS preparation_rechecks(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,ticket TEXT NOT NULL,
+          seq INTEGER NOT NULL,kind TEXT NOT NULL,began INTEGER NOT NULL,elapsed INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS test_preparations(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,mask INTEGER,
+          began INTEGER,ended INTEGER,issues TEXT,ticket TEXT,
+          phase TEXT,product TEXT,observed INTEGER,total INTEGER,updated INTEGER
         );
         CREATE TABLE IF NOT EXISTS verification_links(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
@@ -176,8 +198,22 @@ export function createStore(directory,allMask,roots={}){
           side TEXT PRIMARY KEY,id TEXT REFERENCES jobs(id) ON DELETE CASCADE,
           editor_pid INTEGER NOT NULL,scene TEXT NOT NULL,observed INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS idle_memory(
+          slot INTEGER PRIMARY KEY CHECK(slot=1),binding TEXT NOT NULL,enabledAt INTEGER,
+          nonce TEXT,pid INTEGER,until INTEGER,lastAt INTEGER,summary TEXT
+        );
         CREATE TABLE IF NOT EXISTS offline_starts(
           second INTEGER PRIMARY KEY,bytes INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS burst_evidence(
+          id TEXT REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,summary TEXT NOT NULL,PRIMARY KEY(id,side)
+        );
+        CREATE TABLE IF NOT EXISTS test_entries(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,context TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS startup_evidence(
+          id TEXT REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,site TEXT NOT NULL,
+          signature TEXT,PRIMARY KEY(id,side)
         );
         CREATE TABLE IF NOT EXISTS test_reports(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
@@ -352,14 +388,22 @@ export function createStore(directory,allMask,roots={}){
       return row.state==='running'&&!!this.window(row.id)?.loaded&&
         ['checking_restore','restoring','restored'].includes(this.listener(row.id)?.stage);
     }
+    verificationParent(mask,who=owner){
+      const edits=this.list().filter(r=>r.finished===null&&r.owner===who&&(r.mask&mask)&&
+        ['edit','migration','write'].includes(r.kind));
+      if(edits.length===1&&this.finalizing(edits[0]))return edits[0];
+    }
     heldFinish(id,mask,who=owner){
       const row=this.mine(id,who);
       if(row.state!=='held'||!['edit','migration'].includes(row.kind)||!(row.mask&mask))
         throw Error('Combined submission requires a held exclusive edit or migration in the verification scope.');
       return row;
     }
-    create({kind,mask,version,token,who=owner,args=[],followFinish=false,test,build,latest,guard,finishWith}){
+    create({kind,mask,version,token,who=owner,args=[],followFinish=false,test,build,latest,guard,finishWith,expectedFinish,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false}){
+      if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
+      if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
+        throw Error('--require-all needs protected sources and explicit recompilation on every test Editor. No test submitted.');
       const runs=new Set(JSON.stringify(args).toLowerCase().match(/run-[0-9a-f]{32}/g)??[]);
       if(runs.size>32)throw Error('At most 32 run directories per ticket.');
       const id=randomUUID();
@@ -380,8 +424,21 @@ export function createStore(directory,allMask,roots={}){
           throw Error('--follow-latest requires the specified active finish and a protected source manifest. No test submitted.');
         if(finishWith!==undefined&&(edits.length!==1||edits[0].id!==finishWith))
           throw Error('Cannot bind this verification to exactly one edit batch.');
-        if(followFinish&&!edits.length)return; // Ordinary verification needs its normal preparation first.
-        if(active.length>=maxActive)throw Error('Queue is full. Inspect status before submitting again.');
+        // A possibly asynchronous check ran outside the transaction. Never
+        // silently switch to another finish or an unbound test on return.
+        if(expectedFinish&&(!followFinish||edits.length!==1||edits[0].id!==expectedFinish||!this.finalizing(edits[0])))
+          throw Error('Original finish changed while checking prerequisites. No test queued. Check the finish result before submitting a new test.');
+        if(followFinish&&!edits.length)return;
+        if(preparingFor){
+          const p=this.activePreparation(preparingFor,who);
+          if(!p||test||(p.mask&mask)!==mask)throw Error('No active preparation in this scope.');
+          // A parked test may need an independent publisher even at capacity.
+          // Only one such extra slot per live preparation, never a FIFO bypass.
+          if(active.length>=maxActive&&active.some(j=>j.id===p.ticket))
+            throw Error('Preparation already has an active ticket at capacity.');
+        }
+        if(active.length>=maxActive+(preparingFor?active.filter(j=>j.requested==='preparing').length:0))
+          throw Error('Queue is full. Inspect status before submitting again.');
         const parent=edits[0];
         if(parent){
           if(!followFinish||edits.length!==1||test!==true||!build||!this.finalizing(parent))
@@ -395,6 +452,9 @@ export function createStore(directory,allMask,roots={}){
         this.sql(`INSERT INTO jobs(id,owner,kind,mask,proof,state,created,version)
           VALUES(?,?,?,?,?,?,?,?)`)
           .run(id,who,kind,mask,digest(token),kind==='write'?'held':'queued',now,version);
+        if(exclusiveListener)this.sql('INSERT INTO exclusive_migrations VALUES(?)').run(id);
+        if(trackPreparation&&test)this.sql('INSERT INTO test_preparations(id) VALUES(?)').run(id);
+        if(preparingFor)this.sql('UPDATE test_preparations SET ticket=? WHERE id=?').run(id,preparingFor);
         if(parent){
           const overlap=parent.mask&mask;
           this.sql('INSERT INTO verification_links(id,parent,seq,mask) VALUES(?,?,?,?)')
@@ -412,6 +472,70 @@ export function createStore(directory,allMask,roots={}){
         }
         for(const run of runs)this.sql('INSERT INTO job_runs(id,run) VALUES(?,?)').run(id,run);
         return id;
+      });
+    }
+    preparation(id){
+      return this.sql('SELECT * FROM test_preparations WHERE id=?').get(id);
+    }
+    preparationRecheck(id){
+      return this.sql('SELECT ticket,seq,kind,began,elapsed FROM preparation_rechecks WHERE id=?').get(id);
+    }
+    // Only an unstarted source-only mismatch in the currently recorded
+    // builder action can be signalled back to the independent builder.
+    buildingInput(ticket){
+      return this.sql(`SELECT j.id FROM test_preparations p JOIN jobs j ON j.id=p.id
+        JOIN jobs c ON c.id=p.ticket WHERE p.ticket=? AND j.owner=? AND c.owner=j.owner
+        AND j.state='waiting' AND j.requested='preparing' AND c.started IS NULL AND c.child IS NULL
+        AND p.phase='building' AND p.product IS NOT NULL AND p.observed IS NULL AND p.ended IS NULL
+        AND (c.mask & p.mask)=c.mask`).get(ticket,owner);
+    }
+    // Called only after the builder returned the agreed status. Do not
+    // infer a safe retry from stderr, an arbitrary failure, or elapsed time.
+    recheckPreparation(id,token){
+      return this.transaction(()=>{
+        const p=this.activePreparation(id);
+        if(!p?.ticket||this.buildingInput(p.ticket)?.id!==id)return;
+        const c=this.read(p.ticket);
+        if(c.state!=='stale'||c.code!==75)return;
+        const issues=JSON.parse(p.issues);
+        if(this.preparationRecheck(id)||!issues.length||issues.some(i=>i.reason!=='inputs-changed')||
+           !issues.some(i=>i.product===p.product))return {retry:false,seq:c.seq,issues};
+        if(!this.sql(`UPDATE jobs SET state='queued',requested=NULL,reason='Rechecking inputs after unstarted preparation'
+          WHERE id=? AND proof=? AND pid=? AND started IS NULL AND child IS NULL`).run(id,digest(token),process.pid).changes)return;
+        this.sql('INSERT INTO preparation_rechecks VALUES(?,?,?,?,?,?)')
+          .run(id,c.id,c.seq,c.kind,p.began,Math.max(0,Date.now()-p.began));
+        // Reacquire in original order, revalidate the entry and protected
+        // inputs, then use normal preparation only if still necessary.
+        this.sql("UPDATE test_preparations SET phase='rechecking',began=NULL,ended=NULL WHERE id=?").run(id);
+        return {retry:true};
+      });
+    }
+    activePreparation(id,who=owner){
+      return this.sql(`SELECT p.* FROM test_preparations p JOIN jobs j ON j.id=p.id
+        WHERE p.id=? AND j.owner=? AND j.state='waiting' AND j.requested='preparing'
+        AND p.began IS NOT NULL AND p.ended IS NULL`).get(id,who);
+    }
+    beginPreparation(id,token,mask,issues){
+      return this.transaction(()=>{
+        const row=this.read(id);
+        if(row.state!=='checking'||!this.reloadable(id,token)||!mask||(row.mask&mask)!==mask||
+           !this.window(id)||this.window(id).loaded!==null)return false;
+        if(!this.sql(`UPDATE test_preparations SET began=?,mask=?,issues=?,phase='preparing',ticket=NULL,product=NULL,observed=NULL,total=NULL,updated=NULL
+          WHERE id=? AND began IS NULL`).run(Date.now(),mask,JSON.stringify(issues),id).changes)return false;
+        // Relinquish the reservation AND the writer seal before invoking project code.
+        this.unseal(id);
+        this.sql(`UPDATE jobs SET state='waiting',requested='preparing',
+          reason='Preparing test inputs. No Editor reserved by this ticket.' WHERE id=?`).run(id);
+        return true;
+      });
+    }
+    endPreparation(id,token){
+      return this.transaction(()=>{
+        if(!this.activePreparation(id)||!this.sql(`UPDATE jobs SET state='queued',requested=NULL,reason=''
+          WHERE id=? AND proof=? AND pid=? AND started IS NULL AND child IS NULL`).run(id,digest(token),process.pid).changes)
+          return false;
+        this.sql("UPDATE test_preparations SET ended=?,phase='returned' WHERE id=?").run(Date.now(),id);
+        return true;
       });
     }
     checkCleanup(run){
@@ -453,7 +577,7 @@ export function createStore(directory,allMask,roots={}){
       return !!row&&row.owner===owner&&row.state==='running'&&(row.mask&required)===required&&alive(row.pid);
     }
     blocker(row){
-      if(row.kind==='write')return null;
+      if(row.kind==='write'||row.requested==='preparing')return null;
       if((row.state==='checking'&&this.window(row.id))||(row.kind==='migration'&&row.state==='finishing'))return this.writer(row.mask);
       if(!['queued','waiting'].includes(row.state))return null;
       // A blocked multi-Editor request must not reserve the unused side.
@@ -480,7 +604,8 @@ export function createStore(directory,allMask,roots={}){
     writeBlocker(mask){
       return this.sql(`SELECT j.id,j.state,j.owner FROM jobs j LEFT JOIN refresh_windows w ON j.id=w.id
         WHERE j.finished IS NULL AND (j.mask & ?)<>0 AND j.kind NOT IN ('write','probe') AND
-        (j.state IN ('ready','finishing','review') OR (j.state='held' AND j.kind<>'migration') OR (j.state='checking' AND w.id IS NOT NULL)
+        (j.state IN ('ready','finishing','review') OR (j.state='held' AND (j.kind<>'migration' OR
+          EXISTS(SELECT 1 FROM exclusive_migrations e WHERE e.id=j.id))) OR (j.state='checking' AND w.id IS NOT NULL)
         OR (j.state='waiting' AND w.id IS NOT NULL AND EXISTS(SELECT 1 FROM jobs source
           WHERE source.kind='write' AND source.finished IS NULL AND (source.mask & j.mask & ?)<>0))
         OR j.state='running') ORDER BY j.seq LIMIT 1`).get(mask,mask);
@@ -488,10 +613,14 @@ export function createStore(directory,allMask,roots={}){
     window(id){
       return this.sql('SELECT loaded,pending FROM refresh_windows WHERE id=?').get(id);
     }
+    exclusiveListener(id){
+      return !!this.sql('SELECT 1 FROM exclusive_migrations WHERE id=?').get(id);
+    }
     sharedMask(){
       let mask=0;
       for(const row of this.sql(`SELECT j.mask FROM jobs j JOIN refresh_windows w ON w.id=j.id
-        WHERE j.kind='migration' AND j.state='held' AND w.loaded IS NOT NULL`).all())mask|=row.mask;
+        WHERE j.kind='migration' AND j.state='held' AND w.loaded IS NOT NULL
+          AND NOT EXISTS(SELECT 1 FROM exclusive_migrations e WHERE e.id=j.id)`).all())mask|=row.mask;
       return mask;
     }
     seal(id,token){
@@ -537,7 +666,7 @@ export function createStore(directory,allMask,roots={}){
       // when an older parked ticket wakes up. Never preempt that owner.
       return this.transaction(()=>{
         const row=this.read(id);
-        if(!['queued','waiting'].includes(row.state))return false;
+        if(!['queued','waiting'].includes(row.state)||row.requested==='preparing')return false;
         const blocking=this.blocker(row);
         if(offer&&['edit','migration'].includes(row.kind)&&this.ownsWorker(id,token))
           trackReviewWait(this,row,blocking);
@@ -734,11 +863,35 @@ export function createStore(directory,allMask,roots={}){
       const repairs=this.sql("SELECT pid FROM migration_repairs WHERE id=? AND state='writing'").all(row.id);
       return [row.pid,row.child,...this.compilers(row.id,false).map(c=>c.pid),...repairs.map(r=>r.pid)].some(pid=>pid&&isAlive(pid));
     }
-    armTest(id,token,plan){
+    recordBurst(id,report){
+      this.sql(`INSERT INTO burst_evidence VALUES(?,?,?) ON CONFLICT(id,side) DO UPDATE SET summary=excluded.summary
+        WHERE json_extract(summary,'$.state')='clear'`).run(id,report.side,JSON.stringify(report));
+    }
+    burst(id){
+      const entries=this.sql('SELECT summary FROM burst_evidence WHERE id=? ORDER BY side').all(id);
+      return entries.length?entries.map(r=>JSON.parse(r.summary)):undefined;
+    }
+    testEntry(id){
+      const entry=this.sql('SELECT context FROM test_entries WHERE id=?').get(id);
+      if(entry)return JSON.parse(entry.context);
+    }
+    recordStartup(id,site){
+      const entry=this.testEntry(id);
+      if(!entry?.initialEditors?.[site.side])return;
+      this.sql('INSERT OR IGNORE INTO startup_evidence VALUES(?,?,?,?)')
+        .run(id,site.side,JSON.stringify(site),entry.signature);
+    }
+    startupSites(id){
+      const rows=this.sql('SELECT site FROM startup_evidence WHERE id=? ORDER BY side').all(id);
+      if(rows.length)return rows.map(r=>JSON.parse(r.site));
+    }
+    armTest(id,token,plan,entry){
+      if(!this.db.isTransaction)return this.transaction(()=>this.armTest(id,token,plan,entry));
       const result=this.sql(`INSERT INTO test_reports(id,plan)
         SELECT id,? FROM jobs WHERE id=? AND proof=? AND pid=? AND state='running'`)
         .run(plan?JSON.stringify(plan):null,id,digest(token),process.pid);
       if(!result.changes)throw Error('Lost test before dispatch.');
+      if(entry)this.sql('INSERT INTO test_entries VALUES(?,?)').run(id,JSON.stringify(entry));
     }
     testReport(id,internal=false){
       const row=this.sql('SELECT script_code,evidence,plan,released FROM test_reports WHERE id=?').get(id);
@@ -871,6 +1024,8 @@ export function createStore(directory,allMask,roots={}){
         if(!from.includes(current.state)||reviewOwner!==undefined&&current.owner!==reviewOwner||
            reviewCheck&&!reviewCheck(current))return false;
         this.sql('UPDATE worker_reloads SET nonce=NULL WHERE id=? AND nonce IS NOT NULL').run(id);
+        if(current.requested==='preparing')this.sql(
+          'UPDATE test_preparations SET ended=?,phase=? WHERE id=? AND ended IS NULL').run(Date.now(),state,id);
         this.recordChanges(current,protectedReport);
         if(state==='stale'&&prerequisites)this.sql('INSERT INTO test_prerequisites VALUES(?,?,?)')
           .run(id,prerequisites.stage,JSON.stringify(prerequisites.issues));
@@ -927,7 +1082,7 @@ export function createStore(directory,allMask,roots={}){
         return result;
       }catch(error){
         const rejectedLocally=!dispatched&&error instanceof UnityCliError&&
-          ['invalid_deadline','invalid_argv','invalid_native_arguments','client_request_limit','stale_test_inputs','outside_test_scope'].includes(error.code);
+          ['invalid_deadline','invalid_argv','invalid_native_arguments','client_request_limit','stale_test_inputs','outside_test_scope','burst_compile_error'].includes(error.code);
         if(rejectedLocally&&error.code==='stale_test_inputs')
           db.sql('UPDATE refresh_windows SET pending=2 WHERE id=?').run(id);
         if(rejectedLocally||error.code==='automation_failed')settled();

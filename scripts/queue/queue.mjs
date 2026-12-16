@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createStore,owner,terminal,digest} from './store.mjs';
 import {createRuntime} from './runtime.mjs';
+import {idleMemory} from './idle-memory.mjs';
 import {handoff} from './handoff.mjs';
 import {reviewView,reviews,acknowledge,pendingSections,fileWaits} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
@@ -16,12 +17,14 @@ import {fileCommand,fileNotice,patchConflicts} from './file-claims.mjs';
 import {compilerNotices} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
 import {inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
-import {publicationCommand,scanPublication} from './publication.mjs';
+import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,holdLimit} from './hold-progress.mjs';
 import {offerRepair,repairInfo,repairSource,finishRepairs} from './migration-repair.mjs';
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
+import {burstPreflight,burstSince,burstMessage,testBoundary} from './burst-evidence.mjs';
+import {entryContext,initialEditors,recentStartups,startupMessage,startupNotices,warnStartups} from './test-context.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
-import {testPreparation} from './test-preparation.mjs';
+import {testPreparation,preparationView,preparationProgress,preparationLabel} from './test-preparation.mjs';
 import {readManifest,captureManifest,manifestIssue} from './verification-inputs.mjs';
 import {listenerHandoff,outsidePlay,idlePlay} from './listener.mjs';
 import {reserveRecovery,attachRecovery,reserveResume,verifyStoppedEditors,rememberEditors,parkForTransfer} from './listener-recovery.mjs';
@@ -54,9 +57,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const {describe,revision,entryRevision,loadedRevision,pendingSources,refreshState,
     inspectEditors,obstacle,pause}=services;
 
+  const memory=idleMemory({roots,masks,entry,entryArgs,inspectEditors});
   const waitSeconds=3600;
   const checkInterval=5000;
   function print(value){
+    if(value?.changeReview?.length)console.error('Check changeReview for '+value.changeReview.length+
+      ' file difference(s). A claim does not identify the author. Review before editing or staging.');
     if(value?.sharedReview?.length)console.error('Shared files need review ('+value.sharedReview.length+
       '). Check sharedReview, remaining worktree lines and dependencies in the committed tree before pushing.');
     console.log(JSON.stringify(value));
@@ -83,15 +89,43 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     return {conflict,protectedReport:conflict?{changes,stage,observed:Date.now()}:undefined};
   }
 
+  function independentTest(spec){
+    return spec.kind==='script'?'submit script <Tools file> [args...]':'submit '+spec.kind+' [args...]';
+  }
+  function preparationAdvice(spec){
+    const test=spec.kind==='script'?'script <Tools file> [args...]':spec.kind+' [args...]';
+    return 'After a successful finish, '+independentTest(spec)+' can prepare the current inputs. '+
+      'To also require an explicit compile, use submit verify '+scopeName(spec.build)+' '+test+' after that finish.';
+  }
+  function rebuildWarning(spec,parent,pending,combined){
+    const item=pending.issues.find(i=>i.reason==='inputs-changed');
+    if(!item)return;
+    const side=masks[item.side],build=scopeName(spec.build|side);
+    const follow=(parent.mask&side)?(combined?'finish '+parent.id+' compile --submit-verify '+build+' --follow-latest <test>':
+      'submit verify '+build+' --follow-latest '+parent.id+' <test> during this finish')+
+      ' with a protected manifest on stdin covering '+item.side+' and every affected role. ':'';
+    return 'No test queued. '+(combined?'Finish not requested. Original ticket still held. ':'')+
+      'Exact verification of #'+parent.seq+' cannot rebuild '+item.side+'/'+item.product+' (inputs-changed). '+
+      preparationAdvice(spec)+' '+(follow?'To accept newer inputs, use '+follow:'')+
+      'Only if another operation will make the exact inputs ready, add --queue-exact after the compile scope for one admission check.';
+  }
   function verificationInfo(link){
     if(!link)return;
     const writersAtSubmit=(link.writers??[]).map(({seq,kind,mask})=>({seq,kind,editors:scopeName(mask)}));
     const risk=writersAtSubmit.map(p=>'#'+p.seq+' '+p.kind+' '+p.editors).join(', ');
-    const warning=risk?'Earlier writers at submission: '+risk+'. '+(link.allowed?
+    const exact=link.mask&~(link.allowed??0);
+    const partial=!!link.allowed&&!!exact;
+    const restricted=partial?(link.writers??[]).filter(w=>w.mask&exact).map(w=>w.seq):[];
+    const note=risk?'Earlier writers at submission: '+risk+'. '+(link.allowed?
       'Only protected, recompiled scopes may adopt newer inputs.':
       'Changed bound inputs will invalidate this exact verification. Its policy is fixed. '+
       'For a future batch use finish <id> compile --submit-verify <scope> --follow-latest <test> with a protected manifest.'):undefined;
+    const warning=[note,partial?'Exact only on '+scopeName(exact)+'. Changes there invalidate this verification'+
+      (restricted.length?' (possible writers '+restricted.map(n=>'#'+n).join(', ')+')':'')+
+      '. To follow all Editors, request the full compile scope, protect sources on each and use --require-all before the test.':null]
+      .filter(Boolean).join(' ')||undefined;
     return {id:link.id,seq:link.seq,editors:scopeName(link.mask),bound:!!link.versions,
+      exactEditors:scopeName(exact),...(partial?{exactWriters:restricted}:{}),
       mode:link.allowed?'latest':'exact',protectedFiles:link.files??0,latestEditors:scopeName(link.allowed),
       adoptedEditors:scopeName(link.adopted),writersAtSubmit,warning};
   }
@@ -132,6 +166,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   function info(db,row,details=true,includeNotices=details){
     const blocking=terminal(row.state)?null:db.blocker(row);
     const window=db.window(row.id),link=db.verification(row.id),report=db.testReport(row.id);
+    const ownTest=details&&row.owner===owner&&(row.kind==='script'||actions[row.kind]?.test);
+    const entry=ownTest&&db.testEntry(row.id);
+    const prior=ownTest&&!terminal(row.state)&&!entry&&includeNotices?
+      recentStartups(db,roles.filter(s=>masks[s]&row.mask),masks):undefined;
     return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===owner,kind:row.kind,
       editors:scopeName(row.mask),state:row.state,reason:row.reason,code:row.code,
       queuedAt:row.created,startedAt:row.started,finishedAt:row.finished,version:row.version,
@@ -140,17 +178,22 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       admission:['queued','waiting','checking'].includes(row.state)&&['edit','migration'].includes(row.kind)?
         offerWindow(db,row):undefined,
       blockingHold:blocking?.state==='held'?heldView(db,blocking.id):undefined,
-      after:verificationInfo(link),
+      after:verificationInfo(link),preparation:preparationView(db,row),
+      exclusiveListener:row.kind==='migration'&&db.exclusiveListener(row.id)||undefined,
       prerequisites:details&&row.state==='stale'&&row.owner===owner?db.prerequisiteReport(row.id):undefined,
       protectedChanges:details&&row.owner===owner&&link?.allowed&&['stale','review'].includes(row.state)?
         db.protectedChanges(row.id):undefined,
       fileNotice:details&&row.owner===owner&&['ready','held'].includes(row.state)?
         fileNotice(db,owner,roles.filter(role=>masks[role]&row.mask)):undefined,
-      sectionRequests:details&&row.owner===owner&&['queued','waiting','ready','held','review'].includes(row.state)?
-        requestsForMe(db,row.mask):undefined,
+      // A conversation can answer a request on the other checkout while
+      // waiting for the current Editor. Never make the job depend on an answer.
+      sectionRequests:details&&row.owner===owner?requestsForMe(db):undefined,
       review:reviewView(db,row,roles,owner),
       compileNotices:includeNotices&&row.owner===owner?notices(db,row.mask):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
+      burst:details&&row.owner===owner?db.burst(row.id):undefined,
+      initialEditors:entry?.initialEditors,startupNotices:entry?.startupNotices??prior,
+      startupEvidence:entry?db.startupSites(row.id):undefined,
       loaded:window?.loaded??null,pendingSources:window?.pending===1?true:row.finished?false:null,
       workerReload:db.reloadInfo(row.id),
       workerPid:row.pid,childPid:row.child,compilers:db.compilers(row.id,details),testStage:testStage(row,report),...report,
@@ -193,8 +236,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const check=checkProtected(3,db.verification(id,true)?.guard,'release');
       if(check.conflict){drift=true;protectedReport=check.protectedReport;throw Error(check.conflict+' before Editor release.');}
       const evidence=plan.log?[finishEvidence(roots[side],plan.log)]:[];
+      const burst=plan.burst??[];
+      for(const entry of burst)if(entry.cursor.side===side)
+        db.recordBurst(id,burstSince(roots[side],entry.cursor,site=>db.recordStartup(id,site)));
+      const start=db.testEntry(id);
       const guard=JSON.stringify({roots:[roots[keep.side]],file,mask:keep.mask,
-        version:keep.version,assemblies:keep.assemblies});
+        initialEditors:start&&{[keep.side]:start.initialEditors[keep.side]},
+        startupNotices:start?.startupNotices?.filter(n=>n.side===keep.side),
+        version:keep.version,assemblies:keep.assemblies,burst:burst.filter(entry=>entry.cursor.side===keep.side)});
       db.releaseSide(id,token,evidence);
       reserved=false;
       process.env.UNITY_QUEUE_TEST_INPUTS=guard;
@@ -209,12 +258,28 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const joined=spec.recovery?attachRecovery(db,id,token,spec.recovery.parent,spec.recovery.resume):
       worker?.nonce?db.adoptReload(id,token,worker.nonce):db.register(id,token);
     if(!joined)return;
-    let outcome,checks,replacing=false,confirmedOffer=false;
+    let outcome,checks,replacing=false,confirmedOffer=worker?.confirmation,burst=[];
+    function sealedConfirmation(snapshot){
+      return spec.offer&&snapshot?.length===roles.filter(side=>masks[side]&spec.mask).length&&
+        snapshot.every(s=>s.stable&&s.paused===false&&s.dirty===false&&s.scene&&
+          Number.isSafeInteger(s.pid)&&s.pid>0&&(s.playing===false||s.playing===true&&s.idleHost===true))&&
+        db.read(id).state==='checking'&&db.window(id)?.loaded===null&&!db.writer(spec.mask)&&!db.listener(id);
+    }
+    function sameEditors(snapshot,current){
+      return current.length===snapshot.length&&snapshot.every(s=>current.some(now=>
+        now.side===s.side&&s.pid===now.pid&&s.scene===now.scene&&s.playing===now.playing));
+    }
+    function recordBurst(mask){
+      if(!burst.length)return;
+      for(const {root,cursor} of burst)if(masks[cursor.side]&mask)
+        db.recordBurst(id,burstSince(root,cursor,site=>db.recordStartup(id,site)));
+      return db.burst(id)?.find(r=>r.state==='observed'||r.state==='incomplete');
+    }
     const notStarted=['queued','waiting','checking'];
     async function reload(source){
       replacing=true;
-      if(confirmedOffer){
-        db.complete(id,'stale',{reason:'Queue tools changed during offer confirmation. No dispatch. Resubmit.'},notStarted);
+      if(confirmedOffer&&!sealedConfirmation(confirmedOffer)){
+        db.complete(id,'stale',{reason:'Cannot preserve a confirmed offer without the same sealed, saved Editors. No dispatch.'},notStarted);
         return;
       }
       const next=db.reserveReload(id,token,source);
@@ -223,19 +288,28 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         db.complete(id,'stale',{reason:'Queue tools changed repeatedly. No dispatch. Check the installation and resubmit.'},notStarted);
         return;
       }
-      await worker.reload(next.nonce,spec.bytes);
+      await worker.reload(next.nonce,spec.bytes,confirmedOffer);
       const row=db.read(id);
       if(!terminal(row.state)&&row.state!=='review')throw Error('Updated queue worker exited before ticket completion.');
     }
     const outdated=()=>!spec.recovery&&worker?.changed();
     try{
       const job=db.mine(id);
+      if(confirmedOffer&&(!worker?.nonce||!sealedConfirmation(confirmedOffer))){
+        db.complete(id,'stale',{reason:'Confirmed offer lost its original Editor reservation. No dispatch.'},notStarted);
+        return;
+      }
       if(worker?.policyChanged){
         db.complete(id,'stale',{reason:'Queue action or project binding changed. No dispatch. Review and resubmit.'},notStarted);
         return;
       }
       if(spec.mask!==job.mask||spec.kind!==job.kind)throw Error('Queue request identity changed.');
       let limit=(spec.offer?offerWindow(db,job)?.deadline:undefined)??(spec.recovery?Date.now():job.created)+holdLimit;
+      function preparationTime(){
+        const p=db.preparation(id);
+        return (db.preparationRecheck(id)?.elapsed??0)+(p?.ended==null?0:Math.max(0,p.ended-p.began));
+      }
+      if(spec.test)limit+=preparationTime();
       const interactive=['edit','migration'].includes(spec.kind)&&!spec.offer;
       function publishSource(invitation){
         let plan;
@@ -296,96 +370,153 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const changed=(versions,mask,content=true)=>roles.find(role=>
         (masks[role]&mask)&&versions[role]!==compileStamp(role,content));
       let before,loaded,link,edited,repairInputs,adopted=0;
-      while(!spec.recovery){
-        if(db.read(id).state!=='checking'&&!await acquire())return;
-        const update=outdated();
-        if(update)return await reload(update);
-        link=db.verification(id,true);
-        if((spec.latest&&(link?.id!==spec.latest||!link.guard||link.guard.mask!==link.allowed))||
-           (link?.allowed&&!spec.latest)){
-          db.complete(id,'stale',{reason:'Missing or mismatched follow-latest policy. No test dispatched.'},['checking']);
-          return;
-        }
-        if(link&&(!link.versions||!spec.test||!spec.build)){
-          db.complete(id,'stale',{reason:'Missing compiled inputs for verification of #'+link.seq+'.'},['checking']);
-          return;
-        }
-        before=(await runtime.inspectEditors(job.mask)).map(s=>{
-          const listenerOrigin=db.listenerOrigin(s);
-          return listenerOrigin?{...s,listenerOrigin}:s;
-        });
-        const reason=obstacle(spec,before);
-        if(!reason){
-          if(spec.kind==='probe')break;
-          if(!db.window(id)&&!db.seal(id,token))return;
-          const writer=db.writer(job.mask);
-          if(!writer)break;
-          if(interactive)throw Error('Wait for source batch '+writer.id+' before retrying begin. Inspect with holds.');
-          if(Date.now()>=limit)throw Error('Refresh waiting for source batch '+writer.id);
-          if(!db.park(id,token,'Waiting for source batch '+writer.id))return;
-          db.reap();
-          await runtime.pause(500);
-          continue;
-        }
-        if(interactive)throw Error(reason+'. Retry begin when ready. No edit was granted.');
-        if(Date.now()>=limit)throw Error('Editor remained unavailable: '+reason);
-        db.unseal(id);
-        if(!db.park(id,token,reason))return;
-        await runtime.pause(checkInterval);
-      }
-      const beforeChecks=outdated();
-      if(beforeChecks)return await reload(beforeChecks);
-      if(spec.storage||spec.test||actions[spec.kind]?.storage)runtime.checkStorage();
-      if(spec.kind==='patch'){
-        await runtime.refreshState(job.mask);
-        const update=outdated();
-        if(update)return await reload(update);
-        publishSource();
-        return;
-      }
-      const blockedInputs=spec.test&&prepareTest&&await preparation.check(spec);
-      const afterPreparation=blockedInputs&&outdated();
-      if(afterPreparation)return await reload(afterPreparation);
-      if(blockedInputs){
-        db.complete(id,'stale',{reason:'Test prerequisites changed before admission.'+blockedInputs.detail+' Resubmit for preparation.',
-          prerequisites:{stage:'admission',issues:blockedInputs.issues},
-          protectedReport:checkProtected(job.mask,link?.guard,'admission').protectedReport},['checking']);
-        return;
-      }
-      let version=runtime.revision(spec);
-      if(spec.kind!=='compile'&&job.version!==(spec.test?entryRevision(spec):version)){
-        const sourceOnly=!spec.test&&pendingSources(job.version,version);
-        const detail=sourceOnly?'Source files in the selected Editor scope changed':
-          spec.test?'The queued test entry changed':'Versioned Editor inputs changed';
-        db.complete(id,'stale',{reason:detail+' while waiting. Review the current revision before resubmitting.',
-          protectedReport:checkProtected(job.mask,link?.guard,'admission').protectedReport},['checking']);
-        return;
-      }
-      if(link){
-        const {conflict,protectedReport}=checkProtected(job.mask,link.guard,'admission');
-        if(conflict){
-          db.complete(id,'stale',{reason:conflict+'. Test not started.',protectedReport},['checking']);
-          return;
-        }
-        for(const role of roles){
-          const mask=masks[role];
-          if(!(link.mask&mask))continue;
-          if(link.guard?.versions[role]&&link.guard.versions[role]!==link.versions[role]){
-            db.complete(id,'stale',{reason:role+' changed between manifest registration and finish #'+link.seq+'.'},['checking']);
+      let version;
+      for(;;){
+        while(!spec.recovery){
+          if(db.read(id).state!=='checking'&&!await acquire())return;
+          const update=outdated();
+          if(update)return await reload(update);
+          link=db.verification(id,true);
+          if((spec.latest&&(link?.id!==spec.latest||!link.guard||link.guard.mask!==link.allowed||spec.requireAll&&link.allowed!==spec.mask))||
+             (link?.allowed&&!spec.latest)){
+            db.complete(id,'stale',{reason:'Missing or mismatched follow-latest policy. No test dispatched.'},['checking']);
             return;
           }
-          if(compileStamp(role,true)===link.versions[role])continue;
-          if(!(link.allowed&spec.build&mask)||!link.guard?.versions[role]){
-            db.complete(id,'stale',{reason:role+' inputs changed since finish #'+link.seq+'. Test not started.'},['checking']);
+          if(link&&(!link.versions||!spec.test||!spec.build)){
+            db.complete(id,'stale',{reason:'Missing compiled inputs for verification of #'+link.seq+'.'},['checking']);
             return;
           }
-          adopted|=mask;
+          before=(await runtime.inspectEditors(job.mask,undefined,confirmedOffer?{before:confirmedOffer}:undefined)).map(s=>{
+            const listenerOrigin=db.listenerOrigin(s);
+            return listenerOrigin?{...s,listenerOrigin}:s;
+          });
+          const reason=obstacle(spec,before,confirmedOffer);
+          if(confirmedOffer&&(reason||!sealedConfirmation(before)||!sameEditors(confirmedOffer,before))){
+            db.complete(id,'stale',{reason:'Editor changed while refreshing the confirmed offer. No dispatch.'},notStarted);
+            return;
+          }
+          if(!reason){
+            if(spec.kind==='probe')break;
+            if(!db.window(id)&&!db.seal(id,token))return;
+            const writer=db.writer(job.mask);
+            if(!writer)break;
+            if(interactive)throw Error('Wait for source batch '+writer.id+' before retrying begin. Inspect with holds.');
+            if(Date.now()>=limit)throw Error('Refresh waiting for source batch '+writer.id);
+            if(!db.park(id,token,'Waiting for source batch '+writer.id))return;
+            db.reap();
+            await runtime.pause(500);
+            continue;
+          }
+          if(interactive)throw Error(reason+'. Retry begin when ready. No edit was granted.');
+          if(Date.now()>=limit)throw Error('Editor remained unavailable: '+reason);
+          db.unseal(id);
+          if(!db.park(id,token,reason))return;
+          await runtime.pause(checkInterval);
         }
+        const beforeChecks=outdated();
+        if(beforeChecks)return await reload(beforeChecks);
+        if(spec.storage||spec.test||actions[spec.kind]?.storage)runtime.checkStorage();
+        if(spec.kind==='patch'){
+          await runtime.refreshState(job.mask);
+          const update=outdated();
+          if(update)return await reload(update);
+          publishSource();
+          return;
+        }
+        const blockedInputs=spec.test&&prepareTest&&await preparation.check(spec);
+        const afterPreparation=blockedInputs&&outdated();
+        if(afterPreparation)return await reload(afterPreparation);
+        const prerequisites=blockedInputs?{stage:'admission',issues:blockedInputs.issues}:undefined;
+        // A dirty test cannot use a full input stamp yet. Keep checking the
+        // entry, the protected sources and the exact roles before preparing.
+        if(!blockedInputs)version=runtime.revision(spec);
+        if(spec.kind!=='compile'&&job.version!==(spec.test?entryRevision(spec):version)){
+          const sourceOnly=!spec.test&&pendingSources(job.version,version);
+          const detail=sourceOnly?'Source files in the selected Editor scope changed':
+            spec.test?'The queued test entry changed':'Versioned Editor inputs changed';
+          // Exit 75 is reserved here for an associated, not-yet-started
+          // source mismatch. A nonzero child exit alone cannot grant replay.
+          const unstarted=sourceOnly&&spec.file&&db.buildingInput(id);
+          db.complete(id,'stale',{code:unstarted?75:1,
+            output:unstarted?JSON.stringify({stage:'source-changed-before-dispatch',parent:unstarted.id,dispatched:false}):'',
+            reason:detail+' while waiting. Review the current revision before resubmitting.',
+            prerequisites,protectedReport:checkProtected(job.mask,link?.guard,'admission').protectedReport},['checking']);
+          return;
+        }
+        adopted=0;
+        if(link){
+          const {conflict,protectedReport}=checkProtected(job.mask,link.guard,'admission');
+          if(conflict){
+            db.complete(id,'stale',{reason:blockedInputs?'Test prerequisites changed before admission.'+blockedInputs.detail+' '+conflict+'. Test not started.':
+              conflict+'. Test not started.',protectedReport,prerequisites},['checking']);
+            return;
+          }
+          for(const role of roles){
+            const mask=masks[role];
+            if(!(link.mask&mask))continue;
+            if(link.guard?.versions[role]&&link.guard.versions[role]!==link.versions[role]){
+              db.complete(id,'stale',{prerequisites,reason:role+' changed between manifest registration and finish #'+link.seq+'.'},['checking']);
+              return;
+            }
+            if(compileStamp(role,true)===link.versions[role])continue;
+            if(!(link.allowed&spec.build&mask)||!link.guard?.versions[role]){
+              db.complete(id,'stale',{prerequisites,reason:role+' inputs changed since finish #'+link.seq+'. Test not started.'},['checking']);
+              return;
+            }
+            adopted|=mask;
+          }
+        }
+        if(!blockedInputs)break;
+        const mask=preparation.scope(spec,link,blockedInputs.issues);
+        const plan=db.preparation(id);
+        const priorIssues=plan?.phase==='rechecking'&&JSON.parse(plan.issues);
+        const changedScope=priorIssues&&(
+          (mask&plan.mask)!==mask||!blockedInputs.issues.length||blockedInputs.issues.some(i=>
+            !priorIssues.some(a=>i.side===a.side&&i.product===a.product&&i.reason===a.reason)));
+        if(changedScope){
+          db.complete(id,'stale',{reason:'Preparation inputs changed beyond the original products.'+blockedInputs.detail+
+            ' No new preparation dispatched.',prerequisites},['checking']);
+          return;
+        }
+        if(!mask||!plan||plan.began!==null){
+          db.complete(id,'stale',{reason:'Test prerequisites changed before admission.'+blockedInputs.detail+
+            (plan?.began?' Already attempted preparation once.':link?
+              (link.allowed?' Outside the protected preparation policy. ':' Exact verification cannot prepare new inputs. ')+
+              preparationAdvice(spec):' Resubmit for preparation.'),prerequisites},['checking']);
+          return;
+        }
+        if(Date.now()>=limit)throw Error('Editor admission expired before preparation.');
+        if(!db.beginPreparation(id,token,mask,blockedInputs.issues))return;
+        try{
+          await prepareOutside(db,id,{...spec,mask},link||plan.phase==='rechecking'?blockedInputs.issues:undefined);
+        }catch(error){
+          const drift=error?.code===75&&db.recheckPreparation(id,token);
+          if(drift?.retry){
+            limit=job.created+holdLimit+preparationTime();
+            continue;
+          }
+          if(drift){
+            db.complete(id,'stale',{reason:'Source changed before preparation #'+drift.seq+
+              ' could start. No further automatic preparation. Test not started.',
+              prerequisites:{stage:'preparation',issues:drift.issues}},['waiting']);
+          }else{
+            const p=db.activePreparation(id);
+            const action=p?.ticket&&db.sql('SELECT seq,state FROM jobs WHERE id=?').get(p.ticket);
+            const detail=action?' Last preparation ticket #'+action.seq+' is '+action.state+'.':'';
+            db.complete(id,'failed',{reason:'Test preparation failed before dispatch.'+detail+' Check the preparation ticket and errors.',
+              errors:messages(error)},['waiting']);
+          }
+          return;
+        }
+        if(!db.endPreparation(id,token))return;
+        limit=job.created+holdLimit+preparationTime();
+        // Keep the original sequence, entry hash, finish and manifest. Reclaim
+        // normally and recompute all versions after the publisher has returned.
       }
       const beforeDispatch=outdated();
       if(beforeDispatch)return await reload(beforeDispatch);
       if(Date.now()>=limit)throw Error('Editor admission expired before dispatch.');
-      if(spec.offer){
+      if(spec.offer&&!confirmedOffer){
         const expires=Date.now()+60000;
         if(!db.offer(id,token,expires))return;
         while(db.read(id).state==='ready'){
@@ -393,7 +524,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           await runtime.pause(500);
         }
         if(db.read(id).state!=='checking')return;
-        confirmedOffer=true;
+        // Carry no write grant into the new worker. A matching contract,
+        // nonce, uninterrupted seal and fresh bound Editor reads are required.
+        confirmedOffer=before.map(({side,pid,scene,playing,stable,paused,dirty,idleHost})=>
+          ({side,pid,scene,playing,stable,paused,dirty,idleHost}));
+        const changedTool=outdated();
+        if(changedTool)return await reload(changedTool);
         const issue=obstacle(spec,await runtime.inspectEditors(job.mask,undefined,{before}),before);
         if(issue)throw Error('Editor changed while awaiting confirmation: '+issue);
       }
@@ -481,12 +617,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         return result;
       }
-      async function awaitStable(phase,restoreTest=false){
+      async function awaitStable(phase,restoreTest=false,useSnapshot){
         // A transient discovery gap after Play must not repeatedly query
         // the already verified peer, or authorize a new Editor instance.
         if(restoreTest)checks??=checkEditors(phase+': ');
         if(checks){
-          const states=await checks.finish();
+          const states=await checks.finish(useSnapshot);
           checks=undefined;
           db.note(id,'');
           return states;
@@ -502,9 +638,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           await waitForNextProbe(started,checkInterval,deadline,runtime.pause,now);
         }
       }
-      async function testCounters(){
+      async function testCounters(confirmed){
         let recovering=false;
-        const states=await services.counterSnapshot(()=>runtime.refreshState(job.mask,before),{
+        const states=await services.counterSnapshot(async()=>{
+          if(recovering||!confirmed?.size)return runtime.refreshState(job.mask,before);
+          const need=[...confirmed.keys()].reduce((mask,side)=>mask&~masks[side],job.mask);
+          const fresh=need?await runtime.refreshState(need,before):[];
+          return roles.filter(s=>masks[s]&job.mask).map(side=>{
+            const state=confirmed.get(side)??fresh.find(s=>s.side===side);
+            if(!state)throw Error('Missing manual refresh state for '+side);
+            return state;
+          });
+        },{
           now,sleep:runtime.pause,note:reason=>{recovering=true;db.note(id,reason);},
           recheck:async()=>obstacle(spec,await runtime.inspectEditors(job.mask,undefined,{before}),before)
         });
@@ -651,9 +796,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const compilation=build?requireKnownCompile(await runtime.compile(build,child,budget)):null;
         outcome=compilation;
         if(!compilation?.code){
-          if(build)await awaitStable('Waiting for reload after compilation');
+          const confirmed=new Map();
+          let atEntry=before;
+          if(build)atEntry=await awaitStable('Waiting for reload after compilation',false,(editor,snapshot)=>{
+            // Reuse only a successful, same-ticket post-domain read for
+            // immediate test entry. Never reuse it for restoration or retry.
+            if(spec.test&&snapshot.side===editor.side&&(build&masks[editor.side])&&
+               snapshot.manual===true&&snapshot.domains>0&&[snapshot.imports,snapshot.compilations,snapshot.domains].every(Number.isSafeInteger)&&
+               editor.stable&&editor.paused===false&&editor.playing===false&&Number.isSafeInteger(editor.pid)&&
+               before.some(s=>s.side===editor.side&&s.pid===editor.pid))confirmed.set(editor.side,snapshot);
+          });
           if(spec.test){
-            const states=runtime.manualRequested?.(job.mask)!==false?await testCounters():null;
+            const states=runtime.manualRequested?.(job.mask)!==false?await testCounters(confirmed):null;
             if(states)loaded=loadedRevision(states);
             budget.guard={version,assemblies:runtime.assemblies(job.mask)};
             if(spec.release&&loaded){
@@ -668,7 +822,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             }
           }
           const prerequisitesChanged=spec.test&&prepareTest&&await preparation.check(spec);
-          const versionChanged=!prerequisitesChanged&&(build||spec.test)&&runtime.revision(spec)!==version;
+          const shared=spec.test?{}:undefined;
+          const versionChanged=!prerequisitesChanged&&(build||spec.test)&&runtime.revision(spec,shared)!==version;
           const {conflict,protectedReport}=checkProtected(job.mask,link?.guard,'before-test');
           if(conflict||prerequisitesChanged||versionChanged){
             const reason=conflict||(prerequisitesChanged?'Test prerequisites changed during compilation':
@@ -681,9 +836,36 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           // on Play exit, so it never authorizes a new disk writer.
           if(loaded)db.publish(id,token,loaded+'@'+budget.guard.assemblies);
           if(spec.test){
+            // A preceding ticket may have loaded broken Burst direct calls.
+            // up_to_date cannot clear that failure. Do not arm a script on it.
+            let first;
+            for(const editor of before){
+              const {side}=editor,root=roots[side];
+              if(!root||!(masks[side]&job.mask))continue;
+              const result=burstPreflight(root,editor);
+              db.recordBurst(id,result?.report??{side,stage:'before-test',state:'unavailable'});
+              if(!result)continue;
+              if(result.report.state==='observed')first??=result.report;
+              else burst.push({root,cursor:result.cursor,ticket:id});
+            }
+            if(first){
+              const reason=burstMessage(first);
+              db.complete(id,'failed',{code:1,reason,errors:reason,output:redact(compilation?.output)});
+              return;
+            }
+            if(burst.length){
+              budget.guard.burst=burst;
+              if(plan)plan.burst=burst;
+            }
             logs=Object.entries(spec.watch??{}).map(([side,marker])=>startEvidence(roots[side],side,marker));
             if(plan)plan.log=logs.find(log=>log.side===plan.side);
-            db.armTest(id,token,plan);
+            // Use the actual final observation, never submission-time
+            // assumptions about a listener. No additional CLI round trip.
+            const entry=entryContext(atEntry.filter(s=>masks[s.side]&job.mask),loaded,budget.guard,shared.metadata);
+            entry.startupNotices=recentStartups(db,Object.keys(entry.initialEditors),masks,entry);
+            budget.guard.initialEditors=entry.initialEditors;
+            if(entry.startupNotices)budget.guard.startupNotices=entry.startupNotices;
+            db.armTest(id,token,plan,entry);
           }
           outcome=await runtime.execute(spec,id,token,child,budget);
           if(spec.test){
@@ -729,6 +911,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           outcome={...outcome,code:outcome.code||1,reason:'Editor evidence requires review. '+reason+' '+(outcome.reason??'')};
         }
       }
+      const burstIssue=recordBurst(job.mask);
+      if(burstIssue)outcome={...outcome,code:outcome.code||1,reason:burstMessage(burstIssue)+' '+(outcome.reason??'')};
+      if(spec.test&&outcome.code&&db.testReport(id).scriptExitCode){
+        const sites=db.startupSites(id)?.filter(s=>masks[s.side]&job.mask);
+        if(sites?.length)outcome.reason=[...sites.map(startupMessage),outcome.reason].filter(Boolean).join(' ');
+      }
       const observed=loaded&&loadedRevision(await testCounters());
       const after=runtime.revision(spec);
       const assemblies=budget.guard&&runtime.assemblies(job.mask);
@@ -762,16 +950,37 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(terminal(row.state)||row.state==='review')return;
         }
       }
+      recordBurst(row.mask);
       db.complete(id,row.started?'review':'failed',{...outcome,output:redact(outcome?.output),errors:redact(outcome?.errors),
         code:1,reason:messages(error)},[row.state]);
     }
   }
 
-  async function enqueue(db,kind,args,finishWith){
+  async function prepareOutside(db,id,spec,allowed){
+    await preparation.before(spec,describe,async(name,argv)=>{
+      const ticket=await enqueue(db,name,argv,undefined,id);
+      const deadline=Date.now()+waitSeconds*1000;
+      for(;;){
+        const row=db.mine(ticket);
+        if(row.state==='succeeded')return;
+        if(terminal(row.state)||row.state==='review'||Date.now()>=deadline)
+          throw Error('Check preparation ticket '+ticket+' ('+row.state+'). Test not started.');
+        db.reap();
+        await pause(1000);
+      }
+    },{id,allowed,active:()=>!!db.activePreparation(id),
+      report:(...args)=>preparationProgress(db,id,...args)});
+  }
+
+  async function enqueue(db,kind,args,finishWith,preparingFor=process.env.UNITY_QUEUE_PREPARING_TEST?
+      process.env.UNITY_QUEUE_PREPARATION_ID:undefined){
     if(process.env.UNITY_QUEUE_TICKET)throw Error('Nested tickets would deadlock. Use the owned script directly.');
     const spec=dispatchSpec(kind,args);
-    if(process.env.UNITY_QUEUE_PREPARING_TEST&&(spec.test||spec.listener||spec.kind==='open'||spec.releaseHost))
+    if((process.env.UNITY_QUEUE_PREPARING_TEST||preparation.inside())&&
+       (spec.test||spec.listener||spec.kind==='open'||spec.releaseHost))
       throw Error('Preparation cannot run tests or control Play Mode.');
+    if(preparation.inside()&&(!preparingFor||!spec.prepare))
+      throw Error('Use run with a registered preparation action.');
     if(finishWith!==undefined){
       if(kind!=='verify'||!spec.test||!spec.build)throw Error('Only a registered test can accompany a final compile.');
       db.heldFinish(finishWith,spec.mask);
@@ -780,8 +989,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const payload=JSON.stringify({kind,args,contract:contract(spec)});
     const input=spec.test?entryRevision(spec):undefined;
     const token=randomBytes(32).toString('hex');
-    // Reserve the real FIFO position before any asynchronous preparation.
-    // Publishing new prerequisites would invalidate the version being verified.
+    // Give the caller a stable ticket even when an offline build is needed.
+    const trackPreparation=!!(spec.test&&prepareTest);
     let guard;
     if(spec.latest){
       const items=await readManifest(process.stdin);
@@ -791,27 +1000,35 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       guard=captureManifest(roots,masks,spec.mask&parent.mask,spec.build,items,
         role=>revision({kind:'compile',mask:masks[role],test:true}));
     }
+    let expectedFinish,previewed=false,pending;
+    // Only an exact successor with an opt-in project preview can waste
+    // its entire wait on a rebuild already known to be disallowed. Do not
+    // delay ordinary tests or consume a guarded successor's binding window.
+    if(kind==='verify'&&spec.test&&!spec.latest&&(prepareTest?.preview===true||spec.queueExact)){
+      const parent=finishWith?db.heldFinish(finishWith,spec.mask):db.verificationParent(spec.mask);
+      if(!parent&&spec.queueExact)throw Error('--queue-exact requires your active finish. No test queued.');
+      if(parent){
+        expectedFinish=parent.id;
+        if(!spec.queueExact){
+          previewed=true;
+          pending=await preparation.preview(spec);
+          if(pending){
+            const warning=rebuildWarning(spec,parent,pending,!!finishWith);
+            if(warning){
+              const current=db.mine(parent.id);
+              if(finishWith?current.state!=='held':!db.finalizing(current))
+                throw Error('Original finish changed while checking prerequisites. No test queued. Check its result before resubmitting.');
+              throw Error(warning);
+            }
+          }
+        }
+      }
+    }
     const follower=kind==='verify'&&spec.test?
-      db.create({...spec,token,version:input,followFinish:true,guard,finishWith}):undefined;
+      db.create({...spec,token,version:input,followFinish:true,guard,finishWith,expectedFinish,trackPreparation}):undefined;
     if(follower){
       const warning=verificationInfo(db.verification(follower))?.warning;
       if(warning)console.error('Editor queue',follower,warning);
-    }
-    if(!follower&&spec.test&&prepareTest){
-      await preparation.before(spec,describe,async(name,argv)=>{
-        const ticket=await enqueue(db,name,argv);
-        console.error('Editor preparation',ticket);
-        const deadline=Date.now()+waitSeconds*1000;
-        for(;;){
-          const row=db.mine(ticket);
-          if(row.state==='succeeded')return;
-          if(terminal(row.state)||row.state==='review'||Date.now()>=deadline)
-            throw Error('Check preparation ticket '+ticket+' ('+row.state+'). Test not submitted.');
-          db.reap();
-          await pause(1000);
-        }
-      });
-      if(entryRevision(spec)!==input)throw Error('Test entry changed during preparation. Submit again.');
     }
     if(!follower)db.reap();
     if(spec.file&&!spec.test&&spec.kind!=='open'){
@@ -827,12 +1044,19 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         JSON.stringify(conflicts.slice(0,8)),conflicts.length,'total');
     }
     const version=patch?.version??(spec.test?input:spec.kind==='compile'?entryRevision(spec):revision(spec));
-    const id=follower??db.create({...spec,token,version});
+    const id=follower??db.create({...spec,token,version,trackPreparation,preparingFor});
     await launchWorker(db,id,token,payload,bytes,finishWith);
     if(follower){
-      const pending=await preparation.preview(spec);
-      if(pending)console.error('Editor queue',id,'Test prerequisites not confirmed at submission.'+pending.detail+
-        ' The ticket keeps its place. Rechecking at admission. Do not prepare from a held Editor.');
+      if(!previewed)pending=await preparation.preview(spec);
+      if(pending){
+        const link=db.verification(id,true);
+        const canPrepare=link?.guard&&preparation.scope(spec,link,pending.issues);
+        const note=canPrepare?'Protected successor. Eligible to prepare once if the manifest and finish still match at admission.':
+          (spec.latest?'No automatic rebuild is authorized for these reported issues. ':
+            'Exact successor. No automatic rebuild. ')+
+          'If still unavailable at admission, the test will be stale. '+preparationAdvice(spec);
+        console.error('Editor queue',id,'Test prerequisites not confirmed at submission.'+pending.detail+' '+note);
+      }
     }
     return id;
   }
@@ -889,7 +1113,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     return info(db,db.read(id));
   }
 
-  async function wait(db,id,seconds,raw=false,throughReview=false){
+  async function wait(db,id,seconds,raw=false,throughReview=false,untilRequest=false){
     if(!Number.isInteger(seconds)||seconds<0||seconds>86400)throw Error('Wait seconds must be in 0..86400.');
     const until=Date.now()+seconds*1000;
     const reported=new Set();
@@ -899,9 +1123,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const row=db.mine(id),done=terminal(row.state)||['review','held','ready'].includes(row.state);
       const summary=info(db,row,true,done||polls%10===1||Date.now()>=until);
       if(!done||raw)warnNotices(summary.compileNotices,reported);
+      warnStartups(summary.startupNotices,reported);
       for(const request of summary.sectionRequests??[])if(!reported.has(request.id)){
         reported.add(request.id);
-        console.error('File request while waiting. Review with files before taking a ticket.',JSON.stringify(request));
+        console.error('File request while waiting. Inspect with files pending. The job continues independently.',JSON.stringify(request));
       }
       if(summary.review)console.error('Editor queue review',JSON.stringify(summary.review));
       if(done){
@@ -921,6 +1146,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         return row.code??0;
       }
+      if(untilRequest&&summary.sectionRequests?.length){
+        print({...summary,waitReason:'section-request'});
+        return 3;
+      }
       if(throughReview&&summary.blockingReview&&!reported.has(summary.blockedBy)){
         reported.add(summary.blockedBy);
         console.error('Waiting through review. Do not preempt the holder.',JSON.stringify(summary.blockingReview));
@@ -937,7 +1166,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         reported.add(r.pass);
         console.error('Editor queue',id,'optional one-file repair',JSON.stringify(r));
       }
-      const progress=[row.state,row.reason,summary.blockedBy,holdMessage(summary.blockingHold),...summary.compilers.map(c=>
+      const progress=[row.state,row.reason,preparationLabel(summary.preparation),summary.blockedBy,holdMessage(summary.blockingHold),...summary.compilers.map(c=>
         [c.side,c.phase,c.timing?.cliStatus,c.editorCheck&&'editor='+c.editorCheck,c.timing?.step,c.pid?'pid='+c.pid:'',c.reason,
           c.timing?.step&&c.timing.lastUnmet?'last unmet: '+c.timing.lastUnmet:'',
           c.timing?.peerCheck?.step,c.timing?.peerCheck?.step&&c.timing.peerCheck.lastUnmet?
@@ -977,17 +1206,22 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(!action||action==='help'){
       console.log('Scopes: '+Object.keys(masks).join(', ')+' (default '+defaultScope+')\n'+
         'run|submit compile [scope] [--isolated] | probe [scope] | [verify <scope>] script <Tools file> [args...] '+Object.keys(actions).filter(k=>k!=='script').join(' ')+'\n'+
-        'run|submit verify <scope> --follow-latest <finish id> <test> (JSON array on stdin: side/path with optional sha256 and reviewLines, or absent. Extra hashOnly assets require sha256 or absent)\n'+
-        'finish <held id> compile --submit-verify <scope> [--follow-latest] <test> (returns verification ticket immediately, manifest on stdin for --follow-latest)\n'+
+        'During your final compile, verify binds an exact successor. --queue-exact after <scope> keeps a known dirty request for recheck only. No rebuild.\n'+
+        'After finish succeeds, ordinary submit script can prepare current inputs. verify adds explicit compilation.\n'+
+        'run|submit verify <scope> --follow-latest <finish id> [--require-all] <test> (JSON array on stdin: side/path with optional sha256 and reviewLines, or absent. Extra hashOnly assets require sha256 or absent)\n'+
+        'finish <held id> compile --submit-verify <scope> [--follow-latest [--require-all]] <test> (returns verification ticket immediately, manifest on stdin for --follow-latest)\n'+
         'plan [verify <scope>] <test action> [args...] (offline, includes registered scripts, no ticket)\n'+
         'publish status | scan|begin [scope] [--module <path>] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
         '  check/verify options: [--core <role> | --pin <commit> [--consumer <role> <path> | --no-consumer <role>]...] [--reviewed-shared]\n'+
         'reviews | reviews watch <id> [seconds] (read-only) | reviews ack <id> (owner response, no release)\n'+
+        'memory status | enable | disable (local group only, idle Windows worker working sets)\n'+
         'holds (read-only, direct waiters) | progress <held id> preparing|editing|reviewing [done total] (owner only, no extension)\n'+
         'errors <id> [<role> [--pass N] [--offset N] [--limit 1..512]] (read-only, owner only)\n'+
         'notices [scope] (read-only C# failures) | files written <held id> <scope> <Assets/file.cs...|->\n'+
         'files [check|claim|share|release <scope> [--tag <task>] <file...|->] (advisory, 24h, use - for JSON paths)\n'+
-        'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|close <section id>\n'+
+        'files pending (read-only incoming section requests for this conversation)\n'+
+        'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|close <section id> | files recheck <section ids...>\n'+
+        'Select replacements 12,20-22 or anchored whole-line edits after:12+2,after:90-3 (insert 2, delete 3).\n'+
         'begin both --migration [--idle-listener <role> Assets/...unity] [--repair-root <role> Assets/<private sources>] [--wait]\n'+
         'handoff park <held migration> --verified (owner only, after settled pass)\n'+
         'handoff plan|accept <ticket> <original thread UUID> <tag|--ticket-only> [<review> --verified] (in successor, after confirmed transfer)\n'+
@@ -995,7 +1229,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'recover-listener <review id> [--peer <original PID> Assets/...unity] --verified (owner only, failed idle startup)\n'+
         'repair <migration id> <open pass> (one reported C# file, patch JSON on stdin, final compile still required)\n'+
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
-        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> | finish <id> [compile] | refresh [scope] | manual [scope] | status [id|--recent] | wait <id> [seconds] [--through-review] | cancel <id> | resolve <id> --verified | recover-write <id> <owner> <interrupted-at seconds> --verified');
+        'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
+        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> | finish <id> [compile] | refresh [scope] | manual [scope] | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] | cancel <id> | resolve <id> --verified | recover-write <id> <owner> <interrupted-at seconds> --verified');
+      return 0;
+    }
+    if(action==='memory'&&(!id||id==='status')&&!args.length){
+      const result=store?memory.status(store):Queue.snapshot(memory.status);
+      print(Array.isArray(result)?{enabled:false}:result);
       return 0;
     }
     if(action==='plan'){
@@ -1004,6 +1244,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       print({kind:spec.kind,editors:scopeName(spec.mask),compile:scopeName(spec.build)??'idle selected Editors',
         listenerCandidates:roles.filter(role=>inspectHost&&spec.allowHost&&(masks[role]&spec.mask&~(spec.build??0))),
         releasable:spec.release,watch:spec.watch});
+      return 0;
+    }
+    if(action==='files'&&id==='pending'){
+      if(args.length)throw Error('Use files pending.');
+      const read=db=>requestsForMe(db)??[];
+      print(store?read(store):Queue.snapshot(read));
       return 0;
     }
     if(action==='files'&&id==='lines'){
@@ -1061,12 +1307,35 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return 0;
     }
     if(action==='publish'&&id==='scan'){
-      const result=await scanPublication(roots,args);
+      const result=await scanPublication(roots,args,undefined,plan=>store?
+        publicationOrder(store,owner,plan):Queue.snapshot(db=>publicationOrder(db,owner,plan)));
       print(result);
       return result.conflicts.length?3:0;
     }
     const db=store??new Queue();
     try{
+      if(action==='_preparation'){
+        const parent=process.env.UNITY_QUEUE_PREPARATION_ID;
+        if(!parent||process.env.UNITY_QUEUE_PREPARING_TEST!=='1'||process.env.UNITY_QUEUE_TICKET)
+          throw Error('Report preparation only from the independent builder.');
+        const prior=db.activePreparation(parent);
+        if(!preparationProgress(db,parent,id,...args))return 3;
+        // Start at most one timer when an offline shard count first
+        // arrives or another test joins the same build. No Editor lease.
+        if(!store&&prior&&(id==='building'&&args.length===3&&prior.total==null||
+          id==='waiting'&&prior.phase!=='waiting')){
+          try{await memory.arm(db);}
+          catch{console.error('Idle memory watcher unavailable. See memory status.');}
+        }
+        return 0;
+      }
+      if(action==='memory'||action==='_memory'){
+        if(args.length||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+          throw Error('Manage idle memory outside Editor jobs.');
+        if(action==='_memory')await memory.watch(db,id);
+        else print(await memory.configure(db,id));
+        return 0;
+      }
       if(action==='reviews'){
         if(args.length!==1)throw Error('Use reviews ack <ticket>.');
         print(acknowledge(db,args[0],owner));
@@ -1082,6 +1351,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(action==='handoff'){
         print(id==='park'?parkForTransfer(db,args[0],roles,args.slice(1)):handoff(db,roles,[id,...args]));
         return 0;
+      }
+      if(['progress','publish','submit'].includes(action)){
+        const requests=requestsForMe(db);
+        if(requests)console.error('Incoming file requests. Inspect with files pending.',JSON.stringify(requests));
       }
       if(action==='progress'){
         if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
@@ -1104,9 +1377,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       if(action==='files'){
         // This is independent of job ownership, including reap and recovery.
-        if(['propose','accept','review','close'].includes(id)){
-          print(await sectionCommand(db,roots,owner,[id,...args]));
-          return 0;
+        if(['propose','accept','review','close','recheck'].includes(id)){
+          const result=await sectionCommand(db,roots,owner,[id,...args]);
+          print(result);
+          return result.conflicts?.length?3:0;
         }
         const result=await fileCommand(db,roots,owner,id?[id,...args]:[]);
         const sections=sectionList(db,owner,Date.now(),result.files);
@@ -1170,7 +1444,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           return await wait(db,await enqueue(db,'compile',id?[id,...args]:[]),waitSeconds,true);
         case 'begin':{
           if(['--exclusive','--migration'].includes(id)){args.unshift(id);id=defaultScope;}
-          if(args[0]==='--migration')describe('migration',[id,...args.slice(1)]);
+          if(args[0]==='--exclusive'&&args.includes('--idle-listener'))describe('edit',[id,...args.slice(1)]);
+          else if(args[0]==='--migration')describe('migration',[id,...args.slice(1)]);
           else if(args.length){
             const flags=args.slice(1);
             if(!['--exclusive','--migration'].includes(args[0])||new Set(flags).size!==flags.length||
@@ -1230,6 +1505,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         case 'status':
           if(!id||id==='--recent'){
             warnNotices(notices(db)?.filter(n=>n.mine||n.compiledByMe));
+            warnStartups(recentStartups(db,roles,masks));
             const requests=requestsForMe(db);
             if(requests)console.error('Review incoming file requests with files.',JSON.stringify(requests));
           }
@@ -1237,10 +1513,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           else print(id?info(db,db.read(id)):db.list().filter(row=>!row.finished).map(row=>info(db,row,false)));
           break;
         case 'wait':{
-          const through=args.at(-1)==='--through-review';
-          if(through)args.pop();
-          if(args.length>1)throw Error('Use wait <id> [seconds] [--through-review].');
-          return await wait(db,id,Number(args[0]??waitSeconds),false,through);
+          const seconds=args.length&&!args[0].startsWith('--')?Number(args.shift()):waitSeconds;
+          if(new Set(args).size!==args.length||args.some(a=>!['--through-review','--until-request'].includes(a)))
+            throw Error('Use wait <id> [seconds] [--through-review] [--until-request].');
+          return await wait(db,id,seconds,false,args.includes('--through-review'),args.includes('--until-request'));
         }
         case 'cancel':db.cancel(id);print(info(db,db.read(id)));break;
         case 'recover-write':{
@@ -1268,12 +1544,21 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         default:throw Error('Unknown queue operation. See help.');
       }
       return 0;
-    }finally{if(!store)db.close();}
+    }finally{
+      if(!store){
+        if(['_worker','finish','resolve','cancel','recover-write'].includes(action)){
+          try{await memory.arm(db);}
+          catch{console.error('Idle memory watcher unavailable. See memory status.');}
+        }
+        db.close();
+      }
+    }
   }
 
   async function run(argv){
     try{process.exitCode=await main(argv);}
     catch(error){console.error(messages(error));process.exitCode=1;}
   }
-  return {Queue,nativeJob,nativePending,releaseEditor,services,queueEntry,work,beginWrite,run,main,owner,info,dispatchSpec};
+  return {Queue,nativeJob,nativePending,releaseEditor,testBoundary,initialEditors,startupNotices,
+    services,queueEntry,work,beginWrite,run,main,owner,info,dispatchSpec};
 }
