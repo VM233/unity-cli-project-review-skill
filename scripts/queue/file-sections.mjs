@@ -79,10 +79,10 @@ export function checkSectionIndex(name,mode,base,staged){
   const kind=!staged?'Staged deletion':base?'Staged changes':'Staged addition';
   throw Error(kind+' for '+name+'. Preserve the index. Check publish status and wait for its owner to finish. '+
     'Retry files review for an accepted split if the HEAD file and metadata are unchanged. '+
-    'If the file changed, inspect remaining edits with files lines --existing and obtain fresh approval.');
+    'For a verified owner-first commit, use files separate <section id>. Otherwise check changed files with files lines --existing and obtain fresh approval.');
 }
 
-async function observe(root,relative){
+async function observe(root,relative,lockedCommit){
   const cwd=repository(root,relative);
   if(!cwd)throw Error('Could not identify the source repository.');
   for(const name of ['GIT_DIR','GIT_COMMON_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_PREFIX','GIT_OBJECT_DIRECTORY'])
@@ -95,9 +95,11 @@ async function observe(root,relative){
         env:{...process.env,GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'}});
     return stdout;
   }
-  const tree=async()=>(await git('ls-tree','-z','HEAD','--',name)).toString();
+  // Publication checks supply an immutable reservation base. The staged or
+  // committed object is checked separately against both projections.
+  const tree=async()=>(await git('ls-tree','-z',lockedCommit??'HEAD','--',name)).toString();
   const index=async()=>(await git('ls-files','--stage','-z','--',name)).toString();
-  const head=async()=>(await git('rev-parse','--verify','HEAD')).toString().trim();
+  const head=async()=>lockedCommit??(await git('rev-parse','--verify','HEAD')).toString().trim();
   const [entry,staged,commit]=await Promise.all([tree(),index(),head()]);
   let base=null,mode=null,original=null;
   if(entry){
@@ -105,7 +107,8 @@ async function observe(root,relative){
     if(!match||!oid(match[2])||entry!==match[0]+name+'\0')throw Error('Expected one tracked regular file.');
     [,mode,base]=match;
   }
-  checkSectionIndex(name,mode,base,staged);
+  if(!lockedCommit)checkSectionIndex(name,mode,base,staged);
+  else if(!base)throw Error('Missing tracked file on reserved commit.');
   if(base){
     original=await git('cat-file','blob',base);
     if(blob(original,base.length)!==base)throw Error('Git source readback changed.');
@@ -468,9 +471,84 @@ async function recheckSections(db,roots,who,ids,read,now){
   return {checked,conflicts};
 }
 
+// The file owner may publish the exact remainder before the requester.
+// Both participants keep their original agreement. No rewritten proposal,
+// Git object or source text is stored by the queue.
+function separateItem(db,who,id){
+  const at=Date.now(),record=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
+  const item=record&&JSON.parse(record.body);
+  if(!item||item.id!==id||item.state!=='reviewed'||item.route!=='split'||directPath(item.path)||
+     !item.binding||!oid(item.commit)||!oid(item.base)||!oid(item.expected)||!item.approval?.lines||
+     item.owners.length!==1||item.accepted.length!==1||item.accepted[0]!==item.owners[0].owner||
+     who!==item.requester&&who!==item.owners[0].owner)
+    throw Error('Requires a current reviewed split between the requester and one original file owner.');
+  renewedOwners(db,item,at,item.approval.contacts);
+  if(db.sql('SELECT 1 FROM file_sections WHERE side=? AND name=? AND expires>? AND id<>?')
+    .get(item.side,key(item.path),at,id))
+    throw Error('Multiple live requests on this file. Coordinate the outstanding sections first.');
+  return item;
+}
+
+// Project the working file with only the reviewed edits undone. Preserve
+// the committed EOL convention. Never guess through a mixed conversion.
+function ownerObjects(original,bytes,plan){
+  const head=rows(original),working=rows(bytes);
+  const eol=lines=>new Set(lines.map(ending).filter(Boolean));
+  const endings=eol(head),bom=head[0]?.startsWith('\uFEFF');
+  if(endings.size>1||eol(working).size>1||!head.length||!working.length||bom!==working[0].startsWith('\uFEFF'))
+    throw Error('Separate publication requires consistent line endings and the original UTF-8 marker.');
+  const join=lines=>Buffer.from((bom?'\uFEFF':'')+lines.join('').replace(/\r?\n/g,[...endings][0]??'\n'));
+  if(bom){head[0]=head[0].slice(1);working[0]=working[0].slice(1);}
+  const combined=join(working);
+  for(const m of [...plan.mapping].reverse()){
+    if(plan.anchored)working.splice(m.after,m.insert,...head.slice(m.baseAfter,m.baseAfter+m.remove));
+    else working[m.line-1]=head[m.baseLine-1];
+  }
+  return {remainder:join(working),combined};
+}
+
+export async function separateSection(db,roots,who,id,lock,read=observe){
+  const item=separateItem(db,who,id),{side,path:file,mode,base,selection}=item;
+  const nested=!!lock?.submodule&&file.startsWith(lock.submodule+'/');
+  const locked=lock?.base.find(b=>b.side===side&&b.nested===nested)?.head;
+  if(lock&&!oid(locked))throw Error('Missing the reserved base for this section.');
+  const current=await read(roots[side],file,locked);
+  if(!current.base||!oid(current.commit)||locked&&current.commit!==locked||current.mode!==mode||
+     current.binding!==item.binding||current.meta!==item.meta||sha(current.bytes)!==item.version)
+    throw Error('File, mode, sidecar or repository changed since review. Recheck the section before staging.');
+  const original=current.base===base?current.original:await current.history(item);
+  if(blob(original,base.length)!==base||blob(current.original,base.length)!==current.base)
+    throw Error('Missing or mismatched original Git objects.');
+  const project=async(original,base)=>inspectLines(roots,[side,file,selection,'--existing'],
+    async()=>({...current,original,base}));
+  const before=await project(original,base);
+  if(before.route!=='split'||before.lines!==item.approval.lines||before.project(before)!==item.expected)
+    throw Error('Cannot reproduce the reviewed selection on the original file.');
+  const {remainder,combined}=ownerObjects(original,current.bytes,before);
+  const middle=blob(remainder,base.length),last=blob(combined,base.length);
+  if(new Set([base,middle,last,item.expected]).size!==4)
+    throw Error('No distinct pair of changes. Use the original reviewed publication order.');
+  // A second forward projection must reproduce every final byte including
+  // the approved insertions and deletions at their shifted working gaps.
+  const after=await project(remainder,middle);
+  if(after.route!=='split'||after.project(after)!==last)
+    throw Error('Cannot isolate the requester on the owner-only file.');
+  if(digest(separateItem(db,who,id))!==digest(item))throw Error('Section changed during inspection.');
+  const first={owner:item.owners[0].owner,from:base,to:middle},second={owner:item.requester,from:middle,to:last};
+  const step=current.base===base?'owner':current.base===middle?'requester':current.base===last?'complete':null;
+  if(!step)throw Error('Current file is neither the approved base nor either projected object.');
+  const target=step==='owner'?first:step==='requester'?second:null;
+  return {id,side,path:file,selection,mode,commit:current.commit,agreement:digest(item),first,second,step,
+    ...(target?.owner===who?{publish:['--separate',id,'--reviewed-shared']}:{})};
+}
+
 export async function sectionCommand(db,roots,who,[action,...args],{read=observe,now=Date.now}={}){
   if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
     throw Error('Coordinate file sections outside Editor jobs.');
+  if(action==='separate'){
+    if(args.length!==1)throw Error('Use files separate <reviewed section id>.');
+    return separateSection(db,roots,who,args[0],undefined,read);
+  }
   if(action==='recheck')return recheckSections(db,roots,who,args,read,now);
   const splitOnly=action==='claim';
   if(action==='propose'||splitOnly){
@@ -606,16 +684,29 @@ export async function publicationBindings(db,who,roots,lock,repos,verified,read=
   return observed;
 }
 
-export function publicationSections(db,who,files,conflicts,observed){
+export function publicationSections(db,who,files,conflicts,observed,separate=[]){
   const plans=sectionList(db,who,Date.now(),files);
+  for(const proof of separate){
+    const {side,path,mode,commit,id:section}=proof;
+    const target=proof.step==='owner'?proof.first:proof.step==='requester'?proof.second:null;
+    const affected=files.filter(f=>f.side===side&&key(f.relative)===key(path));
+    const [file]=affected,entry=file?.entry;
+    if(!target||target.owner!==who||digest(separateItem(db,who,section))!==proof.agreement||
+       !plans.some(p=>p.id===section)||affected.length!==1||file.relative!==path||file.commit!==commit||
+       entry.kind!=='M'||entry.fromMode!==mode||entry.mode!==mode||entry.from!==target.from||entry.to!==target.to)
+      conflicts.push({side,path,section,reason:'separate-section-mismatch',step:proof.step});
+  }
   for(const plan of plans){
+    if(separate.some(p=>p.id===plan.id))continue;
     for(const file of files)if(plan.side===file.side&&key(file.relative)===key(plan.path)){
       if(!plan.mine){
         // A reviewed independent split can publish its own exact object
         // first. A whole-file commit would also pick up the new lines.
-        if(plan.anchored&&plan.state!=='pending'&&!plans.some(p=>p.mine&&p.route==='split'&&p.state==='reviewed'&&
-           p.side===plan.side&&key(p.path)===key(plan.path)))
-          conflicts.push({side:file.side,path:file.relative,section:plan.id,reason:'pending-anchored-split'});
+        if((plan.anchored&&plan.state!=='pending'||plan.route==='split'&&plan.expected)&&
+           !plans.some(p=>p.mine&&p.route==='split'&&p.state==='reviewed'&&p.side===plan.side&&key(p.path)===key(plan.path)))
+          conflicts.push({side:file.side,path:file.relative,section:plan.id,
+            reason:plan.anchored?'pending-anchored-split':'pending-reviewed-split',
+            preview:plan.state==='reviewed'?['files','separate',plan.id]:undefined});
         continue;
       }
       const entry=file.entry,checked=observed?.get(plan.id);

@@ -1526,7 +1526,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'finish <held id> compile --submit-verify auto [--follow-latest] <paired test> (reuse only the verified restored listener with exact inputs)\n'+
         'plan [verify <scope>] <test action> [args...] (offline, includes registered scripts, no ticket)\n'+
         'publish status | scan|begin [scope] [--module <path>] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
-        '  check/verify options: [--core <role> | --pin <commit> [--consumer <role> <path> | --no-consumer <role>]...] [--reviewed-shared]\n'+
+        '  check/verify options: [--core <role> | --pin <commit> [--consumer <role> <path> | --no-consumer <role>]...] [--separate <section id>]... [--reviewed-shared]\n'+
         '  Declare changed consumers that remain after the commit. Omit deleted paths and use the new path for a rename.\n'+
         'reviews | reviews watch <id>|--mine [seconds] (read-only, --mine watches all your tickets and incoming file requests) | reviews ack <id> (owner response, no release)\n'+
         'memory status | enable | disable (local group only, idle Windows worker working sets)\n'+
@@ -1538,7 +1538,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
         'files pending | files watch [seconds] (read-only incoming section requests, even with no active ticket)\n'+
         'files claim <role> --tag <task> --lines <selection> <file> [--existing] (request a split only, awaits owners)\n'+
-        'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|close <section id> | files recheck <section ids...>\n'+
+        'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|separate|close <section id> | files recheck <section ids...>\n'+
         'Select replacements 12,20-22 or anchored whole-line edits after:12+2,after:90-3 (insert 2, delete 3).\n'+
         'begin both --migration [--idle-listener <role> Assets/...unity] [--repair-root <role> Assets/<private sources>] [--wait]\n'+
         'handoff park <held migration> --verified (owner only, after settled pass)\n'+
@@ -1770,7 +1770,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       if(action==='files'){
         // This is independent of job ownership, including reap and recovery.
-        if(['propose','accept','review','close','recheck'].includes(id)||id==='claim'&&args[3]==='--lines'){
+        if(['propose','accept','review','separate','close','recheck'].includes(id)||id==='claim'&&args[3]==='--lines'){
           const result=await sectionCommand(db,roots,owner,[id,...args]);
           print(result);
           return result.conflicts?.length?3:0;

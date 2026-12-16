@@ -2,7 +2,7 @@
 // submits an Editor job nor runs a mutating Git command.
 import {createHash,randomUUID} from 'node:crypto';
 import {patchConflicts,sharedNotices,hasReviewFiles} from './file-claims.mjs';
-import {publicationSections,publicationBindings,sectionList} from './file-sections.mjs';
+import {publicationSections,publicationBindings,sectionList,separateSection} from './file-sections.mjs';
 import {oid,readPublication} from './publication-git.mjs';
 
 const fingerprint=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -35,7 +35,8 @@ export function publicationOrder(db,who,{submodule}={}){
   const edges=sectionList(db,who).filter(s=>s.route==='split'&&s.state==='reviewed')
     .map(({id,side,path,requester,owners})=>({id,side,path,
       phase:submodule?(path.startsWith(submodule+'/')?'module':'parent'):undefined,
-      first:requester,then:owners.map(c=>c.owner)}));
+      first:requester,then:owners.map(c=>c.owner),
+      ...(owners.length===1&&[requester,owners[0].owner].includes(who)?{preview:['files','separate',id]}:{})}));
   if(!edges.length)return {};
   const reachable=new Map(edges.map(e=>[e.first,new Set()]));
   for(const {first,then} of edges)for(const next of then)
@@ -53,7 +54,7 @@ export function publicationOrder(db,who,{submodule}={}){
   const first=edges.filter(e=>e.first===who),after=edges.filter(e=>e.then.includes(who));
   if(!cycles.length&&!first.length&&!after.length)return {};
   return {sectionOrder:{cycles,first,after,
-    advice:'Review and publish agreed replacements separately. '+(submodule?
+    advice:'Default order. For an independent owner-first commit inspect files separate <section id> before staging. '+(submodule?
       'Check module changes first, then coordinate the exact pin and its consumers. ':'')+
       'Release clean indexes before waiting for another owner. Recheck HEAD and outstanding sections before continuing.'}};
 }
@@ -67,12 +68,21 @@ function intent({sides,submodule},argv){
   const args=[...argv],consumers=[],noConsumer=[];
   const shared=args.at(-1)==='--reviewed-shared';
   if(shared)args.pop();
+  const separate=[];
+  while(args.at(-2)==='--separate'){
+    const id=args.pop();
+    args.pop();
+    if(!shared||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)||separate.includes(id)||separate.length>=8)
+      throw Error('Use up to eight distinct --separate <section id> before --reviewed-shared.');
+    separate.unshift(id);
+  }
+  const flags=separate.length?{shared,separate}:{shared};
   if(!submodule){
     if(args.length)throw Error('Register the module on the entire group before changing a gitlink.');
-    return {shared};
+    return flags;
   }
   const [flag,value]=args.splice(0,2);
-  if(flag==='--core'&&sides.includes(value)&&!args.length)return {core:value,shared};
+  if(flag==='--core'&&sides.includes(value)&&!args.length)return {core:value,...flags};
   if(flag!=='--pin'||!oid(value))throw Error('Use --core <role> or --pin <full commit ID> with consumer declarations.');
   while(args.length){
     const [option,side]=args.splice(0,2);
@@ -81,10 +91,10 @@ function intent({sides,submodule},argv){
     else if(option==='--consumer'&&exactPath(args[0])&&args[0]!==submodule)consumers.push({side,path:args.shift()});
     else throw Error('Use --consumer <role> <path> or --no-consumer <role> for an explicitly reviewed pointer update.');
   }
-  return {pin:value,consumers,noConsumer,shared};
+  return {pin:value,consumers,noConsumer,...flags};
 }
 
-function assess(db,who,lock,repos,plan,expected,bindings){
+function assess(db,who,lock,repos,plan,expected,bindings,separate){
   const conflicts=[],changes=[],files=[];
   for(const row of repos){
     const {side,nested,head,staged,ref,key,pin}=row;
@@ -131,18 +141,19 @@ function assess(db,who,lock,repos,plan,expected,bindings){
   }
   if(!changes.length)conflicts.push({reason:'no-changes'});
   const otherOwners=patchConflicts(db,who,files);
-  const sections=publicationSections(db,who,files,conflicts,bindings);
+  const sections=publicationSections(db,who,files,conflicts,bindings,separate);
   if(!plan.shared&&(otherOwners.length||sections.some(s=>s.route==='split')))
     conflicts.push({reason:'review-shared-hunks'});
   const anchors=sections.filter(s=>s.anchored&&s.mine).map(s=>[s.id,s.commit,s.lines,s.expected]);
-  const review=fingerprint({id:lock.id,plan,changes,...(anchors.length?{anchors}:{})});
+  const review=fingerprint({id:lock.id,plan,changes,...(anchors.length?{anchors}:{}),separate});
   if(expected&&review!==expected)conflicts.push({reason:'review-mismatch'});
-  return {id:lock.id,repos,otherOwners,conflicts,...(sections.length?{sections}:{}),...(!conflicts.length?{review,verified:!!expected}:{})};
+  return {id:lock.id,repos,otherOwners,conflicts,...(sections.length?{sections}:{}),...(separate?{separate}:{}),
+    ...(!conflicts.length?{review,verified:!!expected}:{})};
 }
 
 const list=db=>db.sql('SELECT id,owner,started,mask,scope,submodule,base IS NOT NULL AS prepared FROM git_publications ORDER BY started').all();
 
-export async function publicationCommand(db,roots,who,[action='status',...args],read=readPublication,observe){
+export async function publicationCommand(db,roots,who,[action='status',...args],read=readPublication,observe,readSection){
   if(action==='status'&&!args.length)return {owner:who,active:list(db),...publicationOrder(db,who)};
   if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
     throw Error('Coordinate Git publication outside Editor jobs.');
@@ -222,6 +233,9 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
   const [repos,report]=await Promise.all([read(roots,{...lock,adopt:plan.pin,checkObjects:true},!!expected),
     sharedNotices(db,roots,who,{sides:lock.sides,observe})]);
   const bindings=await publicationBindings(db,who,roots,lock,repos,!!expected);
+  const separate=plan.separate&&[];
+  for(const section of plan.separate??[])
+    separate.push(await separateSection(db,roots,who,section,lock,readSection));
   if(!db.sql('SELECT 1 FROM git_publications WHERE id=? AND owner=?').get(id,who))throw Error('Lost Git reservation.');
-  return {...assess(db,who,lock,repos,plan,expected,bindings),...report,...publicationOrder(db,who,lock)};
+  return {...assess(db,who,lock,repos,plan,expected,bindings,separate),...report,...publicationOrder(db,who,lock)};
 }

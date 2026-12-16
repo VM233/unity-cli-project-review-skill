@@ -754,6 +754,110 @@ test('a repeated boundary cannot simulate an existing insertion or deletion in a
     await assert.rejects(inspectLines(roots,[side,file,step,'--existing'],read),/Ambiguous/);
 });
 
+async function separateFixture(t,anchored){
+  const f=await (anchored?anchorFixture(t):fixture(t));
+  const {db,source,ask}=f;
+  Object.assign(source,{binding:'a'.repeat(64),commit:'1'.repeat(40)});
+  const original=source.original;
+  source.history=async()=>original;
+  let receipt;
+  if(anchored)receipt=await f.review();
+  else{
+    const {id}=await ask(mover,...args);
+    await ask(existing,'accept',id);
+    source.bytes=edited;
+    receipt=await ask(mover,'review',id);
+  }
+  const {id}=receipt;
+  const repo={side,nested:false,head:source.commit,key:'root',ref:'refs/heads/main',staged:[]};
+  const remainder=Buffer.from((anchored?f.initial:work).toString().replaceAll('\r\n','\n'));
+  const combined=Buffer.from(source.bytes.toString().replaceAll('\r\n','\n'));
+  const read=async(root,name,locked)=>{
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(name,file);
+    assert.equal(locked,source.commit);
+    return source;
+  };
+  const publish=(who,...args)=>publicationCommand(db,roots,who,args,async()=>[structuredClone(repo)],undefined,read);
+  const entry=to=>({path:file,kind:'M',from:source.base,to,mode:source.mode,fromMode:source.mode});
+  return {...f,id,receipt,repo,remainder,combined,publish,entry};
+}
+
+for(const anchored of [true,false])test('separate publication checks both commits without changing either registration, anchors '+anchored,async t=>{
+  const {ask,db,source,id,receipt,repo,remainder,combined,publish,entry}=await separateFixture(t,anchored);
+  const snapshot=()=>JSON.stringify(db.sql('SELECT * FROM file_sections').all());
+  const before=snapshot(),preview=await ask(existing,'separate',id);
+  assert.equal(preview.first.to,blob(remainder));
+  assert.equal(preview.second.from,preview.first.to);
+  assert.equal(preview.second.to,blob(combined));
+  assert.equal((await ask(mover,'separate',id)).publish,undefined);
+  assert.doesNotMatch(JSON.stringify(preview),/unrelated uncommitted|new color|new path/);
+  await assert.rejects(ask('third','separate',id),/original file owner/);
+  for(const [who,ownerOnly,destination,commit] of [[existing,true,remainder,'2'],[mover,false,combined,'3']]){
+    const {publish:flags}=await ask(who,'separate',id);
+    assert.deepEqual(flags,['--separate',id,'--reviewed-shared']);
+    const {id:lock}=await publish(who,'begin',side);
+    const check=(...args)=>publish(who,'check',lock,...args);
+    repo.staged=[entry(blob(destination))];
+    await assert.rejects(check('--separate',id),/reviewed-shared/);
+    await assert.rejects(check('--separate',id,...flags),/distinct/);
+    assert.ok((await check('--reviewed-shared')).conflicts.length);
+    for(const change of [[],[entry(ownerOnly?blob(combined):receipt.expected)],
+      [{...entry(blob(destination)),from:'d'.repeat(40)}],[{...entry(blob(destination)),mode:'100755'}],
+      [entry(blob(destination)),{...entry('e'.repeat(40)),path:file+'.meta'}]]){
+      repo.staged=change;
+      const refused=await check(...flags);
+      assert.ok(refused.conflicts.some(c=>c.reason==='separate-section-mismatch'));
+      assert.equal(refused.review,undefined);
+    }
+    repo.staged=[entry(blob(destination))];
+    const {review,separate}=await check(...flags);
+    assert.ok(review);
+    assert.equal(separate[0].step,ownerOnly?'owner':'requester');
+    repo.head=commit.repeat(40);
+    repo.committed=repo.staged;
+    repo.staged=[];
+    const verify=()=>publish(who,'verify',lock,review,...flags);
+    const bytes=source.bytes;
+    source.bytes=Buffer.concat([bytes,Buffer.from('another edit\n')]);
+    await assert.rejects(verify(),/since review/);
+    source.bytes=bytes;
+    assert.equal((await verify()).verified,true);
+    repo.committed[0].to='d'.repeat(40);
+    assert.ok((await verify()).conflicts.length);
+    await publish(who,'release',lock);
+    Object.assign(source,{original:destination,base:blob(destination),commit:repo.head});
+  }
+  assert.equal((await ask(mover,'separate',id)).step,'complete');
+  assert.equal(snapshot(),before);
+  assert.equal(db.list().length,0);
+});
+
+for(const cause of ['sidecar','binding','mode','history','other request','owner changed','wrong author','review bytes']){
+  test('separate publication refuses uncertain '+cause,async t=>{
+    const {ask,db,source,id,publish,repo,entry,remainder,files}=await separateFixture(t,true);
+    if(cause==='sidecar')source.meta='other';
+    if(cause==='binding')source.binding='b'.repeat(64);
+    if(cause==='mode')source.mode='100755';
+    if(cause==='history'){
+      Object.assign(source,{base:blob(remainder),original:remainder,history:async()=>Buffer.from('bad')});
+    }
+    if(cause==='owner changed'){await files(existing,'release');await files(existing,'claim');}
+    if(cause==='review bytes')db.sql("UPDATE file_sections SET body=json_set(body,'$.expected',?) WHERE id=?")
+      .run('f'.repeat(40),id);
+    if(cause==='other request')db.sql('INSERT INTO file_sections SELECT ?,side,name,?,expires,body FROM file_sections WHERE id=?')
+      .run('second','third',id);
+    if(cause==='wrong author'){
+      const batch=await publish(mover,'begin',side);
+      repo.staged=[entry(blob(remainder))];
+      const refused=await publish(mover,'check',batch.id,'--separate',id,'--reviewed-shared');
+      assert.ok(refused.conflicts.some(c=>c.reason==='separate-section-mismatch'));
+      return;
+    }
+    await assert.rejects(ask(existing,'separate',id),/review|registration|objects|Multiple/i);
+  });
+}
+
 test('an independent owner cannot publish another anchored split through a whole-file acknowledgment',async t=>{
   const {db,review,source,projected}=await anchorFixture(t);
   await review();
