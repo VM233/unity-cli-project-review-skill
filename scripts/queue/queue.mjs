@@ -22,7 +22,7 @@ import {publicationCommand,publicationOrder,scanPublication} from './publication
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,holdLimit} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs} from './migration-repair.mjs';
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
-import {exceptionReader,exceptionMessage,firstStack} from './repeated-exceptions.mjs';
+import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {caseResults,recordCase,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
 import {burstPreflight,burstSince,burstMessage,testBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
@@ -30,7 +30,7 @@ import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStart
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel} from './test-preparation.mjs';
 import {readManifest,captureManifest,manifestIssue} from './verification-inputs.mjs';
-import {listenerHandoff,outsidePlay,idlePlay} from './listener.mjs';
+import {listenerHandoff,outsidePlay,idlePlay,patchListeners,warnPatchListeners} from './listener.mjs';
 import {reserveRecovery,attachRecovery,reserveResume,verifyStoppedEditors,rememberEditors,parkForTransfer} from './listener-recovery.mjs';
 
 const canonical=root=>{
@@ -187,6 +187,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     try{recordCase(db,id,token,key,passed,stage);}
     finally{if(!store)db.close();}
   }
+  function patchHints(db,mask){
+    return inspectHost&&roles.length===2?patchListeners(db,masks,mask):undefined;
+  }
   function risksFor(db,row,context){
     if(row.owner!==owner||terminal(row.state))return;
     return playRisks(db,roles,masks,(requestedPlay(db,row.id)??0)&row.mask,row.id,context);
@@ -236,6 +239,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       compileNotices:includeNotices&&row.owner===owner?notices(db,row.mask):undefined,
       testNotices:includeNotices&&row.owner===owner?testInbox(db):undefined,
       playRisks:ownTest&&includeNotices?risksFor(db,row,entry):undefined,
+      patchListeners:row.kind==='patch'&&row.owner===owner&&!row.started&&!row.finished?
+        patchHints(db,row.mask):undefined,
       caseResults:entry?.casePlan?caseResults(db,row.id):undefined,
       repeatedExceptions:entry?exceptions(db,row.id):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
@@ -936,7 +941,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             }
           }
           const prerequisitesChanged=spec.test&&prepareTest&&await preparation.check(spec);
-          const shared=spec.test?{}:undefined;
+          const shared=spec.test?{sourceNames:new Map()}:undefined;
           const versionChanged=!prerequisitesChanged&&(build||spec.test)&&runtime.revision(spec,shared)!==version;
           const {conflict,protectedReport}=checkProtected(job.mask,link?.guard,'before-test');
           if(conflict||prerequisitesChanged||versionChanged){
@@ -980,7 +985,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               const same=playRisks(db,roles,masks,spec.playMask,id,entry)?.find(r=>r.seenIn.includes(spec.unlessRepeat));
               if(same){
                 db.complete(id,'stale',{code:1,reason:'Explicit --unless-repeat matched the same load as #'+spec.unlessRepeat+
-                  ' ('+same.side+' '+same.path+':'+same.line+', '+same.fingerprint+'). Test not started. Check the source or omit this option for a deliberate retry.'});
+                  ' ('+same.side+' '+exceptionLocation(same)+', '+same.fingerprint+'). Test not started. Check the source or omit this option for a deliberate retry.'});
                 return;
               }
             }
@@ -989,7 +994,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(entry.startupNotices)budget.guard.startupNotices=entry.startupNotices;
             db.armTest(id,token,plan,{...entry,binding,casePlan:spec.casePlan});
           }
-          monitor=watchExceptions(db,id,burst,masks);
+          monitor=watchExceptions(db,id,burst,masks,shared?.sourceNames);
           try{outcome=await runtime.execute(spec,id,token,child,budget);}
           finally{monitor?.stop();}
           if(spec.test){
@@ -1284,6 +1289,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       lastVersion=current;
       warnRisks(summary.playRisks,reported);
+      warnPatchListeners(summary.patchListeners,reported);
       if(!done||raw)warnNotices(summary.compileNotices,reported);
       warnStartups(summary.startupNotices,reported);
       warnTests(summary.testNotices,reported);
@@ -1420,6 +1426,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'recover-listener <review id> [--peer <original PID> Assets/...unity] --verified (owner only, failed idle startup)\n'+
         'finish <migration id> compile --until-repair | repair-root <id> <candidate> <role> Assets/<private directory> (only for needs-root on this pass)\n'+
         'repair <migration id> <open pass> (one private C# batch as JSON on stdin, final compile still required)\n'+
+        'plan patch [scope] (read-only local listener history, no patch body or Editor probe)\n'+
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
         'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> | finish <id> [compile] | refresh [scope] | manual [scope] | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-repair] | cancel <id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
@@ -1432,6 +1439,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     if(action==='plan'){
       const spec=describe(id,args);
+      if(spec.kind==='patch'){
+        const query=db=>patchHints(db,spec.mask);
+        const listeners=store?query(store):Queue.snapshot(query);
+        print({kind:'patch',editors:scopeName(spec.mask),requiresEditMode:true,patchListeners:listeners??[]});
+        return 0;
+      }
       if(!spec.test)throw Error('Use plan [verify <scope>] script <Tools file> [args...] or a registered test.');
       const query=db=>playRisks(db,roles,masks,spec.playMask);
       const risk=spec.playMask&&(store?query(store):Queue.snapshot(query));
@@ -1695,6 +1708,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(action==='run')return await wait(db,ticket,waitSeconds,{raw:true});
           const summary=info(db,db.read(ticket));
           warnRisks(summary.playRisks);
+          warnPatchListeners(summary.patchListeners);
           print(summary);
           break;
         }
@@ -1787,6 +1801,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const inbox=detail?.testNotices??testInbox(db);
           warnTests(inbox);
           warnRisks(detail?.playRisks);
+          warnPatchListeners(detail?.patchListeners);
           if(detail){print(detail);break;}
           warnNotices(notices(db)?.filter(n=>n.mine||n.compiledByMe));
           warnStartups(recentStartups(db,roles,masks));
@@ -1801,6 +1816,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             const row=db.read(item.id);
             item.playRisks=risksFor(db,row,db.testEntry(item.id));
             warnRisks(item.playRisks,reported);
+            warnPatchListeners(item.patchListeners,reported);
           }
           print(rows);
           break;

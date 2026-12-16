@@ -19,23 +19,66 @@ function jobField(text){
   return /^(?:System\.)?InvalidOperationException: ([A-Za-z_]\w{0,63}(?:\.[A-Za-z_]\w{0,63}){1,3}) uses unsafe Pointers which is not allowed\.(?: |$)/.exec(text)?.[1];
 }
 
+// Native Burst exceptions have a separate marker and native PCs. Never
+// use the address as identity, or a package cache as the source contact.
+const burstMarker='This Exception was thrown from a job compiled with Burst, which has limited exception support.';
+function burstFrame(text,project){
+  const frame=/^0x[0-9a-fA-F]{6,16}\s+\([\w.-]{1,100}\)\s+([A-Za-z_][\w.+$]{0,239}) \(at ([^()\r\n]{1,1536}\.cs):([1-9]\d{0,7})\)$/.exec(text);
+  if(!frame)return;
+  const method=frame[1],file=frame[2].replaceAll('\\','/'),line=Number(frame[3]);
+  if(!file.startsWith(project))return;
+  const relative=file.slice(project.length);
+  if(validSource(relative))return {method,path:relative,line,burst:true};
+  // The generated line is NOT a line in an Assets file. A generated
+  // frame is evidence of a project exception even with no source hint.
+  const generated=/^Library\/Bee\/artifacts\/[\w-]+\.dag\/JobEntityGenerator\/[\w.]+\/Temp\/GeneratedCode\/[\w.-]+\/([A-Za-z_]\w{0,120})__JobEntity_\d{1,24}\.g\.cs$/.exec(relative);
+  if(!generated||relative.split('/').some(p=>p==='.'||p==='..'||p.endsWith('.')))return;
+  return {method,path:relative,generatedLine:line,burst:true};
+}
+
+// Correlate a generated JobEntity only when both the enclosing type in
+// the method and a unique source name in this root's admission scan agree.
+export function sourceHint(report,index){
+  if(!report.generatedLine||!index)return report;
+  const name=report.path.split('/').at(-1).split('__JobEntity_')[0];
+  const type=report.method.split(/[.+]/).slice(0,-1);
+  const candidate=index.get((name+'.cs').toLowerCase());
+  if(!candidate||!type.includes(name)||!validSource(candidate))return report;
+  return {...report,generatedPath:report.path,path:candidate};
+}
+
 export function exceptionReader(root,start,onFirst){
   const {name,side,identity}=start;
   const prefix=path.join(root,'Assets').replaceAll('\\','/')+'/';
+  const project=prefix.slice(0,-'Assets/'.length);
   let offset=start.offset,hash=start.hash,skip=start.partial,tail='',current,prior,finding,first,broken=false;
   function line(raw,at,end,fd){
     const text=Buffer.from(raw,'latin1').toString('utf8').trim()
       .replace(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.\dZ:+-]*\s+/,'');
     const exception=/^([A-Za-z_][\w.]{0,124}Exception):(?:\s|$)/.exec(text);
     if(exception){
+      if(current)prior=null;
       current=at>=(start.observedAt??start.offset)?{exception:exception[1],header:sha(text),offset:at,jobField:jobField(text)}:null;
       return;
     }
     if(text==='Begin MonoManager ReloadAssembly'){current=prior=null;return;}
     if(!current)return;
-    if(end-current.offset>maxStack){current=null;return;}
+    if(end-current.offset>maxStack){current=prior=null;return;}
     if(text){
       if(current.path)return;
+      if(!current.continuation){
+        current.continuation=true;
+        if(text===burstMarker){current.native='marker';return;}
+      }
+      if(current.native){
+        if(current.native==='marker'){
+          current.native=/^0x[0-9a-fA-F]{6,16}\s+\(Unity\)\s+burst_abort$/.test(text)?'frames':'unknown';
+        }else if(current.native==='frames'){
+          if(!/^0x[0-9a-fA-F]{6,16}\s/.test(text))current.native='unknown';
+          else Object.assign(current,burstFrame(text,project));
+        }
+        return;
+      }
       // Use the first project frame, never an asset named in the message.
       if(!/^at |^[\w.$+<>]+:[\w.$+<>]+\(/.test(text))return;
       const frame=/(?:\bin |\(at )((?:[A-Za-z]:\/)?[^:()]*?\.cs):([1-9]\d{0,7})\)?$/.exec(text.replaceAll('\\','/'));
@@ -52,12 +95,13 @@ export function exceptionReader(root,start,onFirst){
     current=null;
     if(!site.path){prior=null;return;}
     const same=prior&&site.header===prior.header&&site.path===prior.path&&site.line===prior.line&&
+      site.burst===prior.burst&&site.generatedLine===prior.generatedLine&&(!site.burst||site.method===prior.method)&&
       site.offset-prior.last<128*1024;
     if(!same){
       prior={...site,last:site.offset,count:1,end};
       if(!first&&onFirst){
-        const {exception,path,line,method,jobField}=site;
-        first={side,exception,path,line,method,jobField,count:1};
+        const {exception,path,line,method,jobField,burst,generatedLine}=site;
+        first={side,exception,path,line,method,jobField,burst,generatedLine,count:1};
         onFirst(first);
       }
       return;
@@ -65,8 +109,8 @@ export function exceptionReader(root,start,onFirst){
     prior.count++;
     prior.last=site.offset;
     if(prior.count===3&&!finding){
-      const {exception,path,line,offset,end,method,jobField}=prior;
-      finding={side,file:name,identity,exception,path,line,method,jobField,offset,end,thirdOffset:site.offset,
+      const {exception,path,line,offset,end,method,jobField,burst,generatedLine}=prior;
+      finding={side,file:name,identity,exception,path,line,method,jobField,burst,generatedLine,offset,end,thirdOffset:site.offset,
         sha256:sha(bytes(fd,offset,end-offset)),count:3,lastOffset:site.offset};
     }else if(finding?.offset===prior.offset){
       finding.count=prior.count;
@@ -119,8 +163,13 @@ export function firstStack(root,report){
   });
 }
 
+export function exceptionLocation(report){
+  return report.generatedLine?report.method+' (generated '+(report.generatedPath??report.path)+':'+report.generatedLine+')':
+    report.path+':'+report.line;
+}
+
 export function exceptionMessage(report){
-  return report.side+' repeated '+report.exception+(report.jobField?' '+report.jobField:'')+
-    ' at '+report.path+':'+report.line+' ('+report.count+
+  return report.side+' repeated '+(report.burst?'Burst job ':'')+report.exception+(report.jobField?' '+report.jobField:'')+
+    ' at '+exceptionLocation(report)+' ('+report.count+
     ' occurrences). Stop new cases and finish owned cleanup.';
 }

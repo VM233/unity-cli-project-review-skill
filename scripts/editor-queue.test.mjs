@@ -1105,6 +1105,78 @@ test('the last host read can veto stopping when a session opens during the peer 
   assert.equal(right.playing,true);
 });
 
+test('patch preflight reports only matching local listener history and cannot acquire or stop an Editor',async t=>{
+  const {api,db,runtime,create}=fixture(t,true,{inspectHost:assert.fail});
+  const host={...ready,side:'right',scene:'Assets/Scenes/Waiting Host.unity',dirty:false,playing:true,idleHost:true};
+  const left={...ready,side:'left',pid:8};
+  runtime.inspectEditors=async()=>[left,host];
+  const outputs=[],alerts=[];
+  t.mock.method(console,'log',s=>outputs.push(JSON.parse(s)));
+  t.mock.method(console,'error',(...args)=>alerts.push(args.join(' ')));
+  const plan=async side=>{
+    assert.equal(await api.main(['plan','patch',side],db),0);
+    const result=outputs.at(-1);
+    assert.equal(result.requiresEditMode,true);
+    return result.patchListeners;
+  };
+  assert.deepEqual(await plan('both'),[]);
+  assert.equal(db.list().length,0);
+  const opening=create('open');
+  runtime.revision=()=>null;
+  await api.work(db,opening,token,{kind:'open',mask:3,allowHost:true},runtime);
+  assert.equal(db.read(opening).state,'succeeded',db.read(opening).reason);
+  const [item]=await plan('both');
+  assert.equal(item.source,'last-observation');
+  assert.equal(item.seq,1);
+  assert.equal(item.side,'right');
+  assert.match(item.advice,/begin both --exclusive --idle-listener right 'Assets\/Scenes\/Waiting Host.unity' --wait/);
+  assert.match(item.advice,/while held.+finish <id> compile/);
+  assert.deepEqual(await plan('left'),[]);
+  assert.deepEqual(await plan('right'),[item]);
+  const patch=create('patch');
+  const row=db.read(patch);
+  assert.deepEqual(JSON.parse(JSON.stringify(api.info(db,row).patchListeners)),[item]);
+  assert.equal(api.info(db,{...row,owner:'someone'}).patchListeners,undefined);
+  assert.equal(await api.main(['wait',patch,'0'],db),3);
+  assert.match(alerts.join(' '),/last-observation #1.*Current state not checked/);
+  assert.equal(db.read(patch).state,'queued');
+  assert.equal(db.listenerOrigin(host).id,opening);
+  assert.equal(db.list().length,2);
+  const obstacle=s=>api.services.obstacle({kind:'patch',mask:3},[left,s]);
+  assert.match(obstacle(host),/A patch needs Edit Mode.*confirm cancellation.*--idle-listener/);
+  assert.doesNotMatch(obstacle({...host,dirty:true}),/--idle-listener/);
+  assert.doesNotMatch(obstacle({...host,idleHost:false}),/--idle-listener/);
+  assert.doesNotMatch(obstacle({...host,scene:'Assets/../Unsafe.unity'}),/--idle-listener/);
+  db.listenerOrigin({...host,playing:false});
+  assert.deepEqual(await plan('both'),[]);
+});
+
+test('patch listener hints include a borrowed host scheduled for restoration without creating a second ticket',async t=>{
+  const {api,db,id,run,runtime}=listenerFixture(t);
+  const plans=[];
+  t.mock.method(console,'log',s=>plans.push(JSON.parse(s)));
+  const pause=runtime.pause;
+  let inspected=false;
+  runtime.pause=async ms=>{
+    if(!inspected&&db.read(id).state==='held'){
+      inspected=true;
+      const before=db.list().length;
+      await api.main(['plan','patch','right'],db);
+      const [item]=plans.at(-1).patchListeners;
+      assert.equal(item.source,'pending-restoration');
+      assert.equal(item.stage,'stopped');
+      assert.equal(item.seq,db.read(id).seq);
+      await api.main(['plan','patch','left'],db);
+      assert.deepEqual(plans.at(-1).patchListeners,[]);
+      assert.equal(db.list().length,before);
+    }
+    return pause(ms);
+  };
+  await run();
+  assert.ok(inspected,db.read(id).reason);
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+});
+
 test('a completed listener ticket is historical evidence, not a live blocker or permission to stop another Play',async t=>{
   const {api,db,runtime,create}=fixture(t,true);
   const host={...ready,side:'right',scene:'Assets/Listening.unity',dirty:false,playing:true,idleHost:true};
@@ -4692,6 +4764,94 @@ test('registered failures reach current contacts while independent cases continu
   }
 });
 
+const generatedSource='Library/Bee/artifacts/1900b0aEDbg.dag/JobEntityGenerator/'+
+  'Unity.Entities.SourceGen.JobEntityGenerator.JobEntityGenerator/Temp/GeneratedCode/Assembly-CSharp/Surface__JobEntity_83210.g.cs';
+const nativeStack=(root,relative=generatedSource,method='Demo.Surface.Render.Execute')=>
+  'System.ArgumentException: Private error detail.\r\n'+
+  'This Exception was thrown from a job compiled with Burst, which has limited exception support.\r\n'+
+  '0x00007ff90712903e (Unity) burst_abort\r\n'+
+  '0x00007ff9175ea733 (bc12) Unity.Entities.ComponentLookup.get_Item (at D:/Tools/Library/PackageCache/Lookup.cs:273)\r\n'+
+  '0x00007ff9175e9d16 (bc12) '+method+' (at '+root.replaceAll('\\','/')+'/'+relative+':29)\r\n'+
+  '0x00007ff90710be5a (Unity) ExecuteJob\r\n\r\n';
+
+for(const mode of ['generated','asset','duplicate','wrong type','other root','missing marker','missing abort',
+  'mixed methods','old stack','other ticket','traversal','domain','native pending','exit zero'])
+test('Burst job evidence stays inside the owning ticket and project: '+mode,async t=>{
+  const {api,db,runtime,root,create}=fixture(t);
+  const id=create('script'),source='Assets/Rendering/Surface.cs';
+  let stack=nativeStack(mode==='other root'?root+'-other':root,
+    mode==='asset'?source:mode==='traversal'?generatedSource.replace('Assembly-CSharp','..'):generatedSource,
+    mode==='wrong type'?'Demo.Other.Render.Execute':undefined);
+  if(mode==='missing marker')stack=stack.replace('compiled with Burst','reported elsewhere');
+  if(mode==='missing abort')stack=stack.replace('burst_abort','other_job');
+  const log=editorLog(t,'EditorCli.log',burstHeader+domainLog(root)+(mode==='old stack'?stack.repeat(12):''));
+  db.sql('INSERT INTO file_claims(side,name,path,owner,tag,expires) VALUES(?,?,?,?,?,?)')
+    .run('project',source.toLowerCase(),source,'renderer','render',Date.now()+60000);
+  let tick;
+  t.mock.method(globalThis,'setInterval',fn=>{tick=fn;return {unref(){}};});
+  t.mock.method(globalThis,'clearInterval',()=>{tick=null;});
+  const matched=['generated','asset','duplicate','wrong type','native pending','exit zero'].includes(mode);
+  const routed=matched&&!['duplicate','wrong type'].includes(mode);
+  runtime.revision=(_spec,shared)=>{
+    shared?.sourceNames?.set(root,new Map([['surface.cs',mode==='duplicate'?null:source]]));
+    return stamp();
+  };
+  runtime.execute=async(_spec,_id,_token,_child,budget)=>{
+    const text=JSON.stringify(budget.guard);
+    assert.doesNotMatch(text,/sourceNames|Surface\.cs/);
+    api.testBoundary(text);
+    if(mode==='other ticket'){
+      log.append(stack.repeat(2));tick();api.testBoundary(text);
+      return {code:0};
+    }
+    if(mode==='old stack')return {code:0};
+    log.append(stack.repeat(2));tick();api.testBoundary(text);
+    if(mode==='domain')log.append('Begin MonoManager ReloadAssembly\n');
+    if(mode==='native pending')db.native(id,token,true);
+    const third=mode==='mixed methods'?stack.replace('Render.Execute','Other.Execute'):stack.replace('175e9d16','17400000');
+    log.append('unrelated output\n'+third.slice(0,-2));tick();api.testBoundary(text);
+    log.append('\r\n');tick();
+    if(matched&&mode!=='exit zero'){
+      assert.throws(()=>api.testBoundary(text),{code:'repeated_editor_exception'});
+      checkPlayRequest({arguments_json:'{"action":"stop"}'},text);
+    }else if(!matched)api.testBoundary(text);
+    return {code:0};
+  };
+  const spec={kind:'script',test:true,mask:1};
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id);
+  assert.equal(row.state,mode==='native pending'?'review':matched?'failed':'succeeded',row.reason);
+  const info=api.info(db,row);
+  if(mode==='other ticket'){
+    const next=create('script');
+    runtime.execute=async(_spec,_id,_token,_child,budget)=>{
+      log.append(stack.repeat(2));tick();api.testBoundary(JSON.stringify(budget.guard));
+      return {code:0};
+    };
+    await api.work(db,next,token,spec,runtime);
+    assert.equal(db.read(next).state,'succeeded',db.read(next).reason);
+    assert.equal(testNotices(db,['project'],'renderer').length,0);
+  }
+  if(!matched){assert.equal(info.repeatedExceptions,undefined);return;}
+  const [finding]=info.repeatedExceptions;
+  assert.equal(finding.burst,true);
+  assert.equal(finding.count,3);
+  assert.equal(finding.path,routed?source:generatedSource);
+  assert.equal(finding.line,mode==='asset'?29:undefined);
+  assert.equal(finding.generatedLine,mode==='asset'?undefined:29);
+  assert.equal(finding.generatedPath,routed&&mode!=='asset'?generatedSource:undefined);
+  const [notice]=testNotices(db,['project'],'renderer');
+  assert.equal(notice.mine,routed);
+  assert.equal(notice.burst,true);
+  assert.doesNotMatch(JSON.stringify(notice),/Private|single-project-fixture|0x0000|sha256/);
+  assert.doesNotMatch(row.reason,/undefined|Private/);
+  if(mode!=='asset'&&mode!=='native pending'){
+    assert.match(row.reason,/generated .*\.g\.cs:29/);
+    assert.doesNotMatch(row.reason,/Surface\.cs:29/);
+  }
+  assert.equal(info.burst[0].state,'clear'); // no BC compiler diagnostic
+});
+
 const projectStack=root=>'InvalidOperationException: Deliver.Receiver uses unsafe Pointers which is not allowed. Private detail\r\n'+
   '  at Demo.Render.OnUpdate (string input) [0x00139] in '+path.join(root,'Assets/Drop.cs')+':93 \r\n\r\n';
 
@@ -5067,6 +5227,9 @@ test('test source checks include bytes even if a rewrite preserves size and modi
   t.mock.method(fs,'fstatSync',()=>({size:3}));
   t.mock.method(fs,'closeSync',()=>{});
   const prior=inputRevision(roots,{test:true});
+  const shared={sourceNames:new Map()};
+  assert.equal(inputRevision(roots,{test:true},shared),prior);
+  assert.equal(shared.sourceNames.get(roots[0]).get('a.cs'),'Assets/A.cs');
   bytes=Buffer.from('new');
   assert.notEqual(prior,inputRevision(roots,{test:true}));
 });

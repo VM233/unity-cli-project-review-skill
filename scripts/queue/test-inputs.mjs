@@ -34,6 +34,10 @@ export function inputRevision(roots,spec,shared){
   const buffer=spec.test?Buffer.allocUnsafe(1024*1024):null;
   let count=0,chars=0,bytes=0;
   for(const root of roots){
+    // Piggyback on this admission's existing C# inventory. Ambiguous
+    // names and over-budget inventories never route a generated stack.
+    let contacts=shared?.sourceNames&&new Map();
+    const assets=path.join(root,'Assets')+path.sep;
     const stack=['Assets','ProjectSettings','Packages'].map(key=>[path.join(root,key),0]);
     while(stack.length){
       const [dir,depth]=stack.pop();
@@ -66,6 +70,11 @@ export function inputRevision(roots,spec,shared){
             hash.update('file\0'+file+'\n');
             destination.update(stat.ino+'\0'+stat.ctimeNs+'\0');
           }
+          if(contacts&&file.startsWith(assets)&&/\.cs$/i.test(entry.name)){
+            const name=entry.name.toLowerCase();
+            if(contacts.size>=32768)contacts=null;
+            else contacts.set(name,contacts.has(name)?null:'Assets/'+file.slice(assets.length).split(path.sep).join('/'));
+          }
           const identity=file+'\0'+stat.size+'\0'+stat.mtimeNs+'\n';
           destination.update(identity);
           if(metadata&&destination===hash)metadata.update(identity);
@@ -76,6 +85,7 @@ export function inputRevision(roots,spec,shared){
         }
       }finally{stream.closeSync();}
     }
+    if(contacts)shared.sourceNames.set(root,contacts);
   }
   if(metadata)shared.metadata=metadata.digest('hex');
   return hash.digest('hex')+'.'+sources.digest('hex');

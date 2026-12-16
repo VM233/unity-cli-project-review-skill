@@ -1,7 +1,7 @@
 // Share case names only through a registered project binding. A declaration
 // identifies a contact point, never causality, ownership or permission to edit.
 import {createHash} from 'node:crypto';
-import {validSource,exceptionReader} from './repeated-exceptions.mjs';
+import {validSource,exceptionReader,sourceHint} from './repeated-exceptions.mjs';
 
 const label=name=>typeof name==='string'&&/^[A-Za-z0-9_][\w.-]{0,79}$/.test(name);
 const has=(db,name)=>db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
@@ -68,12 +68,12 @@ export function exceptions(db,id){
 
 // The worker remains the owner of the complete scan, including cases whose
 // child exits zero or misses the next safe boundary. Timers never dispatch CLI.
-export function watchExceptions(db,id,logs,masks){
+export function watchExceptions(db,id,logs,masks,sourceNames){
   if(!logs.length)return;
   let returnedAt;
   const readers=logs.map(({root,cursor})=>{
-    const entry={side:cursor.side};
-    entry.poll=exceptionReader(root,cursor,first=>{entry.first=first;});
+    const entry={side:cursor.side,index:sourceNames?.get(root)};
+    entry.poll=exceptionReader(root,cursor,first=>{entry.first=sourceHint(first,entry.index);});
     return entry;
   });
   function sample(final){
@@ -99,7 +99,7 @@ export function watchExceptions(db,id,logs,masks){
       entry.confirmed??={...observed(),count:report.count};
       report.timing={firstProjectStack:entry.observed,confirmed:entry.confirmed,
         ...(returnedAt?{scriptReturnedAt:returnedAt,finalCountAt:now}:{})};
-      recordException(db,id,report,mask);
+      recordException(db,id,sourceHint(report,entry.index),mask);
       entry.count=report.count;
       entry.next=now+5000;
     }
@@ -112,12 +112,13 @@ export function watchExceptions(db,id,logs,masks){
 // A digest identifies an exact stack, including older receipts. Expose
 // fixed identifiers only. Never reread another owner's log for a warning.
 function exceptionDetail(report){
-  const {exception,line,count,method,jobField,sha256}=report;
+  const {exception,line,count,method,jobField,sha256,burst,generatedPath,generatedLine}=report;
   const fingerprint=sha256?createHash('sha256').update(sha256).digest('hex').slice(0,20):undefined;
-  return {exception,line,count,method,jobField,fingerprint};
+  return {exception,line,count,method,jobField,fingerprint,burst,generatedPath,generatedLine};
 }
 
 function contacts(db,side,path,now){
+  if(!validSource(path))return [];
   return db.sql('SELECT owner,tag FROM file_claims WHERE side=? AND name=? AND expires>? ORDER BY owner')
     .all(side,path.toLowerCase(),now);
 }

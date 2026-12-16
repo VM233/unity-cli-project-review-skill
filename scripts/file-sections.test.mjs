@@ -145,6 +145,7 @@ for(const mode of ['recheck','new','existing','duplicate','deleted','rewrite']){
       assert.equal(conflict.path,file);
       assert.equal(conflict.baseLine,mode==='rewrite'?1191:2147);
       assert.match(conflict.reason,mode==='duplicate'?/repeated/:mode==='deleted'?/deleted/:/budget/);
+      if(mode==='duplicate')assert.match(conflict.reason,/files lines.*exact replacement rows.*comma-separated/);
       if(mode==='rewrite'){
         const preview=await linePreview(db,'third',await inspectLines(roots,[side,file,after],read));
         assert.deepEqual(preview.blockedLines,[1191,2148]);

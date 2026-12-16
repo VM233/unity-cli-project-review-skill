@@ -9,7 +9,7 @@ import {createUnityCliClient,UnityCliError} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {MiB,availableBytes,minimumFree,recoveredFree,waitForHeadroom} from './compile-budget.mjs';
 import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait} from './compiler-timing.mjs';
-import {listenerIssue,outsidePlay,idlePlay} from './listener.mjs';
+import {listenerIssue,outsidePlay,idlePlay,patchAdvice} from './listener.mjs';
 import {alive} from './store.mjs';
 import {casePlan} from './test-notices.mjs';
 import {collectCompilerErrors,pipelineStamp} from './compiler-errors.mjs';
@@ -441,6 +441,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
               '. Requested compilation includes '+s.side+'. Wait for Edit Mode. If the listener already has the intended inputs, '+
               'a new verify '+peer+' '+spec.kind+' request can reuse it after an idle check.';
             return detail+'. This test requires Edit Mode.';
+          }
+          if(spec.kind==='patch'){
+            const advice=s.dirty===false&&masks.both===3&&inspectHost&&patchAdvice(s.side,s.scene);
+            return detail+'. '+(advice||'A patch requires Edit Mode. Wait for the listener to exit normally.');
           }
           if(spec.kind==='edit'&&spec.mask===3&&s.dirty===false&&s.scene&&inspectHost)
             return detail+'. If authorized, use begin both --exclusive --idle-listener '+s.side+' '+s.scene+

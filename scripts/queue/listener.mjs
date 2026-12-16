@@ -6,6 +6,42 @@ import {verifyFailedListener} from './listener-recovery.mjs';
 export const outsidePlay='in Play Mode or hosting a world (outside this queue, origin unknown)';
 export const idlePlay='verified idle listener in Play Mode';
 
+// A prior observation can guide submission. Never probe, stop or certify an
+// Editor from this path. Only the paired admission flow can acquire a host.
+export function patchAdvice(side,scene){
+  if(!/^[A-Za-z][\w-]{0,63}$/.test(side)||!scene?.startsWith('Assets/')||!scene.endsWith('.unity')||
+     scene.split('/').some(p=>!p||/^[. ]|[. ~]$|[\\:*?"<>|\x00-\x1f]/.test(p)))return;
+  const target=/^[\w./-]+$/.test(scene)?scene:"'"+scene.replaceAll("'","''")+"'";
+  return 'A patch needs Edit Mode and cannot borrow a listener. Wait for normal exit. '+
+    'To replace your own unstarted patch, confirm cancellation first. If authorized, use begin both --exclusive --idle-listener '+
+    side+' '+target+' --wait, take <id> when ready, recheck the original source and apply only while held, then finish <id> compile.';
+}
+
+export function patchListeners(db,masks,mask){
+  const found=new Map();
+  for(const [table,live] of [['listener_handoffs',true],['listener_origins',false]]){
+    if(!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table))continue;
+    const rows=live?db.sql("SELECT h.side,h.scene,h.stage,j.seq FROM listener_handoffs h JOIN jobs j USING(id) "+
+      "WHERE j.finished IS NULL AND h.stage<>'restored' ORDER BY j.seq DESC").all():
+      db.sql('SELECT o.side,o.scene,o.observed,j.seq FROM listener_origins o JOIN jobs j USING(id)').all();
+    for(const {side,scene,seq,observed,stage} of rows){
+      if(found.has(side)||!(masks[side]&mask))continue;
+      const advice=patchAdvice(side,scene);
+      if(advice)found.set(side,{side,scene,seq,observed,stage,source:live?'pending-restoration':'last-observation',advice});
+    }
+  }
+  if(found.size)return [...found.values()];
+}
+
+export function warnPatchListeners(items,reported=new Set()){
+  for(const item of items??[]){
+    const key=['patch',item.side,item.seq,item.source].join('/');
+    if(reported.has(key))continue;
+    reported.add(key);
+    console.error('Possible listener on '+item.side+' ('+item.source+' #'+item.seq+'). Current state not checked. '+item.advice);
+  }
+}
+
 export function listenerIssue({side,scene},states,before,requirePlaying=false){
   if(states.length!==2||!states.some(s=>s.side===side)||!states.some(s=>s.side!==side))
     throw Error('Check both Editors before changing an idle listener.');

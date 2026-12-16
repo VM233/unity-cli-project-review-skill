@@ -372,7 +372,7 @@ function locateUnchanged(delta,mapping,a,b){
       line+=r.newCount-r.oldCount;
     }
     if(a[baseLine-1]!==b[line-1]||selected.get(a[baseLine-1])!==2)
-      throw lineError(baseLine,'Ambiguous or repeated content.');
+      throw lineError(baseLine,'Ambiguous or repeated content. If the range includes unchanged context, use files lines with only the exact replacement rows (comma-separated). Do not omit any intended edits.');
     return line;
   });
 }
