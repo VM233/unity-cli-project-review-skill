@@ -7169,6 +7169,60 @@ test('private batch repair finishes before the other Editor leaves its reload: '
   assert.equal(round,drift?1:2);
 });
 
+for(const kind of ['migration','edit'])test('blocked '+kind+' offers poll without writers and only record actual review transitions',t=>{
+  const {db}=fixture(t,true);
+  const add=(kind,mask,who)=>{
+    const id=db.create({kind,mask,token,who,version:null});
+    assert.ok(db.register(id,token));
+    return id;
+  };
+  const running=(mask,who)=>{
+    const id=add('script',mask,who);
+    assert.ok(db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,null));
+    return id;
+  };
+  const left=running(1,'left-runner'),right=running(2,'right-runner');
+  const both=add(kind,3);
+  const later=add('patch',1,'writer');
+  const wait=()=>db.sql('SELECT * FROM offer_waits WHERE id=?').get(both);
+  const write=t.mock.method(db,'transaction');
+  function checkReadOnly(){
+    const count=write.mock.callCount();
+    for(let i=0;i<120;i++){
+      assert.equal(db.claim(both,token,true),false);
+      assert.equal(db.claim(later,token),false);
+    }
+    assert.equal(write.mock.callCount(),count);
+    assert.equal(db.read(both).state,'queued');
+  }
+  checkReadOnly();
+  assert.equal(wait(),undefined);
+  // An unrelated second blocker going to review cannot accrue any credit.
+  db.complete(right,'review',{});
+  checkReadOnly();
+  assert.equal(wait(),undefined);
+  db.complete(left,'review',{});
+  assert.equal(db.claim(both,token,true),false);
+  assert.equal(wait().blocker,left);
+  const paused=wait();
+  checkReadOnly();
+  assert.deepEqual(wait(),paused);
+  db.complete(left,'failed',{},['review']);
+  assert.equal(wait().blocker,null);
+  assert.equal(db.claim(both,token,true),false);
+  assert.equal(wait().blocker,right);
+  // The blocked pair cannot keep an eligible single-role patch out.
+  assert.ok(db.claim(later,token));
+  assert.equal(db.claim(both,token,true),false);
+  assert.equal(wait().blocker,right);
+  db.complete(right,'failed',{},['review']);
+  assert.equal(wait().blocker,null);
+  assert.equal(db.claim(both,token,true),false);
+  db.complete(later,'cancelled',{},['checking']);
+  assert.ok(db.claim(both,token,true));
+  assert.equal(db.read(both).state,'checking');
+});
+
 test('busy waiters skip write locks and history while the other role keeps dispatching',t=>{
   const {db,create}=fixture(t,true);
   for(let i=0;i<64;i++)db.complete(create('compile','history'),'succeeded',{code:0},['queued']);

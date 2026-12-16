@@ -818,12 +818,15 @@ export function createStore(directory,allMask,roots={}){
         .run(id,owner,digest(token),process.pid).changes===1;
     }
     claim(id,token,offer=false){
-      // Ordinary waiters cannot acquire a currently occupied role. Avoid
-      // contending with compiler receipts for a write lock every half second.
-      // This can only decline. Offers still need transactional review credit.
-      if(!offer&&this.sql(`SELECT 1 FROM jobs w JOIN jobs h ON (w.mask & h.mask)<>0
+      // Use the same first occupied role as blocker(). An offer needs a
+      // write only on a review transition, not every half second while a
+      // script runs. This snapshot can only decline, never grant or credit.
+      const busy=this.sql(`SELECT CASE WHEN h.state='review' THEN h.id END AS review,o.blocker
+        FROM jobs w JOIN jobs h ON (w.mask & h.mask)<>0 LEFT JOIN offer_waits o ON o.id=w.id
         WHERE w.id=? AND w.kind<>'write' AND w.state IN ('queued','waiting') AND h.finished IS NULL
-        AND h.kind<>'write' AND h.state NOT IN ('queued','waiting') LIMIT 1`).get(id))return false;
+        AND h.kind<>'write' AND h.state NOT IN ('queued','waiting') AND h.requested IS NOT 'entry-review'
+        ORDER BY h.seq LIMIT 1`).get(id);
+      if(busy&&(!offer||busy.review===busy.blocker))return false;
       // FIFO among eligible jobs. A younger job may already own the Editor
       // when an older parked ticket wakes up. Never preempt that owner.
       return this.transaction(()=>{
