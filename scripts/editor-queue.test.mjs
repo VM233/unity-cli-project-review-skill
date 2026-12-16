@@ -15,6 +15,7 @@ import {MiB,minimumFree,recoveredFree} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
 import {fileCommand,patchConflicts} from './queue/file-claims.mjs';
 import {compilerNotices} from './queue/compile-notices.mjs';
+import {testNotices,casePlan} from './queue/test-notices.mjs';
 import {heldView,holdSnapshot,holdMessage,reportProgress} from './queue/hold-progress.mjs';
 import {repairSource,finishRepairs} from './queue/migration-repair.mjs';
 import {readManifest,captureManifest,manifestIssue} from './queue/verification-inputs.mjs';
@@ -4588,6 +4589,144 @@ test('lazy Burst evidence blocks the next case, permits teardown and never clear
   assert.equal(report.state,sample==='rotation'?'incomplete':'observed');
   if(sample==='native')assert.equal(row.requested,'native');
   if(sample==='during')assert.match(row.reason,/Burst BC1063/);
+});
+
+test('test contacts require exact roles, source paths and named phases',()=>{
+  const plan=sources=>casePlan('Runner.mjs',sources,{left:'a',right:'b'},{left:1,right:2},1);
+  assert.throws(()=>plan({case:{sources:{right:['Assets/Peer.cs']}}}),/scope/);
+  for(const file of ['Assets/../A.cs','Assets/A.cs:33','C:/Repo/A.cs','Assets/A.cs/./B.cs','Tools/A.cs','Assets/A.txt'])
+    assert.throws(()=>plan({case:{sources:{left:[file]}}}),/relative/);
+  assert.throws(()=>plan({case:{stage:'private message',sources:{left:['Assets/A.cs']}}}),/stage/);
+  assert.throws(()=>plan(Object.fromEntries(Array.from({length:65},(_,i)=>['name'+i,{sources:{left:['Assets/A.cs']}}]))),/64/);
+});
+
+test('registered failures reach current contacts while independent cases continue and keep their own verdicts',async t=>{
+  const {api,db,create,runtime,root}=fixture(t);
+  const source='Assets/Scripts/Fixture.cs';
+  const plan=casePlan('Suite.mjs',{pane:{stage:'thin',sources:{project:[source]}},
+    other:{sources:{project:['Assets/A.cs']}}},{project:root},{project:1},1);
+  const publish=(name,pass,store,id,proof,stage='thin')=>api.reportCase(name,pass,{stage},store,id,proof);
+  const spec={kind:'script',mask:1,test:true,casePlan:plan};
+  const id=create('script'),reader=create('edit','neighbor');
+  db.sql('INSERT INTO file_claims(side,name,path,owner,tag,expires) VALUES(?,?,?,?,?,?)')
+    .run('project',source.toLowerCase(),source,'neighbor','fixture',Date.now()+100000);
+  const inbox=who=>testNotices(db,['project'],who);
+  runtime.execute=async()=>{
+    assert.throws(()=>publish('pane',false,db,id,'invalid'),/settled case/);
+    assert.throws(()=>publish('bad key',false,db,id,token),/case name/);
+    db.native(id,token,true);
+    assert.throws(()=>publish('pane',false,db,id,token),/settled case/);
+    db.native(id,token,false);
+    publish('pane',false,db,id,token);
+    assert.throws(()=>publish('pane',true,db,id,token),/Duplicate/);
+    const [notice]=inbox('neighbor');
+    assert.equal(notice.key,'pane');
+    assert.equal(notice.stage,'thin');
+    assert.equal(notice.state,'running');
+    assert.equal(notice.mine,true);
+    assert.equal(inbox('third')[0].mine,false);
+    assert.deepEqual(notice.files,[{side:'project',path:source,contacts:['neighbor']}]);
+    publish('other',true,db,id,token);
+    publish('private-check',false,db,id,token);
+    assert.equal(db.blocker(db.read(reader)).id,id);
+    return {code:0,output:'private-result'};
+  };
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id),info=api.info(db,row);
+  assert.equal(row.state,'failed',row.reason);
+  assert.equal(info.scriptExitCode,0);
+  assert.deepEqual(info.caseResults,[{key:'pane',passed:false},{key:'other',passed:true},{key:'private-check',passed:false}]);
+  assert.equal(api.info(db,{...row,owner:'third'}).caseResults,undefined);
+  assert.throws(()=>publish('late',true,db,id,token),/settled case/);
+  assert.equal(inbox('neighbor').length,1);
+  const results=[];
+  t.mock.method(console,'log',s=>results.push(JSON.parse(s)));
+  await api.main(['notices','--tests','project'],db);
+  assert.equal(results[0][0].files[0].contacts[0],'neighbor');
+  assert.doesNotMatch(JSON.stringify(inbox('neighbor'))+row.reason+JSON.stringify(results),/private-/);
+  await assert.rejects(api.main(['notices','--tests','unbound'],db),/scope/);
+  db.sql("UPDATE file_claims SET owner='successor'").run();
+  assert.equal(inbox('neighbor')[0].mine,false);
+  assert.equal(inbox('successor')[0].mine,true);
+  db.sql('UPDATE file_claims SET expires=0').run();
+  assert.equal(inbox('successor')[0].mine,false);
+  db.complete(reader,'cancelled',{code:130},['queued']);
+  for(const key of ['elsewhere','other','pane']){
+    const next=create('script');
+    runtime.execute=async()=>{
+      if(key==='elsewhere')publish('pane',false,db,next,token,'unrelated');
+      else publish(key,true,db,next,token);
+      assert.equal(inbox('successor').length,1); // a provisional pass never clears a failure
+      return {code:0};
+    };
+    await api.work(db,next,token,spec,runtime);
+    assert.equal(db.read(next).state,key==='elsewhere'?'failed':'succeeded');
+    assert.equal(inbox('successor').length,key==='pane'?0:1);
+  }
+});
+
+for(const mode of ['repeat','withheld','scattered','stale','native','before','wrong-root'])
+test('repeated project exceptions keep the first stack and cannot be counted as a pass: '+mode,async t=>{
+  const {api,db,create,runtime,root}=fixture(t);
+  const id=create('script'),other=create('edit','neighbor');
+  const file='Assets/Scripts/Notify.cs';
+  const frame=path.join(mode==='wrong-root'?root+'-other':root,file);
+  const stack='InvalidOperationException: Test private exception.\r\nFurther information.\r\n'+
+    '  at Example.Update (Int32 x) [0x0001] in '+frame+':93 \r\n'+
+    'UnityEngine.Debug:LogException(Exception)\r\n\r\n';
+  const log=editorLog(t,'EditorCli.log',burstHeader+domainLog(root)+(mode==='before'?stack.repeat(9):''));
+  const expected=!['before','wrong-root','scattered'].includes(mode);
+  let timer;
+  t.mock.method(globalThis,'setInterval',(fn,ms)=>{
+    assert.equal(ms,1000);
+    timer=fn;
+    return {unref(){}};
+  });
+  t.mock.method(globalThis,'clearInterval',()=>{timer=null;});
+  runtime.execute=async(_spec,_id,_proof,child,budget)=>{
+    const text=JSON.stringify(budget.guard);
+    api.testBoundary(text);
+    log.append('a'.repeat(65530)+'\n'+stack.repeat(2)+stack.slice(0,22));
+    timer();
+    api.testBoundary(text);
+    assert.equal(api.info(db,db.read(id)).repeatedExceptions,undefined);
+    if(mode!=='before')log.append((mode==='scattered'?stack.replace('private','different'):stack).slice(22));
+    if(mode==='native')db.native(id,token,true);
+    timer();
+    if(expected){
+      const [notice]=testNotices(db,['project'],'neighbor');
+      assert.equal(notice.count,3);
+      assert.equal(notice.line,93);
+      assert.equal(notice.files[0].path,file);
+      assert.doesNotMatch(JSON.stringify(notice),/private|Notify.cs:|sha256|identity/);
+      if(mode!=='withheld'){
+        assert.throws(()=>api.testBoundary(text),{code:'repeated_editor_exception'});
+        assert.throws(()=>checkPlayRequest({arguments_json:'{"action":"play"}'},text),{code:'repeated_editor_exception'});
+      }
+      checkPlayRequest({arguments_json:'{"action":"stop"}'},text);
+      log.append(stack.repeat(100));
+    }else api.testBoundary(text);
+    assert.equal(db.writeBlocker(1).id,id);
+    if(mode==='stale')runtime.assemblies=()=>stamp('x');
+    return {code:0,output:'existing partial results'};
+  };
+  await api.work(db,id,token,{kind:'script',mask:1,test:true},runtime);
+  const row=db.read(id),info=api.info(db,row);
+  assert.equal(timer,null);
+  assert.equal(row.state,mode==='native'?'review':mode==='stale'?'stale':expected?'failed':'succeeded',row.reason);
+  assert.equal(info.scriptExitCode,0);
+  if(!expected)return;
+  assert.equal(info.repeatedExceptions[0].count,103);
+  assert.equal(db.writeBlocker(1)?.id===id,mode==='native');
+  assert.equal(testNotices(db,['project'],'neighbor').length,Number(mode!=='stale'));
+  assert.equal(api.info(db,{...row,owner:'neighbor'}).repeatedExceptions,undefined);
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  await api.main(['stack',id,'project'],db);
+  assert.equal(output[0].stack,stack);
+  await assert.rejects(api.main(['stack',other,'project'],db),/another conversation/);
+  log.rotate();
+  await assert.rejects(api.main(['stack',id,'project'],db),/no longer/);
 });
 
 test('a Burst diagnostic split across admission and a delayed Play request never reaches the CLI',async t=>{

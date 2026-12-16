@@ -239,7 +239,10 @@ export class UnityCliClient {
     if (command === 'vm_auto_editor_play_mode' && process.env.UNITY_QUEUE_TEST_INPUTS) {
       const {checkPlayRequest} = await import('./queue/test-inputs.mjs');
       try { checkPlayRequest(source, process.env.UNITY_QUEUE_TEST_INPUTS); }
-      catch (error) { throw new UnityCliError(error.code === 'burst_compile_error' ? error.code : 'stale_test_inputs', error.message); }
+      catch (error) {
+        const code = ['burst_compile_error', 'repeated_editor_exception'].includes(error.code) ? error.code : 'stale_test_inputs';
+        throw new UnityCliError(code, error.message);
+      }
     }
     const owner = await this.command('vm_automation_call', {
       command, ...source,

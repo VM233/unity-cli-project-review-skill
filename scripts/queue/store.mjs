@@ -234,6 +234,14 @@ export function createStore(directory,allMask,roots={}){
           id TEXT REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,site TEXT NOT NULL,
           signature TEXT,PRIMARY KEY(id,side)
         );
+        CREATE TABLE IF NOT EXISTS test_cases(
+          id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,entry TEXT NOT NULL,name TEXT NOT NULL,
+          passed INTEGER NOT NULL,files TEXT NOT NULL,observed INTEGER NOT NULL,PRIMARY KEY(id,name)
+        );
+        CREATE TABLE IF NOT EXISTS test_exceptions(
+          id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,summary TEXT NOT NULL,
+          PRIMARY KEY(id,side)
+        );
         CREATE TABLE IF NOT EXISTS test_reports(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           script_code INTEGER,evidence TEXT,plan TEXT,released INTEGER
@@ -1232,7 +1240,7 @@ export function createStore(directory,allMask,roots={}){
         return result;
       }catch(error){
         const rejectedLocally=!dispatched&&error instanceof UnityCliError&&
-          ['invalid_deadline','invalid_argv','invalid_native_arguments','client_request_limit','stale_test_inputs','outside_test_scope','burst_compile_error'].includes(error.code);
+          ['invalid_deadline','invalid_argv','invalid_native_arguments','client_request_limit','stale_test_inputs','outside_test_scope','burst_compile_error','repeated_editor_exception'].includes(error.code);
         if(rejectedLocally&&error.code==='stale_test_inputs')
           db.sql('UPDATE refresh_windows SET pending=2 WHERE id=?').run(id);
         if(rejectedLocally||error.code==='automation_failed')settled();

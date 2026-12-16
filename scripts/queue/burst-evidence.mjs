@@ -2,6 +2,7 @@
 // the current Editor process and loaded domain, not the last queue ticket.
 import fs from 'node:fs';
 import {startupTrace} from './test-context.mjs';
+import {exceptionReader,exceptionMessage} from './repeated-exceptions.mjs';
 import path from 'node:path';
 import {boundary,withLog,readLogDelta,startEvidence} from './test-evidence.mjs';
 
@@ -128,7 +129,15 @@ export function testBoundary(text=process.env.UNITY_QUEUE_TEST_INPUTS){
     const key=JSON.stringify([root,cursor.identity,cursor.offset,cursor.hash]);
     const last=progress.get(key);
     if(last?.error)throw last.error;
+    const poll=last?.poll??exceptionReader(root,cursor);
+    const finding=poll();
+    if(finding){
+      const error=Object.assign(Error(exceptionMessage(finding)),{code:'repeated_editor_exception'});
+      progress.set(key,{error});
+      throw error;
+    }
     const from=last?.cursor??cursor;
+    progress.set(key,{poll,cursor:from});
     const tail=startEvidence(root,cursor.side,undefined,cursor.name);
     const report=burstSince(root,from);
     if(report.state!=='clear'){
@@ -137,6 +146,6 @@ export function testBoundary(text=process.env.UNITY_QUEUE_TEST_INPUTS){
       throw error;
     }
     if(!tail.missing&&tail.identity===cursor.identity&&tail.offset>=from.offset&&!tail.partial)
-      progress.set(key,{cursor:tail});
+      progress.set(key,{cursor:tail,poll});
   }
 }

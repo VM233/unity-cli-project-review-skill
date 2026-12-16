@@ -11,6 +11,7 @@ import {MiB,availableBytes,minimumFree,recoveredFree,waitForHeadroom} from './co
 import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait} from './compiler-timing.mjs';
 import {listenerIssue,outsidePlay,idlePlay} from './listener.mjs';
 import {alive} from './store.mjs';
+import {casePlan} from './test-notices.mjs';
 import {collectCompilerErrors,pipelineStamp} from './compiler-errors.mjs';
 
 // A launch guard, not a measurement of Unity's peak RSS. The cap is always
@@ -136,7 +137,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     action.validate?.(args);
     if(action.prepare&&(kind==='script'||kind==='open'||action.test||action.verify||action.allowHost||action.releaseHost))
       throw Error('A preparation action must be a standalone Edit Mode publisher.');
-    return {kind,mask,file,args,release,watch,...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
+    const plan=casePlan(key,contract.caseSources,roots,masks,mask);
+    return {kind,mask,file,args,release,watch,...(plan?{casePlan:plan}:{}),...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
       allowHost:action.allowHost?.(args)===true,releaseHost:action.releaseHost?.(args)===true};
   }
 
