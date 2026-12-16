@@ -3,7 +3,7 @@
 import {resumeCandidate} from './listener-recovery.mjs';
 import {incomingSections} from './file-sections.mjs';
 import {restartAdvice} from './review-resolution.mjs';
-import {repairInfo} from './migration-repair.mjs';
+import {repairInfo,repairWaitReason} from './migration-repair.mjs';
 
 const has=(db,name)=>!!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 const delay=300000;
@@ -57,13 +57,13 @@ export function watchMine(db,roles,who){
     const b=db.blocker(row);
     const blockingReview=b?.state==='review'?reviewView(db,db.read(b.id),roles,who):undefined;
     const repairs=row.kind==='migration'&&row.state==='finishing'&&row.requested==='final'?
-      repairInfo(db,db.read(row.id))?.filter(r=>r.state==='open'):undefined;
+      repairInfo(db,db.read(row.id))?.filter(r=>r.state==='open'||r.state==='needs-root'):undefined;
     return {id:row.id,seq:row.seq,kind:row.kind,state:row.state,review,blockingReview,repairs,
       expiresAt:row.state==='ready'?Number(row.requested):undefined};
   });
   const waitReason=tickets.some(t=>t.state==='ready')?'ready':tickets.some(t=>t.review)?'review':
-    tickets.some(t=>t.repairs?.length)?'repair':sectionRequests?'section-request':tickets.some(t=>t.blockingReview)?'blocking-review':
-    tickets.length?undefined:'idle';
+    repairWaitReason(tickets.flatMap(t=>t.repairs??[]))??
+    (sectionRequests?'section-request':tickets.some(t=>t.blockingReview)?'blocking-review':tickets.length?undefined:'idle');
   return {waitReason,tickets,sectionRequests};
 }
 export function reviews(db,roles,scope,who,now=Date.now()){

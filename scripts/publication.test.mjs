@@ -235,6 +235,43 @@ test('one reservation covers a shared commit, the exact pin and both parent comm
   assert.equal((await mine('status')).active.length,0);
 });
 
+for(const mode of ['rename','retire','omitted deletion','late deletion'])
+test('deleted paths stay in the reviewed diff and cannot count as live consumers: '+mode,async t=>{
+  const {mine,begin,stage,commit,a,b}=fixture(t),{id}=await begin();
+  stage();
+  const removed='Assets/OldHost.cs',zero='0'.repeat(40);
+  const [deletion]=parseChanges(':100644 000000 '+sha(3)+' '+zero+' D\0'+removed+'\0');
+  if(mode==='late deletion'){
+    const {review}=await mine('check',id,...plan);
+    b.staged[1]={...deletion,path:consumer};
+    commit(a,b);
+    const result=await mine('verify',id,review,...plan);
+    assert.equal(result.verified,undefined);
+    assert.ok(result.conflicts.some(c=>c.reason==='consumer-deleted'&&c.path===consumer));
+    assert.ok(result.conflicts.some(c=>c.reason==='review-mismatch'));
+    return;
+  }
+  if(mode==='retire')b.staged.pop();
+  if(mode==='rename')Object.assign(b.staged[1],{kind:'A',fromMode:'000000',from:zero});
+  b.staged.push(deletion);
+  const withDeletion=[...(mode==='retire'?plan.slice(0,4):plan),'--consumer','second',removed];
+  const rejected=await mine('check',id,...withDeletion);
+  assert.equal(rejected.review,undefined);
+  assert.equal(rejected.conflicts.length,1);
+  const [conflict]=rejected.conflicts;
+  assert.equal(conflict.reason,'consumer-deleted');
+  assert.equal(conflict.path,removed);
+  assert.match(conflict.advice,/--consumer.*rename.*--no-consumer second/);
+  const declarations=mode==='retire'?[...plan.slice(0,4),'--no-consumer','second']:plan;
+  const {review}=await mine('check',id,...declarations);
+  assert.ok(review);
+  if(mode==='omitted deletion')b.staged.pop();
+  commit(a,b);
+  const result=await mine('verify',id,review,...declarations);
+  if(mode==='omitted deletion')assert.equal(result.conflicts[0].reason,'review-mismatch');
+  else assert.equal(result.verified,true);
+});
+
 for(const [issue,reason] of [
   ['no declaration','declare-consumers'],['no consumer','consumer-not-in-same-change'],
   ['wrong link','unexpected-gitlink'],['missing parent','parent-gitlink-mismatch'],

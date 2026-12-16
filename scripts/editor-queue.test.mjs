@@ -4112,6 +4112,47 @@ const burstLine='(0,0): Burst error BC1063: Unsupported parameter in function Ex
 const domainLog=(root,extra='')=>'Begin MonoManager ReloadAssembly\nPipeline: Descriptor written to '+
   path.join(root,'Library','Pipeline','.unity-pipeline-port')+'\n'+extra+'Domain Reload Profiling: 132ms\n';
 
+for(const kind of ['script','suite'])test('changed queued entry reports both hashes only to the owner before dispatch: '+kind,async t=>{
+  const {api,db,runtime,root}=fixture(t,true,{actions:{suite:{test:true,file:'Suite.mjs',scope:'left'}}});
+  const file=path.join(root,'Tools','Suite.mjs'),spec={kind,test:true,mask:1,file,build:1,args:['private-case']};
+  let body='original',reads=0;
+  const read=fs.readFileSync;
+  t.mock.method(fs,'statSync',()=>({size:body.length}));
+  t.mock.method(fs,'readFileSync',(name,...args)=>{
+    if(name!==file)return read(name,...args);
+    reads++;
+    return Buffer.from(body);
+  });
+  const queuedSha256=api.services.entryRevision(spec);
+  const id=db.create({...spec,version:queuedSha256,token});
+  body='another case changed';
+  const observedSha256=createHash('sha256').update(body).digest('hex');
+  runtime.compile=runtime.execute=async()=>assert.fail('stale test dispatched');
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id),expected={path:'Tools/Suite.mjs',queuedSha256,observedSha256};
+  assert.equal(row.state,'stale',row.reason);
+  assert.equal(row.started,null);
+  assert.match(row.reason,/test entry changed/);
+  assert.equal(api.info(db,{...row,owner:'other'}).entryChange,undefined);
+  assert.equal(api.info(db,row,false).entryChange,undefined);
+  const log=[];
+  t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
+  t.mock.method(console,'error',()=>{});
+  body='changed after refusal';
+  await api.main(['status',id],db);
+  assert.equal(await api.main(['wait',id,'0'],db),1);
+  assert.equal(log.length,2);
+  for(const item of log){
+    assert.deepEqual(item.entryChange,expected);
+    assert.doesNotMatch(JSON.stringify(item),/private-case|single-project-fixture|another case changed/);
+  }
+  assert.equal(reads,2);
+  db.sql('UPDATE jobs SET owner=? WHERE id=?').run('other',id);
+  assert.equal(db.entryChange(id),undefined);
+  db.sql('DELETE FROM jobs WHERE id=?').run(id);
+  assert.equal(db.sql('SELECT count(*) AS n FROM test_entry_changes').get().n,0);
+});
+
 function startupLog(root,{lifecycle='Start',detail='sensitive exception message',source=root,method='Library.Decode'}={}){
   return 'InvalidDataException: '+detail+'\n'+
     '  at Demo.'+method+' (System.String privateArg) [0x0002c] in '+path.join(source,'Assets','Library.cs')+':139 \n'+
@@ -5016,7 +5057,8 @@ test('private repair roots are explicit per role and compatible with an idle lis
     assert.throws(()=>api.dispatchSpec('migration',bad),/private source/);
 });
 
-for(const mode of ['compile','reload','late','dirty','unregistered','checkpoint','other input','peer input','target','metadata','I/O failure'])
+for(const mode of ['compile','reload','late','dirty','unregistered','declare during reload','candidate closed','other declared side',
+  'exclusive listener','checkpoint','other input','peer input','target','metadata','I/O failure'])
 test('private repair during a staggered paired migration: '+mode,async t=>{
   const f=patchFixture(t,true);
   const {db,api,files,projects,id,runtime,run,calls,spec,left,other,original}=f;
@@ -5026,7 +5068,11 @@ test('private repair during a staggered paired migration: '+mode,async t=>{
   const config={roots:projects,masks:{left:1,right:2}};
   const bytes=(name=source,side='left')=>Buffer.from(JSON.stringify([{side,path:name,find:'class A',replace:'class Fixed'}]));
   const apply=(pass,body=bytes(),services=runtime)=>repairSource(db,id,pass,body,config,services);
-  if(mode!=='unregistered')spec.repairRoots={left:'Assets/Scripts'};
+  const deferred=['unregistered','declare during reload','candidate closed'].includes(mode);
+  const slowReload=mode==='reload'||mode==='declare during reload';
+  if(mode==='exclusive listener')spec.exclusiveListener=true;
+  else if(mode==='other declared side')spec.repairRoots={right:'Assets/Scripts'};
+  else if(!deferred)spec.repairRoots={left:'Assets/Scripts'};
   const peer=Promise.withResolvers(),slow=Promise.withResolvers();
   const launched=[],checked=[],events=[];
   let rounds=0,child,late;
@@ -5046,7 +5092,7 @@ test('private repair during a staggered paired migration: '+mode,async t=>{
     }
   };
   runtime.inspectEditors=async(mask,step,options)=>{
-    if(step&&mask===2&&mode==='reload'&&rounds===1){await peer.promise;}
+    if(step&&mask===2&&slowReload&&rounds===1){await peer.promise;}
     return inspect(mask,step,options);
   };
   runtime.revision=task=>task.kind!=='compile'?null:JSON.stringify([...files].filter(([file])=>
@@ -5055,7 +5101,7 @@ test('private repair during a staggered paired migration: '+mode,async t=>{
     resources:{...enough,free:1},manual:()=>false,launch(_,args){
       const first=args.includes(projects.left);
       launched.push(first?'left':'right');
-      if(rounds===1&&!first&&mode!=='reload')return fakeProcess(24,peer.promise);
+      if(rounds===1&&!first&&!slowReload)return fakeProcess(24,peer.promise);
       const error={command:'recompile',success:false,data:{status:'completed',failed:true,compiling:false,
         summary:{errors:1,warnings:0},errors:[{message:'Assets\\Scripts\\One.cs(57,105): error CS1503: wrong argument'},
           {file:'Assets/Shared/Peer.cs',line:40,code:'CS1061',message:'unrelated'}]}};
@@ -5069,11 +5115,67 @@ test('private repair during a staggered paired migration: '+mode,async t=>{
     assert.equal(db.claim(other,token),false);
     assert.equal(db.writeBlocker(1).id,id);
     assert.deepEqual(calls,['stop']);
-    const offers=api.info(db,db.read(id)).repairs;
-    if(['checkpoint','unregistered'].includes(mode)){
+    let offers=api.info(db,db.read(id)).repairs;
+    if(deferred){
+      const [{state,candidate,pass,command,declare}]=offers;
+      assert.equal(state,'needs-root');
+      assert.equal(pass,undefined);
+      assert.equal(command,undefined);
+      assert.deepEqual(declare.slice(0,4),['repair-root',id,candidate,'left']);
+      assert.equal(api.info(db,{...db.read(id),owner:'other'}).repairs,undefined);
+      await assert.rejects(apply(candidate),/No matching/);
+      const log=[];
+      t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
+      t.mock.method(console,'error',()=>{});
+      for(const wait of [['wait',id,'0','--until-repair'],['reviews','watch','--mine','0']]){
+        assert.equal(await api.main(wait,db),3);
+        assert.equal(log.pop().waitReason,'repair-root');
+      }
+      const register=(dir='Assets/Scripts',role='left',key=candidate)=>api.main(['repair-root',id,key,role,dir],db);
+      await assert.rejects(register('Assets'),/private source directory/);
+      await assert.rejects(register('Assets/../Scripts'),/private source directory/);
+      await assert.rejects(register('Assets/Script'),/no reported/);
+      await assert.rejects(register('Assets/Scripts','right'),/No matching/);
+      await assert.rejects(register(undefined,'left','old candidate'),/No matching/);
+      if(mode==='candidate closed'){
+        const stat=fs.lstatSync;
+        t.mock.method(fs,'lstatSync',(file,...args)=>{
+          if(file===path.dirname(target)){
+            assert.equal(db.db.isTransaction,false);
+            db.sql("UPDATE migration_repairs SET state='closed' WHERE id=?").run(id);
+          }
+          return stat(file,...args);
+        });
+        await assert.rejects(register(),/expired/);
+      }
+      if(mode==='declare during reload'){
+        const setOwner=db.sql('UPDATE jobs SET owner=? WHERE id=?');
+        setOwner.run('another',id);
+        await assert.rejects(register(),/another conversation/);
+        setOwner.run(api.owner,id);
+        const nested=path.join(projects.left,'Assets/Scripts/.git');
+        files.set(nested,'gitdir');
+        await assert.rejects(register(),/nested repository/);
+        files.delete(nested);
+        assert.equal(await register(),0);
+        const result=log.pop();
+        assert.equal(result.state,'open');
+        assert.notEqual(result.pass,candidate);
+        assert.deepEqual(result.paths,[source]);
+        assert.deepEqual(result.command,['repair',id,result.pass]);
+        await assert.rejects(apply(candidate),/No matching/);
+        await assert.rejects(register(),/No matching/);
+        offers=api.info(db,db.read(id)).repairs;
+        assert.equal(offers[0].pass,result.pass);
+      }
+    }
+    if(['checkpoint','exclusive listener','other declared side'].includes(mode)){
       assert.equal(offers,undefined);
+    }else if(['candidate closed','unregistered'].includes(mode)){
+      assert.equal(files.get(target),original);
     }else{
       const [{pass,paths}]=offers;
+      await assert.rejects(api.main(['repair-root',id,pass,'left','Assets/Shared'],db),/No matching/);
       assert.deepEqual(paths,[source]);
       assert.equal(api.info(db,db.read(id),false).repairs,undefined);
       assert.equal(db.read(child).state,'queued');

@@ -20,12 +20,13 @@ const batchMarker='{"batch":true}';
 
 function locations(root,dir,diagnostics){
   if(!(diagnostics?.errors>0))return [];
-  return [...new Set(compilerSites(root,diagnostics).map(s=>s.path).filter(file=>file.startsWith(dir+'/')))];
+  return [...new Set(compilerSites(root,diagnostics).map(s=>s.path).filter(file=>
+    file.split('/').length<=64&&(dir?file.startsWith(dir+'/'):file.lastIndexOf('/')>'Assets'.length)))];
 }
 
-function checkPrivate(root,file){
+function checkPrivateDirectory(root,relative){
   let dir=root;
-  for(const part of file.split('/').slice(0,-1)){
+  for(const part of relative.split('/')){
     dir=path.join(dir,part);
     if(fs.lstatSync(dir).isSymbolicLink()||fs.lstatSync(path.join(dir,'.git'),{throwIfNoEntry:false}))
       throw Error('A linked directory or nested repository cannot receive a private repair.');
@@ -41,23 +42,57 @@ function failedSide(db,id,side){
 
 export function offerRepair(db,id,token,roots,dirs,inputs,editor){
   const {side,pid}=editor;
-  if(!dirs?.[side]||!inputs?.[side]||!clean(editor)||!Number.isInteger(pid)||pid<=0)return;
+  // An explicit declaration fixes the entire policy for this migration.
+  // Only a pass with no declarations may present an unprivileged candidate.
+  if((dirs&&!Object.hasOwn(dirs,side))||!inputs?.[side]||!clean(editor)||!Number.isInteger(pid)||pid<=0)return;
   const compiler=failedSide(db,id,side);
   if(!compiler)return;
-  const files=locations(roots[side],dirs[side],compiler.diagnostics);
+  const files=locations(roots[side],dirs?.[side],compiler.diagnostics);
   if(!files.length)return;
   db.sql(`INSERT OR IGNORE INTO migration_repairs(id,side,pass,editor_pid,stamp,paths,state,guard)
-    SELECT id,?,?,?,?,?,'open',? FROM jobs WHERE id=? AND pid=? AND proof=? AND kind='migration'
+    SELECT id,?,?,?,?,?,?,? FROM jobs WHERE id=? AND pid=? AND proof=? AND kind='migration'
       AND state='finishing' AND requested='final' AND mask=3 AND child IS NULL`)
-    .run(side,randomUUID(),pid,inputs[side],JSON.stringify(files),batchMarker,id,process.pid,digest(token));
+    .run(side,randomUUID(),pid,inputs[side],JSON.stringify(files),dirs?'open':'needs-root',batchMarker,id,process.pid,digest(token));
+}
+
+// Only the owning conversation can narrow its current candidate to an
+// explicitly private directory. The candidate itself never authorizes repair.
+export function declareRepairRoot(db,id,candidate,side,dirs,roots){
+  const row=db.mine(id);
+  const pending=db.sql("SELECT paths FROM migration_repairs WHERE id=? AND side=? AND pass=? AND state='needs-root'")
+    .get(id,side,candidate);
+  if(!pending||!active(row))throw Error('No matching repair candidate for this final pass.');
+  const dir=dirs[side],files=JSON.parse(pending.paths).filter(file=>file.startsWith(dir+'/'));
+  if(!files.length)throw Error('The private directory contains no reported C# file on that side.');
+  // Directory reads stay outside the transaction. Each selected source is
+  // checked all the way to the file again by the ordinary repair publisher.
+  checkPrivateDirectory(roots[side],dir);
+  const pass=randomUUID();
+  return db.transaction(()=>{
+    const current=db.mine(id);
+    if(!active(current)||current.pid!==row.pid||!alive(current.pid)||!failedSide(db,id,side)||db.writer(row.mask)||
+       !db.sql(`UPDATE migration_repairs SET state='open',pass=?,paths=?
+         WHERE id=? AND side=? AND pass=? AND state='needs-root'`)
+         .run(pass,JSON.stringify(files),id,side,candidate).changes)
+      throw Error('Repair candidate expired or Editor no longer verified.');
+    return repairInfo(db,current).find(r=>r.pass===pass);
+  });
+}
+
+export function repairWaitReason(records){
+  if(records?.some(r=>r.state==='open'))return 'repair';
+  if(records?.some(r=>r.state==='needs-root'))return 'repair-root';
 }
 
 export function repairInfo(db,row){
   const records=db.sql('SELECT side,pass,paths,state,pid,guard=? AS batch FROM migration_repairs WHERE id=?')
     .all(batchMarker,row.id);
-  const visible=records.filter(r=>r.state!=='closed'&&(r.state!=='open'||active(row)&&failedSide(db,row.id,r.side)));
+  const visible=records.filter(r=>r.state!=='closed'&&
+    (!['open','needs-root'].includes(r.state)||active(row)&&failedSide(db,row.id,r.side)));
   if(visible.length)return visible.map(({paths,batch,...r})=>{
     const files=JSON.parse(paths);
+    if(r.state==='needs-root')return {side:r.side,state:r.state,candidate:r.pass,paths:files,
+      declare:['repair-root',row.id,r.pass,r.side,'Assets/<private source directory>']};
     return {...r,paths:files,...(r.state==='open'?{maxFiles:batch?files.length:1,
       command:['repair',row.id,r.pass]}:{})};
   });
@@ -74,7 +109,7 @@ export async function repairSource(db,id,pass,bytes,{roots,masks},runtime){
   const plan=preparePatch(roots,masks,mask,bytes,(root,file)=>{
     if(!paths.includes(file)||!file.endsWith('.cs'))throw Error('Repair only reported private C# sources on the failed Editor.');
     if(++count>1&&offer.guard!==batchMarker)throw Error('Original worker supports only one repair file. No patch applied.');
-    checkPrivate(root,file);
+    checkPrivateDirectory(root,path.posix.dirname(file));
   });
   const omitted=new Set(plan.files.map(item=>item.file));
   const guard=captureManifest(roots,masks,mask,mask,
@@ -88,7 +123,7 @@ export async function repairSource(db,id,pass,bytes,{roots,masks},runtime){
   if(stamp(runtime,mask)!==offer.stamp||manifestIssue(roots,masks,mask,guard))
     throw Error('Inputs changed since this compilation. Repair not applied.');
   for(const [index,item] of plan.files.entries()){
-    checkPrivate(roots[side],item.relative);
+    checkPrivateDirectory(roots[side],path.posix.dirname(item.relative));
     guard.files[index].hash=digest(item.text);
   }
   // No Editor command, file scan, or stdin wait holds the commit right.
@@ -119,7 +154,7 @@ export async function repairSource(db,id,pass,bytes,{roots,masks},runtime){
 export async function finishRepairs(db,id,roots,masks,runtime,now,code){
   // Close before reading. A publisher either won the atomic claim or cannot
   // change any file, even if its initial identity check is still in flight.
-  db.sql("UPDATE migration_repairs SET state='closed' WHERE id=? AND state='open'").run(id);
+  db.sql("UPDATE migration_repairs SET state='closed' WHERE id=? AND state IN ('open','needs-root')").run(id);
   const deadline=now()+60000;
   for(;;){
     const rows=db.sql("SELECT * FROM migration_repairs WHERE id=? AND state<>'closed'").all(id);

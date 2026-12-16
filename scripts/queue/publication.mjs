@@ -119,8 +119,14 @@ function assess(db,who,lock,repos,plan,expected,bindings){
       if((expected?pin:update?.to??pin)!==plan.pin)reject('parent-gitlink-mismatch',lock.submodule);
       const required=plan.consumers.filter(c=>c.side===side);
       if(update&&!required.length&&!plan.noConsumer.includes(side))reject('declare-consumers',lock.submodule);
-      for(const item of required)if(!diff.some(c=>c.path===item.path&&!links(c)&&c.from!==c.to&&c.kind!=='D'))
-        reject('consumer-not-in-same-change',item.path);
+      for(const {path} of required){
+        const entry=diff.find(c=>c.path===path);
+        if(entry?.kind==='D'&&!links(entry)){
+          conflicts.push({side,nested,reason:'consumer-deleted',path,
+            advice:'The deletion is already covered by the diff. Use --consumer only for changed files that remain, '+
+              'including the destination of a rename. Only use --no-consumer '+side+' after confirming none apply.'});
+        }else if(!entry||links(entry)||entry.from===entry.to)reject('consumer-not-in-same-change',path);
+      }
     }
   }
   if(!changes.length)conflicts.push({reason:'no-changes'});

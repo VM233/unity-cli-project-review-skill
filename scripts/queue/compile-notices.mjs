@@ -65,7 +65,7 @@ async function correlate(db,root,id,side,at,pass,sample,prior){
   const active=()=>db.db.isOpen&&db.sql("SELECT 1 FROM compiler_notices n JOIN jobs j ON j.id=n.id "+
     "JOIN editor_compilers c ON c.id=n.id AND c.side=n.side WHERE n.id=? AND n.side=? AND n.observed=? "+
     "AND n.rowid=? AND c.phase='failed' AND c.finished=? AND j.state IN ('running','finishing') "+
-    "AND NOT EXISTS(SELECT 1 FROM migration_repairs r WHERE r.id=n.id AND r.side=n.side AND r.state<>'open')")
+    "AND NOT EXISTS(SELECT 1 FROM migration_repairs r WHERE r.id=n.id AND r.side=n.side AND r.state NOT IN ('open','needs-root'))")
     .get(id,side,at,pass,at);
   // At most 32 distinct paths. A delayed reader never holds a transaction
   // or withholds an unrelated publisher's match.

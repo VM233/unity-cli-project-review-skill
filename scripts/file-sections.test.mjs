@@ -6,7 +6,7 @@ import {lineChanges} from './queue/verification-inputs.mjs';
 import {fileCommand} from './queue/file-claims.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import {checkPendingFiles,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
+import {checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
 import {publicationCommand} from './queue/publication.mjs';
 
 const side='project',roots={project:'local'},file='Assets/Surface/Example.shader';
@@ -446,6 +446,39 @@ for(const late of [false,true])test('a tracked replacement is projected on HEAD 
   assert.equal(list(existing).length,0);
   assert.equal((await fileCommand(db,roots,existing,[])).claims.length,1);
   assert.deepEqual(db.list(),[]);
+});
+
+test('section reads distinguish an unmerged index from another publisher staging this path',()=>{
+  const entry=(body,stage=0)=>'100644 '+blob(body)+' '+stage+'\t'+file+'\0';
+  const check=staged=>checkSectionIndex(file,'100644',blob(head),staged);
+  check(entry(head));
+  checkSectionIndex(file,null,null,'');
+  assert.throws(()=>check(entry(work)),/Staged changes.*publish status.*files review.*--existing/);
+  assert.throws(()=>check(''),/Staged deletion/);
+  assert.throws(()=>checkSectionIndex(file,null,null,entry(work)),/Staged addition/);
+  for(const staged of [entry(head,1)+entry(work,2)+entry(edited,3),entry(work,2),entry(edited,3)])
+    assert.throws(()=>check(staged),/Unmerged index.*conflict resolution/);
+});
+
+test('an accepted split survives an unrelated staging interval, a new file base needs fresh approval',async t=>{
+  const {db,source,ask,list}=await fixture(t);
+  const {id}=await ask(mover,...args);
+  await ask(existing,'accept',id);
+  source.bytes=edited;
+  const read=async()=>{
+    checkSectionIndex(file,source.mode,source.base,'100644 '+blob(work)+' 0\t'+file+'\0');
+    return source;
+  };
+  await assert.rejects(sectionCommand(db,roots,mover,['review',id],{read}),/Staged changes/);
+  assert.equal(list(mover)[0].state,'accepted');
+  source.original=work;
+  source.base=blob(work);
+  await assert.rejects(ask(mover,'review',id),/Git file object changed.*--existing/);
+  assert.equal(list(mover)[0].state,'accepted');
+  await ask(mover,'close',id);
+  const next=await ask(mover,...args,'--existing');
+  await ask(existing,'accept',next.id);
+  assert.equal((await ask(mover,'review',next.id)).expected,blob(edited));
 });
 
 test('untracked files and their sidecars remain with the original owner, even after explicit acknowledgment',async t=>{

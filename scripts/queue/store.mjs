@@ -103,6 +103,9 @@ export function createStore(directory,allMask,roots={}){
           side TEXT NOT NULL,path TEXT NOT NULL,id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
           hash TEXT NOT NULL,basis TEXT NOT NULL,PRIMARY KEY(side,path)
         );
+        CREATE TABLE IF NOT EXISTS test_entry_changes(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,path TEXT NOT NULL,observed TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS test_prerequisites(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,stage TEXT NOT NULL,issues TEXT NOT NULL
         );
@@ -1129,11 +1132,16 @@ export function createStore(directory,allMask,roots={}){
       this.sql('DELETE FROM jobs WHERE seq IN (SELECT seq FROM jobs WHERE finished IS NOT NULL ORDER BY finished DESC,seq DESC LIMIT -1 OFFSET ?)')
         .run(history);
     }
+    entryChange(id){
+      if(!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='test_entry_changes'").get())return;
+      return this.sql(`SELECT e.path,j.version AS queuedSha256,e.observed AS observedSha256
+        FROM test_entry_changes e JOIN jobs j ON j.id=e.id WHERE e.id=? AND j.owner=?`).get(id,owner);
+    }
     prerequisiteReport(id){
       const row=this.sql('SELECT stage,issues FROM test_prerequisites WHERE id=?').get(id);
       if(row)return {stage:row.stage,issues:JSON.parse(row.issues)};
     }
-    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,published,protectedReport,prerequisites,reviewOwner,reviewCheck}={},from=['running','finishing']){
+    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,published,protectedReport,prerequisites,entryChange,reviewOwner,reviewCheck}={},from=['running','finishing']){
       if(!terminal(state)&&state!=='review')throw Error('Invalid outcome.');
       const commit=()=>{
         const current=this.read(id);
@@ -1143,6 +1151,8 @@ export function createStore(directory,allMask,roots={}){
         if(current.requested==='preparing')this.sql(
           'UPDATE test_preparations SET ended=?,phase=? WHERE id=? AND ended IS NULL').run(Date.now(),state,id);
         this.recordChanges(current,protectedReport);
+        if(state==='stale'&&entryChange)this.sql('INSERT INTO test_entry_changes VALUES(?,?,?)')
+          .run(id,entryChange.path,entryChange.observed);
         if(state==='stale'&&prerequisites)this.sql('INSERT INTO test_prerequisites VALUES(?,?,?)')
           .run(id,prerequisites.stage,JSON.stringify(prerequisites.issues));
         if(current.kind==='patch'&&state==='succeeded'&&published)recordPublication(this,current,published);

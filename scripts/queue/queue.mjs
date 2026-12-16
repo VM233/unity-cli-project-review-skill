@@ -20,7 +20,7 @@ import {errorReceipt} from './compiler-errors.mjs';
 import {checkPendingFiles,inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,holdLimit} from './hold-progress.mjs';
-import {offerRepair,repairInfo,repairSource,finishRepairs} from './migration-repair.mjs';
+import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs} from './migration-repair.mjs';
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
 import {burstPreflight,burstSince,burstMessage,testBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
@@ -204,6 +204,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       sourceWindow:details&&blocking?db.sourceWindow(row,blocking):undefined,
       after:verificationInfo(link),preparation:preparationView(db,row),
       exclusiveListener:row.kind==='migration'&&db.exclusiveListener(row.id)||undefined,
+      entryChange:ownTest&&row.state==='stale'?db.entryChange(row.id):undefined,
       prerequisites:details&&row.state==='stale'&&row.owner===owner?db.prerequisiteReport(row.id):undefined,
       protectedChanges:details&&row.owner===owner&&link?.allowed&&['stale','review'].includes(row.state)?
         db.protectedChanges(row.id):undefined,
@@ -479,7 +480,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         // A dirty test cannot use a full input stamp yet. Keep checking the
         // entry, the protected sources and the exact roles before preparing.
         if(!blockedInputs)version=runtime.revision(spec);
-        if(spec.kind!=='compile'&&job.version!==(spec.test?entryRevision(spec):version)){
+        const observed=spec.test?entryRevision(spec):version;
+        if(spec.kind!=='compile'&&job.version!==observed){
           const sourceOnly=!spec.test&&pendingSources(job.version,version);
           const detail=sourceOnly?'Source files in the selected Editor scope changed':
             spec.test?'The queued test entry changed':'Versioned Editor inputs changed';
@@ -489,6 +491,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           db.complete(id,'stale',{code:unstarted?75:1,
             output:unstarted?JSON.stringify({stage:'source-changed-before-dispatch',parent:unstarted.id,dispatched:false}):'',
             reason:detail+' while waiting. Review the current revision before resubmitting.',
+            entryChange:spec.test&&spec.file?{path:path.relative(primary,spec.file).split(path.sep).join('/'),observed}:undefined,
             prerequisites,protectedReport:checkProtected(job.mask,link?.guard,'admission').protectedReport},['checking']);
           return;
         }
@@ -819,7 +822,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           await awaitStable('Migration compile');
           const final=request.requested==='final';
           const written=capture(final);
-          repairInputs=final&&spec.repairRoots?written:undefined;
+          repairInputs=final&&job.mask===3&&!spec.exclusiveListener&&!spec.recovery?written:undefined;
           const result=requireKnownCompile(await runtime.compile(job.mask,child,budget));
           outcome=result;
           await awaitStable('Waiting for migration reload');
@@ -1227,6 +1230,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(result.output)process.stdout.write(result.output.endsWith('\n')?result.output:result.output+'\n');
           if(result.errors)process.stderr.write(result.errors);
           if(summary.reason)console.error(summary.reason);
+          if(summary.entryChange)console.error(JSON.stringify({entryChange:summary.entryChange}));
           if(summary.protectedChanges)console.error(JSON.stringify({protectedChanges:summary.protectedChanges}));
           if(summary.prerequisites)console.error(JSON.stringify({prerequisites:summary.prerequisites}));
         }else{
@@ -1238,8 +1242,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         return row.code??0;
       }
-      if(untilRepair&&summary.repairs?.some(r=>r.state==='open')){
-        print({...summary,waitReason:'repair'});
+      const repairReason=untilRepair&&repairWaitReason(summary.repairs);
+      if(repairReason){
+        print({...summary,waitReason:repairReason});
         return 3;
       }
       if(untilRequest&&summary.sectionRequests?.length){
@@ -1259,9 +1264,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         reported.add(c.side);
         console.error('Editor queue',id,c.side,'read-only compiler result',JSON.stringify(c.diagnostics));
       }
-      for(const r of summary.repairs??[])if(r.state==='open'&&!reported.has(r.pass)){
-        reported.add(r.pass);
-        console.error('Editor queue',id,'optional private repair batch',JSON.stringify(r));
+      for(const r of summary.repairs??[]){
+        const key=r.pass??r.candidate;
+        if((!r.command&&!r.declare)||reported.has(key))continue;
+        reported.add(key);
+        console.error('Editor queue',id,r.declare?'Only declare a directory verified private to this side. No write permission yet.':
+          'optional private repair batch',JSON.stringify(r));
       }
       const progress=[row.state,row.reason,preparationLabel(summary.preparation),summary.blockedBy,holdMessage(summary.blockingHold),...summary.compilers.map(c=>
         [c.side,c.phase,c.timing?.cliStatus,c.editorCheck&&'editor='+c.editorCheck,c.timing?.step,c.pid?'pid='+c.pid:'',c.reason,
@@ -1311,6 +1319,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'plan [verify <scope>] <test action> [args...] (offline, includes registered scripts, no ticket)\n'+
         'publish status | scan|begin [scope] [--module <path>] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
         '  check/verify options: [--core <role> | --pin <commit> [--consumer <role> <path> | --no-consumer <role>]...] [--reviewed-shared]\n'+
+        '  Declare changed consumers that remain after the commit. Omit deleted paths and use the new path for a rename.\n'+
         'reviews | reviews watch <id>|--mine [seconds] (read-only, --mine watches all your tickets and incoming file requests) | reviews ack <id> (owner response, no release)\n'+
         'memory status | enable | disable (local group only, idle Windows worker working sets)\n'+
         'holds (read-only, direct waiters) | progress <held id> preparing|editing|reviewing [done total] (owner only, no extension)\n'+
@@ -1329,7 +1338,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'source-only <pending edit id> <held migration id> --verified (exchange your edit for an independent source batch)\n'+
         'resolve <id> --verified [--closed [role] | --reopened <role> | --stable-peer <role>] (restart options only for your exited test, no replay)\n'+
         'recover-listener <review id> [--peer <original PID> Assets/...unity] --verified (owner only, failed idle startup)\n'+
-        'finish <migration id> compile --until-repair | repair <migration id> <open pass> (one batch of reported private C# files, patch JSON on stdin, final compile still required)\n'+
+        'finish <migration id> compile --until-repair | repair-root <id> <candidate> <role> Assets/<private directory> (only for needs-root on this pass)\n'+
+        'repair <migration id> <open pass> (one private C# batch as JSON on stdin, final compile still required)\n'+
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
         'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> | finish <id> [compile] | refresh [scope] | manual [scope] | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-repair] | cancel <id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
@@ -1602,6 +1612,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(args.length)throw Error('Use take <ready id>.');
           db.take(id);
           return await wait(db,id,waitSeconds);
+        case 'repair-root':{
+          if(!id||args.length!==3||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+            throw Error('Use repair-root <migration id> <candidate> <role> Assets/<private source directory> from the owning conversation.');
+          const [candidate,side,dir]=args;
+          const {repairRoots}=describe('migration',['both','--repair-root',side,dir]);
+          print(declareRepairRoot(db,id,candidate,side,repairRoots,roots));
+          break;
+        }
         case 'repair':{
           if(!id||args.length!==1||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
             throw Error('Use repair <migration id> <open pass> from the owning conversation.');

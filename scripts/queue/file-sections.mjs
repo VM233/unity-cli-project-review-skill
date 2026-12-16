@@ -71,6 +71,17 @@ function sameBase(previous,current){
   return previous.binding?previous.binding===current.binding:previous.commit===current.commit;
 }
 
+// A split projects a commit on HEAD, never on a mutable third-party index.
+export function checkSectionIndex(name,mode,base,staged){
+  if(staged===(base?mode+' '+base+' 0\t'+name+'\0':''))return;
+  if(/^\d{6} [0-9a-f]+ [123]\t/.test(staged))
+    throw Error('Unmerged index for '+name+'. Coordinate conflict resolution with the owner before reviewing sections.');
+  const kind=!staged?'Staged deletion':base?'Staged changes':'Staged addition';
+  throw Error(kind+' for '+name+'. Preserve the index. Check publish status and wait for its owner to finish. '+
+    'Retry files review for an accepted split if the HEAD file and metadata are unchanged. '+
+    'If the file changed, inspect remaining edits with files lines --existing and obtain fresh approval.');
+}
+
 async function observe(root,relative){
   const cwd=repository(root,relative);
   if(!cwd)throw Error('Could not identify the source repository.');
@@ -93,12 +104,14 @@ async function observe(root,relative){
     const match=/^(100644|100755) blob ([a-f0-9]+)\t/.exec(entry);
     if(!match||!oid(match[2])||entry!==match[0]+name+'\0')throw Error('Expected one tracked regular file.');
     [,mode,base]=match;
-    if(staged!==mode+' '+base+' 0\t'+name+'\0')throw Error('Review staged or unmerged changes first.');
+  }
+  checkSectionIndex(name,mode,base,staged);
+  if(base){
     original=await git('cat-file','blob',base);
     if(blob(original,base.length)!==base)throw Error('Git source readback changed.');
   }else{
     const status=await git('status','--porcelain=v1','-z','--no-renames','--untracked-files=all','--ignored=matching','--',name);
-    if(staged||status.toString()!=='?? '+name+'\0')throw Error('Expected an untracked, non-ignored file.');
+    if(status.toString()!=='?? '+name+'\0')throw Error('Expected an untracked, non-ignored file.');
   }
   const [finalEntry,finalStage,tip,binding]=await Promise.all([tree(),index(),head(),base?contextAt(root,relative,commit):null]);
   if(!oid(commit)||entry!==finalEntry||staged!==finalStage||commit!==tip&&
@@ -373,7 +386,8 @@ function registrationKeys(db,item,create){
 }
 
 function checkBase(item,current){
-  if(item.base!==current.base)throw Error('Git file object changed. Review the new base and propose again.');
+  if(item.base!==current.base)throw Error('Git file object changed. Review the new base and propose again. '+
+    'For edits already in the worktree, inspect files lines --existing and request approval against the new HEAD.');
   if(item.mode!==current.mode)throw Error('Git file mode changed. Review and propose again.');
   if(item.anchored&&!item.binding&&item.commit!==current.commit)
     throw Error('Git base changed. This older anchor has no repository or metadata binding. Review and propose again.');
@@ -531,8 +545,8 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
   const current=await inspectLines(roots,[side,file,applied?appliedSelection(original.mapping):selection,
     ...(applied||original.existing?['--existing']:[])],async(root,path)=>{
       const observed=await read(root,path);
+      checkBase(original,observed);
       if(action==='accept'){
-        checkBase(original,observed);
         if(sha(observed.bytes)!==original.version)throw Error('Working file changed since proposal. '+
           (original.pendingProof?'Check the remapped selection with files recheck '+id+' before accepting.':'Review and propose again.'));
       }
