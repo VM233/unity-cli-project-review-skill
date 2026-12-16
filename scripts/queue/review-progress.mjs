@@ -2,6 +2,8 @@
 // report for evidence that a conversation has been abandoned.
 import {resumeCandidate} from './listener-recovery.mjs';
 import {sectionList} from './file-sections.mjs';
+import {restartAdvice} from './review-resolution.mjs';
+import {repairInfo} from './migration-repair.mjs';
 
 const has=(db,name)=>!!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 const delay=300000;
@@ -14,13 +16,15 @@ export function reviewView(db,row,roles,who,now=Date.now()){
   const elapsedSinceDeadlineMs=hold?.reviewAt!=null&&hold.reviewAt<=now?now-hold.reviewAt:null;
   const listener=db.listener(row.id);
   const nativePending=row.requested==='native',live=db.hasLiveProcess(row);
-  const hint=nativePending?'verify-native-job':live?'check-worker-first':
+  const recovery=!nativePending&&!live&&!listener&&row.kind!=='migration'&&has(db,'test_entries')?
+    restartAdvice(db,row,roles,row.owner===who):undefined;
+  const hint=nativePending?'verify-native-job':live?'check-worker-first':recovery?'check-exited-test':
     (!listener||has(db,'listener_peers'))&&hold&&resumeCandidate(db,row,roles,true)?'resume-migration':
     listener?.stage==='restoring'?'check-original-listener':'verify-original-work';
   const warning=acknowledged!==null?(now-acknowledged>=delay?'review-update-due':'review-acknowledged'):
     ageMs>=delay?'long-review':ageMs===null?'review-time-unknown':'review-needed';
   return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===who,kind:row.kind,entered,ageMs,acknowledged,
-    elapsedSinceDeadlineMs,event:hold?.event,workerOrChildLive:live,nativePending,warning,hint,
+    elapsedSinceDeadlineMs,event:hold?.event,workerOrChildLive:live,nativePending,warning,hint,recovery,
     listener:listener?{side:listener.side,stage:listener.stage}:undefined};
 }
 
@@ -34,10 +38,40 @@ export function pendingSections(db,who,sides){
   const pending=sectionList(db,who,at).filter(r=>r.awaitingMe&&sides.includes(r.side))
     .map(({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision})=>
       ({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision}));
-  return pending.length?pending:undefined;
+  if(!pending.length)return;
+  // Correlate only direct scheduler edges. An application never grants a
+  // write or implies that a queued job is going to edit this file.
+  const senders=new Set(pending.map(p=>p.requester));
+  for(const row of active(db)){
+    if(!senders.has(row.owner))continue;
+    const blocker=db.blocker(row);
+    if(blocker?.owner!==who)continue;
+    for(const p of pending)if(p.requester===row.owner)
+      (p.waitingBehindYou??=[]).push({seq:row.seq,blockedBySeq:blocker.seq});
+  }
+  return pending;
 }
 
-const active=db=>db.sql('SELECT id,seq,kind,state,owner,mask,created FROM jobs WHERE finished IS NULL ORDER BY seq').all();
+const active=db=>db.sql('SELECT id,seq,kind,state,owner,mask,created,requested FROM jobs WHERE finished IS NULL ORDER BY seq').all();
+
+// One conversation can submit several long tests before anyone proposes a
+// section. Watch all of its live tickets without acquiring or renewing one.
+export function watchMine(db,roles,who){
+  const sectionRequests=pendingSections(db,who,roles);
+  const tickets=active(db).filter(row=>row.owner===who).map(row=>{
+    const review=row.state==='review'?reviewView(db,db.read(row.id),roles,who):undefined;
+    const b=db.blocker(row);
+    const blockingReview=b?.state==='review'?reviewView(db,db.read(b.id),roles,who):undefined;
+    const repairs=row.kind==='migration'&&row.state==='finishing'&&row.requested==='final'?
+      repairInfo(db,db.read(row.id))?.filter(r=>r.state==='open'):undefined;
+    return {id:row.id,seq:row.seq,kind:row.kind,state:row.state,review,blockingReview,repairs,
+      expiresAt:row.state==='ready'?Number(row.requested):undefined};
+  });
+  const waitReason=tickets.some(t=>t.state==='ready')?'ready':tickets.some(t=>t.review)?'review':
+    tickets.some(t=>t.repairs?.length)?'repair':sectionRequests?'section-request':tickets.some(t=>t.blockingReview)?'blocking-review':
+    tickets.length?undefined:'idle';
+  return {waitReason,tickets,sectionRequests};
+}
 export function reviews(db,roles,scope,who,now=Date.now()){
   const rows=active(db),list=new Map();
   for(const r of rows)if(r.state==='review'){

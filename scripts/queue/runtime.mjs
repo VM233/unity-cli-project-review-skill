@@ -83,14 +83,18 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       const requireAll=!!latest&&tail[0]==='--require-all';
       if(requireAll)tail.shift();
       const [operation,...args]=tail;
-      if(!Object.hasOwn(masks,scope)||!(operation==='script'||Object.hasOwn(actions,operation)&&actions[operation].verify))
+      const autoListener=scope==='auto'&&!Object.hasOwn(masks,scope);
+      if((!autoListener&&!Object.hasOwn(masks,scope))||!(operation==='script'||Object.hasOwn(actions,operation)&&actions[operation].verify))
         throw Error('Use verify <scope> script <Tools file> [args...], or a registered test action.');
       const task=describe(operation,args);
       if(latest&&!task.test)throw Error('--follow-latest is only available for registered tests.');
       if(queueExact&&!task.test)throw Error('--queue-exact requires a registered test.');
+      if(autoListener&&(!inspectHost||task.mask!==3||!task.test||!task.allowHost||requireAll))
+        throw Error('auto requires a registered paired test supporting idle listeners. Use both for --require-all.');
       if(requireAll&&(task.mask&~masks[scope]))
         throw Error('--require-all needs an explicit compile scope covering the full test. No test submitted.');
-      return {...task,build:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{}),
+      return {...task,build:autoListener?3:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{}),
+        ...(autoListener?{autoListener:true}:{}),
         ...(queueExact?{queueExact}:{}),...(requireAll?{requireAll}:{})};
     }
     if(['compile','edit','migration','probe','write','patch'].includes(kind)){

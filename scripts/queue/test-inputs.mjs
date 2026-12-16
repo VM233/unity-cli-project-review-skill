@@ -51,9 +51,9 @@ export function inputRevision(roots,spec,shared){
             }
             continue;
           }
-          // A failed migration may replace one diagnosed C# source. Its
-          // expected bytes and metadata are verified separately on readback.
-          if(spec.omitSource===file)continue;
+          // The repair manifest independently verifies every diagnosed
+          // replacement and its metadata. Never omit the containing folder.
+          if(spec.omitSources?.has(file))continue;
           if(!spec.ordinaryBoundary&&!/\.(cs|asmdef|asmref|rsp|dll|hlsl|cginc|shader|compute|bytes|unity|prefab|uxml|uss|json)$/i.test(file)&&
               !file.startsWith(path.join(root,'ProjectSettings')+path.sep))continue;
           const stat=fs.lstatSync(file,{bigint:true});

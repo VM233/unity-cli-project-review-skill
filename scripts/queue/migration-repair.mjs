@@ -1,4 +1,4 @@
-// A failed final pass can accept one diagnosed C# repair per private side.
+// A failed final pass can accept one batch of diagnosed C# repairs per private side.
 // The caller prepares the patch without a reservation. No source text is
 // persisted, and a late request cannot attach to the next compiler pass.
 import fs from 'node:fs';
@@ -12,7 +12,11 @@ import {captureManifest,manifestIssue} from './verification-inputs.mjs';
 
 const active=row=>row.kind==='migration'&&row.mask===3&&row.state==='finishing'&&row.requested==='final'&&!row.child;
 const clean=s=>s?.stable===true&&s.dirty===false&&s.playing===false&&s.paused===false&&!s.closed&&!s.pending;
-const stamp=(runtime,mask,omitSource)=>runtime.revision({kind:'compile',mask,test:true,omitSource});
+const stamp=(runtime,mask,omitSources)=>runtime.revision({kind:'compile',mask,test:true,omitSources});
+// A worker already in the middle of a compile may still know only how
+// to verify a single replacement. Advertise batch support on the open
+// offer itself. Claiming the offer replaces the marker with the manifest.
+const batchMarker='{"batch":true}';
 
 function locations(root,dir,diagnostics){
   if(!(diagnostics?.errors>0))return [];
@@ -42,42 +46,51 @@ export function offerRepair(db,id,token,roots,dirs,inputs,editor){
   if(!compiler)return;
   const files=locations(roots[side],dirs[side],compiler.diagnostics);
   if(!files.length)return;
-  db.sql(`INSERT OR IGNORE INTO migration_repairs(id,side,pass,editor_pid,stamp,paths,state)
-    SELECT id,?,?,?,?,?,'open' FROM jobs WHERE id=? AND pid=? AND proof=? AND kind='migration'
+  db.sql(`INSERT OR IGNORE INTO migration_repairs(id,side,pass,editor_pid,stamp,paths,state,guard)
+    SELECT id,?,?,?,?,?,'open',? FROM jobs WHERE id=? AND pid=? AND proof=? AND kind='migration'
       AND state='finishing' AND requested='final' AND mask=3 AND child IS NULL`)
-    .run(side,randomUUID(),pid,inputs[side],JSON.stringify(files),id,process.pid,digest(token));
+    .run(side,randomUUID(),pid,inputs[side],JSON.stringify(files),batchMarker,id,process.pid,digest(token));
 }
 
 export function repairInfo(db,row){
-  const records=db.sql('SELECT side,pass,paths,state,pid FROM migration_repairs WHERE id=?').all(row.id);
-  const visible=records.filter(r=>r.state!=='closed'&&(r.state!=='open'||active(row)));
-  if(visible.length)return visible.map(({paths,...r})=>({...r,paths:JSON.parse(paths)}));
+  const records=db.sql('SELECT side,pass,paths,state,pid,guard=? AS batch FROM migration_repairs WHERE id=?')
+    .all(batchMarker,row.id);
+  const visible=records.filter(r=>r.state!=='closed'&&(r.state!=='open'||active(row)&&failedSide(db,row.id,r.side)));
+  if(visible.length)return visible.map(({paths,batch,...r})=>{
+    const files=JSON.parse(paths);
+    return {...r,paths:files,...(r.state==='open'?{maxFiles:batch?files.length:1,
+      command:['repair',row.id,r.pass]}:{})};
+  });
 }
 
 export async function repairSource(db,id,pass,bytes,{roots,masks},runtime){
   const row=db.mine(id);
   const offer=db.sql("SELECT * FROM migration_repairs WHERE id=? AND pass=? AND state='open'").get(id,pass);
-  if(!active(row)||!offer)throw Error('No matching open repair on this migration pass. Check the original ticket.');
+  if(!active(row)||!offer||!failedSide(db,id,offer.side))
+    throw Error('No matching open repair on this migration pass. Check the original ticket.');
   const {side,editor_pid:pid}=offer,mask=masks[side],before=[{side,pid}];
   const paths=JSON.parse(offer.paths);
-  let selected=false;
+  let count=0;
   const plan=preparePatch(roots,masks,mask,bytes,(root,file)=>{
-    if(selected||!paths.includes(file))throw Error('Repair one reported private C# source on the failed Editor.');
+    if(!paths.includes(file)||!file.endsWith('.cs'))throw Error('Repair only reported private C# sources on the failed Editor.');
+    if(++count>1&&offer.guard!==batchMarker)throw Error('Original worker supports only one repair file. No patch applied.');
     checkPrivate(root,file);
-    selected=true;
   });
-  const [item]=plan.files;
-  // Keep the complete stamp for the other Editor. On this side, pin all
-  // other inputs and verify the single new file and its metadata separately.
-  const guard=captureManifest(roots,masks,mask,mask,[{side,path:item.relative,sha256:item.base}],
-    ()=>stamp(runtime,mask,item.file));
-  guard.files[0].hash=digest(item.text);
-  if(stamp(runtime,mask)!==offer.stamp)throw Error('Inputs changed since this compilation. Repair not applied.');
+  const omitted=new Set(plan.files.map(item=>item.file));
+  const guard=captureManifest(roots,masks,mask,mask,
+    plan.files.map(item=>({side,path:item.relative,sha256:item.base})),()=>stamp(runtime,mask,omitted));
   const [s]=await runtime.inspectEditors(mask,undefined,{before});
   if(!clean(s)||s.side!==side||s.pid!==pid)throw Error('Original Editor is not in clean Edit Mode.');
   const [manual]=await runtime.refreshState(mask,before);
   if(manual?.side!==side||manual.manual!==true)throw Error('Manual refresh is not confirmed.');
-  checkPrivate(roots[side],item.relative);
+  // Revalidate the entire batch after potentially slow CLI reads. A late
+  // mismatch in the last member must not publish even the first member.
+  if(stamp(runtime,mask)!==offer.stamp||manifestIssue(roots,masks,mask,guard))
+    throw Error('Inputs changed since this compilation. Repair not applied.');
+  for(const [index,item] of plan.files.entries()){
+    checkPrivate(roots[side],item.relative);
+    guard.files[index].hash=digest(item.text);
+  }
   // No Editor command, file scan, or stdin wait holds the commit right.
   db.transaction(()=>{
     const current=db.mine(id);
@@ -99,7 +112,8 @@ export async function repairSource(db,id,pass,bytes,{roots,masks},runtime){
       if(applied)recordPublication(db,row,plan.files);
     });
   }
-  return {id,side,pass,path:item.relative,state:'applied',needsCompile:true};
+  const appliedPaths=plan.files.map(item=>item.relative);
+  return {id,side,pass,paths:appliedPaths,...(count===1?{path:appliedPaths[0]}:{}),state:'applied',needsCompile:true};
 }
 
 export async function finishRepairs(db,id,roots,masks,runtime,now,code){
@@ -118,10 +132,13 @@ export async function finishRepairs(db,id,roots,masks,runtime,now,code){
     let changed=0;
     for(const row of rows){
       if(row.state!=='applied'||code!==1)throw Error('Unconfirmed migration repair on '+row.side+'.');
-      const guard=JSON.parse(row.guard),mask=masks[row.side],file=guard.files[0].path;
+      const guard=JSON.parse(row.guard),mask=masks[row.side],paths=JSON.parse(row.paths);
+      if(!guard.files.length||guard.mask!==mask||guard.files.some(f=>f.side!==row.side||!paths.includes(f.path)))
+        throw Error('Repair manifest no longer matches the reported sources.');
       const issue=manifestIssue(roots,masks,mask,guard);
       if(issue)throw Error(issue);
-      if(stamp(runtime,mask,path.join(roots[row.side],file))!==guard.versions[row.side])
+      const omitted=new Set(guard.files.map(f=>path.join(roots[row.side],f.path)));
+      if(stamp(runtime,mask,omitted)!==guard.versions[row.side])
         throw Error('Other inputs changed during repair on '+row.side+'.');
       changed|=mask;
     }

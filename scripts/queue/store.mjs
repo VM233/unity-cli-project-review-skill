@@ -37,6 +37,7 @@ export function createStore(directory,allMask,roots={}){
   const fields='seq,id,owner,kind,mask,state,reason,created,started,finished,pid,child,code,requested,version';
   const maxActive=16,history=64;
   class Queue {
+    static projectBinding=digest(JSON.stringify(roots));
     static snapshot(read){
       const file=databasePath(true);
       if(!file)return [];
@@ -61,6 +62,7 @@ export function createStore(directory,allMask,roots={}){
           started INTEGER,finished INTEGER,pid INTEGER,child INTEGER,code INTEGER,
           requested TEXT,version TEXT,output TEXT,errors TEXT
         );
+        CREATE INDEX IF NOT EXISTS active_jobs ON jobs(seq) WHERE finished IS NULL;
         CREATE TABLE IF NOT EXISTS worker_reloads(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           generation INTEGER NOT NULL,source TEXT NOT NULL,at INTEGER NOT NULL,nonce TEXT
@@ -140,6 +142,10 @@ export function createStore(directory,allMask,roots={}){
         CREATE TABLE IF NOT EXISTS verification_listeners(
           id TEXT PRIMARY KEY REFERENCES verification_links(id) ON DELETE CASCADE,
           side TEXT NOT NULL,build INTEGER NOT NULL,allow_host INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS verification_reuse(
+          id TEXT PRIMARY KEY REFERENCES verification_listeners(id) ON DELETE CASCADE,
+          assemblies TEXT
         );
         CREATE TABLE IF NOT EXISTS verification_changes(
           id TEXT NOT NULL REFERENCES verification_links(id) ON DELETE CASCADE,
@@ -345,7 +351,12 @@ export function createStore(directory,allMask,roots={}){
       // Read-only status can run against a store created by older workers.
       if(this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_listeners'").get()){
         const saved=this.sql('SELECT side,build,allow_host FROM verification_listeners WHERE id=?').get(id);
-        if(saved)link.listener={side:saved.side,build:saved.build,allowHost:!!saved.allow_host};
+        if(saved){
+          link.listener={side:saved.side,build:saved.build,allowHost:!!saved.allow_host};
+          const proof=this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_reuse'").get()&&
+            this.sql('SELECT assemblies FROM verification_reuse WHERE id=?').get(id);
+          if(proof)link.listener.reuse=proof;
+        }
       }
       return link;
     }
@@ -408,7 +419,28 @@ export function createStore(directory,allMask,roots={}){
         throw Error('Combined submission requires a held exclusive edit or migration in the verification scope.');
       return row;
     }
-    create({kind,mask,version,token,who=owner,args=[],followFinish=false,test,build,allowHost,latest,guard,finishWith,expectedFinish,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
+    autoBuild(id){
+      const parent=this.heldFinish(id,3),host=this.listener(id);
+      if(parent.mask!==3||Object.keys(roots).length!==2)throw Error('auto needs a paired finish.');
+      if(!host)return 3;
+      if(host.stage!=='stopped'||!Object.hasOwn(roots,host.side))throw Error('auto needs a settled borrowed listener.');
+      return 3&~(1<<Object.keys(roots).indexOf(host.side));
+    }
+    // Record only a verified final compile. Never hold a transaction while
+    // hashing DLLs, and never make restoring Play depend on the optional proof.
+    captureListener(parent,read){
+      const target=this.sql(`SELECT r.id,l.side FROM verification_reuse r JOIN verification_listeners l USING(id)
+        JOIN verification_links v USING(id) JOIN jobs j USING(id) WHERE v.parent=? AND j.state='queued'
+        AND v.versions IS NULL`).get(parent);
+      if(!target)return;
+      const c=this.compilers(parent,false).find(c=>c.side===target.side);
+      if(c?.phase!=='succeeded'||c.editorCheck!=='verified'||c.pid||!c.finishedAt)return;
+      let hash;
+      try{hash=read(target.side);}catch{return;}
+      if(typeof hash==='string'&&/^[a-f0-9]{64}$/.test(hash))
+        this.sql('UPDATE verification_reuse SET assemblies=? WHERE id=? AND assemblies IS NULL').run(hash,target.id);
+    }
+    create({kind,mask,version,token,who=owner,args=[],followFinish=false,test,build,allowHost,autoListener,latest,guard,finishWith,expectedFinish,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -426,6 +458,8 @@ export function createStore(directory,allMask,roots={}){
         }
         // The parent worker can only observe the final request together with
         // its FIFO successor. Any admission or insert error rolls back both.
+        if(autoListener&&(!finishWith||mask!==3||!allowHost||requireAll||this.autoBuild(finishWith)!==build))
+          throw Error('auto needs the same paired finish, test and listener policy. No test queued.');
         if(finishWith!==undefined){
           const parent=this.heldFinish(finishWith,mask,who);
           if(!followFinish||test!==true||!build||latest&&latest!==finishWith)
@@ -483,6 +517,7 @@ export function createStore(directory,allMask,roots={}){
           const host=parent.kind==='migration'&&this.listener(parent.id);
           if(host)this.sql('INSERT INTO verification_listeners VALUES(?,?,?,?)')
             .run(id,host.side,build,Number(allowHost===true));
+          if(host&&autoListener)this.sql('INSERT INTO verification_reuse(id) VALUES(?)').run(id);
           // Snapshot possible writers in the same transaction that reserves
           // the real queue position. A writer can still cancel or change nothing.
           const writers=active.filter(p=>p.id!==parent.id&&(p.mask&overlap)&&['edit','migration','patch','write'].includes(p.kind))
@@ -706,6 +741,12 @@ export function createStore(directory,allMask,roots={}){
         AND state='checking'`).run(reason,id,digest(token),process.pid).changes===1;
     }
     claim(id,token,offer=false){
+      // Ordinary waiters cannot acquire a currently occupied role. Avoid
+      // contending with compiler receipts for a write lock every half second.
+      // This can only decline. Offers still need transactional review credit.
+      if(!offer&&this.sql(`SELECT 1 FROM jobs w JOIN jobs h ON (w.mask & h.mask)<>0
+        WHERE w.id=? AND w.kind<>'write' AND w.state IN ('queued','waiting') AND h.finished IS NULL
+        AND h.kind<>'write' AND h.state NOT IN ('queued','waiting') LIMIT 1`).get(id))return false;
       // FIFO among eligible jobs. A younger job may already own the Editor
       // when an older parked ticket wakes up. Never preempt that owner.
       return this.transaction(()=>{
@@ -859,6 +900,23 @@ export function createStore(directory,allMask,roots={}){
       }
       return recordNotice(this,id,side,phase,timing,sample,now,roots[side]);
     }
+    // A current Unity incremental verdict needs no historical guess.
+    // Attribute it to the preceding test only when both final entry
+    // fingerprints exist and no intervening dispatch occupied this scope.
+    previousLoad(id){
+      if(!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='test_entries'").get())return;
+      // Do not fetch script output, release plans or diagnostic details on
+      // every poll. Select the nearest dispatch before checking its result.
+      return this.sql(`SELECT p.seq FROM jobs j JOIN test_entries e ON e.id=j.id JOIN test_reports r ON r.id=j.id
+        JOIN jobs p ON p.id=(SELECT n.id FROM jobs n WHERE n.id<>j.id AND (n.mask & j.mask)<>0
+          AND n.started IS NOT NULL AND n.finished<=j.started ORDER BY n.finished DESC,n.seq DESC LIMIT 1)
+        JOIN test_entries pe ON pe.id=p.id JOIN test_reports pr ON pr.id=p.id
+        WHERE j.id=? AND r.released IS NULL AND pr.released IS NULL AND p.mask=j.mask
+        AND p.state='succeeded' AND pr.script_code=0 AND json_extract(e.context,'$.binding')=?
+        AND json_extract(pe.context,'$.binding')=json_extract(e.context,'$.binding')
+        AND length(json_extract(e.context,'$.signature'))=64
+        AND json_extract(pe.context,'$.signature')=json_extract(e.context,'$.signature')`).get(id,Queue.projectBinding)?.seq;
+    }
     compilers(id,details=true){
       const rows=this.sql(`SELECT c.side,c.phase,c.pid,c.started AS startedAt,c.finished AS finishedAt,
         c.reason,t.timing,t.previous,j.state,j.kind,
@@ -867,6 +925,7 @@ export function createStore(directory,allMask,roots={}){
         LEFT JOIN compiler_times t ON t.id=c.id AND t.side=c.side
         LEFT JOIN compiler_diagnostics d ON d.id=c.id AND d.side=c.side
         WHERE c.id=? ORDER BY c.side`).all(owner,Number(details),id);
+      let priorLoad;
       return rows.map(({timing,previous,state,kind,diagnostics,...row})=>{
         if(diagnostics)row.diagnostics=JSON.parse(diagnostics);
         if(previous)row.previousTiming=timingView(JSON.parse(previous),false);
@@ -881,11 +940,15 @@ export function createStore(directory,allMask,roots={}){
           // Older workers retained the departed recompile PID here.
           row.pid=null;
         }
+        if(row.phase==='succeeded'&&row.timing?.cliStatus==='up_to_date'){
+          row.timing.incremental={recompiled:false};
+          if(kind==='migration')row.timing.incremental.previousVerified=row.previousTiming?.verifiedSuccess??null;
+          else if(row.editorCheck==='verified'){
+            priorLoad??=this.previousLoad(id)??false;
+            if(priorLoad)row.timing.incremental.sameLoadAs=priorLoad;
+          }
+        }
         if(kind==='migration'&&(previous||timing)){
-          // Do not infer reuse from file stamps or the previous verdict.
-          // Only Unity's own current successful incremental reply counts.
-          if(row.phase==='succeeded'&&row.timing?.cliStatus==='up_to_date')
-            row.timing.incremental={previousVerified:row.previousTiming?.verifiedSuccess??null};
           row.totals=passTotals(row.previousTiming,row.timing);
           if(row.previousTiming)delete row.previousTiming.totals;
         }
@@ -1099,8 +1162,9 @@ export function createStore(directory,allMask,roots={}){
     reap(isAlive=alive){
       // Never infer release from elapsed time. Death before dispatch cannot
       // produce a side effect. After dispatch the operator must verify recovery.
-      for(const row of this.list()){
-        if(row.finished||row.state==='review')continue;
+      const live=this.sql(`SELECT id,kind,state,requested,pid,created,started FROM jobs
+        WHERE finished IS NULL AND state<>'review' ORDER BY seq`).all();
+      for(const row of live){
         if(row.state==='ready'&&Number(row.requested)<=Date.now()){
           this.complete(row.id,'cancelled',{reason:'Unclaimed edit offer expired.',code:130},['ready']);
           continue;

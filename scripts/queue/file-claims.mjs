@@ -16,6 +16,18 @@ const current=(db,side,relative,now)=>db.sql('SELECT '+columns+' FROM file_claim
   'WHERE side=? AND name=? AND expires>? ORDER BY owner').all(side,key(relative),now);
 const identify=who=>row=>({...row,mine:row.owner===who});
 
+// Return argument arrays, not shell commands. A conflict alone cannot
+// identify independent lines or authorize a shared write.
+function sectionOptions(conflicts,tag,metadata){
+  const byFile=new Map();
+  for(const {side,path:file,reason} of conflicts){
+    if((reason&&reason!=='other-owner')||metadata.has(key(file)))continue;
+    byFile.set(slot(side,file),{side,path:file,preview:['files','lines',side,file,'<lines>'],
+      request:['files','claim',side,'--tag',tag??'<task>','--lines','<lines>',file]});
+  }
+  return byFile.size?{sectionOptions:[...byFile.values()]}:{};
+}
+
 export function pathsFor(input){
   if(!Array.isArray(input)||!input.length||input.length>512)throw Error('Specify 1 to 512 project-relative file paths.');
   const files=new Map();
@@ -330,7 +342,8 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
       action==='share'?observe(roots,targets,repository):undefined]);
     const at=now(),shared=snapshots?{targets,snapshots}:undefined;
     const result=register(db,who,action,sides,paths,tag,at,shared,samples,observed);
-    return {...result,...observations(db,who,targets,samples,at)};
+    return {...result,...(action==='claim'?sectionOptions(result.conflicts,tag,metadata):{}),
+      ...observations(db,who,targets,samples,at)};
   }
   const [states,report]=await Promise.all([Promise.all(sides.map(side=>gitState(roots[side],paths,run,metadata))),notices()]);
   const live=await sampleChanges(roots,targets,run,observe,new Map(sides.map((s,i)=>[s,states[i]])));
@@ -343,5 +356,5 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
     if(reason)conflicts.push({side,path:file,reason});
     return {side,path:file,git,changes,claims};
   }));
-  return {owner:who,files,conflicts,...report,...observations(db,who,targets,live,at)};
+  return {owner:who,files,conflicts,...sectionOptions(conflicts,undefined,metadata),...report,...observations(db,who,targets,live,at)};
 }

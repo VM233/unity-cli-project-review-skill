@@ -50,16 +50,18 @@ export function passTotals(previous,current){
 }
 
 export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
-  announcedWaitMs,pipelineWaitMs,finalizingWaitMs,statusBreakdown,reusedReloadCheck,peerCheck,admission,incremental}){
+  announcedWaitMs,pipelineWaitMs,finalizingWaitMs,statusBreakdown,afterReloadStatus,reusedReloadCheck,peerCheck,admission,incremental}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
   return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
     admission?'launch='+admission.mode+' initial='+admission.availableMiB+'MiB'+
       (admission.peer?' dispatch='+admission.dispatchMiB+'MiB':'')+
       (admission.sinceAdmissionMs!=null?' to-launch='+seconds(admission.sinceAdmissionMs):''):'',
-    incremental?'unity=up_to_date'+(incremental.previousVerified?' previous-pass=verified':''):'',
+    incremental?'unity=up_to_date'+(incremental.previousVerified?' previous-pass=verified':'')+
+      (incremental.sameLoadAs?' same-load=#'+incremental.sameLoadAs:''):'',
     postCliElapsedMs!=null?'after-cli='+seconds(postCliElapsedMs):'',
     statusElapsedMs!=null?'status='+seconds(statusElapsedMs):'',
     statusBreakdown?'status-shells='+statusBreakdown.shellStarts+' reused='+statusBreakdown.shellReuses:'',
+    afterReloadStatus?'post-reload-unavailable='+seconds(Object.values(afterReloadStatus).reduce((sum,r)=>sum+r.totalMs,0)):'',
     reusedReloadCheck?'reload-check=reused':'',
     peerCheck?'peer-check='+seconds(peerCheck.elapsedMs)+' probes='+peerCheck.probes:'',
     announcedWaitMs!=null?'reload-announced='+seconds(announcedWaitMs):'',
@@ -324,7 +326,13 @@ function watchReload(root,starts,now,originalAlive,observe){
         sample={name:start.name,offset:tail.offset,hash:tail.hash,stage,ended,started,announced};
         cache.set(start.name,sample);
       }
-      if(sample.ended&&(!milestone||sample.ended!=='reloaded'))return resume(sample.ended);
+      if(sample.ended&&(!milestone||sample.ended!=='reloaded')){
+        // Keep only the observed boundary of this exact stop/restart.
+        // It cannot prove readiness or move the polling deadline.
+        if(sample.ended==='reloaded'&&restarted&&activeLog===sample.name&&sample.started)
+          observe({reloadedAt:now()});
+        return resume(sample.ended);
+      }
       if(sample.stage<0&&!sample.announced)continue;
       if(active||activeLog&&activeLog!==start.name)return resume('ambiguous');
       active=sample;
@@ -569,6 +577,8 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
     statusResult(outcome,ms,fresh,rechecking,unavailable){
       reload.response(outcome,unavailable);
       statusSample(timing,outcome,ms,fresh);
+      if(unavailable&&timing.reloadProgress?.reloadedAt!=null&&timing.stepSince>=timing.reloadProgress.reloadedAt)
+        sampleDuration(timing.afterReloadStatus??={},outcome,ms);
       // A hard failure can leave the normal observation loop immediately.
       if(outcome==='error'||outcome==='STATUS_NO_INSTANCES'&&!rechecking){
         timing.lastUnmet='Official status failed ('+outcome+')';

@@ -448,6 +448,137 @@ for(const phase of ['running','finishing'])test('pending file requests can end j
   assert.equal(log[2].state,phase);
 });
 
+for(const mode of ['new','changed','accepted','expired','not my claim','owner changed','cross-side','none'])
+test('group watch surfaces the current inbox across a run of tickets: '+mode,async t=>{
+  const {db,api,id,next}=fixture(t);
+  const errors=[],log=[];
+  t.mock.method(console,'error',(...args)=>errors.push(args.join(' ')));
+  t.mock.method(console,'log',value=>log.push(JSON.parse(value)));
+  assert.ok(db.register(next,token));
+  db.sql("UPDATE jobs SET kind='census',state='running',mask=? WHERE id=?").run(mode==='cross-side'?2:3,id);
+  for(const kind of ['script','census']){
+    const another=db.create({kind,mask:3,token,who:owner,test:true,version:null});
+    db.register(another,token);
+  }
+  const claim=mode==='not my claim'?'other':owner,expires=Date.now()+(mode==='expired'?-1:60000);
+  const request={id:'section',side:'one',path:source,requester:'waiting',selection:'1-2,4,6-9',route:'split',
+    state:mode==='accepted'?'accepted':'pending',owners:[{owner:claim,tag:'unit',seq:null,expires}],
+    accepted:mode==='accepted'?[owner]:[],expires,revision:mode==='changed'?2:1};
+  if(mode!=='none'){
+    db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)')
+      .run('one',name,source,claim,mode==='owner changed'?'updated':'unit',expires);
+    db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)')
+      .run('section','one',name,'waiting',expires,JSON.stringify(request));
+  }
+  const original=db.list();
+  const notify=['new','changed','cross-side'].includes(mode);
+  assert.equal(await api.main(['reviews','watch','--mine','0'],db),3);
+  const result=log.pop();
+  assert.equal(result.tickets.length,3);
+  assert.ok(!result.tickets.some(t=>t.id===next));
+  assert.equal(result.waitReason,notify?'section-request':'timeout');
+  if(notify){
+    const [inbox]=result.sectionRequests;
+    assert.deepEqual(inbox.waitingBehindYou,[{seq:db.read(next).seq,blockedBySeq:db.read(id).seq}]);
+    assert.equal(inbox.revision,request.revision);
+  }else assert.equal(result.sectionRequests,undefined);
+  assert.deepEqual(db.list(),original);
+  assert.deepEqual(errors,[]);
+  for(const args of [[],['--recent'],[id],[next]]){
+    await api.main(['status',...args],db);
+    const rows=[log.pop()].flat(),shown=rows.filter(r=>r.sectionRequests);
+    assert.equal(shown.length,notify&&args[0]!==next?1:0);
+    assert.ok(shown.every(r=>r.mine&&r.sectionRequests[0].id==='section'));
+    assert.equal(errors.some(e=>e.includes('files pending')),notify);
+    errors.length=0;
+  }
+  assert.equal(db.read(id).state,'running');
+  assert.equal(db.read(next).state,'queued');
+});
+
+test('group watch catches a new request in the handover from one long test to another',async t=>{
+  const {db,api,id,next}=fixture(t);
+  const log=[];
+  t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
+  db.sql("UPDATE jobs SET kind='census',state='running' WHERE id=?").run(id);
+  db.sql("UPDATE jobs SET owner=?,kind='script' WHERE id=?").run(owner,next);
+  assert.ok(db.register(next,token));
+  const third=db.create({kind:'census',mask:3,token,who:owner,test:true,version:null});
+  const contact=db.create({kind:'migration',mask:3,token,who:'applicant',version:null});
+  assert.ok(db.register(third,token));
+  assert.ok(db.register(contact,token));
+  const watch=api.main(['reviews','watch','--mine','3'],db);
+  assert.deepEqual(log,[]);
+  assert.ok(db.complete(id,'succeeded',{code:0}));
+  assert.ok(db.claim(next,token));
+  assert.ok(db.seal(next,token));
+  assert.ok(db.start(next,token,null));
+  const expires=Date.now()+90000;
+  db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run('one',name,source,owner,'unit',expires);
+  const request={id:'section',side:'one',path:source,requester:'applicant',selection:'7',route:'split',state:'pending',
+    owners:[{owner,tag:'unit',seq:null,expires}],accepted:[],expires};
+  db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run('section','one',name,'applicant',expires,JSON.stringify(request));
+  const original=db.list();
+  assert.equal(await watch,3);
+  assert.equal(log[0].waitReason,'section-request');
+  assert.deepEqual(log[0].tickets.map(r=>r.id),[next,third]);
+  assert.deepEqual(log[0].sectionRequests[0].waitingBehindYou,[{seq:db.read(contact).seq,blockedBySeq:db.read(next).seq}]);
+  assert.deepEqual(db.list(),original);
+  assert.equal(sectionList(db,owner)[0].state,'pending');
+  db.sql("UPDATE jobs SET state='ready',requested=? WHERE id=?").run(String(expires),next);
+  assert.equal(await api.main(['reviews','watch','--mine','0'],db),3);
+  assert.equal(log[1].waitReason,'ready');
+  assert.equal(log[1].tickets[0].expiresAt,expires);
+  assert.equal(log[1].sectionRequests[0].id,'section');
+});
+
+test('waiting through a review reports a later acknowledgment without taking the ticket',async t=>{
+  const {db,api,id,next,expire}=fixture(t,'holder');
+  expire();
+  db.sql('UPDATE jobs SET owner=? WHERE id=?').run(owner,next);
+  assert.ok(db.register(next,token));
+  const sent=[];
+  t.mock.method(console,'log',()=>{});
+  t.mock.method(console,'error',(...args)=>{
+    if(!args[0].startsWith('Waiting through review.'))return;
+    sent.push(JSON.parse(args[1]));
+    if(sent.length===1)acknowledge(db,id,'holder');
+    else db.cancel(next);
+  });
+  const result=await api.main(['wait',next,'3','--through-review'],db);
+  assert.equal(result,130);
+  assert.equal(sent.length,2);
+  assert.equal(sent[0].acknowledged,null);
+  assert.ok(sent[1].acknowledged);
+  assert.equal(db.read(id).state,'review');
+});
+
+test('group watch reports review first and keeps the peer and acknowledged wait distinct',async t=>{
+  const {db,api,id,next,expire}=fixture(t);
+  const log=[];
+  t.mock.method(console,'log',value=>log.push(JSON.parse(value)));
+  expire();
+  const watch=async code=>{
+    assert.equal(await api.main(['reviews','watch','--mine','0'],db),code);
+    return log.pop();
+  };
+  const own=await watch(3);
+  assert.equal(own.waitReason,'review');
+  assert.equal(own.tickets[0].review.mine,true);
+  assert.equal(own.tickets[0].review.acknowledged,null);
+  acknowledge(db,id,owner);
+  db.sql("UPDATE jobs SET owner='transfer' WHERE id=?").run(id);
+  db.sql('UPDATE jobs SET owner=? WHERE id=?').run(owner,next);
+  const waiting=await watch(3);
+  assert.equal(waiting.waitReason,'blocking-review');
+  assert.ok(waiting.tickets[0].blockingReview.acknowledged);
+  assert.equal(waiting.tickets[0].blockingReview.mine,false);
+  db.sql("UPDATE jobs SET state='ready' WHERE id=?").run(next);
+  assert.equal((await watch(3)).waitReason,'ready');
+  db.sql("UPDATE jobs SET owner='third' WHERE id=?").run(next);
+  assert.equal((await watch(0)).waitReason,'idle');
+});
+
 test('a pending request is visible to the waiting declarer before admission',t=>{
   const {db,api,next}=fixture(t,'another');
   db.sql('UPDATE jobs SET owner=? WHERE id=?').run(owner,next);

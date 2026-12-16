@@ -33,6 +33,52 @@ async function fixture(t){
   return result;
 }
 
+for(const mode of ['pending','changed own line','existing','no owner','overlap','bad syntax','untracked'])
+test('files claim --lines requests independent sections without acquiring the file: '+mode,async t=>{
+  const {db,source,ask,files,list}=await fixture(t);
+  const claimant=await fileCommand(db,roots,mover,['claim',side,'--tag','two-edits',file]);
+  assert.equal(claimant.conflicts.length,1);
+  const check=await fileCommand(db,roots,mover,['check',side,file]);
+  const [hint]=claimant.sectionOptions;
+  assert.deepEqual(hint.preview,['files','lines',side,file,'<lines>']);
+  assert.equal(check.sectionOptions[0].request.at(-1),file);
+  assert.deepEqual(hint.request,['files','claim',side,'--tag','two-edits','--lines','<lines>',file]);
+  const request=hint.request.slice(1);
+  request[5]=mode==='changed own line'?'2':mode==='bad syntax'?'6,4':'4,6';
+  if(mode==='untracked'){source.original=null;source.base=null;}
+  if(mode==='existing'){source.bytes=edited;request.push('--existing');}
+  if(mode==='overlap')await ask('third',...args);
+  if(mode==='no owner')await files(existing,'release');
+  const before=list(mover);
+  if(!['pending','existing'].includes(mode)){
+    await assert.rejects(ask(mover,...request),/split|owner|Overlapping|ordered|lines/);
+    assert.deepEqual(list(mover),before);
+  }else{
+    const item=await ask(mover,...request);
+    assert.equal(item.state,'pending');
+    assert.equal(item.route,'split');
+    assert.equal(list(existing)[0].awaitingMe,true);
+    assert.equal((await ask(existing,'accept',item.id)).state,'accepted');
+    source.bytes=edited;
+    assert.equal((await ask(mover,'review',item.id)).expected,expected);
+  }
+  assert.deepEqual(db.sql('SELECT owner FROM file_claims').all().map(c=>c.owner),mode==='no owner'?[]:[existing]);
+  assert.equal(db.list().length,0);
+});
+
+test('ordinary sections reject shifted duplicates but allow a distinct HEAD line before the first owner replies',async t=>{
+  const {ask,source,db,list}=await fixture(t);
+  const first=await ask(mover,'propose',side,file,'4','--tag','first');
+  source.bytes=Buffer.from('extra line\n'+work.toString().slice(1));
+  await assert.rejects(ask('second','claim',side,'--tag','same','--lines','5',file),/Overlapping/);
+  const other=await ask('second','claim',side,'--tag','other','--lines','7',file);
+  assert.equal(first.mapping[0].baseLine,3);
+  assert.equal(other.mapping[0].baseLine,5);
+  assert.equal((await ask(existing,'accept',other.id)).state,'accepted');
+  assert.equal(list(existing).find(p=>p.id===first.id).state,'pending');
+  assert.equal(db.list().length,0);
+});
+
 for(const late of [false,true])test('a tracked replacement is projected on HEAD without the other edits, existing = '+late,async t=>{
   const {source,ask,list,publish,stage,commit,db,read}=await fixture(t);
   if(late)source.bytes=edited;

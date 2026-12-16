@@ -196,6 +196,16 @@ function display(item,who){
     awaitingMe:item.state==='pending'&&owners.some(c=>c.owner===who)&&!accepted.includes(who)};
 }
 
+// Compare the repository lines, not the worktree coordinates. An earlier
+// insertion elsewhere may have shifted the same target under another owner.
+function sectionOverlap(a,b){
+  if(a.route!=='split'||b.route!=='split')return false;
+  if(a.anchored||b.anchored)return anchorOverlap(a,b);
+  if(a.base!==b.base)return true;
+  const selected=new Set(a.mapping.map(m=>m.baseLine));
+  return b.mapping.some(m=>selected.has(m.baseLine));
+}
+
 export function sectionList(db,who,now=Date.now(),targets){
   if(!table(db,'file_sections'))return [];
   const rows=db.sql('SELECT side,name,body FROM file_sections WHERE expires>? ORDER BY rowid').all(now);
@@ -315,9 +325,7 @@ async function recheckPending(db,roots,item,saved,read,now){
     const at=now(),row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
     if(row?.body!==saved.body)throw Error('The pending request changed or expired during review.');
     const owners=renewedOwners(db,item,at,proof.contacts);
-    const overlap=sectionList(db,item.requester,at,[item]).some(other=>other.id!==id&&other.route==='split'&&(
-      anchorOverlap(current,other)||!current.anchored&&!other.anchored&&
-        (other.base!==current.base||other.mapping.some(a=>current.mapping.some(b=>a.baseLine===b.baseLine)))));
+    const overlap=sectionList(db,item.requester,at,[item]).some(other=>other.id!==id&&sectionOverlap(current,other));
     if(overlap)throw Error('Overlapping request. Coordinate the affected HEAD lines first.');
     const previous=item.selection;
     const changed=current.version!==item.version||stringify(item.owners)!==stringify(owners);
@@ -374,13 +382,22 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
   if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
     throw Error('Coordinate file sections outside Editor jobs.');
   if(action==='recheck')return recheckSections(db,roots,who,args,read,now);
-  if(action==='propose'){
+  const splitOnly=action==='claim';
+  if(action==='propose'||splitOnly){
     const existing=args.at(-1)==='--existing';
     if(existing)args.pop();
+    if(splitOnly){
+      const [role,option,task,lines,range,relative]=args;
+      if(args.length!==6||option!=='--tag'||lines!=='--lines')
+        throw Error('Use files claim <role> --tag <task> --lines <selection> <file> [--existing].');
+      args=[role,relative,range,option,task];
+    }
     const [side,file,selection,flag,tag]=args;
     if(args.length!==5||flag!=='--tag'||!/^[\p{L}\p{N}_.-]{1,48}$/u.test(tag))
       throw Error('Use files propose <role> <file> <lines> --tag <short task>.');
     const plan=await inspectLines(roots,[side,file,selection,...(existing?['--existing']:[])],read);
+    if(splitOnly&&plan.route!=='split')
+      throw Error('Cannot split this selection ('+plan.reason+'). Check files lines before coordinating with the owner. No request created.');
     if(existing&&plan.route!=='split')throw Error('An existing split requires only one-for-one replacements on tracked lines.');
     const name=key(file);
     const expected=plan.binding&&existing?plan.project(plan):undefined;
@@ -392,7 +409,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
       if(db.sql('SELECT 1 FROM file_sections WHERE side=? AND name=? AND requester=?').get(side,name,who))
         throw Error('Check and close your previous request for this file first.');
       if(db.sql('SELECT count(*) AS n FROM file_sections').get().n>=64)throw Error('Review outstanding file requests.');
-      if(sectionList(db,who,at,[plan]).some(other=>anchorOverlap(plan,other)))
+      if(sectionList(db,who,at,[plan]).some(other=>sectionOverlap(plan,other)))
         throw Error('Overlapping file request or anchor context. Coordinate the existing section first.');
       const expires=Math.min(at+86400000,...owners.map(c=>c.expires));
       const item={...plan,id:randomUUID(),requester:who,tag,owners,accepted:[],expires,state:'pending'};
@@ -443,6 +460,8 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
         'Check registration continuity with files recheck '+id+'.':'Review and propose again.'));
     if(action==='accept'){
       if(item.state!=='pending'||item.accepted.includes(who))throw Error('Already answered.');
+      if(sectionList(db,who,now(),[item]).some(other=>other.id!==id&&sectionOverlap(item,other)))
+        throw Error('Overlapping request. Coordinate the affected HEAD lines first.');
       checkBase(item,current);
       if(current.version!==item.version||current.route!==item.route||item.anchored&&current.lines!==item.lines)
         throw Error('Selected file section changed since proposal. Review and propose again.');
