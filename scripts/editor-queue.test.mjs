@@ -6193,10 +6193,14 @@ test('written reports only approved live C# lines without acquiring the shared f
     await assert.rejects(failure,/recheck|declarations|held ticket/);
     assert.equal(count(),0);
   }else{
-    const result=await report();
+    const printed=[];
+    t.mock.method(console,'log',s=>printed.push(JSON.parse(s)));
+    assert.equal(await api.main(['files','written',id,side,source],db),0);
+    const result=printed.at(-1);
     assert.deepEqual(result.changed,[]);
-    assert.equal(result.sections[0].section,part.id);
-    assert.equal(result.sections[0].selection,accepted.selection);
+    assert.equal(result.writtenSections[0].section,part.id);
+    assert.equal(result.writtenSections[0].selection,accepted.selection);
+    assert.equal(result.sections[0].id,part.id);
     assert.equal(count(),1);
     db.releaseWrite(id);
     noticeReader(t,db,files);

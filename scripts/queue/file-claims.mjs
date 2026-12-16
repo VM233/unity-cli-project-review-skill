@@ -150,7 +150,7 @@ function written(db,roots,who,id,sides,paths,now){
       put(db,who,side,path,at);
       changed.push({side,path});
     }
-    return {owner:who,action:'written',seq:job.seq,changed,...(sections.length?{sections}:{}),
+    return {owner:who,action:'written',seq:job.seq,changed,...(sections.length?{writtenSections:sections}:{}),
       ...(changed.length?{expires:at+lifetime}:{})};
   });
 }
