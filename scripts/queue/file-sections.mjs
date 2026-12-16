@@ -7,7 +7,7 @@ import {isUtf8} from 'node:buffer';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash,randomUUID} from 'node:crypto';
-import {pathsFor,repository,directEdit,directPath} from './file-claims.mjs';
+import {pathsFor,repository,directEdit,directPath,sectionContacts as contacts,registrationKeys,sectionOwnersMatch} from './file-claims.mjs';
 import {lineChanges} from './verification-inputs.mjs';
 import {oid} from './publication-git.mjs';
 import {anchoredEdits,appliedSelection} from './section-anchors.mjs';
@@ -229,8 +229,6 @@ export async function inspectLines(roots,[side,file,selection,...extra],read=obs
     }});
 }
 
-const contacts=(db,side,name,who,now)=>db.sql('SELECT owner,tag,seq,expires FROM file_claims '+
-  'WHERE side=? AND name=? AND owner<>? AND expires>? ORDER BY owner').all(side,name,who,now);
 const table=(db,name)=>db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 
 function display(item,who){
@@ -265,10 +263,7 @@ function sectionViews(db,who,now,rows,targets){
     if(directPath(name))return [];
     if(targets&&!targets.some(f=>f.side===side&&key(f.path??f.relative)===name))return [];
     const item=JSON.parse(body);
-    const proof=item.approval??item.pendingProof;
-    if(stringify(contacts(db,side,name,item.requester,now))!==stringify(item.owners)||
-       proof&&(!table(db,'section_registrations')||
-         stringify(registrationKeys(db,item,false))!==stringify(proof.contacts)))item.state='recheck-owners';
+    if(!sectionOwnersMatch(db,item,now))item.state='recheck-owners';
     return [display(item,who)];
   });
 }
@@ -374,14 +369,6 @@ function locateUnchanged(delta,mapping,a,b){
     if(a[baseLine-1]!==b[line-1]||selected.get(a[baseLine-1])!==2)
       throw lineError(baseLine,'Ambiguous or repeated content. If the range includes unchanged context, use files lines with only the exact replacement rows (comma-separated). Do not omit any intended edits.');
     return line;
-  });
-}
-
-function registrationKeys(db,item,create){
-  return item.owners.map(({owner})=>{
-    const args=[item.side,key(item.path),owner];
-    if(create)db.sql('INSERT OR IGNORE INTO section_registrations VALUES(?,?,?,?)').run(...args,randomUUID());
-    return db.sql('SELECT identity FROM section_registrations WHERE side=? AND name=? AND owner=?').get(...args)?.identity;
   });
 }
 

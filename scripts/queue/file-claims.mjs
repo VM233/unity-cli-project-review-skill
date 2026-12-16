@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {promisify} from 'node:util';
+import {randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {readManifest} from './verification-inputs.mjs';
 import {sourceDigest} from './source-patch.mjs';
@@ -69,6 +70,45 @@ function put(db,who,side,relative,now,tag=null,seq=null){
     .run(side,key(relative),asset(relative),who,tag,seq,now+lifetime);
 }
 
+export const sectionContacts=(db,side,name,who,now)=>db.sql('SELECT owner,tag,seq,expires FROM file_claims '+
+  'WHERE side=? AND name=? AND owner<>? AND expires>? ORDER BY owner').all(side,name,who,now);
+
+export function registrationKeys(db,item,create){
+  return item.owners.map(({owner})=>{
+    const args=[item.side,key(item.path),owner];
+    if(create)db.sql('INSERT OR IGNORE INTO section_registrations VALUES(?,?,?,?)').run(...args,randomUUID());
+    return db.sql('SELECT identity FROM section_registrations WHERE side=? AND name=? AND owner=?').get(...args)?.identity;
+  });
+}
+
+export function sectionOwnersMatch(db,item,now){
+  const proof=item.approval??item.pendingProof;
+  const active=sectionContacts(db,item.side,key(item.path),item.requester,now);
+  return JSON.stringify(active)===JSON.stringify(item.owners)&&(!proof||
+    !!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='section_registrations'").get()&&
+    JSON.stringify(registrationKeys(db,item,false))===JSON.stringify(proof.contacts));
+}
+
+// A reviewed section identifies particular lines of this exact worktree
+// version. Reporting it confers neither a file claim nor publication rights.
+function reportSection(db,job,side,file,hash,at){
+  const row=db.sql('SELECT id,body FROM file_sections WHERE side=? AND name=? AND requester=? AND expires>?')
+    .get(side,key(file),job.owner,at);
+  if(!row)return;
+  const item=JSON.parse(row.body);
+  if(item.route!=='split')return;
+  if(item.state!=='reviewed')
+    throw Error('Complete approvals and files review '+row.id+' before reporting this section of '+file+'.');
+  if(!item.binding||!item.approval?.lines||!item.expected||item.path!==file||item.version!==hash||
+     !item.owners.length||!item.owners.every(o=>item.accepted.includes(o.owner))||!sectionOwnersMatch(db,item,at))
+    throw Error('Section or owners changed for '+file+'. Check files recheck '+row.id+' before reporting.');
+  const ranges=item.mapping.flatMap(m=>item.anchored?
+    (m.insert?[[m.after+1,m.after+m.insert]]:[]):[[m.line,m.line]]);
+  db.sql('INSERT OR REPLACE INTO section_receipts(section,id,hash,ranges) VALUES(?,?,?,?)')
+    .run(row.id,job.id,hash,JSON.stringify(ranges));
+  return {side,path:file,section:row.id,selection:item.selection,expires:item.expires};
+}
+
 function receipt(db,job,side,relative,hash,basis){
   db.sql('INSERT OR REPLACE INTO source_receipts(side,path,id,hash,basis) VALUES(?,?,?,?,?)')
     .run(side,relative,job.id,hash,basis);
@@ -99,15 +139,19 @@ function written(db,roots,who,id,sides,paths,now){
   const sampled=sides.flatMap(side=>paths.map(path=>({side,path,hash:sourceDigest(roots[side],path,budget)})));
   return db.transaction(()=>{
     if(held().since!==job.since)throw Error('The original edit interval ended. Recheck the files.');
-    const at=now(),changed=[];
+    const at=now(),changed=[],sections=[];
     for(const {side,path,hash} of sampled){
+      const part=reportSection(db,job,side,path,hash,at);
+      if(part){sections.push(part);continue;}
       const owners=current(db,side,path,at);
-      if(owners.length&&!owners.some(o=>o.owner===who))throw Error('Check file declarations before reporting '+path);
+      if(owners.length&&!owners.some(o=>o.owner===who))
+        throw Error('Check file declarations before reporting '+path+'. Complete files review for an approved split or use files share only for agreed whole-file collaboration.');
       receipt(db,job,side,path,hash,'self-reported');
       put(db,who,side,path,at);
       changed.push({side,path});
     }
-    return {owner:who,action:'written',seq:job.seq,changed,expires:at+lifetime};
+    return {owner:who,action:'written',seq:job.seq,changed,...(sections.length?{sections}:{}),
+      ...(changed.length?{expires:at+lifetime}:{})};
   });
 }
 

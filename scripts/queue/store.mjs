@@ -99,6 +99,10 @@ export function createStore(directory,allMask,roots={}){
           id TEXT PRIMARY KEY,side TEXT NOT NULL,name TEXT NOT NULL,requester TEXT NOT NULL,
           expires INTEGER NOT NULL,body TEXT NOT NULL,UNIQUE(side,name,requester)
         );
+        CREATE TABLE IF NOT EXISTS section_receipts(
+          section TEXT PRIMARY KEY REFERENCES file_sections(id) ON DELETE CASCADE,
+          id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,hash TEXT NOT NULL,ranges TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS source_receipts(
           side TEXT NOT NULL,path TEXT NOT NULL,id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
           hash TEXT NOT NULL,basis TEXT NOT NULL,PRIMARY KEY(side,path)

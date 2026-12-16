@@ -76,10 +76,19 @@ async function correlate(db,root,id,side,at,pass,sample,prior){
       if(!active())return;
       const write=db.sql("SELECT r.basis,j.seq,j.owner FROM source_receipts r JOIN jobs j ON j.id=r.id "+
         "WHERE r.side=? AND r.path=? AND r.hash=? AND j.created>?").get(side,relative,hash,at-lifetime);
+      const sections=db.sql("SELECT s.id AS section,j.seq,j.owner,r.ranges FROM file_sections s "+
+        "JOIN section_receipts r ON r.section=s.id JOIN jobs j ON j.id=r.id "+
+        "WHERE s.side=? AND s.name=? AND s.expires>? AND r.hash=? AND j.created>?")
+        .all(side,relative.toLowerCase(),at,hash,at-lifetime).map(r=>({...r,ranges:JSON.parse(r.ranges)}));
       for(const site of sample)if(site.path===relative){
         const old=prior.find(s=>s.hash===hash&&key(s)===key(site));
         site.hash=hash;
-        site.write=write;
+        const hits=sections.filter(r=>r.ranges.some(([start,end])=>site.line>=start&&site.line<=end));
+        // Ambiguous section evidence cannot identify one writer.
+        if(hits.length===1){
+          const {section,seq,owner}=hits[0];
+          site.write={section,seq,owner,basis:'self-reported-section'};
+        }else if(!hits.length)site.write=write;
         site.firstSeq=old?.firstSeq??site.firstSeq;
         site.occurrences=(old?.occurrences??0)+1;
       }

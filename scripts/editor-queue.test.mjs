@@ -14,6 +14,7 @@ import {testPreparation} from './queue/test-preparation.mjs';
 import {MiB,minimumFree,recoveredFree} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
 import {fileCommand,patchConflicts} from './queue/file-claims.mjs';
+import {sectionCommand} from './queue/file-sections.mjs';
 import {compilerNotices} from './queue/compile-notices.mjs';
 import {testNotices,casePlan} from './queue/test-notices.mjs';
 import {heldView,holdSnapshot,holdMessage,reportProgress} from './queue/hold-progress.mjs';
@@ -6144,6 +6145,77 @@ test('older databases allow read-only C# warnings without guessing publishers or
   await assert.rejects(api.main(['notices','unknown']),/notices/);
   await assert.rejects(api.main(['notices','both','extra']),/notices/);
   assert.equal(db.read(id).state,'failed');
+});
+
+for(const mode of ['replace','insert','delete','changed source','new contact','renewed identity','wrong checkout','closed','expired','atomic'])
+test('written reports only approved live C# lines without acquiring the shared file: '+mode,async t=>{
+  const {db,api,projects,files}=patchFixture(t);
+  const side='left',source='Assets/A.cs',name=path.join(projects.left,source),owner='other';
+  const lines=Array.from({length:12},(_,i)=>'line '+(i+1)+'\n');
+  const original=Buffer.from(lines.join(''));
+  const base=createHash('sha1').update('blob '+original.length+'\0').update(original).digest('hex');
+  lines[0]='existing independent change\n';
+  files.set(name,lines.join(''));
+  let at=Date.now();
+  const now=()=>at;
+  const read=async()=>{
+    assert.equal(db.db.isTransaction,false);
+    return {base,mode:'100644',binding:'a'.repeat(64),commit:'b'.repeat(40),original,bytes:Buffer.from(files.get(name)),meta:null};
+  };
+  const ask=(who,...args)=>sectionCommand(db,projects,who,args,{read,now});
+  const declare=(who,action,file=source)=>fileCommand(db,projects,who,[action,side,file],{now});
+  await declare(owner,'claim');
+  const selection=mode==='insert'?'after:5+2':mode==='delete'?'after:5-2':'6';
+  const part=await ask(api.owner,'propose',side,source,selection,'--tag','section');
+  const id=db.create({kind:'write',mask:1,token,version:null});
+  const report=(role=side,...more)=>fileCommand(db,projects,api.owner,['written',id,role,source,...more],{now});
+  await assert.rejects(report(),/files review/);
+  await ask(owner,'accept',part.id);
+  if(mode==='insert')lines.splice(5,0,'new first\n','new second\n');
+  else if(mode==='delete')lines.splice(5,2);
+  else lines[5]='new replacement\n';
+  files.set(name,lines.join(''));
+  await assert.rejects(report(),/files review/);
+  const accepted=await ask(api.owner,'review',part.id);
+  assert.equal(accepted.state,'reviewed');
+  if(mode==='changed source')files.set(name,lines.join('')+'extra\n');
+  if(mode==='new contact')await declare('third','share');
+  if(mode==='renewed identity'){await declare(owner,'release');await declare(owner,'claim');}
+  if(mode==='closed')await ask(api.owner,'close',part.id);
+  if(mode==='expired')db.sql('UPDATE file_sections SET expires=? WHERE id=?').run(at,part.id);
+  if(mode==='atomic'){
+    await declare(owner,'claim','Assets/B.cs');
+    files.set(path.join(projects.left,'Assets/B.cs'),'class B {}');
+  }
+  const count=()=>db.sql('SELECT count(*) AS n FROM section_receipts').get().n;
+  if(!['replace','insert','delete'].includes(mode)){
+    const failure=mode==='atomic'?report(side,'Assets/B.cs'):mode==='wrong checkout'?report('right'):report();
+    await assert.rejects(failure,/recheck|declarations|held ticket/);
+    assert.equal(count(),0);
+  }else{
+    const result=await report();
+    assert.deepEqual(result.changed,[]);
+    assert.equal(result.sections[0].section,part.id);
+    assert.equal(result.sections[0].selection,accepted.selection);
+    assert.equal(count(),1);
+    db.releaseWrite(id);
+    noticeReader(t,db,files);
+    const compile=startBatch(db,'compile',1,'compiler');
+    const messages=[1,5,6,7,8].map(line=>source+'('+line+',1) CS1061');
+    await db.child(compile,null,{side,phase:'failed',diagnostics:{errors:5,messages}});
+    const [notice]=compilerNotices(db,projects,[side],api.owner);
+    const attributed=notice.errors.filter(e=>e.write);
+    assert.deepEqual(attributed.map(e=>e.line),mode==='insert'?[6,7]:mode==='replace'?[6]:[]);
+    for(const site of attributed){
+      assert.deepEqual(site.write,{seq:result.seq,owner:api.owner,section:part.id,basis:'self-reported-section'});
+      assert.deepEqual(site.contacts,[owner]);
+      assert.equal(site.mine,true);
+    }
+    await ask(api.owner,'close',part.id);
+    assert.equal(count(),0);
+  }
+  assert.equal(db.sql('SELECT count(*) AS n FROM source_receipts').get().n,0);
+  assert.equal(db.sql('SELECT count(*) AS n FROM file_claims WHERE owner=?').get(api.owner).n,0);
 });
 
 test('direct writers report exact C# files only during their own hold, including a finish during readback',async t=>{
