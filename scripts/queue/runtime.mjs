@@ -165,7 +165,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     if(['probe','open','edit','migration','write'].includes(spec.kind))return null;
     return inputRevision(selected(spec.mask),spec,shared);
   }
-  const assemblies=mask=>assemblyRevision(selected(mask));
+  const assemblies=(mask,perRoot)=>assemblyRevision(selected(mask),perRoot);
 
   // A Play domain reload alone does not adopt a new source revision. An actual
   // import or compilation between the two observations invalidates the run.

@@ -44,7 +44,7 @@ export function inputChanges(roots,file,before,after){
   return {stage:'restore',changes,count,truncated:before.truncated||after.truncated||count>changes.length};
 }
 
-function addContent(hash,name,expected,buffer,individual){
+function addContent(hash,name,expected,buffer,individual,project){
   const fd=fs.openSync(name,'r');
   try{
     let remaining=expected;
@@ -53,6 +53,7 @@ function addContent(hash,name,expected,buffer,individual){
       if(!size)throw Error('Input changed during readback.');
       const chunk=buffer.subarray(0,size);
       hash.update(chunk);
+      project?.update(chunk);
       individual?.update(chunk);
       remaining-=size;
     }
@@ -67,8 +68,8 @@ export function inputRevision(roots,spec,shared){
   const hash=createHash('sha256'),sources=createHash('sha256');
   const trace=spec.test&&shared?.trace;
   if(trace)trace.roots=roots;
-  if(spec.file){
-    const script=entryRevision(spec);
+  const script=entryRevision(spec);
+  if(script){
     if(spec.expectedEntry&&spec.expectedEntry!==script)throw Error('Test entry script changed before Play.');
     if(trace)trace.entry=script;
     hash.update(script);
@@ -76,6 +77,11 @@ export function inputRevision(roots,spec,shared){
   const buffer=spec.test?Buffer.allocUnsafe(1024*1024):null;
   let count=0,chars=0,bytes=0;
   for(const root of roots){
+    // A finish binds a compile without the script. A retained test side
+    // includes it. Derive both scopes from the bytes of this scan only.
+    const part=spec.test&&!spec.ordinaryBoundary&&!spec.omitSources?shared?.perRoot?.get(root):undefined;
+    const project=part&&createHash('sha256'),projectSources=part&&createHash('sha256');
+    if(part?.withEntry&&script)project.update(script);
     // Piggyback on this admission's existing C# inventory. Ambiguous
     // names and over-budget inventories never route a generated stack.
     let contacts=shared?.sourceNames&&new Map();
@@ -119,6 +125,7 @@ export function inputRevision(roots,spec,shared){
           }
           const identity=file+'\0'+stat.size+'\0'+stat.mtimeNs+'\n';
           destination.update(identity);
+          if(part)(destination===sources?projectSources:project).update(identity);
           if(metadata&&destination===hash)metadata.update(identity);
           if(trace&&(trace.files.size>=32768||(trace.chars+=file.length)>2097152))trace.truncated=true;
           const track=trace&&!trace.truncated;
@@ -126,12 +133,13 @@ export function inputRevision(roots,spec,shared){
           if(buffer&&destination===sources){
             if(!stat.isFile()||(bytes+=Number(stat.size))>1024**3)throw Error('Invalid or oversized test source inventory.');
             if(track)individual=createHash('sha256');
-            addContent(sources,file,Number(stat.size),buffer,individual);
+            addContent(sources,file,Number(stat.size),buffer,individual,projectSources);
           }
           if(track)trace.files.set(file,{root,size:stat.size,mtime:stat.mtimeNs,digest:individual?.digest('hex')});
         }
       }finally{stream.closeSync();}
     }
+    if(part)part.version=project.digest('hex')+'.'+projectSources.digest('hex');
     if(contacts)shared.sourceNames.set(root,contacts);
   }
   if(metadata)shared.metadata=metadata.digest('hex');
@@ -141,10 +149,11 @@ export function inputRevision(roots,spec,shared){
 // The Editor's import/compilation counters can survive a normal Play reload.
 // Independently bind the actual ScriptAssemblies output, even if those
 // counters do not move. Read one bounded buffer, never load the DLLs.
-export function assemblyRevision(roots){
+export function assemblyRevision(roots,perRoot){
   const hash=createHash('sha256'),buffer=Buffer.allocUnsafe(1024*1024);
   let bytes=0,count=0;
   for(const root of roots){
+    const part=perRoot?.get(root),project=part&&createHash('sha256');
     const dir=path.join(root,'Library','ScriptAssemblies');
     if(fs.lstatSync(dir).isSymbolicLink())throw Error('Linked script assemblies directory.');
     const files=fs.readdirSync(dir).filter(f=>/\.dll$/i.test(f)).sort();
@@ -153,9 +162,12 @@ export function assemblyRevision(roots){
       const name=path.join(dir,file),stat=fs.lstatSync(name);
       if(!stat.isFile()||++count>8192||(bytes+=stat.size)>1024**3)
         throw Error('Invalid or oversized script assemblies inventory.');
-      hash.update(name+'\0'+stat.size+'\0');
-      addContent(hash,name,stat.size,buffer);
+      const identity=name+'\0'+stat.size+'\0';
+      hash.update(identity);
+      project?.update(identity);
+      addContent(hash,name,stat.size,buffer,undefined,project);
     }
+    if(part)part.assemblies=project.digest('hex');
   }
   return hash.digest('hex');
 }

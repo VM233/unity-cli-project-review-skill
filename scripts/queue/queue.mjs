@@ -495,10 +495,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const changed=(versions,mask,content=true)=>roles.find(role=>
         (masks[role]&mask)&&versions[role]!==compileStamp(role,content));
       let before,loaded,link,edited,repairInputs,reusing,adopted=0;
-      function sameAssembly(){
+      function sameAssembly(parts){
         if(!reusing)return true;
-        try{return runtime.assemblies(masks[reusing.side])===reusing.reuse.assemblies;}
-        catch{return false;}
+        try{
+          const proof=parts?.get(roots[reusing.side])?.assemblies??runtime.assemblies(masks[reusing.side]);
+          return proof===reusing.reuse.assemblies;
+        }catch{return false;}
       }
       let version;
       for(;;){
@@ -589,9 +591,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const afterPreparation=blockedInputs&&outdated();
         if(afterPreparation)return await reload(afterPreparation);
         const prerequisites=blockedInputs?{stage:'admission',issues:blockedInputs.issues}:undefined;
-        // A dirty test cannot use a full input stamp yet. Keep checking the
-        // entry, the protected sources and the exact roles before preparing.
-        if(!blockedInputs)version=runtime.revision(spec);
+        // Derive linked compile stamps from this scan. With dirty products
+        // there is no joint version yet. Check the exact roles independently.
+        const admission=link&&!blockedInputs?{perRoot:new Map(roles.filter(role=>link.mask&masks[role])
+          .map(role=>[roots[role],{}]))}:undefined;
+        if(!blockedInputs)version=runtime.revision(spec,admission);
         const observed=spec.test?entryRevision(spec):version;
         if(spec.kind!=='compile'&&job.version!==observed){
           const sourceOnly=!spec.test&&pendingSources(job.version,version);
@@ -622,7 +626,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               db.complete(id,'stale',{prerequisites,reason:role+' changed between manifest registration and finish #'+link.seq+'.'},['checking']);
               return;
             }
-            if(compileStamp(role,true)===link.versions[role])continue;
+            const actual=admission?.perRoot.get(roots[role])?.version??compileStamp(role,true);
+            if(actual===link.versions[role])continue;
             if(!(link.allowed&spec.build&mask)||!link.guard?.versions[role]){
               db.complete(id,'stale',{prerequisites,reason:role+' inputs changed since finish #'+link.seq+'. Test not started.'},['checking']);
               return;
@@ -1003,31 +1008,47 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
                editor.stable&&editor.paused===false&&editor.playing===false&&Number.isSafeInteger(editor.pid)&&
                before.some(s=>s.side===editor.side&&s.pid===editor.pid))confirmed.set(editor.side,snapshot);
           });
+          let perRoot;
           if(spec.test){
             const states=runtime.manualRequested?.(job.mask)!==false?await testCounters(confirmed):null;
             if(states)loaded=loadedRevision(states);
             if(reusing){
               const live=atEntry.find(s=>s.side===reusing.side),prior=before.find(s=>s.side===reusing.side);
               if(!live?.playing||live.idleHost!==true||live.pid!==prior.pid||live.scene!==prior.scene||live.dirty!==false||
-                 !states?.some(s=>s.side===reusing.side&&s.manual===true)||!sameAssembly()){
+                 !states?.some(s=>s.side===reusing.side&&s.manual===true)){
                 db.complete(id,'stale',{code:1,reason:'Restored listener changed before the test. Test not started.'});
                 return;
               }
             }
-            budget.guard={version,assemblies:runtime.assemblies(job.mask)};
             if(spec.release&&loaded){
               // Bind the suffix BEFORE the first scene. A later release may
               // only narrow to this baseline, never accept new client bytes.
               const mask=job.mask&~masks[spec.release],side=scopeName(mask);
               if(job.mask!==3||!side||mask===3||!states.some(s=>s.side===spec.release)||!states.some(s=>s.side===side))
                 throw Error('Invalid paired Editor release contract.');
+              perRoot=new Map([[roots[side],{withEntry:true}]]);
               plan={side:spec.release,file:spec.file,before,allowHost:spec.allowHost,build:spec.build,
-                loaded,...budget.guard,keep:{side,mask,version:runtime.revision({...spec,mask}),
-                  assemblies:runtime.assemblies(mask),loaded:loadedRevision(states.filter(s=>s.side===side))}};
+                loaded,keep:{side,mask,loaded:loadedRevision(states.filter(s=>s.side===side))}};
             }
+            // Bind a reused listener to the exact DLL bytes in the paired
+            // guard. A separate, preceding read could miss a replacement.
+            const proofs=reusing&&!perRoot?.has(roots[reusing.side])?
+              new Map(perRoot).set(roots[reusing.side],{}):perRoot;
+            let assemblies;
+            try{assemblies=runtime.assemblies(job.mask,proofs);}
+            catch(error){
+              // Distinguish a lost listener proof from a failure elsewhere.
+              // A failed joint read can never authorize a test.
+              if(sameAssembly())throw error;
+            }
+            if(reusing&&(!assemblies||!sameAssembly(proofs))){
+              db.complete(id,'stale',{code:1,reason:'Restored listener assemblies unconfirmed before the test. Test not started.'});
+              return;
+            }
+            budget.guard={version,assemblies};
           }
           const prerequisitesChanged=spec.test&&prepareTest&&await preparation.check(spec);
-          const shared=spec.test?{sourceNames:new Map(),trace:inputTrace()}:undefined;
+          const shared=spec.test?{sourceNames:new Map(),trace:inputTrace(),perRoot}:undefined;
           // Verify the script used in the full stamp, even if a separate
           // entry read straddled a save and temporarily saw approved bytes.
           const versionChanged=!prerequisitesChanged&&(build||spec.test)&&
@@ -1039,6 +1060,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             db.complete(id,'stale',{code:1,reason:reason+'.'+(prerequisitesChanged?.detail??'')+' Test not started.',protectedReport,
               prerequisites:prerequisitesChanged&&{stage:'before-test',issues:prerequisitesChanged.issues}});
             return;
+          }
+          if(plan){
+            const {keep}=plan,part=perRoot.get(roots[keep.side]);
+            // Only the checked entry observation belongs in the handoff.
+            // Do not share a cache across the release or another Play.
+            Object.assign(plan,budget.guard);
+            keep.version=part.version??runtime.revision({...spec,mask:keep.mask});
+            keep.assemblies=part.assemblies??runtime.assemblies(keep.mask);
           }
           // A loaded version is evidence only. Unity can still run RefreshV2
           // on Play exit, so it never authorizes a new disk writer.

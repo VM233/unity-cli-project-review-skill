@@ -644,7 +644,7 @@ test('Play notices require a declared action role and an existing failure for op
 });
 
 for(const mode of ['reuse','exact','no listener','idle again','missing proof','old worker','replaced','scene','origin',
-  'external play','source drift','DLL drift','during compile','caller changed','failure','wrong mask'])
+  'external play','source drift','DLL drift','during compile','during paired read','lost listener DLL','caller changed','failure','wrong mask'])
 test('finish auto verifies the actual restored listener and never recompiles a playing Editor: '+mode,async t=>{
   const {api,db,id,other,right,run,runtime,calls}=listenerFixture(t);
   if(mode==='no listener')right.playing=right.idleHost=false;
@@ -652,8 +652,21 @@ test('finish auto verifies the actual restored listener and never recompiles a p
   const captured=stamp(),different=stamp('a','c');
   let child,armed=false,drift=false;
   const compilerCalls=[];
-  const assembly=mask=>mask===2?(drift?'c':'b').repeat(64):'d'.repeat(64);
-  runtime.assemblies=assembly;
+  let listenerReads=0;
+  runtime.assemblies=(mask,parts)=>{
+    if(mode==='lost listener DLL'&&drift)throw Error('Missing assembly');
+    if(mask===2){
+      listenerReads++;
+      return (drift?'c':'b').repeat(64);
+    }
+    if(mask===3&&parts?.size){
+      assert.equal(parts.size,1);
+      if(mode==='during paired read'||mode==='lost listener DLL')drift=true;
+      if(mode==='lost listener DLL')throw Error('Incomplete paired read');
+      parts.values().next().value.assemblies=(drift?'c':'b').repeat(64);
+    }
+    return 'd'.repeat(64);
+  };
   runtime.revision=spec=>spec.kind==='migration'?null:captured;
   runtime.compile=async (mask,record)=>{
     assert.equal(mask,3);
@@ -700,6 +713,7 @@ test('finish auto verifies the actual restored listener and never recompiles a p
   if(mode==='origin')db.sql('DELETE FROM listener_origins').run();
   if(mode==='DLL drift')drift=true;
   db.cancel(other,'other');
+  listenerReads=0;
   const version=stamp();
   await api.work(db,child,token,{...request,...mode==='exact'?{}:{latest:id}},{
     ...runtime,pause:async()=>{
@@ -727,7 +741,9 @@ test('finish auto verifies the actual restored listener and never recompiles a p
   const row=db.read(child);
   assert.equal(row.state,ok?'succeeded':mode==='external play'?'cancelled':'stale',row.reason);
   assert.equal(armed,ok);
-  assert.deepEqual(compilerCalls,ok||mode==='during compile'?[right.playing?1:3]:[]);
+  const built=ok||['during compile','during paired read','lost listener DLL'].includes(mode);
+  assert.deepEqual(compilerCalls,built?[right.playing?1:3]:[]);
+  if(compilerCalls.length&&right.playing)assert.equal(listenerReads,1); // admission only
   assert.deepEqual(calls,mode==='no listener'?[]:['stop','play']);
 });
 
@@ -6246,6 +6262,100 @@ test('Play re-entry refuses a different version before native dispatch, cleanup 
   await api.work(db,id,token,{kind:'script',mask:1,test:true},runtime);
   assert.equal(db.read(id).state,'stale',db.read(id).reason);
   assert.match(db.read(id).reason,/pre-Play/);
+});
+
+for(const change of ['none','exact source','exact metadata','during compile','after release','DLL after release'])
+test('derive linked and retained stamps without re-opening inputs inside a check: '+change,async t=>{
+  const {api,db,create,runtime,projects}=fixture(t,true);
+  const roots=Object.values(projects),file=path.join(projects.left,'Tools','Test.mjs');
+  const spec={...followSpec,file,release:'right'};
+  const bytes=new Map(),reads=[];
+  const source=side=>path.join(projects[side],'Assets','Example.cs');
+  const dll=side=>path.join(projects[side],'Library','ScriptAssemblies','Example.dll');
+  for(const side of Object.keys(projects)){
+    bytes.set(source(side),Buffer.from('src-'+side));
+    bytes.set(dll(side),Buffer.from('dll-'+side));
+  }
+  let settings=1n;
+  const stat=fs.statSync,read=fs.readFileSync;
+  t.mock.method(fs,'statSync',(p,...args)=>p===file?{size:4}:stat(p,...args));
+  t.mock.method(fs,'readFileSync',(p,...args)=>p===file?Buffer.from('test'):read(p,...args));
+  t.mock.method(fs,'opendirSync',dir=>{
+    const names={Assets:['Example.cs'],ProjectSettings:['Settings.asset'],Packages:['manifest.json']}[path.basename(dir)];
+    return {closeSync(){},readSync(){
+      const name=names.shift();
+      return name&&{name,isSymbolicLink:()=>false,isDirectory:()=>false};
+    }};
+  });
+  t.mock.method(fs,'lstatSync',(p,opts)=>({
+    isSymbolicLink:()=>false,isFile:()=>bytes.has(p),
+    size:opts?.bigint?BigInt(bytes.get(p)?.length??0):bytes.get(p)?.length,
+    mtimeNs:p===path.join(projects.right,'ProjectSettings','Settings.asset')?settings:1n
+  }));
+  t.mock.method(fs,'readdirSync',()=>['Example.dll','Example.pdb']);
+  t.mock.method(fs,'openSync',name=>{
+    assert.ok(bytes.has(name));
+    reads.push(name);
+    return {data:bytes.get(name),at:0};
+  });
+  t.mock.method(fs,'fstatSync',fd=>({size:fd.data.length}));
+  t.mock.method(fs,'readSync',(fd,target,offset,length)=>{
+    const n=fd.data.copy(target,offset,fd.at,fd.at+Math.min(3,length));
+    fd.at+=n;
+    return n;
+  });
+  t.mock.method(fs,'closeSync',()=>{});
+  const compiled=Object.fromEntries(Object.entries(projects).map(([side,root])=>[side,inputRevision([root],{test:true})]));
+  const pair=inputRevision(roots,spec),single=inputRevision([projects.left],spec);
+  const allDlls=assemblyRevision(roots),oneDll=assemblyRevision([projects.left]);
+  assert.notEqual(single,compiled.left);
+  const parent=create('migration');
+  db.register(parent,token);db.claim(parent,token);db.start(parent,token,null);
+  db.requestMigration(parent,'final');
+  const id=db.create({...spec,version:api.services.entryRevision(spec),token,followFinish:true});
+  db.complete(parent,'succeeded',{code:0,compiled});
+  reads.length=0;
+  const previous=process.env.UNITY_QUEUE_TEST_INPUTS;
+  t.after(()=>{
+    if(previous===undefined)delete process.env.UNITY_QUEUE_TEST_INPUTS;
+    else process.env.UNITY_QUEUE_TEST_INPUTS=previous;
+  });
+  process.env.UNITY_QUEUE_TEST_INPUTS=JSON.stringify({roots,mask:3});
+  const rewrite=name=>bytes.get(name)[0]^=1;
+  if(change==='exact source')rewrite(source('left'));
+  if(change==='exact metadata')settings++;
+  runtime.assemblies=api.services.assemblies;
+  runtime.revision=api.services.revision;
+  runtime.inspectEditors=async mask=>[{...ready,side:'left',scene:'A',dirty:false},
+    {...ready,side:'right',scene:'B',dirty:false,pid:5}].filter((_,i)=>mask&(1<<i));
+  runtime.refreshState=async mask=>['left','right'].filter((_,i)=>mask&(1<<i)).map(side=>({...state,side}));
+  let builds=0,runs=0;
+  runtime.compile=async()=>{
+    builds++;
+    if(change==='during compile')rewrite(source('right'));
+    return {code:0};
+  };
+  runtime.execute=async(task,ticket,proof,child,{guard})=>{
+    runs++;
+    assert.equal(guard.version,pair);
+    assert.equal(guard.assemblies,allDlls);
+    const {keep}=db.testReport(id,true).plan;
+    assert.equal(keep.version,single);
+    assert.equal(keep.assemblies,oneDll);
+    assert.deepEqual(reads,[source('left'),source('right'),dll('left'),dll('right'),source('left'),source('right')]);
+    child(process.pid);
+    await api.releaseEditor('right',db,id,token,runtime);
+    rewrite(source('right')); // no longer owned
+    if(change==='after release')rewrite(source('left'));
+    if(change==='DLL after release')rewrite(dll('left'));
+    return {code:0};
+  };
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id);
+  assert.equal(row.state,change==='none'?'succeeded':'stale',row.reason);
+  assert.equal(builds,change.startsWith('exact')?0:1);
+  assert.equal(runs,change==='during compile'?0:builds);
+  if(runs)assert.deepEqual(reads.slice(6),[source('left'),source('right'),dll('left'),dll('right'),source('left'),dll('left')]);
 });
 
 test('same-size DLL replacement changes the assembly fingerprint even with unchanged file stamps',t=>{
