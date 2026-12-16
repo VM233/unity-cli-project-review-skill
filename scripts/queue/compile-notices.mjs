@@ -3,11 +3,20 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {parseCompilerSite} from './compiler-errors.mjs';
+import {parseCompilerSite,siteKey as key} from './compiler-errors.mjs';
 
 const lifetime=24*60*60*1000;
 const has=(db,name)=>!!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
-const key=s=>[s.path,s.line,s.column,s.code].join('\0');
+
+// Only compare what the previous compiler already made public. Never
+// examine another conversation's private compiler error sets or file bytes.
+export function priorCompilerNotice(db,id,side,now=Date.now()){
+  const row=db.sql('SELECT j.seq,n.observed,n.report FROM compiler_notices n JOIN jobs j ON n.id=j.id '+
+    'WHERE n.side=? AND n.id<>? AND n.observed>? AND n.report IS NOT NULL').get(side,id,now-lifetime);
+  if(!row)return;
+  const sites=new Set(JSON.parse(row.report).map(key));
+  if(sites.size)return {seq:row.seq,observed:row.observed,sites};
+}
 
 // Parse only the location prefix. Never forward messages, absolute paths,
 // native receipts, arbitrary command output or a guessed line author.

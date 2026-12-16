@@ -125,6 +125,94 @@ test('expired migration retains exclusion and never retries a stop: '+mode,async
   assert.deepEqual(calls,mode==='ok'?['repair','compile','play']:[]);
 });
 
+for(const mode of ['checkpoint','first checkpoint','final','pending Pipeline','wrong PID','scene changed','refresh enabled','late play','still busy',
+  'live worker','missing side','compiler unknown','still running','old pass','wrong reason','missing exit','missing peer','native','interrupted repair'])
+test('after long reload only the original owner can recheck a drained migration: '+mode,async t=>{
+  const {db,id,next,api,left,right,advance}=fixture(t);
+  const pass=mode==='final'?'final':'checkpoint',at=Date.now();
+  db.requestMigration(id,pass);
+  if(mode==='first checkpoint')db.sql("UPDATE edit_holds SET event='granted' WHERE id=?").run(id);
+  const pipeline=mode==='pending Pipeline';
+  const unmet=pipeline?'Unity CLI temporarily unreachable (STATUS_PIPELINE_LOAD_PENDING)':
+    'STATUS_NOT_READY. Rechecking original Editor PID 42 (still running).';
+  advance(35);
+  for(const side of roles){
+    if(mode==='missing side'&&side==='one')continue;
+    db.child(id,null,{side,phase:side==='one'?'failed':'succeeded',timing:{
+      cliStartedAt:at+2,cliStatus:'completed',cliExitedAt:at+30,exitToResultMs:5,
+      ...side==='one'?{verifiedAt:at+35}:{step:pipeline?'verification_timeout':'retry_editor_check',stepSince:at+187000,lastUnmet:unmet}
+    }});
+  }
+  advance(187000);
+  db.complete(id,'review',{reason:pipeline?'two Unity CLI temporarily unreachable':'two '+unmet,code:1,output:'private diagnostics',errors:'original error'});
+  const old=2147483640;
+  if(mode!=='live worker')db.sql('UPDATE jobs SET pid=? WHERE id=?').run(old,id);
+  if(mode==='wrong reason')db.sql("UPDATE jobs SET reason='Lost compiler' WHERE id=?").run(id);
+  if(mode==='native')db.sql("UPDATE jobs SET requested='native' WHERE id=?").run(id);
+  if(mode==='compiler unknown')db.sql("UPDATE editor_compilers SET phase='uncertain' WHERE id=?").run(id);
+  if(mode==='still running')db.sql('UPDATE editor_compilers SET pid=1 WHERE id=?').run(id);
+  if(mode==='missing exit')db.sql("UPDATE compiler_times SET timing=json_remove(timing,'$.cliExitedAt') WHERE id=?").run(id);
+  if(mode==='old pass')db.sql('UPDATE migration_pauses SET since=? WHERE id=?').run(Date.now(),id);
+  if(mode==='missing peer')db.sql('DELETE FROM listener_peers WHERE id=?').run(id);
+  if(mode==='interrupted repair')db.sql("INSERT INTO migration_repairs VALUES(?,'one','p',41,'stamp','[]','interrupted',NULL,NULL)").run(id);
+  const reserve=()=>reserveResume(db,id,fresh,['--verified'],roles,()=>true);
+  const hint=reviews(db,roles,scope,owner)[0].hint;
+  if(!['checkpoint','first checkpoint','final','pending Pipeline','wrong PID','scene changed','refresh enabled','late play','still busy'].includes(mode)){
+    assert.throws(reserve);
+    assert.notEqual(hint,'resume-migration');
+    assert.equal(db.read(id).state,'review');
+    return;
+  }
+  assert.equal(hint,'resume-migration');
+  if(mode==='checkpoint'){
+    t.mock.method(api.services,'inspectEditors',async()=>[left,right]);
+    await assert.rejects(api.main(['resolve',id,'--verified'],db),/resume-migration/);
+    assert.equal(db.read(id).state,'review');
+    assert.equal(db.blocker(db.read(next)).id,id);
+  }
+  const recovery=reserve(),calls=[];
+  assert.throws(reserve);
+  assert.equal(db.read(id).requested,pass);
+  if(mode==='wrong PID')right.pid++;
+  if(mode==='scene changed')left.scene='Assets/Other.unity';
+  if(mode==='still busy')right.stable=false;
+  const runtime={
+    revision:()=>null,checkStorage(){},
+    inspectEditors:async mask=>[left,right].filter((_,i)=>mask&(1<<i)).map(e=>({...e})),
+    refreshState:async()=>{
+      if(mode==='late play')left.playing=true;
+      return roles.map(side=>({side,imports:2,compilations:1,manual:mode!=='refresh enabled'}));
+    },
+    listenerClient:()=>({automation:async()=>{calls.push('play');right.playing=right.idleHost=true;
+      return {result:{isPlaying:true,changed:true}};},close(){}}),
+    pause:async()=>{
+      assert.equal(db.read(id).state,'held');
+      assert.equal(db.read(id).requested,null);
+      assert.equal(db.result(id).output,'private diagnostics');
+      assert.equal(db.listener(id).stage,'stopped');
+      assert.equal(db.blocker(db.read(next)).id,id);
+      assert.equal(db.compilers(id,false)[1].editorCheck,'unconfirmed');
+      assert.equal(db.sql('SELECT 1 FROM migration_pauses WHERE id=?').get(id),undefined);
+      calls.push('explicit finish');db.requestMigration(id,'final');
+    },
+    compile:async()=>{calls.push('compile');return {code:0,output:'ok'};}
+  };
+  await api.work(db,id,fresh,{kind:'migration',mask:3,recovery},runtime);
+  if(['checkpoint','first checkpoint','final','pending Pipeline'].includes(mode)){
+    assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+    assert.deepEqual(calls,['explicit finish','compile','play']);
+  }else{
+    assert.deepEqual(calls,[]);
+    assert.equal(db.read(id).state,'review');
+    assert.equal(db.read(id).requested,pass);
+    assert.equal(db.listener(id).stage,'stopped');
+    assert.equal(db.result(id).output,'private diagnostics');
+    assert.equal(db.result(id).errors,'original error');
+    db.sql('UPDATE jobs SET pid=? WHERE id=?').run(old,id);
+    assert.ok(reserve().resume);
+  }
+});
+
 for(const mask of [1,2,3])test('a recorded migration without a listener resumes only its original scope '+mask,async t=>{
   const {db,id,next,api,left,right,advance}=fixture(t);
   db.cancel(next,'waiting');

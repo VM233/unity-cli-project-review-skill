@@ -8,7 +8,7 @@ import {timingView,passTotals} from './compiler-timing.mjs';
 import {recordPublication} from './file-claims.mjs';
 import {compilerSites,recordNotice} from './compile-notices.mjs';
 import {recordCompilerErrors} from './compiler-errors.mjs';
-import {startHold,returnHold,holdLimit,trackReviewWait,endReviewWait} from './hold-progress.mjs';
+import {startHold,returnHold,holdLimit,offerWindow,trackReviewWait,endReviewWait} from './hold-progress.mjs';
 
 export const digest=text=>createHash('sha256').update(text).digest('hex');
 export const terminal=state=>['succeeded','failed','cancelled','stale'].includes(state);
@@ -136,6 +136,10 @@ export function createStore(directory,allMask,roots={}){
         CREATE TABLE IF NOT EXISTS verification_policies(
           id TEXT PRIMARY KEY REFERENCES verification_links(id) ON DELETE CASCADE,
           writers TEXT NOT NULL,guard TEXT,allowed INTEGER NOT NULL,files INTEGER NOT NULL,adopted INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS verification_listeners(
+          id TEXT PRIMARY KEY REFERENCES verification_links(id) ON DELETE CASCADE,
+          side TEXT NOT NULL,build INTEGER NOT NULL,allow_host INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS verification_changes(
           id TEXT NOT NULL REFERENCES verification_links(id) ON DELETE CASCADE,
@@ -338,6 +342,11 @@ export function createStore(directory,allMask,roots={}){
         LEFT JOIN verification_policies p ON p.id=v.id WHERE v.id=?`).get(Number(includeGuard),id);
       if(!link)return;
       for(const key of ['versions','writers','guard'])if(link[key])link[key]=JSON.parse(link[key]);
+      // Read-only status can run against a store created by older workers.
+      if(this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_listeners'").get()){
+        const saved=this.sql('SELECT side,build,allow_host FROM verification_listeners WHERE id=?').get(id);
+        if(saved)link.listener={side:saved.side,build:saved.build,allowHost:!!saved.allow_host};
+      }
       return link;
     }
     // Persist manifest indices, optional line ranges and observed ticket relations.
@@ -399,7 +408,7 @@ export function createStore(directory,allMask,roots={}){
         throw Error('Combined submission requires a held exclusive edit or migration in the verification scope.');
       return row;
     }
-    create({kind,mask,version,token,who=owner,args=[],followFinish=false,test,build,latest,guard,finishWith,expectedFinish,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false}){
+    create({kind,mask,version,token,who=owner,args=[],followFinish=false,test,build,allowHost,latest,guard,finishWith,expectedFinish,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -408,6 +417,13 @@ export function createStore(directory,allMask,roots={}){
       if(runs.size>32)throw Error('At most 32 run directories per ticket.');
       const id=randomUUID();
       return this.transaction(()=>{
+        if(replaceEdit){
+          const pending=this.mine(replaceEdit.id);
+          const offer=this.sourceWindow(pending);
+          if(kind!=='write'||who!==owner||pending.mask!==mask||!offer||offer.migration!==replaceEdit.migration||
+             !this.complete(pending.id,'cancelled',{code:130,reason:'Replaced before dispatch by source batch '+id+'.'},
+               ['queued','waiting']))throw Error('Source window unavailable. Keep the original edit and check status.');
+        }
         // The parent worker can only observe the final request together with
         // its FIFO successor. Any admission or insert error rolls back both.
         if(finishWith!==undefined){
@@ -447,7 +463,10 @@ export function createStore(directory,allMask,roots={}){
             WHERE v.parent=? AND j.finished IS NULL`).get(parent.id);
           if(existing)throw Error('A verification is already queued for this finish. Check '+existing.id+'.');
         }
-        if(kind==='write'&&this.writeBlocker(mask))return null;
+        if(kind==='write'&&this.writeBlocker(mask)){
+          if(replaceEdit)throw Error('Source window closed. Keep the original edit.');
+          return null;
+        }
         const now=Date.now();
         this.sql(`INSERT INTO jobs(id,owner,kind,mask,proof,state,created,version)
           VALUES(?,?,?,?,?,?,?,?)`)
@@ -459,6 +478,11 @@ export function createStore(directory,allMask,roots={}){
           const overlap=parent.mask&mask;
           this.sql('INSERT INTO verification_links(id,parent,seq,mask) VALUES(?,?,?,?)')
             .run(id,parent.id,parent.seq,overlap);
+          // Preserve the restoration obligation even if the parent finishes
+          // before the submitter prints its receipt. This grants no Play access.
+          const host=parent.kind==='migration'&&this.listener(parent.id);
+          if(host)this.sql('INSERT INTO verification_listeners VALUES(?,?,?,?)')
+            .run(id,host.side,build,Number(allowHost===true));
           // Snapshot possible writers in the same transaction that reserves
           // the real queue position. A writer can still cancel or change nothing.
           const writers=active.filter(p=>p.id!==parent.id&&(p.mask&overlap)&&['edit','migration','patch','write'].includes(p.kind))
@@ -602,6 +626,12 @@ export function createStore(directory,allMask,roots={}){
         AND finished IS NULL AND (mask & ?)<>0 ORDER BY seq LIMIT 1`).get(mask);
     }
     writeBlocker(mask){
+      // No source writer may rely on a migration's manual-refresh check
+      // after the edit window or its supervising worker has ended.
+      for(const row of this.sql(`SELECT j.id,j.state,j.owner,j.pid,h.reviewAt,w.loaded FROM jobs j
+          LEFT JOIN edit_holds h ON h.id=j.id LEFT JOIN refresh_windows w ON w.id=j.id
+          WHERE j.kind='migration' AND j.state='held' AND (j.mask & ?)<>0`).all(mask))
+        if(!row.loaded||!(row.reviewAt>Date.now())||!alive(row.pid))return {id:row.id,state:row.state,owner:row.owner};
       return this.sql(`SELECT j.id,j.state,j.owner FROM jobs j LEFT JOIN refresh_windows w ON j.id=w.id
         WHERE j.finished IS NULL AND (j.mask & ?)<>0 AND j.kind NOT IN ('write','probe') AND
         (j.state IN ('ready','finishing','review') OR (j.state='held' AND (j.kind<>'migration' OR
@@ -615,6 +645,20 @@ export function createStore(directory,allMask,roots={}){
     }
     exclusiveListener(id){
       return !!this.sql('SELECT 1 FROM exclusive_migrations WHERE id=?').get(id);
+    }
+    // An exclusive request is never silently weakened. Its owner may
+    // exchange it for a fresh, synchronous source-only batch in an
+    // already confirmed migration window. Never give the old worker a lease.
+    sourceWindow(row,blocking){
+      if(row.kind!=='edit'||row.owner!==owner||row.started||row.child||row.requested||
+         !['queued','waiting'].includes(row.state))return;
+      const now=Date.now();
+      if(now>=((offerWindow(this,row,now)?.deadline)??row.created+holdLimit)||!alive(row.pid))return;
+      blocking??=this.blocker(row);
+      if(blocking?.kind!=='migration'||blocking.state!=='held'||(blocking.mask&row.mask)!==row.mask||
+         this.window(row.id)||!this.window(blocking.id)?.loaded||this.exclusiveListener(blocking.id)||
+         this.writeBlocker(row.mask))return;
+      return {migration:blocking.id,seq:blocking.seq,command:'source-only '+row.id+' '+blocking.id+' --verified'};
     }
     sharedMask(){
       let mask=0;
@@ -762,15 +806,18 @@ export function createStore(directory,allMask,roots={}){
         this.sql('UPDATE listener_handoffs SET stage=? WHERE id=?').run(stage,id);
       });
     }
-    admitMigration(id,token,loaded,recovered=false){
+    admitMigration(id,token,loaded,recovered=false,pass=null){
       this.transaction(()=>{
         const listener=this.listener(id);
         const settled=listener?listener.stage==='stopped':recovered==='resume'&&
           this.sql("SELECT 1 FROM migration_editors WHERE id=?").get(id);
-        if(!settled||this.writer(this.read(id).mask)||!this.sql(`UPDATE jobs SET state='held',reason='',code=NULL
+        if(!settled||pass!==null&&(recovered!=='resume'||!['checkpoint','final'].includes(pass))||
+           this.writer(this.read(id).mask)||!this.sql(`UPDATE jobs SET state='held',reason='',code=NULL,requested=NULL
             WHERE id=? AND kind='migration' AND state='running' AND proof=? AND pid=?
-            AND child IS NULL AND requested IS NULL`).run(id,digest(token),process.pid).changes)
+            AND child IS NULL AND requested IS ?`).run(id,digest(token),process.pid,pass).changes)
           throw Error('Cannot grant migration before the listener is settled.');
+        if(pass&&!this.sql('DELETE FROM migration_pauses WHERE id=?').run(id).changes)
+          throw Error('Missing original migration pass.');
         if(recovered)this.sql('UPDATE refresh_windows SET loaded=NULL WHERE id=?').run(id);
         this.publish(id,token,loaded);
         startHold(this,id,Date.now(),recovered==='resume'?'migration-resumed':recovered?'listener-recovered':'granted');
@@ -1025,7 +1072,7 @@ export function createStore(directory,allMask,roots={}){
     }
     complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,published,protectedReport,prerequisites,reviewOwner,reviewCheck}={},from=['running','finishing']){
       if(!terminal(state)&&state!=='review')throw Error('Invalid outcome.');
-      return this.transaction(()=>{
+      const commit=()=>{
         const current=this.read(id);
         if(!from.includes(current.state)||reviewOwner!==undefined&&current.owner!==reviewOwner||
            reviewCheck&&!reviewCheck(current))return false;
@@ -1045,7 +1092,9 @@ export function createStore(directory,allMask,roots={}){
         if(current.kind==='migration'||current.kind==='edit')this.settleVerification(id,state,code===0&&compiled);
         this.trimHistory();
         return true;
-      });
+      };
+      // A source-only exchange cancels and grants in one transaction.
+      return this.db.isTransaction?commit():this.transaction(commit);
     }
     reap(isAlive=alive){
       // Never infer release from elapsed time. Death before dispatch cannot

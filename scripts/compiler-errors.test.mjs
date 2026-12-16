@@ -5,7 +5,7 @@ import path from 'node:path';
 import {inflateRawSync} from 'node:zlib';
 import {createStore} from './queue/store.mjs';
 import {collectCompilerErrors,errorReceipt,pipelineStamp} from './queue/compiler-errors.mjs';
-import {compilerSites} from './queue/compile-notices.mjs';
+import {compilerSites,priorCompilerNotice} from './queue/compile-notices.mjs';
 
 const root=path.resolve('mock-project');
 const failure=(errors,count=errors.length)=>({data:{status:'completed',failed:true,summary:{errors:count},errors}});
@@ -17,9 +17,9 @@ function setup(t){
   t.after(()=>db.close());
   const id=db.create({kind:'migration',mask:1,token:'test',version:null});
   db.sql("UPDATE jobs SET state='held',pid=? WHERE id=?").run(process.pid,id);
-  function pass(stage,reply){
+  function pass(stage,reply,prior){
     db.requestMigration(id,stage);
-    const locations=reply?collectCompilerErrors(root,reply):undefined;
+    const locations=reply?collectCompilerErrors(root,reply,undefined,prior):undefined;
     db.child(id,null,{side:'one',phase:reply?'failed':'succeeded',diagnostics:{messages:[]},locations,
       timing:{cliStartedAt:1,cliExitedAt:2}});
     db.resumeMigration(id,'test',{code:reply?1:0,output:'',reason:'done'});
@@ -59,6 +59,28 @@ test('incomplete, invalid, wrapper and multiline diagnostics never imply all cal
   assert.ok(partial.upstreamTruncated&&!partial.complete);
   assert.equal(collectCompilerErrors(root,{data:{summary:{errors:1}},errors:[at(1)]}).summary.complete,false);
   assert.equal(collectCompilerErrors(root,{data:{summary:{errors:1},errors:['CS1061 no source']}}).summary.available,0);
+});
+
+test('a public comparison counts repeated diagnostics only in retained pages and expires with its source',t=>{
+  const {db,id,pass,read}=setup(t);
+  const source=db.create({kind:'compile',who:'other',mask:1,token:'other',version:null});
+  const observed=Date.now(),seq=db.read(source).seq;
+  const sites=compilerSites(root,{messages:[at(0),at(1),at(0)]});
+  db.sql('INSERT INTO compiler_notices VALUES(?,?,?,?)').run('one',source,observed,JSON.stringify(sites));
+  const get=(ticket,side,now)=>priorCompilerNotice(db,ticket,side,now);
+  assert.equal(get(source,'one',observed),undefined);
+  assert.equal(get(id,'two',observed),undefined);
+  assert.equal(get(id,'one',observed+86400000),undefined);
+  const prior=get(id,'one',observed);
+  pass('checkpoint',failure([...Array(8191).fill(at(0)),at(2),at(1)]),prior);
+  const tail=read('one','--offset','8190');
+  assert.deepEqual(tail.priorNotice,{seq,observed,sampled:2,matched:8191,notInNotice:1,firstOffsets:[0]});
+  assert.equal(tail.items[0].previousSeq,seq);
+  assert.equal(tail.items[1].previousSeq,undefined);
+  assert.equal(tail.nextOffset,null);
+  db.sql('DELETE FROM jobs WHERE id=?').run(source);
+  assert.equal(get(id,'one',observed),undefined);
+  assert.equal(read('one').items[0].previousSeq,seq);
 });
 
 test('locations are bounded, paged without gaps and cascade with the ticket',t=>{

@@ -6,9 +6,11 @@ const longHold=5*60*1000;
 // Credit only time blocked by an actual review and only for offers that
 // still require an explicit take. A late worker never extends an expired
 // ticket. Closing the edge on recovery also covers a paused waiting worker.
-export function endReviewWait(db,blocker,now=Date.now()){
-  db.sql('UPDATE offer_waits SET credit=min(?,credit+max(0,?-since)),since=NULL,blocker=NULL WHERE blocker=?')
-    .run(holdLimit,now,blocker);
+export function endReviewWait(db,blocker,now=Date.now(),remaining=0){
+  // A partial recovery ends only waits that no longer intersect the review.
+  db.sql('UPDATE offer_waits SET credit=min(?,credit+max(0,?-since)),since=NULL,blocker=NULL WHERE blocker=? '+
+    'AND NOT EXISTS(SELECT 1 FROM jobs WHERE jobs.id=offer_waits.id AND (mask & ?)<>0)')
+    .run(holdLimit,now,blocker,remaining);
 }
 
 export function offerWindow(db,row,now=Date.now()){

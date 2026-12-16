@@ -68,9 +68,38 @@ export function rememberEditors(db,id,token,editors){
     .run(JSON.stringify(saved),id);
 }
 
-export function resumeCandidate(db,row,roles){
-  if(row.kind!=='migration'||row.state!=='review'||row.requested!==null||row.child||!row.started||!row.pid||
-     (row.reason!==expired&&row.reason!==paused&&!row.reason.startsWith('Migration resume check failed. ')))return;
+// A CLI verdict and a stable Editor are separate facts. Keep the original
+// verdict and its incomplete check. Never use this path for transfer or
+// infer a terminal result from worker death, elapsed time or logs.
+function drainedReload(db,row,sides,compilers,retry){
+  const pass=db.sql('SELECT since FROM migration_pauses WHERE id=?').get(row.id);
+  if(!pass||compilers.length!==sides.length)return false;
+  let timeout=false;
+  for(const side of sides){
+    const c=compilers.find(e=>e.side===side),t=c?.timing;
+    if(!c||!['succeeded','failed'].includes(c.phase)||c.pid||!c.finishedAt||c.finishedAt<pass.since||
+       !['completed','up_to_date'].includes(t?.cliStatus)||!(t.cliStartedAt>=pass.since)||
+       !(t.cliExitedAt>=t.cliStartedAt)||t.exitToResultMs==null)return false;
+    if(c.editorCheck==='verified')continue;
+    if(c.editorCheck!=='unconfirmed')return false;
+    const probe=t.peerCheck??t;
+    // Older workers reported the final busy read instead of tagging the
+    // deadline. Require the exact recorded reason and an exhausted window.
+    const timedOut=probe.step==='verification_timeout'||probe.step==='retry_editor_check'&&t.postCliElapsedMs>=180000;
+    // The public obstacle omits the CLI code for a pending Pipeline. The
+    // private timing keeps it. Accept only these precise structured waits.
+    const pending=row.reason===side+' Unity CLI temporarily unreachable'&&
+      /^Unity CLI temporarily unreachable \(STATUS_(?:PIPELINE_LOAD_PENDING|ALL_UNREACHABLE)\)$/.test(probe.lastUnmet);
+    if(timedOut&&probe.lastUnmet&&(retry||pending||row.reason===side+' '+probe.lastUnmet))timeout=true;
+  }
+  return timeout;
+}
+
+export function resumeCandidate(db,row,roles,allowReload=false){
+  const retry=row.reason==='Recovery worker did not start.'||row.reason?.startsWith('Migration resume check failed. ');
+  const reload=allowReload&&['checkpoint','final'].includes(row.requested);
+  if(row.kind!=='migration'||row.state!=='review'||row.child||!row.started||!row.pid||
+     !reload&&(row.requested!==null||row.reason!==expired&&row.reason!==paused&&!retry))return;
   const {id}=row,host=db.listener(id),sides=roles.filter((_,i)=>row.mask&(1<<i));
   if(!sides.length||row.mask>=(1<<roles.length)||db.writer(row.mask)||!db.window(id)?.loaded)return;
   let original;
@@ -87,10 +116,12 @@ export function resumeCandidate(db,row,roles){
   if(original.length!==sides.length||!sides.every(side=>original.some(e=>e.side===side&&valid(e)))||
      new Set(original.map(e=>e.pid)).size!==sides.length)return;
   const hold=db.sql('SELECT event,reviewAt FROM edit_holds WHERE id=?').get(id);
-  if(!['checkpoint-complete','repair-needed'].includes(hold?.event)||!hold.reviewAt||row.reason===expired&&hold.reviewAt>Date.now()||
+  if(!hold?.reviewAt||!reload&&!['checkpoint-complete','repair-needed'].includes(hold.event)||row.reason===expired&&hold.reviewAt>Date.now()||
      db.sql("SELECT 1 FROM migration_repairs WHERE id=? AND state IN ('writing','interrupted')").get(id))return;
   const compilers=db.compilers(id,false);
-  if(!sides.every(side=>compilers.some(c=>c.side===side&&['succeeded','failed'].includes(c.phase)&&
+  if(reload){
+    if(!drainedReload(db,row,sides,compilers,retry))return;
+  }else if(!sides.every(side=>compilers.some(c=>c.side===side&&['succeeded','failed'].includes(c.phase)&&
       !c.pid&&c.finishedAt&&c.editorCheck==='verified')))return;
   return {host,original:sides.map(side=>({...original.find(e=>e.side===side),playing:false}))};
 }
@@ -99,19 +130,19 @@ export function reserveResume(db,id,token,args,roles,inspectHost){
   if(args.length!==1||args[0]!=='--verified'||process.env.UNITY_QUEUE_TICKET||
      process.env.UNITY_QUEUE_PREPARING_TEST)throw Error('Use resume-migration <id> --verified from the original owner.');
   return db.transaction(()=>{
-    const row=db.mine(id),candidate=resumeCandidate(db,row,roles);
+    const row=db.mine(id),candidate=resumeCandidate(db,row,roles,true);
     if(!candidate||candidate.host&&!inspectHost||db.hasLiveProcess(row))
-      throw Error('Requires a paused or expired migration after verified compilation, saved Editors, no live worker and any borrowed listener stopped.');
+      throw Error('Requires a paused or expired migration after verified compilation, or terminal compilers with a timed out Editor check. Verify saved Editors, no live worker and any borrowed listener stopped.');
     if(!db.sql("UPDATE jobs SET state='running',pid=?,proof=?,reason=? WHERE id=? AND owner=? AND state='review'")
       .run(process.pid,digest(token),resumeReason,id,owner).changes)throw Error('Migration changed before recovery.');
     endReviewWait(db,id);
-    return {parent:process.pid,mask:row.mask,original:candidate.original,resume:true};
+    return {parent:process.pid,mask:row.mask,original:candidate.original,resume:true,pass:row.requested};
   });
 }
 
 // Strictly read-only until the saved, idle Editors and manual refresh have
 // been re-established. Never replay the earlier stop or a compiler.
-export async function verifyStoppedEditors(db,id,token,runtime,original){
+export async function verifyStoppedEditors(db,id,token,runtime,original,pass=null){
   const {mask}=db.read(id);
   const check=async()=>{
     const editors=await runtime.inspectEditors(mask,undefined,{before:original});
@@ -127,15 +158,15 @@ export async function verifyStoppedEditors(db,id,token,runtime,original){
   if(!original.every(e=>states.some(r=>r.side===e.side&&r.manual===true)))throw Error('Manual refresh is required on all selected Editors.');
   const editors=await check();
   const listener=db.listener(id);
-  if(!db.ownsWorker(id,token)||db.writer(mask)||db.read(id).requested!==null||
+  if(!db.ownsWorker(id,token)||db.writer(mask)||db.read(id).requested!==pass||
     listener&&listener.stage!=='stopped')throw Error('Migration changed during verification.');
   return {editors,states};
 }
 
-export function attachRecovery(db,id,token,parent,resume=false){
+export function attachRecovery(db,id,token,parent,resume=false,pass=null){
   return !!db.sql("UPDATE jobs SET pid=? WHERE id=? AND proof=? AND owner=? AND pid=? AND kind='migration' "+
-    "AND state='running' AND requested IS NULL AND reason=?")
-    .run(process.pid,id,digest(token),owner,parent,resume?resumeReason:'Checking failed listener').changes;
+    "AND state='running' AND requested IS ? AND reason=?")
+    .run(process.pid,id,digest(token),owner,parent,pass,resume?resumeReason:'Checking failed listener').changes;
 }
 
 export async function verifyFailedListener({db,id,token,runtime,original,host,inspectFailedHost}){

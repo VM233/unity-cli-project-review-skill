@@ -15,7 +15,7 @@ export function reviewView(db,row,roles,who,now=Date.now()){
   const listener=db.listener(row.id);
   const nativePending=row.requested==='native',live=db.hasLiveProcess(row);
   const hint=nativePending?'verify-native-job':live?'check-worker-first':
-    (!listener||has(db,'listener_peers'))&&hold&&resumeCandidate(db,row,roles)?'resume-migration':
+    (!listener||has(db,'listener_peers'))&&hold&&resumeCandidate(db,row,roles,true)?'resume-migration':
     listener?.stage==='restoring'?'check-original-listener':'verify-original-work';
   const warning=acknowledged!==null?(now-acknowledged>=delay?'review-update-due':'review-acknowledged'):
     ageMs>=delay?'long-review':ageMs===null?'review-time-unknown':'review-needed';

@@ -99,10 +99,11 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
       return record('confirmed_reload',confirmedEditor);
     }
     const earlyDeadline=now()+180000;
-    let missing,paused=false,joint=!!confirmedEditor||observer.upToDate===true;
+    let missing,paused=false,joint=!!confirmedEditor||observer.upToDate===true,lastPending;
+    const limit=()=>deadline==null?earlyDeadline:observer.reloadDeadline?.(deadline,lastPending)??deadline;
     while(!stopping&&!failure){
       const at=now();
-      const until=deadline??earlyDeadline;
+      const until=limit();
       // A short failed probe can leave the retry timer exactly at the
       // joint deadline. Drain in-flight reads, never launch another retry.
       if(deadline!=null&&at>=until&&blocked.has(side)){
@@ -182,14 +183,19 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
       note([...blocked.values()].join(', '));
       // An early read must not spend the other compiler's recovery window.
       // Pause on exhaustion and resume at the original joint check.
-      if(now()>=(deadline??earlyDeadline)){
-        if(deadline!=null)throw Error(reason);
+      lastPending=state.pendingCode;
+      const end=limit();
+      if(now()>=end){
+        if(deadline!=null){
+          record?.('verification_timeout');
+          throw Error(reason);
+        }
         record?.('awaiting_joint_check');
         waiting.set(side,observer);
         return;
       }
       if(state.pendingCode==='PIPELINE_STOPPED')continue;
-      await waitForNextProbe(at,interval,deadline??earlyDeadline,ms=>{
+      await waitForNextProbe(at,interval,end,ms=>{
         record?.('retry_timer');
         return sleep(ms);
       },now);
@@ -236,7 +242,8 @@ export const reloadWait=step=>step==='reload_announced'?
 
 // The same stopped server can span a slow assembly load and finalization.
 // Ignore ordinary log growth and repeated lines. Each later Unity milestone
-// can renew one status timeout, never the whole Editor verification deadline.
+// can defer one status probe. A separate, bounded migration check below
+// never extends the period in which official probes are deferred.
 const reloadStages=['stopped','plugins','modes','types'];
 const quietMs=20000;
 function watchReload(root,starts,now,originalAlive,observe){
@@ -250,16 +257,35 @@ function watchReload(root,starts,now,originalAlive,observe){
     if(!unavailable){done=true;return;}
     miss=outcome;
   }
-  return {response,poll};
+  let baseline,extension;
+  return {response,poll,reloadDeadline};
   function resume(reason){
     done=true;
     if(paused)observe({resumedBy:reason});
     return false;
   }
-  function poll(){
-    if(done)return false;
-    const at=now();
-    if(first!=null&&at>=first+reloadStages.length*quietMs)return resume('limit');
+  // Compare two observations of the same uninterrupted reload, not the
+  // amount of log traffic. Keep probing at the normal rate in the extra
+  // window. No log line can establish readiness or trigger a new compile.
+  function reloadDeadline(deadline,code){
+    const at=now(),extra=60000;
+    if(extension||at<deadline-extra)return extension??deadline;
+    if(at<deadline){
+      baseline??=scan(true);
+      return deadline;
+    }
+    if(!baseline||at>=deadline+extra||!['STATUS_NOT_READY','STATUS_PIPELINE_LOAD_PENDING'].includes(code))
+      return deadline;
+    const latest=scan(true);
+    if(!latest||latest.name!==baseline.name)return deadline;
+    const stage=e=>e.ended==='reloaded'?5:e.started?4:e.stage;
+    if(stage(latest)<=stage(baseline))return deadline;
+    extension=deadline+extra;
+    const labels=[...reloadStages,'server_start','reloaded'];
+    observe({extensionAt:at,extensionUntil:extension,extensionStage:labels[stage(latest)]});
+    return extension;
+  }
+  function scan(milestone=false){
     let active;
     for(const start of starts){
       if(start.missing)continue;
@@ -298,7 +324,7 @@ function watchReload(root,starts,now,originalAlive,observe){
         sample={name:start.name,offset:tail.offset,hash:tail.hash,stage,ended,started,announced};
         cache.set(start.name,sample);
       }
-      if(sample.ended)return resume(sample.ended);
+      if(sample.ended&&(!milestone||sample.ended!=='reloaded'))return resume(sample.ended);
       if(sample.stage<0&&!sample.announced)continue;
       if(active||activeLog&&activeLog!==start.name)return resume('ambiguous');
       active=sample;
@@ -308,7 +334,16 @@ function watchReload(root,starts,now,originalAlive,observe){
     // idle, domain and compilation-count checks remain mandatory.
     try{if(!originalAlive())return resume('pid_unconfirmed');}
     catch{return resume('pid_unconfirmed');}
+    if(milestone&&active.stage<0)return false;
     activeLog=active.name;
+    return active;
+  }
+  function poll(){
+    if(done)return false;
+    const at=now();
+    if(first!=null&&at>=first+reloadStages.length*quietMs)return resume('limit');
+    const active=scan();
+    if(!active)return false;
     // The old Pipeline can still answer status just as Unity tears it
     // down. The exact forced reload announcement gets one bounded pause.
     // Never extend it on silence, and keep the original stop budget intact.
@@ -530,7 +565,7 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
     if((timing.step==='pipeline_stopped'||timing.step==='reload_announced')&&progress.stage)send();
   });
   return {
-    recheck,pipelineStopped:reload.poll,
+    recheck,pipelineStopped:reload.poll,reloadDeadline:reload.reloadDeadline,
     statusResult(outcome,ms,fresh,rechecking,unavailable){
       reload.response(outcome,unavailable);
       statusSample(timing,outcome,ms,fresh);

@@ -20,6 +20,8 @@ function site(root,file,line,column,code,privateView){
   return {path:file,line,column:column??null,code};
 }
 
+export const siteKey=s=>[s.path,s.line,s.column,s.code].join('\0');
+
 export function parseCompilerSite(root,raw,privateView=false){
   const m=/^(.{1,512}?\.cs)\((\d{1,9})(?:,(\d{1,9}))?\)\s*:?\s*(?:error\s+)?(CS\d{4,5})\b/.exec(raw.trim());
   if(m)return site(root,m[1],+m[2],m[3]?+m[3]:null,m[4],privateView);
@@ -64,7 +66,7 @@ function recoverPrefix(root,before,data,reported){
   }catch{/* Do not turn missing diagnostics into an uncertain compile. */}
 }
 
-export function collectCompilerErrors(root,reply,before){
+export function collectCompilerErrors(root,reply,before,prior){
   const data=reply.data,count=data?.summary?.errors;
   const reported=Number.isSafeInteger(count)&&count>=0?count:null;
   const inner=Array.isArray(data?.errors)&&data.errors.length>0;
@@ -73,6 +75,9 @@ export function collectCompilerErrors(root,reply,before){
   const entries=pipeline??cli,rows=[];
   const short=[reply,data,data?.summary].some(v=>v?.truncated===true||v?.errorsTruncated===true||v?.hasMore===true);
   let located=0,mapped=0,size=2,capped=false;
+  // Keep the page and byte limits unchanged. Each public site needs only
+  // its first retained offset, even when hundreds of diagnostics repeat.
+  const first=new Map(),matches=[];
   function add(item){
     if(!item)return;
     located++;
@@ -80,6 +85,13 @@ export function collectCompilerErrors(root,reply,before){
     const encoded=JSON.stringify(item);
     size+=Buffer.byteLength(encoded)+1;
     if(rows.length>=maxEntries||size>maxBytes){capped=true;return;}
+    if(prior){
+      const key=siteKey(item);
+      if(prior.sites.has(key)){
+        if(!first.has(key))first.set(key,rows.length);
+        matches.push(rows.length);
+      }
+    }
     rows.push(encoded);
   }
   for(const item of entries){
@@ -102,7 +114,11 @@ export function collectCompilerErrors(root,reply,before){
     rows.length=Math.floor(rows.length/2);
     capped=true;
   }
+  const matched=matches.filter(index=>index<rows.length).length;
+  const priorNotice=prior&&{seq:prior.seq,observed:prior.observed,sampled:prior.sites.size,
+    matched,notInNotice:rows.length-matched,firstOffsets:[...first.values()].filter(index=>index<rows.length)};
   return {records,summary:{
+    ...(priorNotice?{priorNotice}:{}),
     source:pipeline?'pipeline':inner?'cli':'envelope',reported,received:cli.length,
     located,available:rows.length,capped,
     ...(short?{upstreamTruncated:true}:{}),
@@ -148,6 +164,11 @@ export function errorReceipt(db,id,[side,...args]){
   const {records}=db.sql('SELECT records FROM compiler_error_sets WHERE id=? AND side=? AND pass=?').get(id,side,set.pass);
   const all=JSON.parse(inflateRawSync(records,{maxOutputLength:maxBytes}).toString());
   const items=all.slice(offset,offset+limit);
+  if(set.priorNotice){
+    const {seq,firstOffsets}=set.priorNotice;
+    const seen=new Set(firstOffsets.map(index=>siteKey(all[index])));
+    for(const item of items)if(seen.has(siteKey(item)))item.previousSeq=seq;
+  }
   const nextOffset=offset+items.length<all.length?offset+items.length:null;
   return {...identity,...set,offset,items,nextOffset};
 }

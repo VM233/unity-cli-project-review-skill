@@ -10,11 +10,12 @@ import {createStore,owner,terminal,digest} from './store.mjs';
 import {createRuntime} from './runtime.mjs';
 import {idleMemory} from './idle-memory.mjs';
 import {handoff} from './handoff.mjs';
+import {resolveReview} from './review-resolution.mjs';
 import {reviewView,reviews,acknowledge,pendingSections,fileWaits} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {fileCommand,fileNotice,patchConflicts} from './file-claims.mjs';
-import {compilerNotices} from './compile-notices.mjs';
+import {compilerNotices,priorCompilerNotice} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
 import {checkPendingFiles,inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
@@ -54,6 +55,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const folder=directory??path.join(home,'VMUnityAutomation','EditorQueue',digest(key));
   const {Queue,nativeJob,nativePending}=createStore(folder,masks[defaultScope],roots);
   const services=createRuntime({roots,masks,names,primary,actions,defaultScope,inspectHost});
+  const binding=digest(JSON.stringify(roots));
   const preparation=testPreparation(prepareTest,roots,masks,actions);
   const {describe,revision,entryRevision,loadedRevision,pendingSources,refreshState,
     inspectEditors,obstacle,pause}=services;
@@ -121,14 +123,23 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       'Only protected, recompiled scopes may adopt newer inputs.':
       'Changed bound inputs will invalidate this exact verification. Its policy is fixed. '+
       'For a future batch use finish <id> compile --submit-verify <scope> --follow-latest <test> with a protected manifest.'):undefined;
-    const warning=[note,partial?'Exact only on '+scopeName(exact)+'. Changes there invalidate this verification'+
+    const host=link.listener,side=host?.side;
+    const conflict=host&&(link.mask&masks[side])&&(!host.allowHost||host.build&masks[side]);
+    const peer=conflict&&host.allowHost&&roles.find(r=>r!==side&&link.mask&masks[r]);
+    const listenerConflict=conflict?{side,reason:host.build&masks[side]?'compile':'edit-mode'}:undefined;
+    const listenerWarning=conflict?'Finish #'+link.seq+' restores '+side+' in Play Mode. '+
+      (host.build&masks[side]?'Requested compilation includes '+side+'. ':'This test requires Edit Mode. ')+
+      'Verification waits until that listener leaves Play.'+(peer?
+        ' If its compiled inputs are already correct, a new verify '+peer+' request can reuse a verified idle listener. '+
+        'That keeps '+side+' exact and cannot follow newer inputs there.':''):undefined;
+    const warning=[listenerWarning,note,partial?'Exact only on '+scopeName(exact)+'. Changes there invalidate this verification'+
       (restricted.length?' (possible writers '+restricted.map(n=>'#'+n).join(', ')+')':'')+
       '. To follow all Editors, request the full compile scope, protect sources on each and use --require-all before the test.':null]
       .filter(Boolean).join(' ')||undefined;
     return {id:link.id,seq:link.seq,editors:scopeName(link.mask),bound:!!link.versions,
       exactEditors:scopeName(exact),...(partial?{exactWriters:restricted}:{}),
       mode:link.allowed?'latest':'exact',protectedFiles:link.files??0,latestEditors:scopeName(link.allowed),
-      adoptedEditors:scopeName(link.adopted),writersAtSubmit,warning};
+      adoptedEditors:scopeName(link.adopted),writersAtSubmit,...(listenerConflict?{listenerConflict}:{}),warning};
   }
 
   // armTest is committed before the child may start. Once armed, missing
@@ -180,6 +191,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       admission:['queued','waiting','checking'].includes(row.state)&&['edit','migration'].includes(row.kind)?
         offerWindow(db,row):undefined,
       blockingHold:blocking?.state==='held'?heldView(db,blocking.id):undefined,
+      sourceWindow:details&&blocking?db.sourceWindow(row,blocking):undefined,
       after:verificationInfo(link),preparation:preparationView(db,row),
       exclusiveListener:row.kind==='migration'&&db.exclusiveListener(row.id)||undefined,
       prerequisites:details&&row.state==='stale'&&row.owner===owner?db.prerequisiteReport(row.id):undefined,
@@ -256,7 +268,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
 
   async function work(db,id,token,spec,runtime={...services,checkStorage},worker){
-    const joined=spec.recovery?attachRecovery(db,id,token,spec.recovery.parent,spec.recovery.resume):
+    const joined=spec.recovery?attachRecovery(db,id,token,spec.recovery.parent,spec.recovery.resume,spec.recovery.pass):
       worker?.nonce?db.adoptReload(id,token,worker.nonce):db.register(id,token);
     if(!joined)return;
     let outcome,checks,replacing=false,confirmedOffer=worker?.confirmation,burst=[];
@@ -542,14 +554,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(spec.recovery){
         const {side,editorPid:pid,scene}=db.listener(id)??{},policy={side,scene};
         const resume=spec.recovery.resume===true;
+        if(resume)outcome=db.result(id);
         const original=resume?spec.recovery.original:roles.map(role=>role===side?
           {side,pid,scene,playing:true}:{...spec.recovery.peer,playing:false});
         if(side)handoff=listenerHandoff({db,id,token,runtime,policy,original,mask:masks[side],nativeJob,inspectHost});
         try{
-          const acquired=resume?await verifyStoppedEditors(db,id,token,runtime,original):await handoff.recover(inspectFailedHost);
+          const acquired=resume?await verifyStoppedEditors(db,id,token,runtime,original,spec.recovery.pass):await handoff.recover(inspectFailedHost);
           before=acquired.editors;
           loaded=loadedRevision(acquired.states);
-          db.admitMigration(id,token,loaded,resume?'resume':true);
+          db.admitMigration(id,token,loaded,resume?'resume':true,spec.recovery.pass);
         }catch(error){
           if(resume)throw Error('Migration resume check failed. '+messages(error));
           throw error;
@@ -607,9 +620,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       function onCompiled(side,observer){
         checks??=checkEditors('Waiting after compilation. ');
-        checks.start(side,observer);
+        checks.start(side,spec.kind==='migration'?observer:{...observer,reloadDeadline:undefined});
       }
-      const budget={pendingBytes:()=>db.pendingBytes(),onCompiled,editors:before,now};
+      // Freeze each side's public comparison before its first failure
+      // replaces the bulletin. Later passes must not compare with themselves.
+      const priors=new Map();
+      function priorNotice(side){
+        if(!priors.has(side))priors.set(side,priorCompilerNotice(db,id,side));
+        return priors.get(side);
+      }
+      const budget={pendingBytes:()=>db.pendingBytes(),onCompiled,editors:before,priorNotice,now};
       let logs=[],plan;
       function requireKnownCompile(result){
         if(result.uncertain){
@@ -873,7 +893,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             entry.startupNotices=recentStartups(db,Object.keys(entry.initialEditors),masks,entry);
             budget.guard.initialEditors=entry.initialEditors;
             if(entry.startupNotices)budget.guard.startupNotices=entry.startupNotices;
-            db.armTest(id,token,plan,entry);
+            db.armTest(id,token,plan,{...entry,binding});
           }
           outcome=await runtime.execute(spec,id,token,child,budget);
           if(spec.test){
@@ -1084,7 +1104,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       worker.unref();
     }catch(error){
       if(recovery){
-        if(db.ownsWorker(id,token))db.complete(id,'review',{reason:'Recovery worker did not start.'},['running']);
+        if(db.ownsWorker(id,token))db.complete(id,'review',{...db.result(id),reason:'Recovery worker did not start.'},['running']);
         throw error;
       }
       db.complete(id,'failed',{reason:messages(error)},['queued']);
@@ -1137,6 +1157,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(reported.has(notice))continue;
         reported.add(notice);
         console.error('File request while waiting. Inspect with files pending. The job continues independently.',JSON.stringify(request));
+      }
+      if(summary.sourceWindow&&!reported.has(summary.sourceWindow.command)){
+        reported.add(summary.sourceWindow.command);
+        console.error('Only for independent existing source edits. Verify file ownership before exchanging this edit.',
+          summary.sourceWindow.command);
       }
       if(summary.review)console.error('Editor queue review',JSON.stringify(summary.review));
       if(done){
@@ -1235,12 +1260,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'begin both --migration [--idle-listener <role> Assets/...unity] [--repair-root <role> Assets/<private sources>] [--wait]\n'+
         'handoff park <held migration> --verified (owner only, after settled pass)\n'+
         'handoff plan|accept <ticket> <original thread UUID> <tag|--ticket-only> [<review> --verified] (in successor, after confirmed transfer)\n'+
-        'resume-migration <review id> --verified (owner only, expired editor time after a verified compiler pass)\n'+
+        'resume-migration <review id> --verified (owner only, paused editing or a timed out read after terminal compiler replies)\n'+
+        'source-only <pending edit id> <held migration id> --verified (exchange your edit for an independent source batch)\n'+
+        'resolve <id> --verified [--closed [role] | --reopened <role>] (restart options only for your exited test, no replay)\n'+
         'recover-listener <review id> [--peer <original PID> Assets/...unity] --verified (owner only, failed idle startup)\n'+
         'repair <migration id> <open pass> (one reported C# file, patch JSON on stdin, final compile still required)\n'+
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
-        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> | finish <id> [compile] | refresh [scope] | manual [scope] | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] | cancel <id> | resolve <id> --verified | recover-write <id> <owner> <interrupted-at seconds> --verified');
+        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> | finish <id> [compile] | refresh [scope] | manual [scope] | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] | cancel <id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
       return 0;
     }
     if(action==='memory'&&(!id||id==='status')&&!args.length){
@@ -1433,6 +1460,20 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         db.native(process.env.UNITY_QUEUE_TICKET,process.env.UNITY_QUEUE_PROOF,id==='begin');
         return 0;
       }
+      if(action==='source-only'){
+        if(args.length!==2||!args[0]||args[1]!=='--verified'||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+          throw Error('Use source-only <pending edit id> <held migration id> --verified outside an Editor job.');
+        const mask=db.mine(id).mask;
+        const batch=db.create({kind:'write',token:randomBytes(32).toString('hex'),mask,version:null,
+          replaceEdit:{id,migration:args[0]}});
+        print({...info(db,db.read(batch)),replacedEdit:id});
+        return 0;
+      }
+      if(action==='resolve'){
+        await resolveReview(db,id,args,{roles,masks,binding,services});
+        print(info(db,db.read(id)));
+        return 0;
+      }
       if(action==='check-cleanup'){
         db.checkCleanup(id);
         console.log('OK');
@@ -1534,21 +1575,6 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(args.length!==3||args[2]!=='--verified'||!/^\d{10}$/.test(args[1]))
             throw Error('Use recover-write <id> <owner hash> <interrupted-at UTC seconds> --verified after checking the original turn.');
           db.recoverLateWrite(id,args[0],Number(args[1]));
-          print(info(db,db.read(id)));
-          break;
-        }
-        case 'resolve':{
-          const row=db.read(id);
-          if(row.owner!==owner&&db.sql('SELECT 1 FROM ticket_handoffs WHERE id=?').get(id))
-            throw Error('This ticket was handed over. Only its current owner can resolve it.');
-          if(row.state!=='review'||args[0]!=='--verified'||db.hasLiveProcess(row))
-            throw Error('Only resolve a stopped, manually verified interrupted ticket.');
-          const states=await inspectEditors(row.mask);
-          const reason=obstacle({kind:'script',test:true,allowHost:true},states);
-          if(reason)throw Error(reason);
-          const recovery='Verified recovery after interruption.'+(row.reason?' Original issue: '+row.reason:'');
-          if(!db.complete(id,'failed',{...db.result(id,row.owner),reason:recovery,reviewOwner:row.owner},['review']))
-            throw Error('Ticket has already changed.');
           print(info(db,db.read(id)));
           break;
         }

@@ -358,6 +358,63 @@ test('check is read-only on a clean test, preparation cannot recurse or claim su
   assert.equal(calls.length,3);
 });
 
+for(const mode of ['ok','both','waiting','other owner','wrong id','rollback','expired request','expired migration',
+  'worker exited','not published','compiling','review','exclusive','requires other side','sealed edit','no confirmation'])
+test('an owner exchanges an undispatched edit only in a live migration source window: '+mode,async t=>{
+  const {db,api}=fixture(t,true);
+  const migration=db.create({kind:'migration',mask:mode==='requires other side'?1:3,token,who:'migrator',
+    version:null,exclusiveListener:mode==='exclusive'});
+  const mask=['both','requires other side'].includes(mode)?3:1;
+  const edit=db.create({kind:'edit',mask,token,version:null,who:mode==='other owner'?'peer':api.owner});
+  const next=db.create({kind:'compile',mask:3,token,version:null,who:'reader'});
+  for(const id of [migration,edit,next])assert.ok(db.register(id,token));
+  assert.ok(db.claim(migration,token));
+  assert.ok(db.seal(migration,token));
+  assert.ok(db.start(migration,token,null));
+  if(mode!=='not published')db.publish(migration,token,'manual');
+  if(mode==='expired request')db.sql('UPDATE jobs SET created=? WHERE id=?').run(Date.now()-3600001,edit);
+  if(mode==='expired migration')db.sql('UPDATE edit_holds SET reviewAt=? WHERE id=?').run(Date.now()-1,migration);
+  if(mode==='worker exited')db.sql('UPDATE jobs SET pid=NULL WHERE id=?').run(migration);
+  if(mode==='compiling')db.requestMigration(migration,'checkpoint','migrator');
+  if(mode==='review')db.complete(migration,'review',{reason:'review'},['held']);
+  if(mode==='waiting')db.sql("UPDATE jobs SET state='waiting' WHERE id=?").run(edit);
+  if(mode==='sealed edit')db.sql('INSERT INTO refresh_windows(id) VALUES(?)').run(edit);
+  assert.equal(db.claim(edit,token),false);
+  const prior=db.read(edit),view=api.info(db,prior),output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  if(mode==='rollback')db.db.exec("CREATE TRIGGER broken BEFORE INSERT ON jobs WHEN new.kind='write' BEGIN SELECT RAISE(ABORT,'insertion failed'); END;");
+  const command=['source-only',edit,mode==='wrong id'?next:migration];
+  if(mode!=='no confirmation')command.push('--verified');
+  if(!['ok','both','waiting'].includes(mode)){
+    await assert.rejects(api.main(command,db),mode==='rollback'?/insertion failed/:/Source window|another conversation|--verified/);
+    assert.deepEqual(db.read(edit),prior);
+    assert.equal(db.writer(3),undefined);
+    if(!['wrong id','no confirmation','rollback'].includes(mode))assert.equal(view.sourceWindow,undefined);
+    return;
+  }
+  assert.equal(view.sourceWindow.command,command.join(' '));
+  assert.equal(await api.main(command,db),0);
+  const batch=output[0];
+  assert.equal(batch.replacedEdit,edit);
+  assert.equal(batch.kind,'write');
+  assert.equal(batch.state,'held');
+  assert.equal(db.read(batch.id).mask,mask);
+  assert.equal(db.read(edit).state,'cancelled');
+  assert.equal(db.claim(edit,token),false);
+  assert.equal(db.read(migration).state,'held');
+  assert.equal(db.claim(next,token),false);
+  db.requestMigration(migration,'checkpoint','migrator');
+  assert.equal(db.blocker(db.read(migration)).id,batch.id);
+  assert.equal(db.create({kind:'write',mask,token,who:'another',version:null}),null);
+  assert.equal(db.releaseWrite(batch.id),mask);
+  assert.equal(db.writer(3),undefined);
+  db.resumeMigration(migration,token,{code:1,reason:'errors',output:'still failing'});
+  assert.equal(db.claim(next,token),false);
+  db.requestMigration(migration,'final','migrator');
+  db.complete(migration,'succeeded',{code:0});
+  assert.equal(db.claim(next,token),true);
+});
+
 test('paired migration owns stop, failed checkpoint, failed final, repair and restoration without a handoff gap',async t=>{
   const {db,api,id,other,run,runtime,right,calls}=listenerFixture(t);
   let passes=0;
@@ -394,6 +451,45 @@ test('paired migration owns stop, failed checkpoint, failed final, repair and re
 
 const followSpec={kind:'script',test:true,mask:3,build:1,allowHost:true};
 const follow=(db,spec=followSpec,who)=>db.create({...spec,who,token,version:null,followFinish:true});
+
+for(const mode of ['combined','latest','during restoration','edit required','can reuse','other side','no listener'])
+test('a successor reports listener admission conflicts without changing scope or FIFO: '+mode,async t=>{
+  const {api,db,runtime,run,id,other,right}=listenerFixture(t);
+  const latest=mode==='latest',during=mode==='during restoration';
+  if(mode==='no listener')right.playing=right.idleHost=false;
+  const build=['edit required','can reuse','other side'].includes(mode)?1:3;
+  const mask=mode==='other side'?1:3;
+  const spec={...followSpec,mask,build,allowHost:mode!=='edit required',
+    ...(latest?{latest:id,guard:{mask:3,files:[{side:'left'},{side:'right'}]},requireAll:true}:{})};
+  const pause=runtime.pause;
+  let child;
+  runtime.pause=async()=>{
+    if(during||db.read(id).state!=='held')return pause();
+    child=follow(db,{...spec,finishWith:id});
+  };
+  runtime.onTransition=async action=>{
+    if(during&&action==='play')child=follow(db,spec);
+  };
+  await run();
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  const view=api.info(db,db.read(child));
+  assert.equal(view.after.bound,true);
+  assert.equal(db.read(child).mask,mask);
+  assert.equal(db.blocker(db.read(child)).id,other);
+  if(['can reuse','other side','no listener'].includes(mode)){
+    assert.equal(view.after.listenerConflict,undefined);
+    assert.equal(view.after.warning,undefined);
+  }else{
+    assert.equal(view.after.listenerConflict.side,'right');
+    assert.match(view.after.warning,/restores right in Play Mode/);
+    if(mode==='edit required')assert.doesNotMatch(view.after.warning,/verify left/);
+    else assert.match(view.after.warning,/verify left/);
+    if(latest){
+      assert.equal(view.after.latestEditors,'both');
+      assert.match(view.after.warning,/exact/);
+    }
+  }
+});
 
 test('a verification submitted during listener restoration keeps FIFO and its own test checks',async t=>{
   const {api,db,runtime,run,id,other}=listenerFixture(t);
@@ -980,7 +1076,8 @@ test('official busy states never dispatch an Editor command across reload',async
 // Exercise the real one-shot parser. The identical outer error must have
 // different consequences for a state probe and an ambiguous native job.
 const noReply="Failed to execute command 'vm_automation_call': the Editor closed the connection without answering, as it does for an evalToken it doesn't accept; the command may not have run";
-function interruption(t,mode){
+const disconnected="Failed to execute command 'vm_automation_call': the Editor closed the connection before the command finished; it may not have run";
+function interruption(t,mode,noReply=disconnected){
   const {api,db,create,runtime,projects}=fixture(t,true,{actions:{survey:{test:true}},
     inspectHost:async (cli,side)=>side==='right'&&(await cli.automation('host_state')).result.idle});
   const id=create('survey'),next=create('compile','other');
@@ -1022,6 +1119,11 @@ function interruption(t,mode){
     const count=reads[key]=(reads[key]??0)+1;
     if(command==='vm_auto_editor_state'){
       if(left&&count>1){
+        if(tests){
+          if(mode==='restore'&&count===3||mode==='offline')return failure(noReply);
+          if(mode==='mixed')return {success:false,errors:[...failure(noReply).errors,{code:'project_mismatch'}]};
+          if(mode==='payload')return {...failure(noReply),data:{unexpected:true}};
+        }
         if(mode==='retry'&&count===2){time+=30011;throw new UnityCliError('cli_deadline','no response');}
         if(mode==='retry'&&count===3||mode==='lost'||mode==='replacement'&&count===2||
            mode==='peer changed'&&count<6)return failure(noReply);
@@ -1040,7 +1142,8 @@ function interruption(t,mode){
       const delta=Number(left&&compiled);
       return {ok:true,result:{project:root,manual:true,domains:1+delta,compilations:2+delta,imports:3}};
     }
-    if(command==='host_state')return mode==='host'&&count===2?failure(noReply):{ok:true,result:{idle:true}};
+    if(command==='host_state')return mode==='host'&&count===2||mode==='restore host'&&tests&&count===3?
+      failure(noReply):{ok:true,result:{idle:true}};
     if(command==='vm_auto_editor_play_mode')return failure(noReply);
     throw Error('Unexpected command '+command);
   }
@@ -1073,7 +1176,7 @@ function interruption(t,mode){
 }
 
 for(const mode of ['retry','domain','initial','final','host','baseline'])test('only read-only probes recover from connection loss: '+mode,async t=>{
-  const f=interruption(t,mode);
+  const f=interruption(t,mode,noReply);
   await f.run();
   const info=f.info(),[compiler]=info.compilers;
   assert.equal(info.state,'succeeded',info.reason);
@@ -1099,6 +1202,27 @@ for(const mode of ['retry','domain','initial','final','host','baseline'])test('o
   assert.equal(f.db.claim(f.next,token),true);
 });
 
+for(const mode of ['restore','restore host','final','offline','mixed','payload','compiler','native']){
+  test('connection closed before the command finished: '+mode,async t=>{
+    const f=interruption(t,mode);
+    await f.run();
+    const info=f.info(),confirmed=['restore','restore host','final'].includes(mode);
+    assert.equal(info.state,confirmed?'succeeded':'review',info.reason);
+    assert.equal(info.testStage,mode==='compiler'?'not-armed':mode==='native'?'armed':'script-exited');
+    assert.equal(info.nativePending,mode==='native');
+    assert.equal(f.tests(),Number(mode!=='compiler'));
+    assert.deepEqual(f.launches,['600']);
+    assert.equal(f.waits.length,confirmed?1:mode==='offline'?36:0);
+    for(const [,stage,note] of f.waits){
+      assert.equal(stage,'script-exited');
+      assert.match(note,/EDITOR_NO_REPLY/);
+    }
+    if(mode==='compiler')assert.equal(info.compilers[0].phase,'uncertain');
+    if(mode==='native')assert.equal(f.reads['left/vm_auto_editor_play_mode'],1);
+    assert.equal(f.db.claim(f.next,token),confirmed);
+  });
+}
+
 test('a confirmed missing probe can still be installed by the initial compile',async t=>{
   const f=interruption(t,'installing');
   await f.run();
@@ -1108,7 +1232,7 @@ test('a confirmed missing probe can still be installed by the initial compile',a
 });
 
 for(const mode of ['lost','denied','replacement','native','baseline changed','peer changed','compiler','wrong project'])test('no unverified successor or replay: '+mode,async t=>{
-  const f=interruption(t,mode);
+  const f=interruption(t,mode,noReply);
   await f.run();
   const info=f.info(),blocker=f.blocker();
   assert.equal(info.state,'review',info.reason);
@@ -1301,6 +1425,190 @@ test('a busy main thread after a paired migration only retries reads of the orig
     assert.equal(compilers.find(c=>c.side==='left').editorCheck,'verified');
   }
 });
+
+// A real SQLite test receipt, no access to a live Editor. The first status
+// comes from the interrupted test. Only later calls belong to its owner.
+async function stoppedTest(t,{paired=true,code=0}={}){
+  const {api,db,create,runtime,projects}=fixture(t,paired);
+  const mask=paired?3:1,id=create('script');
+  const sides=paired?['left','right']:['project'];
+  let exited=false;
+  runtime.inspectEditors=async()=>{
+    if(exited)throw Error(disconnected);
+    return sides.map((side,i)=>({...ready,side,pid:71+i,scene:'Assets/Main.unity',dirty:false}));
+  };
+  runtime.execute=async()=>{exited=true;return {code,output:'original receipt',errors:'existing diagnostics'};};
+  await api.work(db,id,token,{kind:'script',mask,test:true,build:0},runtime);
+  assert.equal(db.read(id).state,'review');
+  assert.equal(db.testReport(id).scriptExitCode,code);
+  const live=new Set([process.pid]);
+  db.sql('UPDATE jobs SET pid=73 WHERE id=?').run(id);
+  t.mock.method(process,'kill',(pid,signal)=>{
+    assert.equal(signal,0);
+    if(live.has(pid))return true;
+    throw Object.assign(Error('gone'),{code:'ESRCH'});
+  });
+  const calls=[],messages=[];
+  t.mock.method(console,'log',s=>messages.push(JSON.parse(s)));
+  const respond={};
+  const missing=()=>{
+    const err=noInstances();
+    Object.assign(err.details.response.envelope,{command:'status',warnings:[],
+      data:{count:0,instances:[],items:[],total:0,nextPage:null,partial:false}});
+    return err;
+  };
+  t.mock.method(UnityCliClient.prototype,'request',async function(argv,options){
+    const root=this.projectPath;
+    assert.equal(db.db.isTransaction,false);
+    assert.deepEqual(argv,['status','--project-path',root]);
+    assert.equal(options.timeoutMs,20000);
+    calls.push(root);
+    if(respond[root])return respond[root]();
+    throw missing();
+  });
+  const automation=t.mock.method(UnityCliClient.prototype,'automation',assert.fail);
+  const queued=(mask,who='other')=>{
+    const ticket=db.create({kind:'edit',who,token,mask,version:null});
+    assert.equal(db.register(ticket,token),true);
+    return ticket;
+  };
+  return {api,db,id,live,projects,calls,messages,respond,missing,queued,automation,
+    resolve:(...args)=>api.main(['resolve',id,'--verified',...args],db)};
+}
+
+for(const paired of [true,false])test('closed recovery preserves original script evidence and fails once: '+paired,async t=>{
+  const {db,id,projects,calls,messages,resolve,queued}=await stoppedTest(t,{paired,code:paired?0:1});
+  const next=queued(1);
+  if(paired)for(const side of ['left','right']){
+    db.sql("INSERT INTO editor_compilers(id,side,phase,finished,reason) VALUES(?,?,'succeeded',2100,'')").run(id,side);
+    db.sql('INSERT INTO compiler_times(id,side,timing) VALUES(?,?,?)')
+      .run(id,side,JSON.stringify({cliStartedAt:100,exitToResultMs:2000,verifiedAt:3200}));
+  }
+  await assert.rejects(resolve(),/Editor closed/);
+  assert.equal(db.claim(next,token),false);
+  calls.length=0;
+  assert.equal(await resolve('--closed'),0);
+  assert.deepEqual(calls,paired?[projects.left,projects.right]:[projects.left]);
+  const view=messages.at(-1);
+  assert.equal(view.state,'failed');
+  assert.equal(view.code,1);
+  assert.equal(view.scriptExitCode,paired?0:1);
+  assert.match(view.reason,/Verified closed Editors.*before the command finished/);
+  assert.equal(db.result(id).output,'original receipt');
+  assert.equal(db.result(id).errors,'existing diagnostics');
+  assert.equal(db.claim(next,token),true);
+  await assert.rejects(resolve('--closed'),/manually verified/);
+});
+
+for(const mode of ['warning','mixed','empty','partial','items','instances','timeout','unlisted success','new pid','stale command',
+  'owner','missing binding','worker','native','releasing','uncertain','no exit','live','compiler','child','bad role',
+  'extra argument','race','owner race','pid reuse','original identity']){
+  test('closed recovery retains the lease on incomplete evidence: '+mode,async t=>{
+    const {api,db,id,projects,live,calls,respond,resolve,missing,queued}=await stoppedTest(t,{code:mode==='uncertain'?75:0});
+    const other=queued(1);
+    const event=db.testEntry(id);
+    if(mode==='live')live.add(72);
+    if(mode==='worker')live.add(73);
+    if(mode==='owner')db.sql("UPDATE jobs SET owner='elsewhere' WHERE id=?").run(id);
+    if(mode==='native'||mode==='releasing')db.sql('UPDATE jobs SET requested=? WHERE id=?').run(mode,id);
+    if(mode==='child')db.sql('UPDATE jobs SET child=? WHERE id=?').run(process.pid,id);
+    if(mode==='no exit')db.recordTest(id,null);
+    if(mode==='missing binding'||mode==='original identity'){
+      if(mode==='missing binding')delete event.binding;
+      else event.initialEditors.right.pid=null;
+      db.sql('UPDATE test_entries SET context=? WHERE id=?').run(JSON.stringify(event),id);
+    }
+    if(mode==='compiler')db.sql("INSERT INTO editor_compilers(id,side,phase,pid,reason) VALUES(?,'left','compiling',?,'')").run(id,process.pid);
+    respond[projects.right]=()=>{
+      const error=missing(),entry=error.details.response.envelope;
+      if(mode==='warning')entry.warnings.push({message:'Could not check which editors are running.'});
+      if(mode==='mixed')entry.errors.push({code:'STATUS_ALL_UNREACHABLE'});
+      if(mode==='empty')entry.data=null;
+      if(mode==='partial')entry.data.partial=true;
+      if(mode==='items')entry.data.items.push({role:'main'});
+      if(mode==='instances')entry.data.instances.push({role:'main'});
+      if(mode==='timeout')throw new UnityCliError('cli_deadline','No response');
+      if(mode==='unlisted success')return {envelope:{success:true,data:{instances:[]}}};
+      if(mode==='new pid')return {envelope:{data:{instances:[{role:'main',pid:83,projectPath:projects.right,state:'ready'}]}}};
+      if(mode==='stale command')entry.command='vm_automation_call';
+      if(mode==='race')db.sql("UPDATE jobs SET requested='native' WHERE id=?").run(id);
+      if(mode==='owner race')db.sql("UPDATE jobs SET owner='elsewhere' WHERE id=?").run(id);
+      if(mode==='pid reuse')live.add(71);
+      throw error;
+    };
+    const args=mode==='bad role'?['unknown']:mode==='extra argument'?['left','right']:[];
+    await assert.rejects(resolve('--closed',...args));
+    assert.equal(api.info(db,db.read(id)).state,'review');
+    assert.equal(db.read(id).mask,3);
+    assert.equal(db.claim(other,token),false);
+    if(['owner','missing binding','worker','native','releasing','uncertain','no exit','live','compiler','child',
+       'bad role','extra argument','original identity'].includes(mode))assert.deepEqual(calls,[]);
+  });
+}
+
+test('closed recovery releases only the verified side, keeping the other wait and FIFO intact',async t=>{
+  const {db,id,projects,resolve,queued,respond,calls,missing}=await stoppedTest(t);
+  const right=queued(2,'waiting'),both=queued(3,'paired'),left=queued(1,'free');
+  for(const ticket of [right,both,left])assert.equal(db.claim(ticket,token,true),false);
+  const paused=ticket=>db.sql('SELECT blocker FROM offer_waits WHERE id=?').get(ticket).blocker;
+  assert.equal(paused(left),id);
+  const blocked=Promise.withResolvers(),entered=Promise.withResolvers();
+  respond[projects.right]=async()=>{entered.resolve();await blocked.promise;throw missing();};
+  const slow=resolve('--closed','right');
+  try{
+    await entered.promise;
+    assert.equal(db.claim(left,token),false);
+    await resolve('--closed','left');
+    assert.deepEqual(calls,[projects.right,projects.left]);
+    assert.equal(db.read(id).mask,2);
+    assert.equal(db.read(id).state,'review');
+    assert.equal(paused(left),null);
+    assert.equal(paused(right),id);
+    assert.equal(paused(both),id);
+    assert.equal(db.claim(left,token),true);
+    assert.equal(db.claim(right,token),false);
+    assert.equal(db.claim(both,token),false);
+    await assert.rejects(resolve('--closed','left'),/Use resolve/);
+  }finally{blocked.resolve();await assert.rejects(slow,/changed/);}
+  assert.equal(db.read(id).mask,2);
+  await resolve('--closed');
+  assert.equal(db.read(id).state,'failed');
+  assert.equal(paused(right),null);
+  assert.equal(db.claim(right,token),true);
+  assert.equal(db.claim(both,token),false);
+});
+
+for(const mode of ['ready','not idle','busy','playing','dirty','wrong project','same pid','stopped again']){
+  test('closed recovery can return a restarted side only after an independent read: '+mode,async t=>{
+    const {db,id,projects,resolve,respond,calls,queued,automation}=await stoppedTest(t);
+    const left=queued(1),right=queued(2,'peer');
+    const pid=mode==='same pid'?71:81;
+    respond[projects.left]=()=>({envelope:{data:{instances:[{
+      role:'main',projectPath:projects.left,pid,state:mode==='busy'?'compiling':'ready'}]}}});
+    automation.mock.mockImplementation(async function(name){
+      assert.equal(name,'vm_auto_editor_state');
+      assert.equal(this.projectPath,projects.left);
+      return {result:{projectPath:mode==='wrong project'?projects.right:projects.left,isPlaying:mode==='playing',
+        isPaused:false,isIdle:mode!=='not idle',isCompiling:false,isUpdating:false,isChangingPlayMode:false,
+        sceneDirty:mode==='dirty',activeScenePath:'Assets/Main.unity'}};
+    });
+    if(mode==='stopped again')delete respond[projects.left];
+    const verify=resolve('--reopened','left');
+    if(mode==='ready'){
+      await verify;
+      assert.equal(db.read(id).mask,2);
+      assert.match(db.read(id).reason,/Verified reopened left/);
+      assert.equal(db.claim(left,token),true);
+    }else{
+      await assert.rejects(verify);
+      assert.equal(db.claim(left,token),false);
+      assert.equal(db.read(id).mask,3);
+    }
+    assert.equal(db.read(id).state,'review');
+    assert.equal(db.claim(right,token),false);
+    assert.deepEqual(calls,[projects.left]);
+  });
+}
 
 function noInstances(oneshot=false){
   const result={success:false,errors:[{code:'STATUS_NO_INSTANCES',message:'No visible instances.'}]};
@@ -1792,6 +2100,72 @@ for(const mode of ['busy','timeout','mid-request','stopped','no end','rotate','c
   });
 }
 
+// Replay a long reset with the Pipeline descriptor appearing only in the
+// final minute. The announcement alone can never count as progress.
+for(const mode of ['new descriptor','late answer','still not ready','old descriptor','repeat','other output',
+  'gone','ambiguous','unreachable','different editor','without domain','compile'])
+test('a migration gets at most one extra check window for a recent reload milestone: '+mode,async t=>{
+  const {api,db,create,runtime}=fixture(t);
+  const kind=mode==='compile'?'compile':'migration',id=create(kind),next=create('compile','other');
+  db.register(next,token);
+  const log=editorLog(t,'EditorCli.log','earlier output\n'),descriptor='Pipeline: Descriptor written to project\n';
+  const editor={...ready,dirty:false,scene:'Assets/Main.unity'};
+  const checks=[];
+  let now=0,dispatched=0,refreshes=0,late=false;
+  const at=mode==='late answer'?186000:200000;
+  runtime.now=()=>now;
+  t.mock.method(process,'kill',(pid,signal)=>{
+    assert.equal(signal,0);
+    if(pid===ready.pid&&mode==='gone'&&now>=160000)throw Object.assign(Error('gone'),{code:'ESRCH'});
+    return true;
+  });
+  function advance(ms){
+    now+=ms;
+    if(!late&&now>=150000){
+      late=true;
+      if(mode==='ambiguous')log.append('Begin MonoManager ReloadAssembly\n');
+      if(mode==='other output')log.append('Ordinary output\n');
+      else if(mode!=='old descriptor')log.append(descriptor);
+    }
+  }
+  runtime.pause=async ms=>{
+    if(db.read(id).state==='held'){db.requestMigration(id,'final');return;}
+    assert.equal(db.claim(next,token),false);
+    await flush();advance(ms);
+  };
+  runtime.inspectEditors=async(mask,observe)=>{
+    if(!observe)return [editor];
+    checks.push(now);
+    if(mode==='late answer'&&now===175000)advance(12000);
+    if(checks.at(-1)<at||mode==='still not ready')
+      return [{side:editor.side,stable:false,pending:true,pendingCode:mode==='unreachable'?'STATUS_ALL_UNREACHABLE':'STATUS_NOT_READY',
+        busy:'Unity status pending'}];
+    return [{...editor,pid:mode==='different editor'?51:editor.pid}];
+  };
+  runtime.compile=(mask,child,budget)=>api.services.compile(1,child,{...budget,manual:()=>true,
+    sleep:runtime.pause,readRefresh:async()=>[refreshes++?{...state,compilations:3,domains:mode==='without domain'?1:2}:state],
+    launch(){
+      dispatched++;
+      log.append('Begin MonoManager ReloadAssembly\nPipeline Server stopped\n');
+      if(['old descriptor','repeat'].includes(mode))log.append(descriptor);
+      return fakeProcess(13,{...good,data:{...good.data,status:'completed'}});
+    }});
+  runtime.execute=(spec,id,token,child,budget)=>runtime.compile(1,child,budget);
+  await api.work(db,id,token,{kind,mask:1},runtime);
+  const granted=['new descriptor','late answer','still not ready','different editor','without domain'].includes(mode);
+  const passes=mode==='new descriptor'||mode==='late answer';
+  const row=db.read(id),{timing}=db.compilers(id)[0];
+  assert.equal(row.state,passes?'succeeded':'review',row.reason);
+  assert.equal(db.claim(next,token),passes);
+  assert.equal(dispatched,1);
+  assert.equal(timing.reloadProgress?.extensionUntil,granted?240000:undefined);
+  if(granted)assert.equal(timing.reloadProgress.extensionStage,'server_start');
+  if(passes)assert.ok(now>=at&&now<240000);
+  if(!granted)assert.equal(now,180000);
+  if(mode==='still not ready')assert.equal(now,240000);
+  assert.ok(checks.every(ms=>ms<240000));
+});
+
 // Exercise both the normal readback and the contradictory-result check.
 // Synthetic phase times, real Unity log markers. A status sent at 20, 30,
 // 40 or 50s takes 10s and cannot succeed before the server restarts at 57s.
@@ -2161,6 +2535,14 @@ test('low-memory checkpoint publishes errors and checks the finished Editor whil
 
 test('a migration receipt returns all 79 sites and keeps the owner-only checkpoint after a successful final',async t=>{
   const {api,db,id,next,run,left,right,runtime}=harness(t,{kind:'migration'});
+  const other=db.create({kind:'compile',mask:1,token,who:'prior',version:null});
+  const observed=Date.now()-500,seq=db.read(other).seq;
+  db.complete(other,'failed',{code:1},['queued']);
+  const prior={path:'Assets/Calls/File1.cs',line:2,column:8,code:'CS1061',hash:'prior-private-digest'};
+  const notices=[prior,{...prior,path:'Assets/Calls/File0.cs',line:1,column:7},
+    {...prior,path:'Assets/Calls/File12.cs',line:79,code:'CS1062'}];
+  db.sql('INSERT INTO compiler_notices(side,id,observed,report) VALUES(?,?,?,?)')
+    .run('left',other,observed,JSON.stringify(notices));
   const errors=Array.from({length:79},(_,i)=>({file:'Assets\\Calls\\File'+i%33+'.cs',line:i+1,column:8,
     code:'CS1061',message:'Missing consumer '.repeat(80)}));
   const capture=[];
@@ -2174,6 +2556,10 @@ test('a migration receipt returns all 79 sites and keeps the owner-only checkpoi
     assert.ok(messages.length>0&&messages.length<=32);
     assert.ok(truncated);
     assert.equal(locations.items.length,79);
+    assert.deepEqual(locations.priorNotice,{seq,observed,sampled:3,matched:1,notInNotice:78,firstOffsets:[1]});
+    assert.equal(locations.items[1].previousSeq,seq);
+    assert.equal(locations.items[0].previousSeq,undefined);
+    assert.doesNotMatch(JSON.stringify(locations),/prior-private-digest/);
     assert.equal(locations.nextOffset,null);
     assert.equal(locations.current,true);
     assert.equal(locations.complete,true);
@@ -2205,6 +2591,8 @@ test('a migration receipt returns all 79 sites and keeps the owner-only checkpoi
   assert.equal(sets.length,1);
   assert.equal(sets[0].stage,'checkpoint');
   assert.equal(sets[0].current,false);
+  await api.main(['errors',id,'left','--pass','1','--offset','1','--limit','1'],db);
+  assert.equal(capture.pop().items[0].previousSeq,seq);
   await api.main(['errors',id,'left','--pass','1','--offset','78','--limit','1'],db);
   assert.equal(capture.pop().items[0].line,79);
   await assert.rejects(api.main(['errors',next],db),/another conversation/);

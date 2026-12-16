@@ -151,9 +151,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       typeof after==='string'&&after.length===129&&before!==after&&before.slice(0,65)===after.slice(0,65);
   }
 
-  // COMMAND_FAILED alone says nothing about dispatch. Recognize this one
-  // transport response only inside queue-owned, side-effect-free reads.
-  // Neither the native job wrapper nor generic CLI calls may replay it.
+  // A disconnect does not establish whether Unity ran the command. Only
+  // queue-owned reads can be repeated. A compile stays uncertain.
   class UnansweredRead extends Error {}
   class InactiveRefresh extends Error {}
   class PendingInstance extends Error {
@@ -187,14 +186,19 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   }
   function unansweredCommand(error){
     if(error?.code!=='COMMAND_FAILED'||typeof error.message!=='string')return;
-    return /^Failed to execute command '([^'\r\n]+)': the Editor closed the connection without answering(?:, as it does for an evalToken it doesn['’]t accept)?; the command may not have run\.?$/.exec(error.message)?.[1];
+    const match=/^Failed to execute command '([^'\r\n]+)': the Editor closed the connection (.+)$/.exec(error.message);
+    if(!match)return;
+    if(/^before the command finished; it may not have run\.?$/.test(match[2])||
+       /^without answering(?:, as it does for an evalToken it doesn['’]t accept)?; the command may not have run\.?$/.test(match[2]))
+      return match[1];
   }
   async function readState(root,name,read){
     try{return await read();}
     catch(error){
-      const errors=error?.details?.result?.errors;
+      const result=error?.details?.result,errors=result?.errors;
       if(error instanceof UnityCliError&&error.code==='cli_command_failed'&&error.details.commandMode==='oneshot'&&
-         Array.isArray(errors)&&errors.length===1&&unansweredCommand(errors[0])==='vm_automation_call')
+         result?.success===false&&result.data==null&&Array.isArray(errors)&&errors.length===1&&
+         unansweredCommand(errors[0])==='vm_automation_call')
         throw new UnansweredRead('EDITOR_NO_REPLY on '+nameOf(root)+' '+name);
       throw error;
     }
@@ -304,6 +308,30 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       }finally{statusResult?.(outcome,now()-started,fresh,rechecking,unavailable);}
     }
     return {read,close,pipelineStopped};
+  }
+
+  // Only a fresh, complete negative *status* for each exact project can
+  // participate in a closed-test resolution. A failed Automation lookup,
+  // failed enumeration or an empty success response is not such a receipt.
+  async function verifyClosed(mask){
+    const checks=await Promise.allSettled(selected(mask).map(async root=>{
+      const session=statusSession();
+      try{
+        await session.read(root);
+      }catch(error){
+        const reply=error?.details?.response?.envelope;
+        const data=reply?.data;
+        const empty=data?.count===0&&data.total===0&&data.nextPage===null&&data.partial===false&&
+          Array.isArray(data.instances)&&!data.instances.length&&Array.isArray(data.items)&&!data.items.length;
+        if(error instanceof UnityCliError&&error.code==='cli_command_failed'&&reply?.success===false&&
+           reply.command==='status'&&Array.isArray(reply.errors)&&reply.errors.length===1&&
+           reply.errors[0]?.code==='STATUS_NO_INSTANCES'&&Array.isArray(reply.warnings)&&!reply.warnings.length&&empty)return;
+        throw Error(nameOf(root)+' closure not confirmed. '+(reply?.warnings?.length?'Editor enumeration warned. ':'')+error.message);
+      }finally{session.close();}
+      throw Error(nameOf(root)+' Editor still listed. Verify the live Editors before resolving.');
+    }));
+    const failed=checks.find(c=>c.status==='rejected');
+    if(failed)throw failed.reason;
   }
 
   async function inspect(root,step,session,expectedPid){
@@ -604,7 +632,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     }));
   }
   async function compile(mask,child,{launch=promisify(execFile),resources={},pendingBytes=()=>0,
-    readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,onCompiled,editors,now=clockMs}={}){
+    readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,onCompiled,editors,priorNotice,now=clockMs}={}){
     const targets=selected(mask);
     function freeNow(){
       try{
@@ -722,7 +750,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           {readEditor,readRefresh:counters,launch,sleep,expectedPid,now}));
       }
       const passed=compilationPassed(reply,postReload);
-      const locations=passed?undefined:collectCompilerErrors(root,reply,before);
+      const locations=passed?undefined:collectCompilerErrors(root,reply,before,priorNotice?.(side));
       trace.verdict(passed?'succeeded':'failed',passed?'':postReload?.reason??'Unity reported a compilation failure.',
         null,compilerDiagnostics(reply),locations);
       // An idle observation can still come from the previous domain. Require
@@ -741,6 +769,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         upToDate:passed&&validPid(expectedPid)&&data.status==='up_to_date'&&data.compilationFailed!==true,
         confirmedEditor:passed&&validPid(expectedPid)&&confirmedEditor?.pid===expectedPid&&
           confirmedEditor.side===side&&confirmedEditor.playing===false?confirmedEditor:undefined,
+        reloadDeadline:domain?trace.reloadDeadline:undefined,
         pipelineStopped:passed&&!postReload&&data.status==='completed'?trace.pipelineStopped:undefined});
       return {side,reply,postReload};
     }
@@ -817,5 +846,5 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   const listenerClient=side=>createUnityCliClient({commandMode:'oneshot',projectPath:roots[side],executablePath:unity});
   return {describe,revision,entryRevision,assemblies,loadedRevision,pendingSources,manualRequested,refreshState,inspectEditors,
     obstacle,compile,execute,pause,compilationPassed,compilationOutput,rejectedResult,pendingEditor,listenerClient,
-    counterSnapshot,statusSession};
+    counterSnapshot,statusSession,verifyClosed};
 }
