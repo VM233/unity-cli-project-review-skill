@@ -19,7 +19,7 @@ import {testNotices,casePlan} from './queue/test-notices.mjs';
 import {heldView,holdSnapshot,holdMessage,reportProgress} from './queue/hold-progress.mjs';
 import {repairSource,finishRepairs} from './queue/migration-repair.mjs';
 import {readManifest,captureManifest,manifestIssue} from './queue/verification-inputs.mjs';
-import {assemblyRevision,checkPlayRequest,inputRevision} from './queue/test-inputs.mjs';
+import {assemblyRevision,checkPlayRequest,inputRevision,inputTrace,inputChanges} from './queue/test-inputs.mjs';
 import {EventEmitter} from 'node:events';
 import {createUnityCliClient,UnityCliClient,UnityCliError} from './unity-cli-client.mjs';
 
@@ -5652,6 +5652,80 @@ test('same-size DLL replacement changes the assembly fingerprint even with uncha
   const prior=assemblyRevision([root]);
   bytes=Buffer.from('new');
   assert.notEqual(prior,assemblyRevision([root]));
+});
+
+test('the executing script is an input even outside Assets and only its owner receives the stale path',async t=>{
+  const {api,db,root,runtime}=fixture(t);
+  const file=path.join(root,'Tools','Suite.mjs');
+  let body='old';
+  const read=fs.readFileSync,stat=fs.statSync;
+  t.mock.method(fs,'readFileSync',(p,...args)=>p===file?Buffer.from(body):read(p,...args));
+  t.mock.method(fs,'statSync',(p,...args)=>p===file?{size:3}:stat(p,...args));
+  t.mock.method(fs,'opendirSync',()=>({readSync:()=>null,closeSync(){}}));
+  const spec={kind:'script',file,test:true,mask:1};
+  const id=db.create({...spec,version:api.services.entryRevision(spec),token});
+  runtime.revision=(task,shared)=>inputRevision([],task,shared);
+  runtime.execute=async(_spec,_id,_token,_child,{guard})=>{
+    assert.equal(guard.expectedEntry,api.services.entryRevision(spec));
+    assert.doesNotMatch(JSON.stringify(guard),/files|trace/);
+    body='new';
+    const text=JSON.stringify({...guard,file,roots:[]});
+    assert.throws(()=>checkPlayRequest({arguments_json:'{}'},text),/entry script changed/);
+    checkPlayRequest({arguments_json:'{"action":"stop"}'},text);
+    return {code:0};
+  };
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id);
+  assert.equal(row.state,'stale',row.reason);
+  assert.match(row.reason,/test entry script/);
+  assert.doesNotMatch(row.reason,/Suite/);
+  assert.equal(api.info(db,{...row,owner:'other'}).inputChanges,undefined);
+  assert.equal(api.info(db,row,false).inputChanges,undefined);
+  assert.deepEqual(api.info(db,row).inputChanges,{stage:'restore',count:1,truncated:false,
+    changes:[{side:'project',path:'Tools/Suite.mjs',change:'script'}]});
+});
+
+test('input traces use existing reads and ignore Git, docs, generated asset metadata and released roles',t=>{
+  const pair={left:path.resolve('left'),right:path.resolve('right')};
+  const pathOf=p=>path.relative(pair.left,p).split(path.sep).join('/');
+  let revision=0,opens=0;
+  t.mock.method(fs,'lstatSync',file=>({
+    isSymbolicLink:()=>false,isFile:()=>true,size:3n,mtimeNs:pathOf(file)==='Assets/A.cs'?1n:BigInt(revision)
+  }));
+  t.mock.method(fs,'opendirSync',dir=>{
+    const names=pathOf(dir)==='Assets'?['.git','A.cs','Keep.unity','Generated.asset.meta','Doc.md',revision?'New.json':'Old.json']:
+      dir===path.join(pair.right,'ProjectSettings')?['ProjectSettings.asset']:[];
+    assert.notEqual(path.basename(dir),'.git');
+    assert.notEqual(path.basename(dir),'Docs');
+    return {closeSync(){},readSync(){
+      const name=names.shift();
+      return name&&{name,isSymbolicLink:()=>false,isDirectory:()=>name==='.git'};
+    }};
+  });
+  t.mock.method(fs,'openSync',()=>++opens);
+  t.mock.method(fs,'readSync',(_fd,target)=>Buffer.from(revision?'new':'old').copy(target));
+  t.mock.method(fs,'fstatSync',()=>({size:3}));
+  t.mock.method(fs,'closeSync',()=>{});
+  const before=inputTrace(),after=inputTrace();
+  const run=(roots,trace)=>inputRevision(roots,{test:true},{trace});
+  const stamp=run(Object.values(pair),before);
+  assert.equal(opens,1);
+  assert.equal(before.files.size,4);
+  assert.equal(stamp,run(Object.values(pair)));
+  revision++;
+  run([pair.left],after);
+  assert.equal(opens,3);
+  const diff=inputChanges(pair,null,before,after);
+  assert.deepEqual(diff.changes,[
+    {side:'left',path:'Assets/A.cs',change:'content'},
+    {side:'left',path:'Assets/Keep.unity',change:'mtime'},
+    {side:'left',path:'Assets/New.json',change:'added'},
+    {side:'left',path:'Assets/Old.json',change:'removed'}
+  ]);
+  const limited=inputTrace();
+  limited.chars=2097152;
+  run([pair.left],limited);
+  assert.deepEqual(inputChanges(pair,null,before,limited),{stage:'restore',count:0,changes:[],truncated:true});
 });
 
 test('initialization diagnostics compare project metadata independently of the test script without changing revision bytes',t=>{

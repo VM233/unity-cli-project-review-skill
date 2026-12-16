@@ -11,14 +11,49 @@ export function entryRevision(spec){
   return createHash('sha256').update(fs.readFileSync(spec.file)).digest('hex');
 }
 
-function addContent(hash,name,expected,buffer){
+// Keep the bounded inventory inside the worker. It is diagnostic only:
+// neither the queue database nor the child environment gets the full map.
+export function inputTrace(){
+  return {files:new Map(),chars:0,truncated:false};
+}
+
+export function inputChanges(roots,file,before,after){
+  if(!before||!after)return;
+  const changes=[];
+  let count=0;
+  function record(side,name,change){
+    count++;
+    if(changes.length<32)changes.push({side,path:name.slice(0,512).replaceAll('\\','/'),change,
+      ...(name.length>512?{shortened:true}:{})});
+  }
+  const [primary,root]=Object.entries(roots)[0];
+  if(file&&before.entry!==after.entry)record(primary,path.relative(root,file),'script');
+  const sides=new Map(Object.entries(roots).map(([side,dir])=>[dir,side]));
+  for(const [name,now] of after.files){
+    const prior=before.files.get(name);
+    const change=!prior?(before.truncated?null:'added'):
+      now.digest!==prior.digest?'content':now.size!==prior.size?'size':
+      now.mtime!==prior.mtime?'mtime':null;
+    if(change)record(sides.get(now.root),name.slice(now.root.length+1),change);
+  }
+  // An early release drops one side from the final scan. It is no longer
+  // part of the comparison, even if every file on that side was replaced.
+  if(!after.truncated)for(const [name,prior] of before.files)
+    if(after.roots?.includes(prior.root)&&!after.files.has(name))
+      record(sides.get(prior.root),name.slice(prior.root.length+1),'removed');
+  return {stage:'restore',changes,count,truncated:before.truncated||after.truncated||count>changes.length};
+}
+
+function addContent(hash,name,expected,buffer,individual){
   const fd=fs.openSync(name,'r');
   try{
     let remaining=expected;
     while(remaining){
       const size=fs.readSync(fd,buffer,0,Math.min(remaining,buffer.length),null);
       if(!size)throw Error('Input changed during readback.');
-      hash.update(buffer.subarray(0,size));
+      const chunk=buffer.subarray(0,size);
+      hash.update(chunk);
+      individual?.update(chunk);
       remaining-=size;
     }
     if(fs.fstatSync(fd).size!==expected)throw Error('Input changed during readback.');
@@ -30,7 +65,14 @@ export function inputRevision(roots,spec,shared){
   // script prefix when comparing loads across different consumers.
   const metadata=shared&&spec.test&&!spec.ordinaryBoundary?createHash('sha256'):undefined;
   const hash=createHash('sha256'),sources=createHash('sha256');
-  if(spec.file)hash.update(entryRevision(spec));
+  const trace=spec.test&&shared?.trace;
+  if(trace)trace.roots=roots;
+  if(spec.file){
+    const script=entryRevision(spec);
+    if(spec.expectedEntry&&spec.expectedEntry!==script)throw Error('Test entry script changed before Play.');
+    if(trace)trace.entry=script;
+    hash.update(script);
+  }
   const buffer=spec.test?Buffer.allocUnsafe(1024*1024):null;
   let count=0,chars=0,bytes=0;
   for(const root of roots){
@@ -78,10 +120,15 @@ export function inputRevision(roots,spec,shared){
           const identity=file+'\0'+stat.size+'\0'+stat.mtimeNs+'\n';
           destination.update(identity);
           if(metadata&&destination===hash)metadata.update(identity);
+          if(trace&&(trace.files.size>=32768||(trace.chars+=file.length)>2097152))trace.truncated=true;
+          const track=trace&&!trace.truncated;
+          let individual;
           if(buffer&&destination===sources){
             if(!stat.isFile()||(bytes+=Number(stat.size))>1024**3)throw Error('Invalid or oversized test source inventory.');
-            addContent(sources,file,Number(stat.size),buffer);
+            if(track)individual=createHash('sha256');
+            addContent(sources,file,Number(stat.size),buffer,individual);
           }
+          if(track)trace.files.set(file,{root,size:stat.size,mtime:stat.mtimeNs,digest:individual?.digest('hex')});
         }
       }finally{stream.closeSync();}
     }
@@ -114,8 +161,8 @@ export function assemblyRevision(roots){
 }
 
 export function checkPlayInputs(text){
-  const {roots,file,version,assemblies}=JSON.parse(text);
-  if(inputRevision(roots,{file,test:true})!==version)throw Error('Test inputs changed before Play.');
+  const {roots,file,version,assemblies,expectedEntry}=JSON.parse(text);
+  if(inputRevision(roots,{file,test:true,expectedEntry})!==version)throw Error('Test inputs changed before Play.');
   if(assemblyRevision(roots)!==assemblies)throw Error('Script assemblies changed before Play.');
 }
 

@@ -23,6 +23,7 @@ import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindo
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs} from './migration-repair.mjs';
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
+import {inputTrace,inputChanges} from './test-inputs.mjs';
 import {caseReview,retryScope,failedCasesReason} from './case-retry.mjs';
 import {caseResults,recordCase,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
 import {burstPreflight,burstSince,burstMessage,testBoundary} from './burst-evidence.mjs';
@@ -245,6 +246,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       after,preparation:preparationView(db,row),
       exclusiveListener:row.kind==='migration'&&db.exclusiveListener(row.id)||undefined,
       entryChange:ownTest&&row.state==='stale'?db.entryChange(row.id):undefined,
+      inputChanges:ownTest&&row.state==='stale'?entry?.inputChanges:undefined,
       prerequisites:details&&row.state==='stale'&&row.owner===owner?db.prerequisiteReport(row.id):undefined,
       protectedChanges:details&&row.owner===owner&&link?.allowed&&['stale','review'].includes(row.state)?
         db.protectedChanges(row.id):undefined,
@@ -313,7 +315,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         db.recordBurst(id,burstSince(roots[side],entry.cursor,site=>db.recordStartup(id,site)));
       }
       const start=db.testEntry(id);
-      const guard=JSON.stringify({roots:[roots[keep.side]],file,mask:keep.mask,
+      const guard=JSON.stringify({roots:[roots[keep.side]],file,mask:keep.mask,expectedEntry:start?.entrySha256,
         initialEditors:start&&{[keep.side]:start.initialEditors[keep.side]},
         startupNotices:confirmedStartups(start?.startupNotices)?.filter(n=>n.side===keep.side),
         version:keep.version,assemblies:keep.assemblies,burst:burst.filter(entry=>entry.cursor.side===keep.side)});
@@ -331,7 +333,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const joined=spec.recovery?attachRecovery(db,id,token,spec.recovery.parent,spec.recovery.resume,spec.recovery.pass):
       worker?.nonce?db.adoptReload(id,token,worker.nonce):db.register(id,token);
     if(!joined)return;
-    let outcome,checks,replacing=false,confirmedOffer=worker?.confirmation,burst=[],monitor,retry;
+    let outcome,checks,replacing=false,confirmedOffer=worker?.confirmation,burst=[],monitor,retry,baseline;
     function sealedConfirmation(snapshot){
       return spec.offer&&snapshot?.length===roles.filter(side=>masks[side]&spec.mask).length&&
         snapshot.every(s=>s.stable&&s.paused===false&&s.dirty===false&&s.scene&&
@@ -974,7 +976,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             }
           }
           const prerequisitesChanged=spec.test&&prepareTest&&await preparation.check(spec);
-          const shared=spec.test?{sourceNames:new Map()}:undefined;
+          const shared=spec.test?{sourceNames:new Map(),trace:inputTrace()}:undefined;
           const versionChanged=!prerequisitesChanged&&(build||spec.test)&&runtime.revision(spec,shared)!==version;
           const {conflict,protectedReport}=checkProtected(job.mask,link?.guard,'before-test');
           if(conflict||prerequisitesChanged||versionChanged){
@@ -1032,9 +1034,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               }
             }
             entry.startupNotices=recentStartups(db,Object.keys(entry.initialEditors),masks,entry);
+            baseline=shared.trace;
+            if(baseline.entry)budget.guard.expectedEntry=baseline.entry;
             budget.guard.initialEditors=entry.initialEditors;
             if(entry.startupNotices)budget.guard.startupNotices=entry.startupNotices;
-            db.armTest(id,token,plan,{...entry,binding,casePlan:spec.casePlan,retry});
+            db.armTest(id,token,plan,{...entry,binding,casePlan:spec.casePlan,retry,entrySha256:baseline.entry});
           }
           monitor=watchExceptions(db,id,burst,masks,shared?.sourceNames);
           try{outcome=await runtime.execute(spec,id,token,child,budget);}
@@ -1099,7 +1103,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(sites?.length)outcome.reason=[...sites.map(failureMessage),outcome.reason].filter(Boolean).join(' ');
       }
       const observed=loaded&&loadedRevision(await testCounters());
-      const after=runtime.revision(spec);
+      const restoredInputs=baseline?{trace:inputTrace()}:undefined;
+      const after=runtime.revision(spec,restoredInputs);
       const assemblies=budget.guard&&runtime.assemblies(job.mask);
       const pending=pendingSources(version,after);
       const drift=[];
@@ -1111,7 +1116,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(budget.guard&&assemblies!==budget.guard.assemblies)drift.push('script assemblies');
       if(budget.guard&&db.window(id)?.pending===2)drift.push('pre-Play or release version check');
       if(outcome.stale||drift.length){
-        db.complete(id,'stale',{...outcome,pending,protectedReport,code:1,reason:'Inputs changed while the Editor was in use ('+
+        const changes=after!==version&&baseline?inputChanges(roots,spec.file,baseline,restoredInputs.trace):undefined;
+        if(changes?.changes.some(c=>c.change==='script'))drift.push('test entry script');
+        db.complete(id,'stale',{...outcome,pending,protectedReport,inputChanges:changes,code:1,reason:'Inputs changed while the Editor was in use ('+
           (drift.join(', ')||'compile')+'). Discard measurements.'});
       }else db.complete(id,outcome.code===0?'succeeded':'failed',{...outcome,compiled:edited});
     }catch(error){
@@ -1364,6 +1371,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(summary.reason)console.error(summary.reason);
           if(summary.caseReview)console.error('Review individual cases with',...summary.caseReview);
           if(summary.entryChange)console.error(JSON.stringify({entryChange:summary.entryChange}));
+          if(summary.inputChanges)console.error(JSON.stringify({inputChanges:summary.inputChanges}));
           if(summary.protectedChanges)console.error(JSON.stringify({protectedChanges:summary.protectedChanges}));
           if(summary.prerequisites)console.error(JSON.stringify({prerequisites:summary.prerequisites}));
           // A long raw script receipt can push earlier reminders out of
