@@ -6,6 +6,7 @@ import {observeUnityDispatch,UnityCliError} from '../unity-cli-client.mjs';
 import {availableBytes,MiB,offlineGrant} from './compile-budget.mjs';
 import {timingView,passTotals} from './compiler-timing.mjs';
 import {recordPublication} from './file-claims.mjs';
+import {toolKey} from './tool-activity.mjs';
 import {compilerSites,recordNotice} from './compile-notices.mjs';
 import {recordCompilerErrors} from './compiler-errors.mjs';
 import {startHold,returnHold,holdLimit,offerWindow,trackReviewWait,endReviewWait} from './hold-progress.mjs';
@@ -106,6 +107,13 @@ export function createStore(directory,allMask,roots={}){
         CREATE TABLE IF NOT EXISTS source_receipts(
           side TEXT NOT NULL,path TEXT NOT NULL,id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
           hash TEXT NOT NULL,basis TEXT NOT NULL,PRIMARY KEY(side,path)
+        );
+        CREATE TABLE IF NOT EXISTS job_tools(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,tool TEXT NOT NULL,policy TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS tool_plans(
+          tool TEXT NOT NULL,owner TEXT NOT NULL,tag TEXT NOT NULL,lines TEXT NOT NULL,
+          version TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(tool,owner)
         );
         CREATE TABLE IF NOT EXISTS test_entry_reviews(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,path TEXT NOT NULL,observed TEXT,
@@ -483,7 +491,7 @@ export function createStore(directory,allMask,roots={}){
       if(typeof hash==='string'&&/^[a-f0-9]{64}$/.test(hash))
         this.sql('UPDATE verification_reuse SET assemblies=? WHERE id=? AND assemblies IS NULL').run(hash,target.id);
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,playMask,build,allowHost,autoListener,latest,guard,finishWith,expectedFinish,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,latest,guard,finishWith,expectedFinish,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -493,6 +501,7 @@ export function createStore(directory,allMask,roots={}){
       // A different compile policy does not make the same invocation a
       // different test. Keep only the digest, never its private arguments.
       const signature=followFinish?digest(JSON.stringify([kind,file,args])):undefined;
+      const tool=typeof file==='string'&&path.isAbsolute(file)?toolKey(file):undefined;
       const id=randomUUID();
       return this.transaction(()=>{
         if(replaceEdit){
@@ -557,6 +566,7 @@ export function createStore(directory,allMask,roots={}){
         this.sql(`INSERT INTO jobs(id,owner,kind,mask,proof,state,created,version)
           VALUES(?,?,?,?,?,?,?,?)`)
           .run(id,who,kind,mask,digest(token),kind==='write'?'held':'queued',now,version);
+        if(tool)this.sql('INSERT INTO job_tools VALUES(?,?,?)').run(id,tool,!test?'action':retryCases?'exact':'test');
         if(exclusiveListener)this.sql('INSERT INTO exclusive_migrations VALUES(?)').run(id);
         if(test&&playMask){
           if(!Number.isInteger(playMask)||playMask<1||playMask>mask||(playMask&mask)!==playMask)

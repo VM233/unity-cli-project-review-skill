@@ -8,6 +8,7 @@ import {execFile} from 'node:child_process';
 import {readManifest} from './verification-inputs.mjs';
 import {sourceDigest} from './source-patch.mjs';
 import {observeShares,saveShares,sharedReview} from './shared-files.mjs';
+import {planTool,toolActivity} from './tool-activity.mjs';
 
 const lifetime=24*60*60*1000;
 const asset=relative=>relative.replace(/\.meta$/i,'');
@@ -369,6 +370,12 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
     const claims=db.sql('SELECT '+columns+' FROM file_claims WHERE expires>? ORDER BY side,name,owner').all(now());
     return {owner:who,claims:claims.map(identify(who)),...await sharedNotices(db,roots,who,{now,observe,run})};
   }
+  if(action==='plan'){
+    const file=args.shift();
+    if(!Object.hasOwn(roots,scope)||!/^Tools\//i.test(file)||pathsFor([file])[0]!==file)
+      throw Error('Select one role and a project-relative Tools file.');
+    return planTool(db,roots,who,directEdit(roots,scope,file),args,now);
+  }
   const ticket=action==='written'?scope:undefined;
   if(action==='written')scope=args.shift();
   const sides=scope==='both'&&Object.keys(roots).length===2?Object.keys(roots):
@@ -427,5 +434,6 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
     if(reason)conflicts.push({side,path:file,reason});
     return {side,path:file,git,changes,claims};
   }));
-  return {owner:who,files,conflicts,...advisory,...sectionOptions(conflicts,undefined,metadata),...report,...observations(db,who,targets,live,at)};
+  return {owner:who,files,conflicts,...advisory,...toolActivity(db,roots,who,direct,at),
+    ...sectionOptions(conflicts,undefined,metadata),...report,...observations(db,who,targets,live,at)};
 }

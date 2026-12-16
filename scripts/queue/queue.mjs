@@ -15,6 +15,7 @@ import {reviewView,reviews,watchMine,watchFiles,acknowledge,pendingSections,file
 import {preload,workerContext} from './worker-inputs.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {directPath,fileCommand,fileNotice,patchConflicts} from './file-claims.mjs';
+import {warnToolPlans} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
 import {checkPendingFiles,inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
@@ -89,6 +90,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   function print(value){
     if(value?.route==='direct'||value?.direct?.length)
       console.error('Direct edit. No Editor ticket, file claim or section approval needed for direct paths. Preserve other edits and stage only your changes.');
+    if(value?.toolActivity?.length)console.error('Check toolActivity before saving. Changes can invalidate a running test or require entry review while queued. Plans are advisory.');
     if(value?.sectionOptions?.length)console.error('Another owner has this file. See sectionOptions to preview or request independent lines. Approval is still required.');
     if(value?.changeReview?.length)console.error('Check changeReview for '+value.changeReview.length+
       ' file difference(s). A claim does not identify the author. Review before editing or staging.');
@@ -1255,6 +1257,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     // The worker re-parses the requested policy. The guarded manifest may
     // adopt only the role guaranteed to compile, even if Play later ends.
     if(spec.autoListener)spec={...spec,build:db.autoBuild(finishWith)};
+    if(spec.test&&spec.file)warnToolPlans(db,spec.file);
     const input=spec.test?entryRevision(spec):undefined;
     const token=randomBytes(32).toString('hex');
     // Give the caller a stable ticket even when an offline build is needed.
@@ -1541,6 +1544,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'files [check|claim|share|release <scope> [--tag <task>] <file...|->] (advisory, 24h, use - for JSON paths)\n'+
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
         'files pending | files watch [seconds] (read-only incoming section requests, even with no active ticket)\n'+
+        'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
         'files claim <role> --tag <task> --lines <selection> <file> [--existing] (request a split only, awaits owners)\n'+
         'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|separate|close <section id> | files recheck <section ids...>\n'+
         'Select replacements 12,20-22 or anchored whole-line edits after:12+2,after:90-3 (insert 2, delete 3).\n'+
@@ -1790,6 +1794,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           return result.conflicts?.length?3:0;
         }
         const result=await fileCommand(db,roots,owner,id?[id,...args]:[]);
+        if(result.route==='direct'){print(result);return 0;}
         if(result.direct?.length&&!result.conflicts.length&&!(result.changed?.length||
             result.files?.some(f=>f.route!=='direct'))){
           print(result);

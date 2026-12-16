@@ -14,6 +14,7 @@ import {testPreparation} from './queue/test-preparation.mjs';
 import {MiB,minimumFree,recoveredFree} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
 import {fileCommand,patchConflicts} from './queue/file-claims.mjs';
+import {warnToolPlans} from './queue/tool-activity.mjs';
 import {sectionCommand} from './queue/file-sections.mjs';
 import {compilerNotices} from './queue/compile-notices.mjs';
 import {testNotices,casePlan} from './queue/test-notices.mjs';
@@ -8464,6 +8465,113 @@ test('batch revocation during preflight is final, but publication which won the 
       assert.equal(db.read(patch).state,'review');
     }
   }
+});
+
+function directTools(t){
+  const files=new Map(),f=fixture(t,true,{},files);
+  const {db,projects}=f,read=fs.readFileSync;
+  const relative='Tools/Review/Check.mjs',other='Tools/Review/Prepare.ps1';
+  const file=path.join(projects.left,relative);
+  const text='private input\r\nsecond\r\nthird\r\nfourth';
+  for(const role of Object.values(projects))for(const name of [relative,other])files.set(path.join(role,name),text);
+  t.mock.method(fs,'readFileSync',(p,...args)=>{
+    if(!files.has(p))return read(p,...args);
+    assert.equal(db.db.isTransaction,false);
+    return Buffer.from(files.get(p));
+  });
+  let clock=Date.now();
+  const command=(who,...args)=>fileCommand(db,projects,who,args,{now:()=>clock});
+  const plan=(who,lines,which=relative)=>command(who,'plan','left',which,lines,'--tag','test');
+  const check=(who,side='left')=>command(who,'check',side,relative,other);
+  return {...f,relative,other,file,files,command,plan,check,tick:ms=>{clock+=ms;}};
+}
+
+test('tool plans report overlaps only on the same working bytes without granting any ownership',async t=>{
+  const {plan,command,check,db,file,files,other,relative,tick}=directTools(t);
+  await plan('first','1-2,4');
+  const second=await plan('second','2-3');
+  const [info]=second.toolActivity;
+  assert.deepEqual(info.plans.find(p=>!p.mine).overlapWithMine,[[2,2]]);
+  assert.equal(second.approval,false);
+  assert.equal(second.editorTicket,false);
+  assert.equal(second.registration,false);
+  await plan('third','4',other);
+  assert.equal((await check('first','right')).toolActivity,undefined);
+  const result=await check('first');
+  assert.equal(result.toolActivity.length,2);
+  assert.equal(result.conflicts.length,0);
+  assert.equal((await plan('first','1,4')).toolActivity[0].plans.length,2);
+  assert.deepEqual((await check('second')).toolActivity[0].plans.find(p=>!p.mine).overlapWithMine,[]);
+  files.set(file,'extra\n'+files.get(file));
+  const changed=await plan('second','3');
+  const old=changed.toolActivity[0].plans.find(p=>!p.mine);
+  assert.equal(old.worktree,'changed');
+  assert.equal(old.overlapWithMine,undefined);
+  assert.equal((await command('second','plan','left',relative,'--clear')).cleared,1);
+  assert.equal((await command('second','plan','left',relative,'--clear')).cleared,0);
+  assert.equal((await check('second')).toolActivity[0].plans[0].owner,'first');
+  assert.doesNotMatch(JSON.stringify(db.sql('SELECT * FROM tool_plans').all()),/private input/);
+  assert.equal(db.sql('SELECT COUNT(*) AS n FROM file_claims').get().n,0);
+  assert.equal(db.sql('SELECT COUNT(*) AS n FROM file_sections').get().n,0);
+  assert.equal(db.list().length,0);
+  tick(3600000);
+  assert.equal((await check('first')).toolActivity,undefined);
+});
+
+test('tool plans distinguish queued, retry and running entries while leaving admission and revision checks intact',async t=>{
+  const {db,plan,check,file,relative,projects}=directTools(t);
+  const make=(who,opts={})=>db.create({who,file,mask:1,kind:'script',test:true,version:'original',
+    args:['private-argument'],token,...opts});
+  const first=make('runner');
+  const next=make('second');
+  make('exact',{retryCases:'earlier'});
+  make('different',{file:path.join(projects.right,relative)});
+  const snapshot=()=>JSON.stringify(db.list());
+  const prior=snapshot();
+  const {toolActivity:[before]}=await plan('editor','1');
+  assert.deepEqual(before.entries.map(r=>r.impact),['check-before-start','check-before-start','exact-retry']);
+  assert.equal(snapshot(),prior);
+  assert.ok(db.register(first,token)&&db.claim(first,token)&&db.start(first,token,null));
+  db.sql("UPDATE jobs SET state='waiting',requested='entry-review' WHERE id=?").run(next);
+  const entry=(await check('runner')).toolActivity[0].entries;
+  assert.deepEqual(entry.map(r=>r.impact),['may-invalidate-run','awaiting-entry-review','exact-retry']);
+  assert.deepEqual(entry.map(r=>r.mine),[true,false,false]);
+  assert.doesNotMatch(JSON.stringify([entry,db.sql('SELECT * FROM job_tools').all()]),/private-argument|original|Check\.mjs|single-project-fixture/);
+  assert.equal(db.read(next).version,'original');
+  db.complete(first,'failed',{code:1});
+  assert.deepEqual((await check('runner')).toolActivity[0].entries.map(r=>r.seq),[2,3]);
+  db.sql('DELETE FROM jobs WHERE id=?').run(first);
+  assert.equal(db.sql('SELECT count(*) AS n FROM job_tools WHERE id=?').get(first).n,0);
+});
+
+test('tool plans are optional on the CLI and reject links, non-tools, malformed ranges and binary files',async t=>{
+  const {db,api,file,relative,files,plan,command}=directTools(t);
+  const output=[],warnings=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',s=>warnings.push(s));
+  const args=['files','plan','left',relative];
+  assert.equal(await api.main([...args,'1-2','--tag','测试'],db),0);
+  assert.equal(output.at(-1).toolActivity[0].plans[0].mine,true);
+  warnToolPlans(db,file);
+  assert.match(warnings.at(-1),/1 active edit plan/);
+  assert.equal(await api.main(['files','check','left',relative],db),0);
+  assert.equal(output.at(-1).toolActivity[0].plans[0].lines,'1-2');
+  assert.ok(warnings.some(s=>s.includes('toolActivity')));
+  assert.equal(await api.main([...args,'--clear'],db),0);
+  const count=warnings.length;
+  warnToolPlans(db,file);
+  assert.equal(warnings.length,count);
+  for(const bad of ['0','1-3,2','4-5','1,','1-0','2-1'])await assert.rejects(plan('x',bad));
+  for(const path of ['Assets/Test.mjs','Docs/Test.md','Tools/../Docs/Test.md',relative+'.meta'])
+    await assert.rejects(plan('x','1',path));
+  await assert.rejects(command('x','plan','both',relative,'1','--tag','test'));
+  files.set(file,Buffer.from([0,9]));
+  await assert.rejects(plan('x','1'),/UTF-8/);
+  const stat=fs.lstatSync;
+  t.mock.method(fs,'lstatSync',(p,...args)=>p===file?
+    {isFile:()=>true,isSymbolicLink:()=>false,nlink:2,size:1}:stat(p,...args));
+  await assert.rejects(plan('x','1'),/linked/);
+  assert.equal(db.sql('SELECT count(*) AS n FROM tool_plans').get().n,0);
 });
 
 test('direct edits skip the database, file approvals and Editor even with a busy queue',async t=>{

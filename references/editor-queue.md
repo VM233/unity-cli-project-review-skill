@@ -21,6 +21,21 @@ node $q --project $p manual
 - 不需要预检。沿用旧命令时，`files lines`、`files propose`、`files claim --lines` 对直接编辑的路径返回 `route=direct`，没有待接受的请求。普通 `files claim` 和 `files share` 将这些路径列入 `direct` 并跳过登记。混合清单仍逐项处理 Unity 输入。旧登记不会阻止编辑，旧分段不再触发提醒，记录保留到参与人主动关闭或到期。
 - 可选的 `files check` 仍显示已有差异和联络信息。直接编辑的路径只提示，不需要清票。当前脚本、基准数据和构建输入变化时仍核对本轮采用的版本。提交时才按[多仓发布与暂存冲突](#多仓发布与暂存冲突)协调共享索引，复查差异，仅暂存本人负责的部分。
 
+### 共享工具的可选提示
+
+多人同时处理同一个 `Tools/` 文本文件时，用 `files check` 看 `changeReview` 的 Git 差异和 `toolActivity` 的用例入口、改动计划。想让其他人提前看到自己准备修改的位置，可以临时标出工作区行号。例如单项目脚本使用下面的命令，双端项目把 `project` 换成文件所在的单端角色。
+
+```powershell
+$tool = 'Tools/Verification/Check.mjs'
+node $q --project $p files check project $tool
+node $q --project $p files plan project $tool '12-15,48' --tag diagnostics
+node $q --project $p files plan project $tool --clear
+```
+
+- `plans` 只作提醒。每人每文件一条，重新填写会替换本人的计划，`--clear` 只撤回本人计划，1 小时自动过期。支持现有 UTF-8 普通文件，最多 2 MiB，按升序填写至多 32 段，插入时标出相邻行。不会取得写权、建立文件登记或要求批准。无需等待别人的计划过期。
+- 双方计划与当前文件的字节都一致时，`overlapWithMine` 列出相交的闭区间。空数组只表示计划范围分开，不能推断已有差异的作者。文件换版或无法确认时，`worktree` 为 `changed` 或 `unknown`，不再用旧坐标判断重叠。重新读对应段落和 Git 差异，再按最新内容合并。
+- `entries` 列出队列直接使用这个脚本的未结束票。执行中保存新版可能使整轮失效，可以先在票外准备修改。等待中的普通测试可能需要原申请人执行 `review-entry`，严格同版复验仍绑定原入口。测试入队时若入口已有计划，会提示查询。命令不列脚本参数或其他对话的回执。间接调用、队列外进程和升级前缺少入口信息的旧票可能不在列表中。
+
 ## 等待期间更新工具
 
 升级后创建的后台进程在取得执行权和派工前比对启动时实际载入的本地 JS 模块及 JSON 模块。项目入口间接导入的准备脚本也在其中。单张票最多跟踪 256 个文件、合计 16 MiB。启动后才动态载入的文件、普通数据文件和外部程序不在这份清单中，仍由相应的输入检查负责。
