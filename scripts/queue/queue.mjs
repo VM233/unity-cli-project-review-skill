@@ -406,6 +406,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const update=outdated();
           if(update)return await reload(update);
           link=db.verification(id,true);
+          if(spec.afterFinish&&link?.id!==spec.afterFinish){
+            db.complete(id,'stale',{reason:'Missing or mismatched exact finish. No test dispatched.'},['checking']);
+            return;
+          }
           if((spec.latest&&(link?.id!==spec.latest||!link.guard||link.guard.mask!==link.allowed||spec.requireAll&&link.allowed!==spec.mask))||
              (link?.allowed&&!spec.latest)){
             db.complete(id,'stale',{reason:'Missing or mismatched follow-latest policy. No test dispatched.'},['checking']);
@@ -1060,6 +1064,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(process.env.UNITY_QUEUE_TICKET)throw Error('Nested tickets would deadlock. Use the owned script directly.');
     let spec=dispatchSpec(kind,args);
     if(spec.autoListener&&!finishWith)throw Error('Use finish <id> compile --submit-verify auto <test>.');
+    if(spec.afterFinish&&finishWith)throw Error('Use --after only with submit verify or run verify during the original finish.');
     if((process.env.UNITY_QUEUE_PREPARING_TEST||preparation.inside())&&
        (spec.test||spec.listener||spec.kind==='open'||spec.releaseHost))
       throw Error('Preparation cannot run tests or control Play Mode.');
@@ -1087,16 +1092,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       guard=captureManifest(roots,masks,spec.mask&parent.mask,spec.build,items,
         role=>revision({kind:'compile',mask:masks[role],test:true}));
     }
-    let expectedFinish,previewed=false,pending;
+    let expectedFinish=spec.afterFinish,previewed=false,pending;
     // Only an exact successor with an opt-in project preview can waste
     // its entire wait on a rebuild already known to be disallowed. Do not
     // delay ordinary tests or consume a guarded successor's binding window.
-    if(kind==='verify'&&spec.test&&!spec.latest&&(prepareTest?.preview===true||spec.queueExact)){
+    if(kind==='verify'&&spec.test&&!spec.latest&&(prepareTest?.preview===true||spec.queueExact||spec.afterFinish)){
       const parent=finishWith?db.heldFinish(finishWith,spec.mask):db.verificationParent(spec.mask);
+      if(spec.afterFinish&&parent?.id!==spec.afterFinish)
+        throw Error('--after requires the specified active finish in your scope. No test queued.');
       if(!parent&&spec.queueExact)throw Error('--queue-exact requires your active finish. No test queued.');
       if(parent){
         expectedFinish=parent.id;
-        if(!spec.queueExact){
+        if(!spec.queueExact&&prepareTest?.preview===true){
           previewed=true;
           pending=await preparation.preview(spec);
           if(pending){
@@ -1311,7 +1318,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(!action||action==='help'){
       console.log('Scopes: '+Object.keys(masks).join(', ')+' (default '+defaultScope+')\n'+
         'run|submit compile [scope] [--isolated] | probe [scope] | [verify <scope>] script <Tools file> [args...] '+Object.keys(actions).filter(k=>k!=='script').join(' ')+'\n'+
-        'During your final compile, verify binds an exact successor. --queue-exact after <scope> keeps a known dirty request for recheck only. No rebuild.\n'+
+        'During your final compile or listener restoration, queue distinct tests separately. Each keeps its own position and checks.\n'+
+        'run|submit verify <scope> --after <finish id> <test> (exact active finish required, otherwise no submission)\n'+
+        '--queue-exact after <scope> keeps a known dirty request for recheck only. No rebuild.\n'+
         'After finish succeeds, ordinary submit script can prepare current inputs. verify adds explicit compilation.\n'+
         'run|submit verify <scope> --follow-latest <finish id> [--require-all] <test> (JSON array on stdin: side/path with optional sha256 and reviewLines, or absent. Extra hashOnly assets require sha256 or absent)\n'+
         'finish <held id> compile --submit-verify <scope> [--follow-latest [--require-all]] <test> (returns verification ticket immediately, manifest on stdin for --follow-latest)\n'+

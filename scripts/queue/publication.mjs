@@ -219,7 +219,7 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
   const plan=intent(lock,args);
   // During adoption, nested checkouts are read-only inputs. Their exact
   // target is verified independently of how many upstream commits arrived.
-  const [repos,report]=await Promise.all([read(roots,{...lock,adopt:plan.pin},!!expected),
+  const [repos,report]=await Promise.all([read(roots,{...lock,adopt:plan.pin,checkObjects:true},!!expected),
     sharedNotices(db,roots,who,{sides:lock.sides,observe})]);
   const bindings=await publicationBindings(db,who,roots,lock,repos,!!expected);
   if(!db.sql('SELECT 1 FROM git_publications WHERE id=? AND owner=?').get(id,who))throw Error('Lost Git reservation.');

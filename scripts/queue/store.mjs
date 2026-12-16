@@ -138,6 +138,12 @@ export function createStore(directory,allMask,roots={}){
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           parent TEXT NOT NULL,seq INTEGER NOT NULL,mask INTEGER NOT NULL,versions TEXT
         );
+        CREATE TABLE IF NOT EXISTS verification_workers(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,pid INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS verification_requests(
+          id TEXT PRIMARY KEY REFERENCES verification_links(id) ON DELETE CASCADE,signature TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS verification_policies(
           id TEXT PRIMARY KEY REFERENCES verification_links(id) ON DELETE CASCADE,
           writers TEXT NOT NULL,guard TEXT,allowed INTEGER NOT NULL,files INTEGER NOT NULL,adopted INTEGER
@@ -443,13 +449,16 @@ export function createStore(directory,allMask,roots={}){
       if(typeof hash==='string'&&/^[a-f0-9]{64}$/.test(hash))
         this.sql('UPDATE verification_reuse SET assemblies=? WHERE id=? AND assemblies IS NULL').run(hash,target.id);
     }
-    create({kind,mask,version,token,who=owner,args=[],followFinish=false,test,build,allowHost,autoListener,latest,guard,finishWith,expectedFinish,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,build,allowHost,autoListener,latest,guard,finishWith,expectedFinish,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
         throw Error('--require-all needs protected sources and explicit recompilation on every test Editor. No test submitted.');
       const runs=new Set(JSON.stringify(args).toLowerCase().match(/run-[0-9a-f]{32}/g)??[]);
       if(runs.size>32)throw Error('At most 32 run directories per ticket.');
+      // A different compile policy does not make the same invocation a
+      // different test. Keep only the digest, never its private arguments.
+      const signature=followFinish?digest(JSON.stringify([kind,file,args])):undefined;
       const id=randomUUID();
       return this.transaction(()=>{
         if(replaceEdit){
@@ -496,9 +505,15 @@ export function createStore(directory,allMask,roots={}){
         if(parent){
           if(!followFinish||edits.length!==1||test!==true||!build||!this.finalizing(parent))
             throw Error('Finish your existing edit batch before starting another job.');
-          const existing=this.sql(`SELECT v.id FROM verification_links v JOIN jobs j ON j.id=v.id
-            WHERE v.parent=? AND j.finished IS NULL`).get(parent.id);
-          if(existing)throw Error('A verification is already queued for this finish. Check '+existing.id+'.');
+          const siblings=this.sql(`SELECT v.id,r.signature FROM verification_links v JOIN jobs j ON j.id=v.id
+            LEFT JOIN verification_requests r ON r.id=v.id WHERE v.parent=? AND j.finished IS NULL`).all(parent.id);
+          const duplicate=siblings.find(r=>r.signature===signature);
+          if(duplicate)throw Error('This verification is already queued for this finish. Check '+duplicate.id+'.');
+          // An existing supervisor can still be running the single-child
+          // protocol. Only the worker that granted the edit knows how it settles.
+          if(siblings.length&&(siblings.some(r=>!r.signature)||!this.sql(`SELECT 1 FROM verification_workers w
+            JOIN jobs j USING(id) WHERE w.id=? AND w.pid=j.pid`).get(parent.id)))
+            throw Error('This finish uses an older queue worker. Wait for it to finish before submitting another test.');
         }
         if(kind==='write'&&this.writeBlocker(mask)){
           if(replaceEdit)throw Error('Source window closed. Keep the original edit.');
@@ -515,6 +530,7 @@ export function createStore(directory,allMask,roots={}){
           const overlap=parent.mask&mask;
           this.sql('INSERT INTO verification_links(id,parent,seq,mask) VALUES(?,?,?,?)')
             .run(id,parent.id,parent.seq,overlap);
+          this.sql('INSERT INTO verification_requests VALUES(?,?)').run(id,signature);
           // Preserve the restoration obligation even if the parent finishes
           // before the submitter prints its receipt. This grants no Play access.
           const host=parent.kind==='migration'&&this.listener(parent.id);
@@ -788,8 +804,12 @@ export function createStore(directory,allMask,roots={}){
       const grant=this.sql(`UPDATE jobs SET state=CASE WHEN kind IN ('edit','migration') THEN 'held' ELSE 'running' END,
         started=?,reason='',version=? WHERE id=? AND proof=? AND pid=? AND state='checking' RETURNING state`)
         .get(at,version,id,digest(token),process.pid);
-      if(grant?.state==='held')startHold(this,id,at);
+      if(grant?.state==='held')this.startEditHold(id,at);
       return !!grant;
+    }
+    startEditHold(id,at,event){
+      this.sql('INSERT OR REPLACE INTO verification_workers VALUES(?,?)').run(id,process.pid);
+      startHold(this,id,at,event);
     }
     listener(id){
       return this.sql('SELECT side,editor_pid AS editorPid,scene,stage FROM listener_handoffs WHERE id=?').get(id);
@@ -864,7 +884,7 @@ export function createStore(directory,allMask,roots={}){
           throw Error('Missing original migration pass.');
         if(recovered)this.sql('UPDATE refresh_windows SET loaded=NULL WHERE id=?').run(id);
         this.publish(id,token,loaded);
-        startHold(this,id,Date.now(),recovered==='resume'?'migration-resumed':recovered?'listener-recovered':'granted');
+        this.startEditHold(id,Date.now(),recovered==='resume'?'migration-resumed':recovered?'listener-recovered':'granted');
       });
     }
     child(id,pid,progress){
@@ -1092,17 +1112,18 @@ export function createStore(directory,allMask,roots={}){
       this.sql(`UPDATE editor_compilers SET phase='pending',started=NULL,finished=NULL,reason='',pid=NULL
         WHERE id=? AND finished IS NOT NULL`).run(id);
     }
-    // Resolve the edge atomically with this attempt, including a return to
-    // held for repairs. The bound copy survives expiration of parent history.
+    // Resolve every still-queued child inside its parent's transaction.
+    // A failed pass going back to held must never lend its tests to a retry.
     settleVerification(parent,state,versions){
-      const child=this.sql(`SELECT v.id,v.seq FROM verification_links v JOIN jobs j ON j.id=v.id
-        WHERE v.parent=? AND j.state='queued' AND v.versions IS NULL`).get(parent);
-      if(!child)return;
       if(state==='succeeded'&&versions){
-        this.sql('UPDATE verification_links SET versions=? WHERE id=?').run(JSON.stringify(versions),child.id);
+        this.sql(`UPDATE verification_links SET versions=? WHERE parent=? AND versions IS NULL
+          AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=verification_links.id AND j.state='queued')`)
+          .run(JSON.stringify(versions),parent);
       }else{
-        this.sql("UPDATE jobs SET state='stale',code=1,reason=?,finished=? WHERE id=?")
-          .run('Cannot verify finish #'+child.seq+' ('+state+'). No test dispatched.',Date.now(),child.id);
+        this.sql(`UPDATE jobs SET state='stale',code=1,finished=?,
+          reason='Cannot verify finish #'||(SELECT seq FROM jobs WHERE id=?)||' ('||?||'). No test dispatched.'
+          WHERE state='queued' AND id IN (SELECT id FROM verification_links WHERE parent=? AND versions IS NULL)`)
+          .run(Date.now(),parent,state,parent);
       }
     }
     resumeMigration(id,token,{code,output,reason}){

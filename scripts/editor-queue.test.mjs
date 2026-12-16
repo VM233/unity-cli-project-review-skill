@@ -500,7 +500,9 @@ const followSpec={kind:'script',test:true,mask:3,build:1,allowHost:true};
 const follow=(db,spec=followSpec,who)=>db.create({...spec,who,token,version:null,followFinish:true});
 
 for(const scope of ['auto','both','left'])test('finish CLI keeps the paired manifest and declared verification policy: '+scope,async t=>{
-  const {db,api,id,other,root,right,run,runtime}=listenerFixture(t,undefined,undefined,false,{script:{allowHost:()=>true}});
+  const {db,api,id,other,root,right,run,runtime}=listenerFixture(t,undefined,undefined,false,{
+    script:{allowHost:()=>true},census:{file:'combined.mjs',test:true,verify:true,allowHost:()=>true}
+  });
   const file=path.join(root,'Tools','combined.mjs'),relative='Tools/combined.mjs';
   for(const [name,mock] of [['realpathSync',file],['statSync',{size:3}],['readFileSync',Buffer.from('abc')]]){
     const real=fs[name];
@@ -511,12 +513,11 @@ for(const scope of ['auto','both','left'])test('finish CLI keeps the paired mani
     yield Buffer.from(JSON.stringify(['left','right'].map(side=>({side,path:'Assets/Old.cs',absent:true}))));
   }}));
   const child=process.getBuiltinModule('node:child_process'),{syncBuiltinESMExports}=process.getBuiltinModule('node:module');
-  const logs=[],warnings=[];
-  let launch;
+  const logs=[],warnings=[],launches=[];
   t.mock.method(console,'log',value=>logs.push(JSON.parse(value)));
   t.mock.method(console,'error',(...items)=>warnings.push(items.join(' ')));
   const spawner=t.mock.method(child,'spawn',(exe,argv,{env})=>{
-    launch={id:argv.at(-1),token:env.UNITY_QUEUE_PROOF,request:JSON.parse(env.UNITY_QUEUE_WORK)};
+    launches.push({id:argv.at(-1),token:env.UNITY_QUEUE_PROOF,request:JSON.parse(env.UNITY_QUEUE_WORK)});
     const proc=new EventEmitter();
     proc.unref=()=>{};
     queueMicrotask(()=>proc.emit('spawn'));
@@ -526,6 +527,18 @@ for(const scope of ['auto','both','left'])test('finish CLI keeps the paired mani
   runtime.pause=async()=>{
     if(db.read(id).state!=='held')return pause();
     await api.main(['finish',id,'compile','--submit-verify',scope,'--follow-latest','script',relative],db);
+    if(scope==='auto'){
+      await api.main(['submit','verify','left','census','impact-stress'],db);
+      await assert.rejects(api.main(['submit','verify','left','--after',id,'census','impact-stress'],db),/already queued/);
+      await assert.rejects(api.main(['submit','verify','left','--after',other,'census','unrelated'],db),/active finish/);
+    }
+  };
+  runtime.onTransition=async action=>{
+    if(scope==='auto'&&action==='play'){
+      await api.main(['submit','verify','left','--after',id,'census','another-case'],db);
+      assert.equal(launches.length,3);
+      for(const ticket of launches)assert.equal(db.verification(ticket.id).versions,null);
+    }
   };
   runtime.assemblies=()=> 'd'.repeat(64);
   runtime.revision=api.services.revision;
@@ -537,8 +550,9 @@ for(const scope of ['auto','both','left'])test('finish CLI keeps the paired mani
   try{
     await run();
     assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
-    assert.equal(spawner.mock.callCount(),1);
-    const {after}=logs.at(-1);
+    assert.equal(spawner.mock.callCount(),scope==='auto'?3:1);
+    const [launch,...siblings]=launches;
+    const {after}=logs[0];
     assert.equal(after.id,id);
     assert.equal(after.protectedFiles,2);
     assert.equal(after.latestEditors,scope==='both'?'both':'left');
@@ -561,6 +575,26 @@ for(const scope of ['auto','both','left'])test('finish CLI keeps the paired mani
       const row=db.read(launch.id);
       assert.equal(row.state,'succeeded',row.reason);
       assert.deepEqual(calls,[1,3]);
+      await assert.rejects(api.main(['submit','verify','left','--after',id,'census','too-late'],db),/active finish/);
+      assert.equal(launches.length,3);
+      for(const [index,ticket] of siblings.entries()){
+        const task=api.dispatchSpec(ticket.request.kind,ticket.request.args);
+        assert.equal(api.info(db,db.read(ticket.id)).after.mode,'exact');
+        assert.equal(db.verification(ticket.id).id,id);
+        assert.deepEqual(db.verification(ticket.id).versions,db.verification(launch.id).versions);
+        assert.equal(db.verification(ticket.id).listener.reuse,undefined);
+        await api.work(db,ticket.id,ticket.token,task,{...runtime,
+          compile:async mask=>{calls.push(mask);return {code:0,output:'up to date'};},
+          execute:async current=>{
+            assert.equal(right.playing,true);
+            calls.push(current.args[0]);
+            return {code:index===0?1:0,output:current.args[0]};
+          }});
+        const result=db.read(ticket.id);
+        assert.equal(result.state,index===0?'failed':'succeeded',result.reason);
+        assert.equal(db.result(ticket.id).output,task.args[0]);
+      }
+      assert.deepEqual(calls,[1,3,1,'impact-stress',1,'another-case']);
     }
   }finally{spawner.mock.restore();syncBuiltinESMExports();}
 });
@@ -771,7 +805,7 @@ test('an unconfirmed restore invalidates only its own follow-up and keeps both E
   assert.equal(db.writeBlocker(3).id,id);
 });
 
-test('only a final compile can accept one own verification, and an unsuccessful pass cannot lend it to a retry',t=>{
+test('only a final compile accepts own verifications and a failed batch cannot lend them to a retry',t=>{
   const {db,create}=fixture(t,true);
   const id=create('migration');
   db.register(id,token);db.claim(id,token);db.start(id,token,null);
@@ -785,20 +819,76 @@ test('only a final compile can accept one own verification, and an unsuccessful 
   assert.throws(()=>follow(db,{...followSpec,build:undefined}),/Finish your existing/);
   assert.throws(()=>create('compile'),/Finish your existing/);
   assert.equal(follow(db,followSpec,'other'),undefined);
-  const first=follow(db);
+  const first=follow(db),second=follow(db,{...followSpec,args:['second']});
   db.resumeMigration(id,token,failure);
   assert.equal(db.read(first).state,'stale');
+  assert.equal(db.read(second).state,'stale');
   assert.equal(db.read(id).state,'held');
   db.requestMigration(id,'final');
   const cancelled=follow(db);
   db.cancel(cancelled);
   assert.equal(db.read(id).state,'finishing');
-  const retry=follow(db);
+  const retry=follow(db),extra=follow(db,{...followSpec,args:['second']});
   db.reap(()=>false);
   assert.equal(db.read(retry).state,'stale');
+  assert.equal(db.read(extra).state,'stale');
+  assert.equal(db.verification(second).versions,null);
   assert.equal(db.read(first).state,'stale');
   assert.equal(db.read(cancelled).state,'cancelled');
   assert.equal(db.read(id).state,'review');
+});
+
+test('a cancelled sibling, an older supervisor and an intervening writer preserve the original FIFO positions',t=>{
+  const {db,create}=fixture(t,true);
+  const id=create('edit');
+  db.register(id,token);db.claim(id,token);db.start(id,token,null);
+  db.finishEdit(id,true);
+  const submit=(name,mask)=>follow(db,{...followSpec,mask,build:mask,args:[name]});
+  const a=submit('client',1),b=submit('server',2);
+  db.cancel(b);
+  const writer=create('edit','other');
+  const c=submit('server',2);
+  assert.deepEqual(db.verification(c).writers.map(w=>w.seq),[db.read(writer).seq]);
+  assert.equal(db.verification(a).writers,null);
+  db.sql('DELETE FROM verification_workers WHERE id=?').run(id);
+  assert.throws(()=>submit('late',1),/older queue worker/);
+  const versions={left:stamp(),right:stamp('b')};
+  db.complete(id,'succeeded',{code:0,compiled:versions});
+  assert.deepEqual(db.verification(a).versions,versions);
+  assert.deepEqual(db.verification(c).versions,versions);
+  assert.equal(db.verification(b).versions,null);
+  assert.equal(db.read(b).state,'cancelled');
+  assert.equal(db.blocker(db.read(c)).id,writer);
+  assert.equal(db.blocker(db.read(writer)).id,a);
+});
+
+test('disjoint successors can dispatch independently while an exact sibling rejects a changed input',async t=>{
+  const {api,db,create,runtime}=fixture(t,true);
+  const id=create('edit');
+  db.register(id,token);db.claim(id,token);db.start(id,token,null);
+  db.finishEdit(id,true);
+  const spec=mask=>({...followSpec,mask,build:mask,args:[String(mask)],afterFinish:id});
+  const a=follow(db,spec(1)),b=follow(db,spec(2)),c=follow(db,spec(3));
+  db.complete(id,'succeeded',{code:0,compiled:{left:stamp(),right:stamp()}});
+  const gate=Promise.withResolvers(),dispatch=[];
+  const run=(ticket,mask)=>api.work(db,ticket,token,spec(mask),{...runtime,
+    inspectEditors:async scope=>(await runtime.inspectEditors()).filter((_,i)=>scope&(1<<i)),
+    refreshState:async scope=>(await runtime.refreshState()).filter((_,i)=>scope&(1<<i)),
+    revision:s=>mask===3&&s.kind==='compile'&&s.mask===2?stamp('d'):stamp(),
+    compile:async build=>{dispatch.push(build);return {code:0};},
+    execute:async()=>{if(mask===1)await gate.promise;return {code:0};}});
+  const first=run(a,1);
+  try{
+    await flush();
+    await run(b,2);
+    assert.equal(db.read(a).state,'running');
+    assert.equal(db.read(b).state,'succeeded',db.read(b).reason);
+    assert.equal(db.blocker(db.read(c)).id,a);
+  }finally{gate.resolve();await first;}
+  await run(c,3);
+  assert.equal(db.read(c).state,'stale',db.read(c).reason);
+  assert.match(db.read(c).reason,/right inputs changed/);
+  assert.deepEqual(dispatch,[1,2]);
 });
 
 for(const change of ['same','peer','mine','compile','dirty','expired parent'])test('an edit successor binds only its compiled inputs: '+change,async t=>{

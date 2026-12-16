@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createStore} from './queue/store.mjs';
 import {sectionCommand} from './queue/file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './queue/publication.mjs';
-import {parseChanges} from './queue/publication-git.mjs';
+import {checkPublicationBlobs,parseChanges} from './queue/publication-git.mjs';
 import {fileCommand} from './queue/file-claims.mjs';
 
 const roots={first:'checkout-a',second:'checkout-b'};
@@ -338,6 +338,43 @@ test('scopes, module paths and consumer declarations are explicit and exact',asy
   for(const args of [[],['--pin','abcdef0'],['--pin',next,'--consumer','first','../invalid'],
     ['--pin',next,'--consumer','first',consumer,'--no-consumer','first'],['--core','bad']])
     await assert.rejects(mine('check',id,...args));
+});
+
+test('publication checks target blobs in one repository-local batch, excluding removals and gitlinks',async()=>{
+  const cwd='bound/module',first=change('Consumer.cs'),last=change('Other.cs',sha(6),sha(7));
+  const removed={...change('Gone.cs'),kind:'D',to:sha(0),mode:'000000'};
+  const diff=[first,removed,link(),change('Alias.cs'),last];
+  let calls=0;
+  const read=async(root,argv,input)=>{
+    calls++;
+    assert.equal(root,cwd);
+    assert.deepEqual(argv,['cat-file','--batch-check=%(objectname) %(objecttype)']);
+    assert.equal(input,sha(4)+'\n'+sha(7)+'\n');
+    return sha(4)+' blob\n'+sha(7)+' blob\n';
+  };
+  await checkPublicationBlobs(cwd,[link(),removed],read);
+  await checkPublicationBlobs(cwd,diff,read);
+  assert.equal(calls,1);
+  for(const failure of ['missing','tree','commit'])
+    await assert.rejects(checkPublicationBlobs(cwd,diff,async()=>sha(4)+' blob\n'+sha(7)+' '+failure+'\n'),
+      e=>e.message.includes(sha(7))&&e.message.includes('Other.cs')&&e.message.includes(cwd));
+  await assert.rejects(checkPublicationBlobs(cwd,diff,async()=>sha(4)+' blob\n'),/Incomplete/);
+  await assert.rejects(checkPublicationBlobs(cwd,[change('Bad.cs',sha(5),sha(0))],read),/Invalid Git object/);
+});
+
+test('publication checks objects before approval and verifies objects again before upload',async t=>{
+  const {db,read,stage,commit,a,b}=fixture(t);
+  const inspected=[];
+  const run=(...args)=>publicationCommand(db,roots,'one',args,async(roots,options,committed)=>{
+    if(options.checkObjects)inspected.push(committed);
+    return read(roots,options);
+  });
+  const {id}=await run('begin',...pick);
+  stage();
+  const {review}=await run('check',id,...plan);
+  commit(a,b);
+  assert.equal((await run('verify',id,review,...plan)).verified,true);
+  assert.deepEqual(inspected,[false,true]);
 });
 
 test('raw Git records preserve path bytes and modes and reject truncated and unmerged inputs',()=>{
