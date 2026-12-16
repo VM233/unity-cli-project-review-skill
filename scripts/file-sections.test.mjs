@@ -783,6 +783,136 @@ async function separateFixture(t,anchored){
   return {...f,id,receipt,repo,remainder,combined,publish,entry};
 }
 
+// Reconstruct a shifted owner-only base with the same three replacements
+// or two insertions. Neither the original approval nor working gaps move.
+for(const anchored of [false,true])test('owner-first recheck projects the remaining object on the shifted base, anchors '+anchored,async t=>{
+  const {source,ask,db,list}=await fixture(t);
+  const original=Array.from({length:320},(_,i)=>'unique line '+(i+1));
+  const owner=values=>{
+    const lines=values.slice();
+    if(anchored)lines.splice(lines.indexOf('unique line 229'),0,'late owner line');
+    lines.splice(anchored?23:59,0,...Array.from({length:anchored?6:8},(_,i)=>'owner '+i));
+    return lines;
+  };
+  const requested=original.slice();
+  if(anchored){
+    requested.splice(246,0,'insert two');
+    requested.splice(66,0,'insert one');
+  }else for(const row of [167,168,270])requested[row-1]='replaced '+row;
+  const old=encode(original),middle=encode(owner(original)),final=encode(owner(requested));
+  const selection=anchored?'after:72+1,after:254+1':'175,176,278';
+  Object.assign(source,{commit:'1'.repeat(40),binding:'b'.repeat(64),base:blob(old),original:old,
+    bytes:encode(owner(requested),'\r\n'),history:async()=>old});
+  const {id}=await ask(mover,'propose',side,file,selection,'--tag','independent','--existing');
+  await ask(existing,'accept',id);
+  const agreed=await ask(mover,'review',id);
+  const stored=()=>db.sql('SELECT body FROM file_sections WHERE id=?').get(id).body;
+  const saved=stored();
+  Object.assign(source,{commit:'2'.repeat(40),base:blob(middle),original:middle});
+  const {checked,conflicts}=await ask(mover,'recheck',id);
+  assert.deepEqual(conflicts,[]);
+  assert.equal(checked.length,1);
+  const [p]=checked;
+  assert.equal(p.id,id);
+  assert.equal(p.selection,selection);
+  assert.equal(p.step,'requester');
+  assert.equal(p.base,blob(middle));
+  assert.equal(p.originalExpected,agreed.expected);
+  assert.equal(p.originalExpected,blob(encode(requested)));
+  assert.equal(p.expected,blob(final));
+  assert.equal(p.expires,agreed.expires);
+  if(anchored){
+    // Same count and same bytes, but a different gap for the owner's
+    // second insertion. Matching the requester's anchors alone is unsafe.
+    const misplaced=owner(original);
+    const at=misplaced.indexOf('late owner line');
+    misplaced.splice(at-1,2,misplaced[at],misplaced[at-1]);
+    source.original=encode(misplaced);
+    source.base=blob(source.original);
+    assert.match((await ask(mover,'recheck',id)).conflicts[0].reason,/projected object/);
+    Object.assign(source,{base:blob(middle),original:middle});
+  }
+  assert.deepEqual(p.mapping.map(m=>m.baseLine??m.baseAfter),anchored?[72,253]:[175,176,278]);
+  assert.equal(p.next,'files separate '+id);
+  assert.deepEqual(p.publish,['--separate',id,'--reviewed-shared']);
+  assert.deepEqual((await ask(mover,'recheck',id)).checked,checked);
+  assert.equal((await ask(existing,'recheck',id)).checked.length,0);
+  assert.equal(list(mover)[0].state,'reviewed');
+  assert.equal(stored(),saved);
+  assert.doesNotMatch(JSON.stringify(p),/unique line|insert two|replaced 167/);
+  assert.equal(db.list().length,0);
+});
+
+test('owner-first recheck honors a renewal without extending the approval or rebinding the agreement',async t=>{
+  const {id,ask,db,source,list,remainder,receipt,combined}=await separateFixture(t,false);
+  Object.assign(source,{commit:'2'.repeat(40),base:blob(remainder),original:remainder});
+  db.sql('UPDATE file_claims SET expires=expires+1000').run();
+  assert.equal(list(mover)[0].state,'recheck-owners');
+  const {checked:[proof]}=await ask(mover,'recheck',id);
+  assert.equal(proof.expected,blob(combined));
+  const [renewed]=list(mover);
+  assert.equal(renewed.state,'reviewed');
+  assert.equal(renewed.expires,receipt.expires);
+  assert.equal(renewed.expected,receipt.expected);
+  assert.deepEqual(renewed.accepted,receipt.accepted);
+  assert.equal((await ask(mover,'separate',id)).second.to,proof.expected);
+});
+
+for(const problem of ['other base','already committed','anchor','other line','file mode','sidecar','repository',
+  'history','staged metadata','changed index','expired owner','other request','old mapping','foreign requester'])
+test('owner-first recheck refuses '+problem+' without replacing the approval',async t=>{
+  const {ask,source,id,db,remainder,combined,files}=await separateFixture(t,true);
+  const setBase=bytes=>Object.assign(source,{commit:'2'.repeat(40),base:blob(bytes),original:bytes});
+  setBase(remainder);
+  if(problem==='other base')setBase(Buffer.concat([remainder,Buffer.from('unrelated new change\n')]));
+  if(problem==='already committed')setBase(combined);
+  if(problem==='anchor')source.bytes=Buffer.from(source.bytes.toString().replace('base 6\r','other context\r'));
+  if(problem==='other line')source.bytes=Buffer.concat([source.bytes,Buffer.from('other work\r\n')]);
+  if(problem==='file mode')source.mode='100755';
+  if(problem==='sidecar')source.meta='changed';
+  if(problem==='repository')source.binding='c'.repeat(64);
+  if(problem==='history')source.history=async()=>Buffer.from('unavailable');
+  if(problem==='staged metadata')source.refresh=async check=>{
+    assert.equal(check,true);
+    throw Error('Staged or unmerged metadata.');
+  };
+  if(problem==='changed index')source.refresh=async()=>{throw Error('Staged changes.');};
+  if(problem==='expired owner'){await files(existing,'release');await files(existing,'claim');}
+  if(problem==='other request')db.sql('INSERT INTO file_sections SELECT ?,side,name,?,expires,body FROM file_sections WHERE id=?')
+    .run('second','third',id);
+  if(problem==='old mapping')db.sql("UPDATE file_sections SET body=json_set(body,'$.mapping[0].baseAfter',99) WHERE id=?").run(id);
+  const snapshot=()=>JSON.stringify(db.sql('SELECT * FROM file_sections').all());
+  const before=snapshot();
+  const {checked,conflicts}=await ask(problem==='foreign requester'?'third':mover,'recheck',id);
+  assert.equal(checked.length,0);
+  assert.equal(conflicts.length,1);
+  if(problem==='staged metadata')assert.match(conflicts[0].reason,/Staged or unmerged metadata/);
+  if(problem==='already committed')assert.match(conflicts[0].reason,/already committed/);
+  assert.equal(snapshot(),before);
+});
+
+for(const changed of ['worktree','co-owner','closed'])test('owner-first history read cannot pin the queue or outlive changed '+changed,async t=>{
+  const {ask,source,id,db,remainder,files}=await separateFixture(t,false);
+  const original=source.original,paused=Promise.withResolvers(),resume=Promise.withResolvers();
+  Object.assign(source,{commit:'2'.repeat(40),base:blob(remainder),original:remainder,
+    history:async()=>{paused.resolve();await resume.promise;return original;}});
+  source.refresh=async()=>changed==='worktree'?{...source,bytes:Buffer.from('changed')}:source;
+  const running=ask(mover,'recheck',id);
+  await paused.promise;
+  try{
+    assert.equal(db.db.isTransaction,false);
+    if(changed==='co-owner')await files('another','share');
+    if(changed==='closed')await ask(existing,'close',id);
+    const ticket=db.create({kind:'compile',mask:1,token:'token',version:null});
+    db.register(ticket,'token');
+    assert.ok(db.claim(ticket,'token'));
+  }finally{resume.resolve();}
+  const result=await running;
+  assert.equal(result.checked.length,0);
+  assert.equal(result.conflicts.length,1);
+  if(changed==='closed')assert.equal(db.sql('SELECT * FROM file_sections').get(),undefined);
+});
+
 for(const anchored of [true,false])test('separate publication checks both commits without changing either registration, anchors '+anchored,async t=>{
   const {ask,db,source,id,receipt,repo,remainder,combined,publish,entry}=await separateFixture(t,anchored);
   const snapshot=()=>JSON.stringify(db.sql('SELECT * FROM file_sections').all());
@@ -827,6 +957,13 @@ for(const anchored of [true,false])test('separate publication checks both commit
     assert.ok((await verify()).conflicts.length);
     await publish(who,'release',lock);
     Object.assign(source,{original:destination,base:blob(destination),commit:repo.head});
+    if(ownerOnly){
+      const {checked:[next],conflicts}=await ask(mover,'recheck',id);
+      assert.deepEqual(conflicts,[]);
+      assert.equal(next.expected,blob(combined));
+      assert.deepEqual(next.publish,['--separate',id,'--reviewed-shared']);
+      assert.equal(snapshot(),before);
+    }
   }
   assert.equal((await ask(mover,'separate',id)).step,'complete');
   assert.equal(snapshot(),before);

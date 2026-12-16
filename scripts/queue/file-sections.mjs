@@ -129,8 +129,10 @@ async function observe(root,relative,lockedCommit){
     if(entry!==item.mode+' blob '+item.base+'\t'+name+'\0')throw Error('Original path changed.');
     return git('cat-file','blob',item.base);
   }
-  async function refresh(){
-    const [last,stage]=await Promise.all([head(),index()]);
+  async function refresh(checkSidecar=false){
+    const [last,stage,sidecar]=await Promise.all([head(),index(),checkSidecar?
+      git('diff-index','--cached','--name-only','-z',tip,'--',name+'.meta'):null]);
+    if(sidecar?.length)throw Error('Staged or unmerged metadata. Review the sidecar before separate publication.');
     if(last!==tip||stage!==staged||repository(root,relative)!==cwd)return observe(root,relative);
     // Same immutable tip and index. Only the working file and sidecar
     // need rereading after a potentially slow historical comparison.
@@ -438,7 +440,15 @@ async function recheckOne(db,roots,who,id,read,now,detail){
   const {side,path:file,approval}=item;
   if(item.state!=='reviewed'||item.route!=='split'||!item.expected||!approval?.commit||!approval.lines||
      !item.owners.every(c=>item.accepted.includes(c.owner)))throw Error('Requires a reviewed split with its original commit and line hashes.');
-  const current=await inspectLines(roots,[side,file,item.selection,'--existing'],read,item.mapping);
+  if(!Object.hasOwn(roots,side)||pathsFor([file])[0]!==file)throw Error('Invalid section path.');
+  const snapshot=await read(roots[side],file);
+  // The original offsets refer to the old blob. Once the other participant
+  // has committed, prove both objects before applying any line mapping.
+  if(snapshot.base!==item.base){
+    if(!item.binding)throw Error('Changed Git file without an original binding. Review and propose again.');
+    return recheckSeparate(db,roots,who,item,snapshot,read,now);
+  }
+  const current=await inspectLines(roots,[side,file,item.selection,'--existing'],async()=>snapshot,item.mapping);
   if(current.route!=='split'||!sameBase({...item,commit:approval.commit},current)||current.base!==item.base||current.mode!==item.mode||
      current.meta!==item.meta||current.lines!==approval.lines||current.project(current)!==item.expected)
     throw Error('HEAD, metadata, protected lines or projected Git object changed.');
@@ -474,8 +484,8 @@ async function recheckSections(db,roots,who,ids,read,now){
 // The file owner may publish the exact remainder before the requester.
 // Both participants keep their original agreement. No rewritten proposal,
 // Git object or source text is stored by the queue.
-function separateItem(db,who,id){
-  const at=Date.now(),record=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
+function separateItem(db,who,id,at=Date.now()){
+  const record=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
   const item=record&&JSON.parse(record.body);
   if(!item||item.id!==id||item.state!=='reviewed'||item.route!=='split'||directPath(item.path)||
      !item.binding||!oid(item.commit)||!oid(item.base)||!oid(item.expected)||!item.approval?.lines||
@@ -507,22 +517,21 @@ function ownerObjects(original,bytes,plan){
   return {remainder:join(working),combined};
 }
 
-export async function separateSection(db,roots,who,id,lock,read=observe){
-  const item=separateItem(db,who,id),{side,path:file,mode,base,selection}=item;
-  const nested=!!lock?.submodule&&file.startsWith(lock.submodule+'/');
-  const locked=lock?.base.find(b=>b.side===side&&b.nested===nested)?.head;
-  if(lock&&!oid(locked))throw Error('Missing the reserved base for this section.');
-  const current=await read(roots[side],file,locked);
+async function separateProjection(roots,item,current,read,locked){
+  const {side,path:file,mode,base,selection}=item;
   if(!current.base||!oid(current.commit)||locked&&current.commit!==locked||current.mode!==mode||
      current.binding!==item.binding||current.meta!==item.meta||sha(current.bytes)!==item.version)
     throw Error('File, mode, sidecar or repository changed since review. Recheck the section before staging.');
+  if(current.base!==base&&!current.history)throw Error('Missing original Git history. Inspect the changed base.');
   const original=current.base===base?current.original:await current.history(item);
   if(blob(original,base.length)!==base||blob(current.original,base.length)!==current.base)
     throw Error('Missing or mismatched original Git objects.');
   const project=async(original,base)=>inspectLines(roots,[side,file,selection,'--existing'],
     async()=>({...current,original,base}));
   const before=await project(original,base);
-  if(before.route!=='split'||before.lines!==item.approval.lines||before.project(before)!==item.expected)
+  const fields=before.anchored?['after','baseAfter','insert','remove','context']:['line','baseLine'];
+  if(before.route!=='split'||before.lines!==item.approval.lines||before.project(before)!==item.expected||
+     before.mapping.length!==item.mapping.length||before.mapping.some((m,i)=>fields.some(k=>m[k]!==item.mapping[i][k])))
     throw Error('Cannot reproduce the reviewed selection on the original file.');
   const {remainder,combined}=ownerObjects(original,current.bytes,before);
   const middle=blob(remainder,base.length),last=blob(combined,base.length);
@@ -533,10 +542,52 @@ export async function separateSection(db,roots,who,id,lock,read=observe){
   const after=await project(remainder,middle);
   if(after.route!=='split'||after.project(after)!==last)
     throw Error('Cannot isolate the requester on the owner-only file.');
-  if(digest(separateItem(db,who,id))!==digest(item))throw Error('Section changed during inspection.');
   const first={owner:item.owners[0].owner,from:base,to:middle},second={owner:item.requester,from:middle,to:last};
   const step=current.base===base?'owner':current.base===middle?'requester':current.base===last?'complete':null;
   if(!step)throw Error('Current file is neither the approved base nor either projected object.');
+  if(step==='requester'){
+    // Reading history can be slow. Check the same live projection again,
+    // outside SQLite. A reserved publication checks its own staged entries.
+    const fresh=await (current.refresh?current.refresh(!locked):read(roots[side],file,locked));
+    if(fresh.base!==middle||fresh.mode!==mode||fresh.binding!==item.binding||
+       fresh.meta!==item.meta||sha(fresh.bytes)!==item.version)
+      throw Error('Working file, metadata or Git base changed during inspection. Check the remainder again.');
+  }
+  return {first,second,step,mapping:after.mapping};
+}
+
+// Retain the original approval. The alternate target is valid only with
+// --separate, which repeats the same proof on the reserved commit.
+async function recheckSeparate(db,roots,who,item,snapshot,read,now){
+  const {id,side,path:file,selection,expires}=item;
+  const agreement=digest(item);
+  function confirm(at){
+    if(digest(separateItem(db,who,id,at))!==agreement)throw Error('Section changed during inspection.');
+  }
+  confirm(now());
+  const {second,step,mapping}=await separateProjection(roots,item,snapshot,read);
+  if(step!=='requester')throw Error('Combined file already committed. Verify the publication before closing this request.');
+  return db.transaction(()=>{
+    const at=now();
+    confirm(at);
+    const owners=renewedOwners(db,item,at,item.approval.contacts);
+    if(stringify(owners)!==stringify(item.owners))
+      db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify({...item,owners}),id);
+    return {id,side,path:file,previous:selection,selection,expires,step,mapping,
+      base:second.from,expected:second.to,originalExpected:item.expected,
+      next:'files separate '+id,publish:['--separate',id,'--reviewed-shared'],
+      advice:'Review the remaining diff against this base. Use the separate flags for both publish check and verify.'};
+  });
+}
+
+export async function separateSection(db,roots,who,id,lock,read=observe){
+  const item=separateItem(db,who,id),{side,path:file,mode,selection}=item;
+  const nested=!!lock?.submodule&&file.startsWith(lock.submodule+'/');
+  const locked=lock?.base.find(b=>b.side===side&&b.nested===nested)?.head;
+  if(lock&&!oid(locked))throw Error('Missing the reserved base for this section.');
+  const current=await read(roots[side],file,locked);
+  const {first,second,step}=await separateProjection(roots,item,current,read,locked);
+  if(digest(separateItem(db,who,id))!==digest(item))throw Error('Section changed during inspection.');
   const target=step==='owner'?first:step==='requester'?second:null;
   return {id,side,path:file,selection,mode,commit:current.commit,agreement:digest(item),first,second,step,
     ...(target?.owner===who?{publish:['--separate',id,'--reviewed-shared']}:{})};
