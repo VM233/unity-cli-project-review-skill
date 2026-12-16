@@ -72,7 +72,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     }
     if(kind==='verify'){
       const [scope,...tail]=argv;
-      let latest,afterFinish,unlessRepeat,retryCases;
+      let latest,afterFinish,afterPatch,unlessRepeat,retryCases;
       if(tail[0]==='--retry-cases'){
         retryCases=tail[1];
         if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(retryCases??'')||tail[2]!=='script'||!Object.hasOwn(masks,scope))
@@ -87,11 +87,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       }
       const queueExact=tail[0]==='--queue-exact';
       if(queueExact)tail.shift();
-      else if(tail[0]==='--follow-latest'||tail[0]==='--after'){
+      else if(tail[0]==='--follow-latest'||tail[0]==='--after'||tail[0]==='--after-patch'){
         const flag=tail.shift(),parent=tail.shift();
         if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(parent??''))
-          throw Error('Use verify <scope> '+flag+' <finish id> <test>'+(flag==='--follow-latest'?' with a JSON manifest on stdin.':'.'));
-        if(flag==='--after')afterFinish=parent;
+          throw Error('Use verify <scope> '+flag+(flag==='--after-patch'?' <own patch id>':' <finish id>')+
+            ' <test>'+(flag==='--follow-latest'?' with a JSON manifest on stdin.':'.'));
+        if(flag==='--after-patch')afterPatch=parent;
+        else if(flag==='--after')afterFinish=parent;
         else latest=parent;
       }
       const requireAll=!!latest&&tail[0]==='--require-all';
@@ -106,6 +108,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(unlessRepeat&&!task.playMask)throw Error('--unless-repeat requires a registered Play test.');
       if(latest&&!task.test)throw Error('--follow-latest is only available for registered tests.');
       if(queueExact&&!task.test)throw Error('--queue-exact requires a registered test.');
+      if(afterPatch&&(!task.test||autoListener||retryCases))
+        throw Error('--after-patch requires a registered test and an explicit compile scope covering the patch.');
       if(afterFinish&&(!task.test||autoListener))throw Error('--after requires a registered test and an explicit compile scope.');
       if(autoListener&&(!inspectHost||task.mask!==3||!task.test||!task.allowHost||requireAll))
         throw Error('auto requires a registered paired test supporting idle listeners. Use both for --require-all.');
@@ -113,7 +117,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         throw Error('--require-all needs an explicit compile scope covering the full test. No test submitted.');
       return {...task,build:autoListener?3:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{}),
         ...(autoListener?{autoListener:true}:{}),...(unlessRepeat?{unlessRepeat}:{}),...(retryCases?{retryCases}:{}),
-        ...(afterFinish?{afterFinish}:{}),...(queueExact?{queueExact}:{}),...(requireAll?{requireAll}:{})};
+        ...(afterPatch?{afterPatch}:{}),...(afterFinish?{afterFinish}:{}),...(queueExact?{queueExact}:{}),...(requireAll?{requireAll}:{})};
     }
     if(['compile','edit','migration','probe','write','patch'].includes(kind)){
       const isolated=['edit','compile'].includes(kind)&&argv.includes('--isolated');

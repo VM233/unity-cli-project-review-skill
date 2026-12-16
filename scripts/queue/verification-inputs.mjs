@@ -161,6 +161,23 @@ export function captureManifest(roots,masks,scope,build,items,stamp){
   return guard;
 }
 
+// The patch publisher already verified each complete file against the
+// exact emitted bytes. Read only its sidecar here, outside the transaction.
+// Missing proof disables dependent verification, never a completed write.
+export function publicationGuard(roots,masks,scope,published){
+  const files=[],budget={bytes:0};
+  let mask=0;
+  try{
+    for(const {side,relative,published:hash} of published){
+      checkPath(relative);
+      if(!Object.hasOwn(roots,side)||!/^[a-f0-9]{64}$/.test(hash))return;
+      mask|=masks[side];
+      files.push({side,path:relative,hash,meta:digest(readInput(roots[side],relative+'.meta',budget))});
+    }
+  }catch{return;}
+  if(mask===scope&&files.length===published.length&&files.length<=128)return {mask,files};
+}
+
 // One bounded pass. Even when the source changed or could not be read,
 // its metadata and all other protected inputs still need their own verdict.
 export function manifestIssue(roots,masks,scope,guard,changes=[]){

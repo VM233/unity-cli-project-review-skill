@@ -52,6 +52,7 @@ export function createStore(directory,allMask,roots={}){
       const {DatabaseSync}=process.getBuiltinModule('node:sqlite');
       this.db=new DatabaseSync(file,{timeout:5000,readOnly});
       this.queries=new Map();
+      this.hasPatchLinks=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='patch_dependencies'").get();
       if(readOnly)return;
       this.db.exec(`
         PRAGMA busy_timeout=5000;
@@ -128,6 +129,18 @@ export function createStore(directory,allMask,roots={}){
         CREATE TABLE IF NOT EXISTS compiler_notices(
           side TEXT PRIMARY KEY,id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
           observed INTEGER NOT NULL,report TEXT
+        );
+        CREATE TABLE IF NOT EXISTS patch_receipts(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,binding TEXT NOT NULL,guard TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS patch_dependencies(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,parent TEXT NOT NULL,
+          seq INTEGER NOT NULL,mask INTEGER NOT NULL,version TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS patch_changes(
+          id TEXT NOT NULL REFERENCES patch_dependencies(id) ON DELETE CASCADE,
+          stage TEXT NOT NULL,observed INTEGER NOT NULL,items TEXT NOT NULL,compilers TEXT NOT NULL,
+          PRIMARY KEY(id,stage)
         );
         CREATE TABLE IF NOT EXISTS patch_batches(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
@@ -384,6 +397,38 @@ export function createStore(directory,allMask,roots={}){
       // writes and must be drained, or no late worker can start publishing.
       this.sql("DELETE FROM patch_batches WHERE parent=? AND stage<>'joined'").run(parent);
     }
+    // A receipt is tied to this checkout and the original worker's readback.
+    // A different patch (even of the same path) cannot satisfy a dependency.
+    patchPending(id){
+      return !!this.sql(`SELECT 1 FROM patch_dependencies d JOIN jobs p ON p.id=d.parent
+        WHERE d.id=? AND p.finished IS NULL`).get(id);
+    }
+    patchDependency(id,includeGuard=false){
+      if(!this.hasPatchLinks)return;
+      const link=this.sql(`SELECT d.parent AS id,d.seq,d.mask,p.state,
+        (p.kind='patch' AND p.owner=c.owner AND d.seq=p.seq AND p.seq<c.seq AND d.mask=p.mask
+          AND d.version=p.version AND p.state='succeeded' AND p.code=0 AND p.started IS NOT NULL
+          AND p.finished IS NOT NULL AND r.binding=?) AS confirmed,
+        CASE WHEN ? THEN r.guard END AS guard
+        FROM patch_dependencies d JOIN jobs c ON c.id=d.id LEFT JOIN jobs p ON p.id=d.parent
+        LEFT JOIN patch_receipts r ON r.id=d.parent WHERE d.id=?`).get(Queue.projectBinding,Number(includeGuard),id);
+      if(!link)return;
+      link.confirmed=!!link.confirmed;
+      if(includeGuard&&link.confirmed)link.guard=JSON.parse(link.guard);
+      else delete link.guard;
+      return link;
+    }
+    settlePatch(row,state,proof){
+      if(proof){
+        this.sql('INSERT INTO patch_receipts VALUES(?,?,?)').run(row.id,Queue.projectBinding,JSON.stringify(proof));
+        return;
+      }
+      // Never reinterpret review or a later manual resolution as publication.
+      this.sql(`UPDATE jobs SET state='stale',code=1,finished=?,reason=?
+        WHERE id IN (SELECT id FROM patch_dependencies WHERE parent=?)
+        AND state IN ('queued','waiting') AND started IS NULL`)
+        .run(Date.now(),'Cannot verify patch #'+row.seq+' ('+(state==='succeeded'?'no readback':state)+'). No test dispatched.',row.id);
+    }
     patchBatch(id){
       const patches=this.sql(`SELECT j.id,j.seq,j.state FROM patch_batches b JOIN jobs j ON b.id=j.id
         WHERE b.parent=? AND b.stage='joined' ORDER BY j.seq`).all(id);
@@ -420,7 +465,7 @@ export function createStore(directory,allMask,roots={}){
     recordChanges(row,report){
       if(!report?.changes.length)return;
       const {changes,stage,observed}=report;
-      const link=this.verification(row.id);
+      const finish=this.verification(row.id),link=finish??this.patchDependency(row.id);
       const sides=new Set(changes.map(c=>c.side)),tickets=new Map();
       const runs=this.sql(`SELECT j.id,j.seq,j.kind,c.side,c.phase FROM editor_compilers c
         JOIN jobs j ON c.id=j.id WHERE c.phase IN ('succeeded','failed')
@@ -437,14 +482,16 @@ export function createStore(directory,allMask,roots={}){
         tickets.get(id).sides.push({side,phase});
       }
       const items=changes.map(c=>[c.index,Number(c.metadata),c.change,...(c.lines?[c.lines]:[])]);
-      this.sql('INSERT INTO verification_changes VALUES(?,?,?,?,?)')
+      this.sql(finish?'INSERT INTO verification_changes VALUES(?,?,?,?,?)':'INSERT INTO patch_changes VALUES(?,?,?,?,?)')
         .run(row.id,stage,observed,JSON.stringify(items),JSON.stringify([...tickets.values()]));
     }
     protectedChanges(id){
-      const reports=this.sql(`SELECT c.stage,c.observed,c.items,c.compilers FROM verification_changes c
+      const patch=this.patchDependency(id);
+      const reports=this.sql(`SELECT c.stage,c.observed,c.items,c.compilers FROM ${patch?'patch_changes':'verification_changes'} c
         JOIN jobs j ON j.id=c.id WHERE j.owner=? AND c.id=? ORDER BY c.observed,c.rowid`).all(owner,id);
       if(!reports.length)return;
-      const {guard}=this.verification(id,true);
+      const guard=(patch?this.patchDependency(id,true):this.verification(id,true))?.guard;
+      if(!guard)return;
       return reports.map(({stage,observed,items,compilers})=>({
         stage,observed,compilerTickets:JSON.parse(compilers),
         files:JSON.parse(items).map(([index,metadata,change,lines])=>{
@@ -494,7 +541,7 @@ export function createStore(directory,allMask,roots={}){
       if(typeof hash==='string'&&/^[a-f0-9]{64}$/.test(hash))
         this.sql('UPDATE verification_reuse SET assemblies=? WHERE id=? AND assemblies IS NULL').run(hash,target.id);
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,latest,guard,finishWith,expectedFinish,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,latest,guard,finishWith,expectedFinish,afterPatch,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -507,6 +554,15 @@ export function createStore(directory,allMask,roots={}){
       const tool=typeof file==='string'&&path.isAbsolute(file)?toolKey(file):undefined;
       const id=randomUUID();
       return this.transaction(()=>{
+        let patch;
+        if(afterPatch!==undefined){
+          patch=this.mine(afterPatch,who);
+          if(!test||followFinish||finishWith||latest||retryCases||autoListener||!build||
+             patch.kind!=='patch'||!patch.version||(mask&build&patch.mask)!==patch.mask)
+            throw Error('--after-patch needs your patch and an explicit verification compiling every patched Editor.');
+          if(!['queued','waiting','checking','running','succeeded'].includes(patch.state))
+            throw Error('Patch #'+patch.seq+' is '+patch.state+'. No test queued.');
+        }
         if(replaceEdit){
           const pending=this.mine(replaceEdit.id);
           const offer=this.sourceWindow(pending);
@@ -569,6 +625,11 @@ export function createStore(directory,allMask,roots={}){
         this.sql(`INSERT INTO jobs(id,owner,kind,mask,proof,state,created,version)
           VALUES(?,?,?,?,?,?,?,?)`)
           .run(id,who,kind,mask,digest(token),kind==='write'?'held':'queued',now,version);
+        if(patch){
+          this.sql('INSERT INTO patch_dependencies VALUES(?,?,?,?,?)').run(id,patch.id,patch.seq,patch.mask,patch.version);
+          if(patch.state==='succeeded'&&!this.patchDependency(id).confirmed)
+            throw Error('No verified publication receipt for patch #'+patch.seq+'. No test queued.');
+        }
         if(kind==='patch'||kind==='compile'||test)this.sql('INSERT INTO admission_progress VALUES(?,0,?,NULL)').run(id,now);
         if(tool)this.sql('INSERT INTO job_tools VALUES(?,?,?)').run(id,tool,!test?'action':retryCases?'exact':'test');
         if(exclusiveListener)this.sql('INSERT INTO exclusive_migrations VALUES(?)').run(id);
@@ -714,16 +775,23 @@ export function createStore(directory,allMask,roots={}){
       // A blocked multi-Editor request must not reserve the unused side.
       // Inspect at most the active set, never history or result payloads.
       const active=this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.owner,j.reason,w.id AS sealed
+        ${this.hasPatchLinks?',d.parent AS required':''}
         FROM jobs j LEFT JOIN refresh_windows w ON w.id=j.id
+        ${this.hasPatchLinks?'LEFT JOIN patch_dependencies d ON d.id=j.id':''}
         WHERE j.finished IS NULL AND j.requested IS NOT 'entry-review' ORDER BY j.seq`).all();
       const occupied=active.filter(p=>p.kind!=='write'&&!['queued','waiting'].includes(p.state));
       const busy=mask=>occupied.find(p=>p.mask&mask);
       const writing=mask=>active.find(p=>p.kind==='write'&&(p.mask&mask));
       const owner=busy(row.mask);
       if(owner)return owner;
+      // A paired test behind a parked single-role patch reserves neither
+      // Editor until publication. Other eligible work keeps its FIFO order.
+      const required=p=>p?.required&&active.find(j=>j.id===p.required);
+      const patch=required(active.find(j=>j.id===row.id));
+      if(patch)return patch;
       if(row.state==='waiting'&&this.window(row.id)&&writing(row.mask))return writing(row.mask);
       return active.find(p=>p.seq<row.seq&&p.kind!=='write'&&(p.mask&row.mask)&&
-        (p.state==='queued'||p.state==='waiting'&&p.sealed&&!writing(p.mask))&&!busy(p.mask));
+        (p.state==='queued'||p.state==='waiting'&&p.sealed&&!writing(p.mask))&&!busy(p.mask)&&!required(p));
     }
     writer(mask){
       return this.sql(`SELECT id,seq,kind,state,owner FROM jobs WHERE kind='write' AND finished IS NULL
@@ -1215,7 +1283,9 @@ export function createStore(directory,allMask,roots={}){
         throw Error('Cancellation is only safe before dispatch. A running job retains ownership through cleanup.');
     }
     trimHistory(){
-      this.sql('DELETE FROM jobs WHERE seq IN (SELECT seq FROM jobs WHERE finished IS NOT NULL ORDER BY finished DESC,seq DESC LIMIT -1 OFFSET ?)')
+      // Retain a single bounded receipt while a dependent is still visible.
+      this.sql(`DELETE FROM jobs WHERE seq IN (SELECT seq FROM jobs WHERE finished IS NOT NULL
+        ORDER BY finished DESC,seq DESC LIMIT -1 OFFSET ?) AND id NOT IN (SELECT parent FROM patch_dependencies)`)
         .run(history);
     }
     // An unresolved child must remain queued for its parent's settlement,
@@ -1274,7 +1344,7 @@ export function createStore(directory,allMask,roots={}){
       const row=this.sql('SELECT stage,issues FROM test_prerequisites WHERE id=?').get(id);
       if(row)return {stage:row.stage,issues:JSON.parse(row.issues)};
     }
-    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,published,protectedReport,prerequisites,entryChange,inputChanges,reviewOwner,reviewCheck}={},from=['running','finishing']){
+    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,published,publication,protectedReport,prerequisites,entryChange,inputChanges,reviewOwner,reviewCheck}={},from=['running','finishing']){
       if(!terminal(state)&&state!=='review')throw Error('Invalid outcome.');
       const commit=()=>{
         const current=this.read(id);
@@ -1290,7 +1360,10 @@ export function createStore(directory,allMask,roots={}){
           .run(id,entryChange.path,entryChange.observed);
         if(state==='stale'&&prerequisites)this.sql('INSERT INTO test_prerequisites VALUES(?,?,?)')
           .run(id,prerequisites.stage,JSON.stringify(prerequisites.issues));
-        if(current.kind==='patch'&&state==='succeeded'&&published)recordPublication(this,current,published);
+        if(current.kind==='patch'){
+          if(state==='succeeded'&&published)recordPublication(this,current,published);
+          this.settlePatch(current,state,current.state==='running'&&state==='succeeded'&&code===0&&published&&publication);
+        }
         if(pending)this.sql('UPDATE refresh_windows SET pending=1 WHERE id=?').run(id);
         const end=terminal(state)?Date.now():null;
         advanceAdmissions(this,current,state,end);

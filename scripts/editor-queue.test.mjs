@@ -6514,6 +6514,205 @@ function patchFixture(t,listener=false,options={}){
   return {...ctx,files,staged,original,edits,plan};
 }
 
+function patchPair(t,paired=false,options={}){
+  const ctx=patchFixture(t,false,options),{db,api,edits,plan,runtime}=ctx;
+  const changed=paired?edits:edits.slice(0,1),mask=paired?3:1;
+  const request={kind:'patch',mask,bytes:Buffer.from(JSON.stringify(changed))};
+  const parent=db.create({kind:'patch',mask,token,version:plan(changed,mask).version});
+  const spec={...followSpec,afterPatch:parent,build:mask};
+  const submit=(fields={})=>db.create({...spec,token,version:null,...fields});
+  const publish=()=>api.work(db,parent,token,request,runtime);
+  return {...ctx,parent,submit,spec,publish};
+}
+
+for(const when of ['queued','published','history','paired'])test('after-patch binds the exact publication and compiles before testing: '+when,async t=>{
+  const {api,db,submit,parent,publish,spec,runtime,files,projects}=patchPair(t,when==='paired');
+  let id;
+  if(when==='queued'||when==='paired'){
+    id=submit();
+    const info=api.info(db,db.read(id));
+    assert.equal(info.afterPatch.id,parent);
+    assert.equal(info.afterPatch.confirmed,false);
+    assert.equal(db.blocker(db.read(id)).id,parent);
+  }
+  await publish();
+  assert.equal(db.read(parent).state,'succeeded',db.read(parent).reason);
+  id??=submit();
+  if(when==='history')for(let i=0;i<70;i++){
+    const other=db.create({kind:'compile',mask:1,token,version:null,who:'other'});
+    db.cancel(other,'other');
+  }
+  const view=api.info(db,db.read(id));
+  assert.equal(view.afterPatch.confirmed,true);
+  assert.equal(view.afterPatch.guard,undefined);
+  assert.doesNotMatch(JSON.stringify(db.patchDependency(id,true)),/class B|single-project-fixture|second-project-fixture/);
+  assert.equal(db.patchDependency(id,true).guard.files.length,when==='paired'?2:1);
+  const calls=[];
+  if(when!=='paired')files.set(path.join(projects.right,'Assets/A.cs'),'unrelated');
+  await api.work(db,id,token,spec,{...runtime,
+    async compile(mask){calls.push(mask);return {code:0};},
+    async execute(){calls.push('test');return {code:0};}
+  });
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.deepEqual(calls,[spec.build,'test']);
+});
+
+for(const mode of ['cancelled','stale','timeout','partial','no receipt','wrong owner','worker lost link'])
+test('after-patch never dispatches on publication failure or lost proof: '+mode,async t=>{
+  const {db,api,submit,parent,publish,spec,runtime,files,projects}=patchPair(t,mode==='partial');
+  const id=submit();
+  if(mode==='cancelled')db.cancel(parent);
+  else if(mode==='stale'){
+    files.set(path.join(projects.left,'Assets/A.cs'),'unrelated');await publish();
+  }else if(mode==='timeout')db.complete(parent,'failed',{reason:'Queue wait expired before dispatch.'},['queued']);
+  else if(mode==='partial'){
+    fs.renameSync.mock.mockImplementationOnce(()=>{throw Error('interrupted');},1);
+    await publish();
+    assert.match(files.get(path.join(projects.left,'Assets/A.cs')),/class B/);
+    assert.match(files.get(path.join(projects.right,'Assets/A.cs')),/class A/);
+    assert.equal(db.read(parent).state,'review');
+  }else if(mode==='no receipt'){
+    db.register(parent,token);assert.ok(db.claim(parent,token)&&db.start(parent,token,db.read(parent).version));
+    db.complete(parent,'succeeded',{code:0});
+  }else{
+    await publish();
+    if(mode==='wrong owner')db.sql("UPDATE jobs SET owner='other' WHERE id=?").run(parent);
+    else delete spec.afterPatch;
+  }
+  if(!['wrong owner','worker lost link'].includes(mode)){
+    assert.equal(db.read(id).state,'stale');
+    assert.throws(()=>submit(),/Patch #|publication receipt/);
+  }
+  let touched=0;
+  await api.work(db,id,token,spec,{...runtime,async inspectEditors(){touched++;throw Error('unexpected');}});
+  assert.equal(touched,0);
+  assert.equal(db.read(id).state,'stale',db.read(id).reason);
+  assert.equal(db.read(id).started,null);
+  assert.match(db.read(id).reason,/patch/i);
+});
+
+for(const mode of ['source','sidecar','compile','restore'])test('after-patch checks actual bytes and sidecars: '+mode,async t=>{
+  const {db,api,parent,submit,spec,runtime,publish,files,projects,original}=patchPair(t,true);
+  const key=path.join(projects.right,'Assets/A.cs');
+  const id=submit();
+  await publish();
+  assert.equal(db.read(parent).state,'succeeded');
+  if(mode==='source')files.set(key,original);
+  if(mode==='sidecar')files.set(key+'.meta','changed guid');
+  const calls=[];
+  await api.work(db,id,token,spec,{...runtime,
+    async compile(){calls.push('compile');if(mode==='compile')files.set(key,original);return {code:0};},
+    async execute(){calls.push('test');if(mode==='restore')files.set(key,original);return {code:0};}
+  });
+  const info=api.info(db,db.read(id));
+  assert.equal(info.state,'stale',info.reason);
+  assert.match(info.reason,/Protected/);
+  assert.deepEqual(calls,mode==='restore'?['compile','test']:mode==='compile'?['compile']:[]);
+  assert.equal(info.protectedChanges[0].files[0].path,mode==='sidecar'?'Assets/A.cs.meta':'Assets/A.cs');
+  assert.equal(info.protectedChanges[0].files[0].side,'right');
+});
+
+test('after-patch parked dependencies preserve independent Editor work without admitting the test',t=>{
+  const {db,submit,parent}=patchPair(t);
+  const child=submit(),later=db.create({kind:'compile',mask:2,token,version:null,who:'other'});
+  for(const id of [parent,child,later])db.register(id,token);
+  assert.ok(db.claim(parent,token)&&db.park(parent,token,'busy left'));
+  assert.equal(db.claim(child,token),false);
+  assert.equal(db.blocker(db.read(child)).id,parent);
+  assert.equal(db.claim(later,token),true);
+  db.cancel(parent);
+  assert.equal(db.read(child).state,'stale');
+  assert.equal(db.read(later).state,'checking');
+});
+
+test('after-patch validates owner, parent kind, explicit scope, request and policy before reservation',t=>{
+  const {db,api,root,parent,submit,create}=patchPair(t,true);
+  const file=path.join(root,'Tools','Verify.mjs');
+  t.mock.method(fs,'realpathSync',()=>file);
+  const parse=(scope,id)=>api.dispatchSpec('verify',[scope,'--after-patch',id,'script','Tools/Verify.mjs','case']);
+  const spec=parse('both',parent);
+  assert.equal(spec.afterPatch,parent);
+  assert.equal(spec.build,3);
+  assert.deepEqual(spec.args,['case']);
+  assert.throws(()=>parse('auto',parent),/explicit compile scope/);
+  assert.throws(()=>parse('both','123'),/own patch id/);
+  const other=create('compile');
+  assert.throws(()=>submit({who:'other'}),/another conversation/);
+  for(const args of [{afterPatch:other},{build:1},{mask:1},{followFinish:true},{retryCases:other},{test:false}])
+    assert.throws(()=>submit(args),/after-patch/);
+  assert.equal(db.list().length,2);
+});
+
+for(const mode of ['unchanged','changed while preparing','expired','independent'])
+test('after-patch CLI reserves before publication and rechecks after preparation: '+mode,async t=>{
+  const calls=[];
+  let ready=false,receipt,launch;
+  const warnings=[];
+  t.mock.method(console,'error',(...args)=>warnings.push(args.join(' ')));
+  const {db,api,parent,publish,root,files,runtime,original}=patchPair(t,false,{
+    entry:'fixture.mjs',actions:{trial:{file:'trial.mjs',test:true,verify:true,scope:'left'}},
+    prepareTest:{preview:true,check:()=>ready,async prepare(){
+      assert.equal(db.window(receipt.id),undefined);
+      assert.equal(db.read(parent).state,'succeeded');
+      if(mode==='changed while preparing')files.set(path.join(root,'Assets/A.cs'),original);
+      calls.push('prepare');ready=true;
+    }}
+  });
+  const entry=path.join(root,'Tools','trial.mjs');
+  files.set(entry,'abc');
+  t.mock.method(fs,'realpathSync',()=>entry);
+  t.mock.method(fs,'statSync',()=>({size:3,isFile:()=>true}));
+  const child=process.getBuiltinModule('node:child_process'),{syncBuiltinESMExports}=process.getBuiltinModule('node:module');
+  t.mock.method(console,'log',line=>{receipt=JSON.parse(line);});
+  const spawner=t.mock.method(child,'spawn',(_exe,argv,{env})=>{
+    launch={id:argv.at(-1),token:env.UNITY_QUEUE_PROOF,...JSON.parse(env.UNITY_QUEUE_WORK)};
+    const proc=new EventEmitter();
+    proc.unref=()=>{};
+    queueMicrotask(()=>proc.emit('spawn'));
+    return proc;
+  });
+  syncBuiltinESMExports();
+  try{
+    if(mode==='independent'){
+      const other=db.create({kind:'patch',mask:1,token,version:'unrelated',who:'other'});
+      const disjoint=db.create({kind:'patch',mask:2,token,version:'unrelated'});
+      assert.equal(await api.main(['submit','verify','left','trial'],db),0);
+      const note=warnings.find(text=>text.includes('--after-patch'));
+      assert.ok(note?.includes('#'+db.read(parent).seq));
+      for(const id of [other,disjoint])assert.ok(!note.includes('#'+db.read(id).seq));
+      assert.equal(receipt.afterPatch,undefined);
+      db.cancel(parent);
+      assert.equal(db.read(receipt.id).state,'queued');
+      return;
+    }
+    const args=['left','--after-patch',parent,'trial'];
+    assert.equal(await api.main(['submit','verify',...args],db),0);
+    assert.equal(receipt.id,launch.id);
+    assert.equal(receipt.afterPatch.id,parent);
+    assert.ok(!warnings.some(text=>text.includes('Independent test')));
+    assert.deepEqual(launch.args,args);
+    const spec=api.dispatchSpec(launch.kind,launch.args);
+    await api.work(db,launch.id,launch.token,spec,{...runtime,
+      async pause(){
+        assert.equal(calls.length,0);
+        assert.equal(db.read(receipt.id).started,null);
+        calls.push('waiting');
+        if(mode==='expired')db.complete(parent,'failed',{reason:'Queue wait expired before dispatch.'},['queued']);
+        else await publish();
+      },
+      async compile(mask){calls.push('compile '+mask);return {code:0};},
+      async execute(){calls.push('test');return {code:0};}
+    });
+    const job=db.read(receipt.id);
+    assert.equal(job.state,mode==='unchanged'?'succeeded':'stale',job.reason);
+    assert.deepEqual(calls,mode==='expired'?['waiting']:mode==='unchanged'?
+      ['waiting','prepare','compile 1','test']:['waiting','prepare']);
+  }finally{
+    spawner.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 for(const kind of ['patch','compile','script'])test('completed work protects the original '+kind+' position across a long queue',async t=>{
   const {db,api,runtime,plan,edits,files,projects}=patchFixture(t);
   let now=10000000,step=0;
