@@ -49,6 +49,30 @@ function lineHashes(bytes,budget){
   return rows;
 }
 
+// A sparse diff only needs a band around both endpoint diagonals.
+// Any path leaving [lo,hi] uses at least hi-lo+2 insertions/deletions.
+// Accept only scores proving that *all* optimal paths fit, including ties.
+// Sentinel columns keep the full matrix's down/right reconstruction order.
+function narrowAlignment(before,after,start,n,m,budget){
+  for(let extra=4;;extra*=2){
+    const lo=Math.min(0,m-n)-extra,hi=Math.max(0,m-n)+extra;
+    const width=hi-lo+2,cells=(n-start+1)*(width+1);
+    if(cells>budget.cells)return;
+    budget.cells-=cells;
+    const lengths=new Int32Array(cells).fill(-1);
+    const offset=(i,j)=>(i-start)*width+j-start+1-lo;
+    for(let i=n;i>=start;i--){
+      const first=Math.max(start,i+lo);
+      for(let j=Math.min(m,i+hi);j>=first;j--){
+        const k=offset(i,j);
+        lengths[k]=i===n||j===m?0:before[i]===after[j]?1+lengths[k+width+1]:
+          Math.max(lengths[k+width],lengths[k+1]);
+      }
+    }
+    if(n+m-2*start-2*lengths[offset(start,start)]<=hi-lo)return {width,lengths,offset};
+  }
+}
+
 // Trim equal edges, then align unchanged lines by longest common subsequence.
 // Bound work across the entire check. Large rewrites get an explicitly
 // enclosing interval, never a claim that every line inside it changed.
@@ -59,14 +83,20 @@ export function lineChanges(before,after,budget){
   const range=(i,j,x,y)=>({oldStart:i+1,oldCount:x-i,newStart:j+1,newCount:y-j});
   const outer=mode=>({mode,ranges:[range(start,start,n,m)]});
   if(n===start||m===start)return n===m?{mode:'unavailable'}:outer('ranges');
-  const width=m-start+1,cells=(n-start+1)*width;
-  if(cells>budget.cells)return outer('enclosing');
-  budget.cells-=cells;
-  const lengths=new Uint16Array(cells);
-  const offset=(i,j)=>(i-start)*width+j-start;
-  for(let i=n-1;i>=start;i--)for(let j=m-1;j>=start;j--){
-    const k=offset(i,j);
-    lengths[k]=before[i]===after[j]?1+lengths[k+width+1]:Math.max(lengths[k+width],lengths[k+1]);
+  let width=m-start+1,lengths,offset;
+  const cells=(n-start+1)*width;
+  if(cells>budget.cells){
+    const band=budget.narrow&&narrowAlignment(before,after,start,n,m,budget);
+    if(!band)return outer('enclosing');
+    ({width,lengths,offset}=band);
+  }else{
+    budget.cells-=cells;
+    lengths=new Uint16Array(cells);
+    offset=(i,j)=>(i-start)*width+j-start;
+    for(let i=n-1;i>=start;i--)for(let j=m-1;j>=start;j--){
+      const k=offset(i,j);
+      lengths[k]=before[i]===after[j]?1+lengths[k+width+1]:Math.max(lengths[k+width],lengths[k+1]);
+    }
   }
   const ranges=[];
   for(let i=start,j=start;i<n||j<m;){

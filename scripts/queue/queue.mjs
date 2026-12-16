@@ -14,7 +14,7 @@ import {resolveReview} from './review-resolution.mjs';
 import {reviewView,reviews,watchMine,acknowledge,pendingSections,fileWaits} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
-import {fileCommand,fileNotice,patchConflicts} from './file-claims.mjs';
+import {directPath,fileCommand,fileNotice,patchConflicts} from './file-claims.mjs';
 import {compilerNotices,priorCompilerNotice} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
 import {checkPendingFiles,inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
@@ -64,6 +64,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const waitSeconds=3600;
   const checkInterval=5000;
   function print(value){
+    if(value?.route==='direct'||value?.direct?.length)
+      console.error('Direct edit. No Editor ticket, file claim or section approval needed for direct paths. Preserve other edits and stage only your changes.');
     if(value?.sectionOptions?.length)console.error('Another owner has this file. See sectionOptions to preview or request independent lines. Approval is still required.');
     if(value?.changeReview?.length)console.error('Check changeReview for '+value.changeReview.length+
       ' file difference(s). A claim does not identify the author. Review before editing or staging.');
@@ -1315,6 +1317,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'errors <id> [<role> [--pass N] [--offset N] [--limit 1..512]] (read-only, owner only)\n'+
         'notices [scope] (read-only C# failures) | files written <held id> <scope> <Assets/file.cs...|->\n'+
         'files [check|claim|share|release <scope> [--tag <task>] <file...|->] (advisory, 24h, use - for JSON paths)\n'+
+        'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
         'files pending (read-only incoming section requests for this conversation)\n'+
         'files claim <role> --tag <task> --lines <selection> <file> [--existing] (request a split only, awaits owners)\n'+
         'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|close <section id> | files recheck <section ids...>\n'+
@@ -1352,10 +1355,19 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       print(store?read(store):Queue.snapshot(read));
       return 0;
     }
+    // Old callers may still try to reserve a document. Answer simple
+    // direct requests even when the queue database is busy or absent.
+    if(action==='files'&&['claim','share','propose'].includes(id)){
+      const section=id==='propose'||id==='claim'&&args[3]==='--lines';
+      const paths=section?[args[id==='propose'?1:5]]:args.slice(args[1]==='--tag'?3:1);
+      if(paths.length&&paths.every(directPath)){
+        print(await (section?sectionCommand:fileCommand)(null,roots,owner,[id,...args]));
+        return 0;
+      }
+    }
     if(action==='files'&&id==='lines'){
       const plan=await inspectLines(roots,args);
-      const result=Queue.snapshot(db=>linePreview(db,owner,plan));
-      print(Array.isArray(result)?linePreview(null,owner,plan):result);
+      print(await linePreview(store??Queue,owner,plan));
       return 0;
     }
     if(action==='handoff'&&id==='plan'){
@@ -1489,6 +1501,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           return result.conflicts?.length?3:0;
         }
         const result=await fileCommand(db,roots,owner,id?[id,...args]:[]);
+        if(result.direct?.length&&!result.conflicts.length&&!(result.changed?.length||
+            result.files?.some(f=>f.route!=='direct'))){
+          print(result);
+          return 0;
+        }
         const sections=sectionList(db,owner,Date.now(),result.files);
         if(id==='check')checkPendingFiles(roots,sections);
         if(sections.length)result.sections=sections;
@@ -1630,9 +1647,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           db.finishEdit(id,args[0]==='compile');
           return await wait(db,id,waitSeconds);
         case 'status':{
-          const requests=requestsForMe(db);
+          const detail=id&&id!=='--recent'?info(db,db.read(id)):undefined;
+          const requests=detail?.mine?detail.sectionRequests:requestsForMe(db);
           if(requests)console.error('Review incoming file requests with files pending.',JSON.stringify(requests));
-          if(id&&id!=='--recent'){print(info(db,db.read(id)));break;}
+          if(detail){print(detail);break;}
           warnNotices(notices(db)?.filter(n=>n.mine||n.compiledByMe));
           warnStartups(recentStartups(db,roles,masks));
           const rows=db.list().filter(row=>id==='--recent'?row.owner===owner:!row.finished).map(row=>info(db,row,false));

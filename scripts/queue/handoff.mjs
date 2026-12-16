@@ -2,6 +2,7 @@
 // deliberate local handover, never a timeout-based takeover or a Git grant.
 import {randomUUID} from 'node:crypto';
 import {digest,owner} from './store.mjs';
+import {directPath} from './file-claims.mjs';
 import {resumeCandidate} from './listener-recovery.mjs';
 
 const usage='Use handoff plan <ticket> <original thread UUID> <tag|--ticket-only> in the designated successor, then handoff accept with the same arguments and <review> --verified.';
@@ -23,7 +24,7 @@ export function handoff(db,roles,[action,id,previous,tag,review,flag,...extra]){
          .get(from,to,id,job.mask)||db.sql('SELECT 1 FROM git_publications WHERE owner IN (?,?) AND (mask&?)<>0')
          .get(from,to,job.mask))throw Error('Check other active tickets or Git publication of these participants first.');
     const claims=tag==='--ticket-only'?[]:db.sql('SELECT side,name,path,tag,seq,expires FROM file_claims WHERE owner=? AND expires>? AND tag=? ORDER BY side,name')
-      .all(from,now,tag);
+      .all(from,now,tag).filter(c=>!directPath(c.path));
     if(tag!=='--ticket-only'&&!claims.length)throw Error('No active declarations match that exact tag.');
     const selected=new Set();
     for(const c of claims){

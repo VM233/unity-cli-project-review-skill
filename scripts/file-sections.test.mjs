@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createStore} from './queue/store.mjs';
+import {lineChanges} from './queue/verification-inputs.mjs';
 import {fileCommand} from './queue/file-claims.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -79,11 +80,339 @@ test('ordinary sections reject shifted duplicates but allow a distinct HEAD line
   assert.equal(db.list().length,0);
 });
 
+
+// Sparse worktree changes can span far more cells than the edit path
+// needs. Compare every range (including tie breaking) to the full matrix.
+test('bounded line alignment agrees with the full matrix on sparse edits with repeated rows',()=>{
+  let seed=7;
+  const draw=n=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed%n;};
+  let verified=0;
+  for(let i=0;i<240;i++){
+    const a=Array.from({length:90+draw(70)},()=>draw(8)),b=a.slice();
+    b[0]=10;
+    b[b.length-1]=11;
+    for(let k=0;k<i%12;k++)b.splice(1+draw(b.length-2),draw(3),...Array.from({length:draw(3)},()=>draw(8)));
+    if(i%2){a.reverse();b.reverse();}
+    const budget={cells:7600,narrow:true};
+    assert.equal(lineChanges(a,b,{cells:budget.cells}).mode,'enclosing');
+    const narrow=lineChanges(a,b,budget);
+    assert.ok(budget.cells>=0);
+    if(narrow.mode==='enclosing')continue;
+    assert.deepEqual(narrow,lineChanges(a,b,{cells:100000}));
+    verified++;
+  }
+  assert.ok(verified>=150,'Insufficient exact samples: '+verified);
+});
+
+for(const mode of ['recheck','new','existing','duplicate','deleted','rewrite']){
+  test('large disjoint edits with insertion and deletion preserve exact section ownership: '+mode,async t=>{
+    const {source,ask,db,read}=await fixture(t);
+    const rows=Array.from({length:2523},(_,i)=>i%9?'entry '+(i+1):'}');
+    rows[1190]='first target';
+    rows[2146]='last target';
+    const original=encode(rows),originalWork=rows.slice(),late=mode==='existing';
+    if(late)originalWork[2146]='approved existing';
+    Object.assign(source,{base:blob(original),original,bytes:encode(originalWork,'\r\n'),binding:'a'.repeat(64),commit:'1'.repeat(40)});
+    const flags=late?['--existing']:[];
+    const before=late?'2147':'1191,2147',after=late?'2148':'1191,2148';
+    const claim=selection=>ask(mover,'claim',side,'--tag','split','--lines',selection,file,...flags);
+    const request=mode==='new'?null:await claim(before);
+    const work=originalWork.slice();
+    for(const n of [385,1403,1417,1438,2189,2191,2207])work[n-1]='updated '+n;
+    work.splice(2205,1);
+    work.splice(2195,0,'new one','new two');
+    work.splice(1438,0,'between');
+    if(mode==='duplicate')work[1777]=work[2147];
+    if(mode==='deleted')work.splice(2147,1);
+    if(mode==='rewrite')work.fill('unrelated replacement',100,2300);
+    source.bytes=encode(work,'\r\n');
+    if(mode==='new'){
+      const preview=await linePreview(db,mover,await inspectLines(roots,[side,file,after],read));
+      assert.equal(preview.route,'split');
+      const next=await claim(after);
+      assert.deepEqual(next.mapping.map(m=>m.baseLine),[1191,2147]);
+      assert.equal((await ask(existing,'accept',next.id)).state,'accepted');
+      return;
+    }
+    const stored=()=>db.sql('SELECT body FROM file_sections WHERE id=?').get(request.id).body;
+    const prior=stored();
+    const {checked,conflicts}=await ask(existing,'recheck',request.id);
+    if(['duplicate','deleted','rewrite'].includes(mode)){
+      assert.equal(stored(),prior);
+      assert.equal(checked.length,0);
+      const [conflict]=conflicts;
+      assert.equal(conflict.side,side);
+      assert.equal(conflict.path,file);
+      assert.equal(conflict.baseLine,mode==='rewrite'?1191:2147);
+      assert.match(conflict.reason,mode==='duplicate'?/repeated/:mode==='deleted'?/deleted/:/budget/);
+      if(mode==='rewrite'){
+        const preview=await linePreview(db,'third',await inspectLines(roots,[side,file,after],read));
+        assert.deepEqual(preview.blockedLines,[1191,2148]);
+        await assert.rejects(claim(after),/alignment-limit.*project.*1191,2148/);
+      }
+      return;
+    }
+    assert.deepEqual(conflicts,[]);
+    assert.equal(checked[0].id,request.id);
+    assert.equal(checked[0].state,'pending');
+    assert.equal(checked[0].expires,request.expires);
+    assert.equal(checked[0].selection,after);
+    assert.deepEqual(checked[0].accepted,[]);
+    assert.equal((await ask(existing,'accept',request.id)).state,'accepted');
+    if(late)assert.equal((await ask(mover,'review',request.id)).expected,blob(encode(originalWork)));
+  });
+}
+
+// Reproduce a reservation on an older Git file. The original pending or
+// accepted record is evidence, never a candidate for an automatic rewrite.
+async function crossed(t,{oldLines='63-65',state='accepted',change=()=>{},oldChange=()=>{}}={}){
+  const f=await fixture(t),{db,source,ask}=f;
+  const initial=Array.from({length:180},(_,i)=>i%4===3?'':'entry '+(i+1));
+  initial[171]='independent';
+  oldChange(initial);
+  const original=encode(initial);
+  Object.assign(source,{original,bytes:encode(initial,'\r\n'),base:blob(original),commit:'1'.repeat(40),
+    binding:'b'.repeat(64),meta:null});
+  const first=await ask('first','propose',side,file,oldLines,'--tag','earlier');
+  if(state!=='pending')await ask(existing,'accept',first.id);
+  const saved=()=>db.sql('SELECT body FROM file_sections WHERE id=?').get(first.id)?.body;
+  const prior=saved();
+  const now=initial.slice();
+  now[22]='committed elsewhere';
+  change(now);
+  const current=encode(now);
+  let reads=0;
+  Object.assign(source,{original:current,bytes:encode(now,'\r\n'),base:blob(current),commit:'2'.repeat(40),
+    history:async item=>{
+      assert.equal(db.db.isTransaction,false);
+      assert.equal(item.base,first.base);
+      reads++;
+      return original;
+    }});
+  const preview=async (lines,...flags)=>linePreview(db,mover,await inspectLines(roots,[side,file,lines,...flags],f.read),()=>f.now);
+  const request=(lines,...flags)=>ask(mover,'claim',side,'--tag','new','--lines',lines,file,...flags);
+  return {...f,first,initial,now,prior,saved,preview,request,reads:()=>reads};
+}
+
+for(const state of ['pending','accepted'])test('another Git base does not lock unrelated document lines: '+state,async t=>{
+  const {source,first,now,ask,preview,request,prior,saved,db}=await crossed(t,{state});
+  const work=now.slice();
+  work[22]='another change';
+  work[62]='first edit';
+  work[64]='second edit';
+  source.bytes=encode(work,'\r\n');
+  const ok=await preview('172');
+  assert.equal(ok.route,'split');
+  assert.equal(ok.canRequest,true);
+  assert.deepEqual(ok.mappedSections,[{id:first.id,from:first.base,to:source.base,
+    mapping:[{baseLine:63},{baseLine:64},{baseLine:65}]}]);
+  for(const args of [['64'],['63','--existing'],['65','--existing']]){
+    const blocked=await preview(...args);
+    assert.equal(blocked.canRequest,false);
+    assert.equal(blocked.route,'blocked');
+    assert.equal(blocked.reason,'overlap');
+    assert.equal(blocked.conflicts[0].id,first.id);
+    await assert.rejects(request(...args),e=>e.message===blocked.conflicts[0].message);
+  }
+  const next=await request('172');
+  assert.equal(next.state,'pending');
+  assert.deepEqual(next.mappedSections,ok.mappedSections);
+  assert.equal((await ask(existing,'accept',next.id)).state,'accepted');
+  work[171]='requested change';
+  source.bytes=encode(work,'\r\n');
+  const reviewed=await ask(mover,'review',next.id);
+  const projected=now.slice();
+  projected[171]=work[171];
+  assert.equal(reviewed.expected,blob(encode(projected)));
+  assert.equal(saved(),prior);
+  assert.doesNotMatch(JSON.stringify(db.sql('SELECT body FROM file_sections').all()),/first edit|committed elsewhere|requested change/);
+  if(state==='pending')await assert.rejects(ask(existing,'accept',first.id),/Git file object changed/);
+  else await assert.rejects(ask('first','review',first.id));
+  assert.equal(saved(),prior);
+  assert.equal(db.list().length,0);
+});
+
+for(const mode of ['insert','delete','anchor','old deletion','new anchor','pending recheck','existing']){
+  test('cross-base shifts keep repository lines and reserved flanks separate from working positions: '+mode,async t=>{
+    const oldLines=mode==='anchor'?'after:64+2':mode==='old deletion'?'after:62-2':'63-65';
+    const shift=mode==='delete'?-1:3;
+    const {ask,now,source,request,preview,saved,prior}=await crossed(t,{oldLines,
+      change:rows=>shift<0?rows.splice(4,1):rows.splice(4,0,'new one','new two','new three')});
+    const edited=['working row',...now];
+    if(mode==='existing')edited[172+shift]='requested change';
+    source.bytes=encode(edited,'\r\n');
+    const collision=mode==='new anchor'?'after:'+(61+shift+1)+'+1':String((oldLines.startsWith('after:')?66:63)+shift+1);
+    const blocked=await preview(collision);
+    assert.equal(blocked.reason,'overlap');
+    const mapped=blocked.mappedSections[0].mapping[0];
+    assert.equal(mapped.baseLine??mapped.baseAfter,(mode==='anchor'?64:mode==='old deletion'?62:63)+shift);
+    await assert.rejects(request(collision),e=>e.message===blocked.conflicts[0].message);
+    const lines=mode==='new anchor'?'after:150+2':String(172+shift+1);
+    const next=await request(lines,...(mode==='existing'?['--existing']:[]));
+    if(mode==='pending recheck'){
+      source.bytes=encode(['extra',...edited],'\r\n');
+      const checked=await ask(mover,'recheck',next.id);
+      assert.deepEqual(checked.conflicts,[]);
+      assert.equal(checked.checked[0].selection,String(172+shift+2));
+    }
+    assert.equal((await ask(existing,'accept',next.id)).state,'accepted');
+    assert.equal(saved(),prior);
+  });
+}
+
+
+for(const [mode,reason] of [
+  ['target','changed-range'],['inner insertion','changed-range'],['deleted','changed-range'],
+  ['repeated','ambiguous-range'],['formerly repeated','ambiguous-range'],['moved','ambiguous-range'],
+  ['ending','changed-range'],['anchor touched','changed-range'],['duplicate flank','anchor-context'],
+  ['metadata','metadata'],['file mode','metadata'],['binding','binding'],['missing','missing-base'],
+  ['wrong object','missing-base']
+])test('unproven disjointness reports the same actionable reason at preview and registration: '+mode,async t=>{
+  const anchor=mode==='anchor touched'||mode==='duplicate flank';
+  const {source,preview,request,first,prior,saved,db}=await crossed(t,{
+    oldLines:anchor?'after:64+2':'63-65',
+    oldChange:rows=>{if(mode==='formerly repeated')rows[10]=rows[62];},
+    change:rows=>{
+      if(mode==='target')rows[62]='changed';
+      if(mode==='inner insertion')rows.splice(63,0,'inside');
+      if(mode==='deleted')rows.splice(64,1);
+      if(mode==='repeated')rows[10]=rows[62];
+      if(mode==='formerly repeated')rows[10]='other';
+      if(mode==='moved')rows.splice(62,0,rows.splice(70,1)[0]);
+      if(mode==='anchor touched')rows[66]='changed';
+      if(mode==='duplicate flank')rows.splice(11,3,...rows.slice(61,64));
+    }});
+  if(mode==='ending'){
+    source.original=Buffer.from(source.original.toString().replace('entry 63\n','entry 63\r\n'));
+    source.base=blob(source.original);
+  }
+  if(mode==='metadata')source.meta='unexpected';
+  if(mode==='file mode')source.mode='100755';
+  if(mode==='binding')source.binding='c'.repeat(64);
+  if(mode==='missing')source.history=async()=>{throw Error('private path');};
+  if(mode==='wrong object')source.history=async()=>source.original;
+  const result=await preview('150');
+  assert.equal(result.canRequest,false);
+  assert.equal(result.route,'blocked');
+  assert.equal(result.reason,reason);
+  const [conflict]=result.conflicts;
+  assert.equal(conflict.id,first.id);
+  assert.match(conflict.message,/earlier.*files check/);
+  assert.doesNotMatch(conflict.message,/private path/);
+  await assert.rejects(request('150'),e=>e.message===conflict.message);
+  assert.equal(saved(),prior);
+  assert.equal(db.sql('SELECT count(*) AS n FROM file_sections').get().n,1);
+});
+
+for(const mode of ['new overlap','new old base','closed','source','recheck','approval','unrelated']){
+  test('a stalled historical reader holds no queue lock and rechecks the live reservation set: '+mode,async t=>{
+    const {source,first,initial,now,ask,request,db,files}=await crossed(t);
+    const next=['approval','recheck'].includes(mode)?await request('172'):undefined;
+    const read=source.history,arrived=Promise.withResolvers(),release=Promise.withResolvers();
+    source.history=async item=>{
+      arrived.resolve();
+      await release.promise;
+      return read(item);
+    };
+    const pending=mode==='approval'?ask(existing,'accept',next.id):
+      mode==='recheck'?ask(mover,'recheck',next.id):request('172');
+    await arrived.promise;
+    assert.equal(db.db.isTransaction,false);
+    source.history=read;
+    const independent=await fileCommand(db,roots,'independent',['claim',side,'Assets/Unrelated.cs']);
+    assert.equal(independent.conflicts.length,0);
+    if(mode==='new overlap')await ask('third','propose',side,file,'172','--tag','later');
+    if(mode==='new old base'){
+      const original=encode(initial);
+      await sectionCommand(db,roots,'third',['propose',side,file,'172','--tag','late'],{
+        read:async()=>({...source,original,bytes:original,base:first.base,commit:first.commit})});
+    }
+    if(mode==='source'||mode==='recheck'){
+      const changed=now.slice();
+      changed[120]='concurrent edit';
+      source.bytes=encode(changed,'\r\n');
+    }
+    if(mode==='closed')await ask('first','close',first.id);
+    if(mode==='approval')await files('new-owner','share');
+    release.resolve();
+    if(mode==='new overlap')await assert.rejects(pending,/Overlapping.*later/);
+    else if(mode==='new old base')await assert.rejects(pending,/section-race.*late/);
+    else if(mode==='source')await assert.rejects(pending,/changed during comparison/);
+    else if(mode==='recheck')assert.match((await pending).conflicts[0].reason,/changed during comparison/);
+    else if(mode==='approval')await assert.rejects(pending,/owners changed/);
+    else{
+      const result=await pending;
+      assert.equal(result.state,'pending');
+      assert.equal(result.mappedSections.length,mode==='closed'?0:1);
+    }
+    if(next)assert.equal(JSON.parse(db.sql('SELECT body FROM file_sections WHERE id=?').get(next.id).body).state,'pending');
+  });
+}
+
+test('preview releases the snapshot during history reads and picks up a new overlap before returning',async t=>{
+  const {db,source,read,ask,request}=await crossed(t);
+  const history=source.history,ready=Promise.withResolvers(),release=Promise.withResolvers();
+  let samples=0;
+  const store={snapshot:fn=>db.transaction(()=>{samples++;return fn(db);})};
+  source.history=async item=>{
+    assert.equal(db.db.isTransaction,false);
+    ready.resolve();
+    await release.promise;
+    return history(item);
+  };
+  const waiting=linePreview(store,mover,await inspectLines(roots,[side,file,'172'],read));
+  await ready.promise;
+  source.history=history;
+  const late=await ask('third','propose',side,file,'172','--tag','during-preview');
+  release.resolve();
+  const result=await waiting;
+  assert.equal(samples,2);
+  assert.equal(result.reason,'overlap');
+  assert.equal(result.conflicts[0].id,late.id);
+  await assert.rejects(request('172'),e=>e.message===result.conflicts[0].message);
+});
+
+test('preview and registration require another owner and reject a duplicate application',async t=>{
+  const {files,preview,request}=await crossed(t);
+  const next=await request('172');
+  const duplicate=await preview('145');
+  assert.equal(duplicate.reason,'existing-request');
+  assert.equal(duplicate.conflicts[0].id,next.id);
+  await assert.rejects(request('145'),e=>e.message===duplicate.conflicts[0].message);
+  await files(existing,'release');
+  const unowned=await preview('145');
+  assert.equal(unowned.reason,'missing-owner');
+  await assert.rejects(request('145'),e=>e.message===unowned.conflicts[0].message);
+});
+
+test('compare a shared historical object once per preview or claim, without retaining the proof',async t=>{
+  const {db,initial,source,first,reads,preview,request}=await crossed(t);
+  const original=encode(initial);
+  await sectionCommand(db,roots,'third',['propose',side,file,'146','--tag','second'],{
+    read:async()=>({...source,original,bytes:original,base:first.base,commit:first.commit})});
+  const result=await preview('172');
+  assert.equal(result.mappedSections.length,2);
+  assert.equal(reads(),1);
+  assert.deepEqual((await request('172')).mappedSections,result.mappedSections);
+  assert.equal(reads(),2);
+  assert.doesNotMatch(JSON.stringify(db.sql('SELECT body FROM file_sections').all()),/mappedSections/);
+});
+
+test('a same-base conflict blocks preview without opening Git history',async t=>{
+  const {ask,db,source,read}=await fixture(t);
+  await ask('another',...args);
+  source.history=async()=>assert.fail('no new Git reads for a shared base');
+  const result=await linePreview(db,mover,await inspectLines(roots,plan,read));
+  assert.equal(result.route,'blocked');
+  assert.equal(result.reason,'overlap');
+  await assert.rejects(ask(mover,...args),e=>e.message===result.conflicts[0].message);
+});
+
 for(const late of [false,true])test('a tracked replacement is projected on HEAD without the other edits, existing = '+late,async t=>{
   const {source,ask,list,publish,stage,commit,db,read}=await fixture(t);
   if(late)source.bytes=edited;
   const flags=late?['--existing']:[];
-  const preview=linePreview(db,mover,await inspectLines(roots,[...plan,...flags],read));
+  const preview=await linePreview(db,mover,await inspectLines(roots,[...plan,...flags],read));
   assert.equal(preview.route,'split');
   assert.deepEqual(preview.mapping.map(m=>[m.line,m.baseLine]),[[4,3],[6,5]]);
   assert.equal(preview.owners[0].owner,existing);

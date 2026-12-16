@@ -107,6 +107,23 @@ export function anchoredEdits(head,working,selection,existing,priorMapping){
   return {mapping,selection:mapping.map(coordinate).join(','),lines:digest(changes),outside:digest(outside),bytes};
 }
 
+// Check the reserved gap, removed bytes and both flanks on immutable
+// objects. Keep the original approval and working coordinates untouched.
+export function mapAnchorBase(before,after,mapping,span){
+  return mapping.map(({baseAfter,insert,remove})=>{
+    const first=Math.max(1,baseAfter-radius+1),last=Math.min(before.length,baseAfter+remove+radius);
+    const offset=span(first,last,true),next=baseAfter+offset;
+    try{
+      if(locate(before,baseAfter,remove,after,remove)!==next||
+         locate(after,next,remove,before,remove)!==baseAfter||
+         Math.min(radius,baseAfter)!==Math.min(radius,next)||
+         Math.min(radius,before.length-baseAfter-remove)!==Math.min(radius,after.length-next-remove))
+        throw Error();
+    }catch{throw Error('anchor-context');}
+    return {baseAfter:next,insert,remove};
+  });
+}
+
 // An insertion touches a gap, a deletion also consumes every line in
 // its span. Do not allow a second agreement to consume the same context.
 export function anchorOverlap(plan,other){

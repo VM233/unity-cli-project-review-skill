@@ -88,22 +88,61 @@ test('a sole contact cannot attribute an existing diff to itself by claiming or 
   assert.equal((await f.files(second,'check',side,file)).changeReview[0].reason,'unclaimed-change');
 });
 
-test('a new document diff is flagged even with one owner and an older large JSON document stays unattributed',async t=>{
+test('direct documents preserve both legacy baselines and unclaimed large JSON differences without requiring a claim',async t=>{
   const doc='Docs/PerformanceEvidence.json',f=fixture(t,doc);
   f.base=f.index=f.working=Buffer.from('a long row of formal performance evidence data\n'.repeat(115000));
   const clean=await f.files(owner,'claim',side,doc);
   assert.equal(clean.changeReview,undefined);
+  assert.equal(clean.direct[0].route,'direct');
+  assert.equal(f.db.sql('SELECT count(*) n FROM file_claims').get().n,0);
   f.status=' M '+doc+'\0';
   f.working=Buffer.from(f.working.toString().replace('formal','modified'));
-  const [notice]=(await f.files(owner,'check',side,doc)).changeReview;
+  const unclaimed=await f.files(second,'check',side,doc);
+  assert.equal(unclaimed.files[0].advisory,'unclaimed-change');
+  assert.equal(unclaimed.changeReview[0].authorship,'unknown');
+  assert.deepEqual(unclaimed.conflicts,[]);
+  const name=doc.toLowerCase();
+  f.db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run(side,name,doc,owner,'older',f.time+60000);
+  f.db.sql('INSERT INTO claim_baselines VALUES(?,?,?,?,?)').run(side,name,owner,f.time,JSON.stringify({git:'clean',entries:[]}));
+  const info=await f.files(second,'check',side,doc);
+  assert.equal(info.files[0].advisory,'other-owner');
+  assert.equal(info.files[0].claims[0].route,'direct');
+  assert.deepEqual(info.conflicts,[]);
+  assert.equal(info.sectionOptions,undefined);
+  const [notice]=info.changeReview;
   assert.equal(notice.reason,'document-diff');
   assert.equal(notice.changedSinceClaim,true);
   assert.deepEqual(notice.vsHead.ranges,[{oldStart:1,oldCount:1,newStart:1,newCount:1}]);
   f.db.sql('DELETE FROM claim_baselines').run();
-  const [legacy]=(await f.files(owner,'claim',side,doc)).changeReview;
+  const [legacy]=(await f.files(owner,'check',side,doc)).changeReview;
   assert.equal(legacy.reason,'unknown-at-claim');
   assert.equal(legacy.changedSinceClaim,undefined);
   assert.equal(f.db.sql('SELECT count(*) n FROM claim_baselines').get().n,0);
+});
+
+test('direct document edits leave a staged change untouched and still require publication verification',async t=>{
+  const doc='Docs/Notes.md',f=fixture(t,doc);
+  f.base=f.index=source;
+  f.status='MM '+doc+'\0';
+  f.staged=[{path:doc,kind:'M',from:blob(source),to:blob(work),mode:'100644',fromMode:'100644'}];
+  const before=structuredClone(f.staged);
+  const observed=await f.files(owner,'check',side,doc);
+  assert.equal(observed.files[0].changes[0].xy,'MM');
+  assert.equal(observed.files[0].route,'direct');
+  assert.deepEqual(observed.conflicts,[]);
+  const ask=await f.files(second,'share',side,doc);
+  assert.deepEqual(ask.changed,[]);
+  assert.equal(f.db.sql('SELECT count(*) n FROM file_shares').get().n,0);
+  assert.deepEqual(f.staged,before);
+  assert.equal((await f.publish(owner,'begin',side)).conflicts[0].reason,'preexisting-index');
+});
+
+for(const mode of ['folder link','hard link'])test('direct document routes reject aliases to imported files: '+mode,async t=>{
+  const root=path.resolve('alias-fixture');
+  t.mock.method(fs,'lstatSync',file=>file===path.join(root,'Docs')?
+    {isSymbolicLink:()=>mode==='folder link',isDirectory:()=>true}:
+    {isSymbolicLink:()=>false,isFile:()=>true,nlink:2});
+  await assert.rejects(fileCommand(null,{project:root},owner,['claim',side,'Docs/Linked.md']),/linked/);
 });
 
 test('a partial first commit remains visible to both owners and to a later unrelated publication',async t=>{

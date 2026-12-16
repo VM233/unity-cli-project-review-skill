@@ -14,7 +14,27 @@ const key=relative=>asset(relative).toLowerCase();
 const columns='side,path,owner,tag,seq,expires';
 const current=(db,side,relative,now)=>db.sql('SELECT '+columns+' FROM file_claims '+
   'WHERE side=? AND name=? AND expires>? ORDER BY owner').all(side,key(relative),now);
-const identify=who=>row=>({...row,mine:row.owner===who});
+const identify=who=>row=>({...row,mine:row.owner===who,...(directPath(row.path)?{route:'direct'}:{})});
+
+// The queue tracks Unity inputs under Assets, Packages and ProjectSettings.
+// Outside those trees, a working edit needs neither a ticket nor a contact.
+// A running script or build still validates its own inputs independently.
+const rootDocument=file=>/^[^/]+\.(?:mdx?|markdown|rst|txt)$/i.test(file);
+export const directPath=file=>typeof file==='string'&&(/^(Docs|Tools)\//i.test(file)||rootDocument(file));
+export function directEdit(roots,side,file){
+  // Only describe an ordinary project path as direct. A junction or hard
+  // link could refer to an imported file under a different name.
+  let target=roots[side];
+  const parts=file.split('/');
+  for(const [index,part] of parts.entries()){
+    target=path.join(target,part);
+    const stat=fs.lstatSync(target,{throwIfNoEntry:false});
+    if(!stat)break;
+    if(stat.isSymbolicLink()||(index===parts.length-1?!stat.isFile()||stat.nlink!==1:!stat.isDirectory()))
+      throw Error('Verify the actual target before editing a linked or non-file path: '+side+'/'+file);
+  }
+  return {side,path:file,route:'direct',editorTicket:false,registration:false,approval:false};
+}
 
 // Return argument arrays, not shell commands. A conflict alone cannot
 // identify independent lines or authorize a shared write.
@@ -33,10 +53,10 @@ export function pathsFor(input){
   const files=new Map();
   for(const file of input){
     if(typeof file!=='string'||!file.isWellFormed()||file.length>512||
-      !/^(Assets|Packages|ProjectSettings|Tools|Docs)\//.test(file)||
+      (!/^(Assets|Packages|ProjectSettings)\//.test(file)&&!directPath(file))||
       asset(file).split('/').some(part=>!part||/^[. ]|[. ~]$|[\\:*?"<>|\x00-\x1f]/.test(part)||
         /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part))||/\.meta\.meta$/i.test(file))
-      throw Error('Use exact forward-slash file paths under Assets, Packages, ProjectSettings, Tools or Docs.');
+      throw Error('Use a root document or exact forward-slash file paths under Assets, Packages, ProjectSettings, Tools or Docs.');
     if(!files.has(key(file)))files.set(key(file),asset(file));
   }
   return [...files.values()];
@@ -93,8 +113,8 @@ function written(db,roots,who,id,sides,paths,now){
 
 export function fileNotice(db,who,sides,now=Date.now()){
   let others=0;
-  for(const side of sides)others+=db.sql('SELECT count(*) AS n FROM file_claims WHERE side=? AND owner<>? AND expires>?')
-    .get(side,who,now).n;
+  for(const side of sides)others+=db.sql('SELECT path FROM file_claims WHERE side=? AND owner<>? AND expires>?')
+    .all(side,who,now).filter(c=>!directPath(c.path)).length;
   if(others)return {others,inspect:'files'};
 }
 
@@ -208,7 +228,7 @@ async function gitState(root,files,run=promisify(execFile),metadata=new Set()){
 
 // A claim records contact information. Even the sole claimant cannot
 // infer who wrote an existing difference. Keep only bounded observations.
-const document=file=>/^Docs\/|\.mdx?$/i.test(file);
+const document=file=>/^Docs\/|\.mdx?$/i.test(file)||rootDocument(file);
 const slot=(side,file)=>side+'\0'+key(file);
 const lookupBase=(db,side,file,who)=>db.sql(
   'SELECT observed,baseline FROM claim_baselines WHERE side=? AND name=? AND owner=?').get(side,key(file),who);
@@ -318,7 +338,13 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
     if(!tag||!/^[\p{L}\p{N}_.-]{1,48}$/u.test(tag))throw Error('Use a short task tag without spaces.');
   }
   const supplied=args.length===1&&args[0]==='-'?await readManifest(input,'files'):args;
-  const paths=pathsFor(supplied);
+  const all=pathsFor(supplied);
+  const direct=action==='release'||action==='written'?[]:sides.flatMap(side=>
+    all.filter(directPath).map(file=>directEdit(roots,side,file)));
+  const advisory=direct.length?{direct}:{};
+  const declaring=action==='claim'||action==='share';
+  const paths=declaring?all.filter(file=>!directPath(file)):all;
+  if(declaring&&!paths.length)return {owner:who,action,changed:[],conflicts:[],...advisory};
   const metadata=new Set(supplied.filter(file=>/\.meta$/i.test(file)).map(key));
   for(const file of supplied)if(!/\.meta$/i.test(file))metadata.delete(key(file));
   const targets=sides.flatMap(side=>paths.map(path=>({side,path,metaOnly:metadata.has(key(path))})));
@@ -342,7 +368,7 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
       action==='share'?observe(roots,targets,repository):undefined]);
     const at=now(),shared=snapshots?{targets,snapshots}:undefined;
     const result=register(db,who,action,sides,paths,tag,at,shared,samples,observed);
-    return {...result,...(action==='claim'?sectionOptions(result.conflicts,tag,metadata):{}),
+    return {...result,...advisory,...(action==='claim'?sectionOptions(result.conflicts,tag,metadata):{}),
       ...observations(db,who,targets,samples,at)};
   }
   const [states,report]=await Promise.all([Promise.all(sides.map(side=>gitState(roots[side],paths,run,metadata))),notices()]);
@@ -353,8 +379,9 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
     const {git,changes}=states[i].get(file);
     const reason=claims.some(c=>!c.mine)?'other-owner':git==='unknown'?'git-unavailable':
       git==='changed'&&!claims.length?'unclaimed-change':undefined;
+    if(directPath(file))return {side,path:file,route:'direct',git,changes,claims,...(reason?{advisory:reason}:{})};
     if(reason)conflicts.push({side,path:file,reason});
     return {side,path:file,git,changes,claims};
   }));
-  return {owner:who,files,conflicts,...sectionOptions(conflicts,undefined,metadata),...report,...observations(db,who,targets,live,at)};
+  return {owner:who,files,conflicts,...advisory,...sectionOptions(conflicts,undefined,metadata),...report,...observations(db,who,targets,live,at)};
 }

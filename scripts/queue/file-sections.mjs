@@ -7,10 +7,11 @@ import {isUtf8} from 'node:buffer';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash,randomUUID} from 'node:crypto';
-import {pathsFor,repository} from './file-claims.mjs';
+import {pathsFor,repository,directEdit,directPath} from './file-claims.mjs';
 import {lineChanges} from './verification-inputs.mjs';
 import {oid} from './publication-git.mjs';
-import {anchoredEdits,appliedSelection,anchorOverlap} from './section-anchors.mjs';
+import {anchoredEdits,appliedSelection} from './section-anchors.mjs';
+import {sectionChecks} from './section-mapping.mjs';
 
 const max=2*1024*1024;
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -103,18 +104,49 @@ async function observe(root,relative){
   if(!oid(commit)||entry!==finalEntry||staged!==finalStage||commit!==tip&&
       (!base||binding!==await contextAt(root,relative,tip)||(await git('ls-tree','-z',tip,'--',name)).toString()!==entry))
     throw Error('Git base or index changed. Inspect again.');
-  const bytes=readFile(file),meta=readFile(file+'.meta',true);
-  return {commit:tip,base,mode,original,bytes,binding,meta:meta===null?null:sha(meta)};
+  function workingFile(){
+    const bytes=readFile(file),meta=readFile(file+'.meta',true);
+    return {bytes,meta:meta===null?null:sha(meta)};
+  }
+  async function history(item){
+    const entry=(await git('ls-tree','-z',item.commit,'--',name)).toString();
+    if(entry!==item.mode+' blob '+item.base+'\t'+name+'\0')throw Error('Original path changed.');
+    return git('cat-file','blob',item.base);
+  }
+  async function refresh(){
+    const [last,stage]=await Promise.all([head(),index()]);
+    if(last!==tip||stage!==staged||repository(root,relative)!==cwd)return observe(root,relative);
+    // Same immutable tip and index. Only the working file and sidecar
+    // need rereading after a potentially slow historical comparison.
+    return {base,mode,binding,...workingFile()};
+  }
+  return {commit:tip,base,mode,original,binding,history,refresh,...workingFile()};
 }
 
 export async function inspectLines(roots,[side,file,selection,...extra],read=observe,priorMapping){
   const existing=extra.length===1&&extra[0]==='--existing';
   if(!Object.hasOwn(roots,side)||extra.length&&!existing||pathsFor([file])[0]!==file)
     throw Error('Use files lines <one role> <exact file> <lines or after:N+K,after:M-K> [--existing].');
+  if(directPath(file))return {...directEdit(roots,side,file),selection,existing};
   const anchored=typeof selection==='string'&&selection.startsWith('after:');
   let selected=anchored?null:numbers(selection);
-  const {base,mode,original,bytes,meta,commit,binding}=await read(roots[side],file);
+  const {base,mode,original,bytes,meta,commit,binding,history,refresh}=await read(roots[side],file);
   const working=rows(bytes),head=original===null?[]:rows(original);
+  // Keep file contents and Git readers out of receipts and persisted plans.
+  function tracked(plan){
+    return Object.defineProperties(plan,{
+      history:{value:async item=>{
+        const previous=await history(item);
+        if(blob(previous,item.base.length)!==item.base)throw Error('Historical file object mismatch.');
+        return {before:rows(previous),after:head};
+      }},
+      confirm:{value:async()=>{
+        const fresh=await (refresh?refresh():read(roots[side],file));
+        if(fresh.base!==base||fresh.mode!==mode||fresh.binding!==binding||fresh.meta!==meta||sha(fresh.bytes)!==plan.version)
+          throw Error('File, metadata or Git base changed during comparison. Repeat files lines.');
+      }}
+    });
+  }
   if(anchored){
     if(!base||!commit)throw Error('Anchors require a tracked file and a known HEAD.');
     const plan=anchoredEdits(head,working,selection,existing,priorMapping);
@@ -122,7 +154,7 @@ export async function inspectLines(roots,[side,file,selection,...extra],read=obs
     const expected=existing?blob(plan.bytes,base.length):undefined;
     if(existing&&expected===base)throw Error('No independent anchored change to publish.');
     const span=digest(mapping.map(m=>working.slice(m.after,m.after+(existing?m.insert:m.remove))));
-    return {side,path:file,selection:plan.selection,commit,binding,base,mode,existing,version,outside,meta,span,
+    return tracked({side,path:file,selection:plan.selection,commit,binding,base,mode,existing,version,outside,meta,span,
       anchored:true,route:'split',reason:'anchored',mapping,lines,
       project(previous){
         if(!existing||!previous.anchored||!sameBase(previous,{commit,binding})||previous.base!==base||previous.mode!==mode||
@@ -131,10 +163,10 @@ export async function inspectLines(roots,[side,file,selection,...extra],read=obs
              ['baseAfter','insert','remove','context'].some(k=>m[k]!==mapping[i][k])))
           throw Error('HEAD, anchor context, metadata or another worktree line changed. Review again.');
         return expected;
-      }};
+      }});
   }
   const a=head.map(normalized),b=working.map(normalized);
-  const delta=base?lineChanges(a,b,{cells:2_000_000}):null;
+  const delta=base?lineChanges(a,b,{cells:2_000_000,narrow:true}):null;
   if(priorMapping){
     if(!delta)throw Error('Tracked file changed.');
     selected=existing?locateReplacements(delta,priorMapping):locateUnchanged(delta,priorMapping,a,b);
@@ -162,9 +194,10 @@ export async function inspectLines(roots,[side,file,selection,...extra],read=obs
     if(!changed&&a[origin-1]!==b[line-1])throw Error('Line mapping changed during review.');
     mapping.push({line,baseLine:origin,changed});
   }
-  const overlap=mapping.some(m=>!m.baseLine||m.changed!==existing);
+  const blockedLines=mapping.filter(m=>!m.baseLine||m.changed!==existing).map(m=>m.line);
+  const overlap=blockedLines.length>0;
   const lines=digest(mapping.map(({line,baseLine})=>[baseLine,head[baseLine-1],working[line-1]]));
-  return {...info,mapping,lines,route:overlap?'owner':'split',reason:overlap?
+  return tracked({...info,mapping,lines,...(overlap?{blockedLines}:{}),route:overlap?'owner':'split',reason:overlap?
     delta.mode==='enclosing'?'alignment-limit':existing?'not-a-replacement':'existing-change':
     existing?'existing-replacement':'disjoint',
     changes:ranges.slice(0,64),omitted:Math.max(0,ranges.length-64),
@@ -180,7 +213,7 @@ export async function inspectLines(roots,[side,file,selection,...extra],read=obs
       const expected=blob(Buffer.from(planned.join('')),base.length);
       if(expected===base)throw Error('No replacement to publish.');
       return expected;
-    }};
+    }});
 }
 
 const contacts=(db,side,name,who,now)=>db.sql('SELECT owner,tag,seq,expires FROM file_claims '+
@@ -196,20 +229,27 @@ function display(item,who){
     awaitingMe:item.state==='pending'&&owners.some(c=>c.owner===who)&&!accepted.includes(who)};
 }
 
-// Compare the repository lines, not the worktree coordinates. An earlier
-// insertion elsewhere may have shifted the same target under another owner.
-function sectionOverlap(a,b){
-  if(a.route!=='split'||b.route!=='split')return false;
-  if(a.anchored||b.anchored)return anchorOverlap(a,b);
-  if(a.base!==b.base)return true;
-  const selected=new Set(a.mapping.map(m=>m.baseLine));
-  return b.mapping.some(m=>selected.has(m.baseLine));
-}
-
 export function sectionList(db,who,now=Date.now(),targets){
   if(!table(db,'file_sections'))return [];
   const rows=db.sql('SELECT side,name,body FROM file_sections WHERE expires>? ORDER BY rowid').all(now);
+  return sectionViews(db,who,now,rows,targets);
+}
+
+// Poll only the inbox owner's active files. Approval, expiration and
+// registration identities are still checked against current contacts.
+export function incomingSections(db,who,sides,now){
+  if(!table(db,'file_sections'))return [];
+  const rows=db.sql(`SELECT s.side,s.name,s.body FROM file_sections s JOIN file_claims c USING(side,name)
+    WHERE c.owner=? AND s.requester<>? AND c.expires>? AND s.expires>? AND json_extract(s.body,'$.state')='pending'
+    ORDER BY s.rowid`).all(who,who,now,now);
+  return sectionViews(db,who,now,rows.filter(r=>sides.includes(r.side))).filter(item=>item.awaitingMe);
+}
+
+function sectionViews(db,who,now,rows,targets){
   return rows.flatMap(({side,name,body})=>{
+    // Legacy requests stay available for an explicit close by a participant,
+    // but never generate reminders, publishing dependencies or approval gates.
+    if(directPath(name))return [];
     if(targets&&!targets.some(f=>f.side===side&&key(f.path??f.relative)===name))return [];
     const item=JSON.parse(body);
     const proof=item.approval??item.pendingProof;
@@ -244,19 +284,62 @@ export function checkPendingFiles(roots,sections,read=readFile){
   }
 }
 
-export function linePreview(db,who,plan,now=Date.now()){
-  const owners=db&&table(db,'file_claims')?contacts(db,plan.side,key(plan.path),who,now):[];
+function requestBlock(db,who,plan,owners,at){
+  if(!owners.length||plan.route==='owner'&&owners.length!==1)
+    return {reason:'missing-owner',message:'Identify current file owners first. A whole-file handoff needs one other owner.'};
+  if(!db||!table(db,'file_sections'))return;
+  const previous=db.sql('SELECT id FROM file_sections WHERE side=? AND name=? AND requester=? AND expires>?')
+    .get(plan.side,key(plan.path),who,at);
+  if(previous)return {reason:'existing-request',id:previous.id,
+    message:'Check and close your previous request for this file first. '+previous.id};
+  if(db.sql('SELECT count(*) AS n FROM file_sections WHERE expires>?').get(at).n>=64)
+    return {reason:'request-limit',message:'Review outstanding file requests.'};
+}
+
+export async function linePreview(store,who,plan,now=Date.now){
+  if(plan.route==='direct')return plan;
+  // Separate read-only snapshots. Do not pin a database reader while Git
+  // resolves an old object. Recheck late changes just as registration does.
+  function sample(){
+    const at=now();
+    const read=db=>{
+      const owners=db&&table(db,'file_claims')?contacts(db,plan.side,key(plan.path),who,at):[];
+      const sections=db?sectionList(db,who,at,[plan]):[];
+      return {owners,sections,block:requestBlock(db,who,plan,owners,at)};
+    };
+    if(!store?.snapshot)return read(store);
+    const result=store.snapshot(read);
+    return Array.isArray(result)?read(null):result;
+  }
+  const initial=sample(),check=await sectionChecks(plan,initial.sections);
+  const {owners,sections,block}=initial.sections.some(s=>s.base!==plan.base)?sample():initial;
+  const {conflicts,mappedSections}=check(sections);
+  if(block)conflicts.unshift(block);
   const {outside,project,...summary}=plan;
-  return {...summary,owners,sections:db?sectionList(db,who,now,[plan]):[]};
+  return {...summary,owners,sections,conflicts,mappedSections,canRequest:!conflicts.length&&plan.route==='split',
+    ...(conflicts.length&&plan.route==='split'?{route:'blocked',reason:conflicts[0].reason}:{})};
+}
+
+async function checkOtherSections(db,who,plan,now,exclude){
+  const live=at=>sectionList(db,who,at,[plan]).filter(other=>other.id!==exclude);
+  const check=await sectionChecks(plan,live(now()));
+  return at=>{
+    const {conflicts,mappedSections}=check(live(at));
+    if(conflicts.length)throw Error(conflicts.map(c=>c.message).join('\n'));
+    return mappedSections;
+  };
 }
 
 // Recompute previously agreed one-for-one replacements. A shifted
 // worktree line is usable only when it maps to the very same HEAD line.
+function lineError(baseLine,reason){
+  return Object.assign(Error('HEAD line '+baseLine+': '+reason+' Inspect the diff before proposing again.'),{baseLine});
+}
 function locateReplacements(delta,mapping){
-  if(delta.mode!=='ranges')throw Error('No exact line alignment.');
   return mapping.map(({baseLine})=>{
-    const range=delta.ranges.find(r=>baseLine>=r.oldStart&&baseLine<r.oldStart+r.oldCount);
-    if(!range||range.oldCount!==range.newCount)throw Error('A protected replacement was deleted, reverted or merged.');
+    const range=delta.ranges?.find(r=>baseLine>=r.oldStart&&baseLine<r.oldStart+r.oldCount);
+    if(range&&delta.mode==='enclosing')throw lineError(baseLine,'Exact alignment exceeded the comparison budget.');
+    if(!range||range.oldCount!==range.newCount)throw lineError(baseLine,'Protected replacement deleted, reverted or merged.');
     return range.newStart+baseLine-range.oldStart;
   });
 }
@@ -264,8 +347,6 @@ function locateReplacements(delta,mapping){
 // Pending lines name the unchanged row in the Git blob. Never infer a
 // line's identity by searching for similar text elsewhere in the file.
 function locateUnchanged(delta,mapping,a,b){
-  if(delta.mode!=='ranges'&&!(delta.mode==='unavailable'&&a.length===b.length&&a.every((s,i)=>s===b[i])))
-    throw Error('No exact line alignment. Inspect the new diff and propose again.');
   const selected=new Map(mapping.map(m=>[a[m.baseLine-1],0]));
   for(const line of a)if(selected.has(line))selected.set(line,selected.get(line)+1);
   for(const line of b)if(selected.has(line))selected.set(line,selected.get(line)+1);
@@ -273,11 +354,12 @@ function locateUnchanged(delta,mapping,a,b){
     let line=baseLine;
     for(const r of delta.ranges??[]){
       if(baseLine<r.oldStart)break;
-      if(baseLine<r.oldStart+r.oldCount)throw Error('Requested HEAD line '+baseLine+' was changed or deleted. Inspect and propose again.');
+      if(baseLine<r.oldStart+r.oldCount)throw lineError(baseLine,delta.mode==='enclosing'?
+        'Exact alignment exceeded the comparison budget.':'Requested line changed or deleted.');
       line+=r.newCount-r.oldCount;
     }
     if(a[baseLine-1]!==b[line-1]||selected.get(a[baseLine-1])!==2)
-      throw Error('Ambiguous or repeated HEAD line '+baseLine+'. Inspect and propose again.');
+      throw lineError(baseLine,'Ambiguous or repeated content.');
     return line;
   });
 }
@@ -314,19 +396,21 @@ async function recheckPending(db,roots,item,saved,read,now){
   const {id,side,path:file,pendingProof:proof}=item;
   if(item.route!=='split'||!item.binding||!proof?.contacts||!item.lines)
     throw Error('Pending remapping needs a tracked split and an original registration proof. Review and propose again.');
-  const snapshot=await read(roots[side],file);
-  checkBase(item,snapshot);
   const current=await inspectLines(roots,[side,file,item.selection,...(item.existing?['--existing']:[])],
-    async()=>snapshot,item.mapping);
+    async(root,path)=>{
+      const snapshot=await read(root,path);
+      checkBase(item,snapshot);
+      return snapshot;
+    },item.mapping);
   if(current.route!=='split'||current.lines!==item.lines||current.span!==item.span||
      item.existing&&current.project(current)!==proof.expected)
     throw Error('Target lines, line endings, anchor context or projected object changed. Review and propose again.');
+  const checkOthers=await checkOtherSections(db,item.requester,current,now,id);
   return db.transaction(()=>{
     const at=now(),row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
     if(row?.body!==saved.body)throw Error('The pending request changed or expired during review.');
     const owners=renewedOwners(db,item,at,proof.contacts);
-    const overlap=sectionList(db,item.requester,at,[item]).some(other=>other.id!==id&&sectionOverlap(current,other));
-    if(overlap)throw Error('Overlapping request. Coordinate the affected HEAD lines first.');
+    checkOthers(at);
     const previous=item.selection;
     const changed=current.version!==item.version||stringify(item.owners)!==stringify(owners);
     const cleared=changed?item.accepted.length:0;
@@ -339,11 +423,13 @@ async function recheckPending(db,roots,item,saved,read,now){
   });
 }
 
-async function recheckOne(db,roots,who,id,read,now){
+async function recheckOne(db,roots,who,id,read,now,detail){
   const saved=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,now());
   const item=saved&&JSON.parse(saved.body);
   if(!item||item.requester!==who&&!(item.state==='pending'&&item.owners.some(o=>o.owner===who)))
     throw Error('Unknown, expired or foreign section.');
+  if(directPath(item.path))return {id,...directEdit(roots,item.side,item.path),state:'not-required'};
+  Object.assign(detail,{side:item.side,path:item.path,selection:item.selection});
   if(item.state==='pending')return recheckPending(db,roots,item,saved,read,now);
   const {side,path:file,approval}=item;
   if(item.state!=='reviewed'||item.route!=='split'||!item.expected||!approval?.commit||!approval.lines||
@@ -369,9 +455,12 @@ async function recheckSections(db,roots,who,ids,read,now){
   let next=0;
   async function run(){
     while(next<ids.length){
-      const id=ids[next++];
-      try{checked.push(await recheckOne(db,roots,who,id,read,now));}
-      catch(error){conflicts.push({id,reason:error.message.slice(0,256)});}
+      const id=ids[next++],detail={id};
+      try{checked.push(await recheckOne(db,roots,who,id,read,now,detail));}
+      catch(error){
+        if(error.baseLine)detail.baseLine=error.baseLine;
+        conflicts.push({...detail,reason:error.message.slice(0,256)});
+      }
     }
   }
   await Promise.all([run(),run()]);
@@ -396,27 +485,26 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     if(args.length!==5||flag!=='--tag'||!/^[\p{L}\p{N}_.-]{1,48}$/u.test(tag))
       throw Error('Use files propose <role> <file> <lines> --tag <short task>.');
     const plan=await inspectLines(roots,[side,file,selection,...(existing?['--existing']:[])],read);
+    if(plan.route==='direct')return plan;
     if(splitOnly&&plan.route!=='split')
-      throw Error('Cannot split this selection ('+plan.reason+'). Check files lines before coordinating with the owner. No request created.');
+      throw Error('Cannot split this selection ('+plan.reason+') on '+side+'/'+file+' at working lines '+
+        (plan.blockedLines?.join(',')??selection)+'. Check files lines before coordinating with the owner. No request created.');
     if(existing&&plan.route!=='split')throw Error('An existing split requires only one-for-one replacements on tracked lines.');
     const name=key(file);
     const expected=plan.binding&&existing?plan.project(plan):undefined;
+    const checkOthers=await checkOtherSections(db,who,plan,now);
     return db.transaction(()=>{
       const at=now(),owners=contacts(db,side,name,who,at);
-      if(!owners.length||plan.route==='owner'&&owners.length!==1)
-        throw Error('Identify current file owners first. A whole-file handoff needs one other owner.');
+      const block=requestBlock(db,who,plan,owners,at);
+      if(block)throw Error(block.message);
+      const mappedSections=checkOthers(at);
       db.sql('DELETE FROM file_sections WHERE expires<=?').run(at);
-      if(db.sql('SELECT 1 FROM file_sections WHERE side=? AND name=? AND requester=?').get(side,name,who))
-        throw Error('Check and close your previous request for this file first.');
-      if(db.sql('SELECT count(*) AS n FROM file_sections').get().n>=64)throw Error('Review outstanding file requests.');
-      if(sectionList(db,who,at,[plan]).some(other=>sectionOverlap(plan,other)))
-        throw Error('Overlapping file request or anchor context. Coordinate the existing section first.');
       const expires=Math.min(at+86400000,...owners.map(c=>c.expires));
       const item={...plan,id:randomUUID(),requester:who,tag,owners,accepted:[],expires,state:'pending'};
       if(plan.route==='split'&&plan.binding)item.pendingProof={contacts:registrationKeys(db,item,true),expected};
       db.sql('INSERT INTO file_sections(id,side,name,requester,expires,body) VALUES(?,?,?,?,?,?)')
         .run(item.id,side,name,who,expires,stringify(item));
-      return display(item,who);
+      return {...display(item,who),mappedSections};
     });
   }
   const [id]=args;
@@ -438,6 +526,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     return {id,closed:true};
   }
   const {side,path:file,selection}=original;
+  if(directPath(file))return {id,...directEdit(roots,side,file),state:'not-required'};
   const applied=original.anchored&&action==='review'&&!original.existing;
   const current=await inspectLines(roots,[side,file,applied?appliedSelection(original.mapping):selection,
     ...(applied||original.existing?['--existing']:[])],async(root,path)=>{
@@ -449,6 +538,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
       }
       return observed;
     });
+  const checkOthers=action==='accept'?await checkOtherSections(db,who,current,now,id):null;
   return db.transaction(()=>{
     const item=lookup();
     if(item.requester!==original.requester||item.selection!==original.selection||item.version!==original.version||
@@ -460,8 +550,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
         'Check registration continuity with files recheck '+id+'.':'Review and propose again.'));
     if(action==='accept'){
       if(item.state!=='pending'||item.accepted.includes(who))throw Error('Already answered.');
-      if(sectionList(db,who,now(),[item]).some(other=>other.id!==id&&sectionOverlap(item,other)))
-        throw Error('Overlapping request. Coordinate the affected HEAD lines first.');
+      checkOthers(now());
       checkBase(item,current);
       if(current.version!==item.version||current.route!==item.route||item.anchored&&current.lines!==item.lines)
         throw Error('Selected file section changed since proposal. Review and propose again.');

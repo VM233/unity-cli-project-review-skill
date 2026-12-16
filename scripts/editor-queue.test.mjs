@@ -34,9 +34,10 @@ function fixture(t,paired=false,options={},files){
   t.mock.method(fs,'lstatSync',(file,...args)=>{
     if(files&&[...files.keys()].some(name=>name.startsWith(file+path.sep)))
       return {isSymbolicLink:()=>false,isDirectory:()=>true};
-    if(dirs.includes(path.dirname(file)))return {
-      isDirectory:()=>['Assets','Packages','ProjectSettings'].includes(path.basename(file)),isSymbolicLink:()=>false
-    };
+    if(dirs.includes(path.dirname(file))&&!files?.has(file)){
+      if(['README.md','Notes.txt'].includes(path.basename(file)))return;
+      return {isDirectory:()=>['Assets','Packages','ProjectSettings','Docs','Tools'].includes(path.basename(file)),isSymbolicLink:()=>false};
+    }
     if(files?.has(file))return {isSymbolicLink:()=>false,isFile:()=>true,nlink:1,mode:420,size:Buffer.byteLength(files.get(file))};
     if(files&&args[0]?.throwIfNoEntry===false&&dirs.some(root=>file.startsWith(root+path.sep)))return;
     return stat(file,...args);
@@ -6532,6 +6533,80 @@ test('batch revocation during preflight is final, but publication which won the 
       assert.equal(db.read(patch).state,'review');
     }
   }
+});
+
+test('direct edits skip the database, file approvals and Editor even with a busy queue',async t=>{
+  const {api,db}=fixture(t,true);
+  const output=[],warnings=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',s=>warnings.push(s));
+  const deny=()=>assert.fail('Direct path touched the queue');
+  const blocked={snapshot:deny,transaction:deny,sql:deny};
+  t.mock.method(api.Queue,'snapshot',deny);
+  for(const file of ['Docs/Tests/Results.md','Docs/Evidence.json','Tools/Validation.mjs','README.md','Notes.txt']){
+    for(const args of [['lines','left',file,'42'],['claim','left','--tag','parallel','--lines','42',file],
+      ['propose','left',file,'42','--tag','parallel','--existing']]){
+      assert.equal(await api.main(['files',...args],blocked),0);
+      const reply=output.pop();
+      assert.equal(reply.route,'direct');
+      assert.equal(reply.approval,false);
+      assert.equal(reply.registration,false);
+      assert.equal(reply.editorTicket,false);
+      assert.equal(reply.id,undefined);
+    }
+    for(const action of ['claim','share']){
+      assert.equal(await api.main(['files',action,'both','--tag','parallel',file],blocked),0);
+      const result=output.pop();
+      assert.deepEqual(result.direct.map(r=>r.side),['left','right']);
+      assert.deepEqual(result.changed,[]);
+      assert.deepEqual(result.conflicts,[]);
+    }
+  }
+  assert.equal(db.list().length,0);
+  assert.equal(warnings.length,25);
+  assert.ok(warnings.every(w=>w.includes('Direct edit')));
+});
+
+test('inactive document contacts and requests do not interrupt an Editor owner or transfer approval',async t=>{
+  const {api,db,runtime}=fixture(t,true),doc='Docs/Census.md',name=doc.toLowerCase();
+  const expires=Date.now()+60000,log=[];
+  const request={id:'legacy',side:'left',path:doc,requester:'older',selection:'1',route:'split',
+    state:'pending',owners:[{owner:api.owner,tag:'table',seq:null,expires}],accepted:[],expires};
+  db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run('left',name,doc,api.owner,'table',expires);
+  db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run('right',name,doc,'peer','table',expires);
+  db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(request.id,'left',name,'older',expires,JSON.stringify(request));
+  const before=()=>db.sql('SELECT * FROM file_sections').all();
+  const old=before();
+  t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
+  t.mock.method(console,'error',()=>{});
+  assert.equal(await api.main(['files','pending'],db),0);
+  assert.deepEqual(log.pop(),[]);
+  assert.equal(await api.main(['reviews','watch','--mine','0'],db),0);
+  assert.equal(log.pop().waitReason,'idle');
+  assert.equal(await api.main(['files','accept',request.id],db),0);
+  assert.equal(log.pop().state,'not-required');
+  assert.equal(await api.main(['files','recheck',request.id],db),0);
+  assert.equal(log.pop().checked[0].route,'direct');
+  const writer=await api.beginWrite(db,3,()=>runtime.refreshState());
+  assert.equal(writer.fileNotice,undefined);
+  db.releaseWrite(writer.id);
+  assert.deepEqual(before(),old);
+  assert.equal(db.sql('SELECT COUNT(*) AS n FROM file_claims').get().n,2);
+});
+
+test('document paths cannot disguise Unity inputs, aliases or conflicts in a mixed claim',async t=>{
+  const {db,projects}=fixture(t,true);
+  const inputs=['Assets/Docs/Rules.md','Packages/Example/Readme.md','ProjectSettings/Tools/Settings.json'];
+  const actions=(who,...args)=>fileCommand(db,projects,who,args);
+  await actions('author','claim','right',...inputs);
+  const mixed=await actions('peer','claim','both','Docs/Rules.md',...inputs,'Tools/Check.mjs','Assets/Other.cs');
+  assert.equal(mixed.direct.length,4);
+  assert.deepEqual(mixed.changed.map(c=>c.path),['Assets/Other.cs','Assets/Other.cs']);
+  assert.deepEqual(mixed.conflicts.map(c=>c.path),inputs);
+  assert.deepEqual(mixed.sectionOptions.map(c=>c.path),inputs);
+  assert.equal(db.sql('SELECT count(*) n FROM file_claims').get().n,5);
+  for(const file of ['Docs/../Assets/Config.md','Tools/.git/HEAD','../README.md','Docs/Unsafe.md:alt','Docs//Bad.txt'])
+    await assert.rejects(actions('peer','claim','left',file),/exact/);
 });
 
 test('files claim --lines validates the requested section before any whole-file registration',async t=>{

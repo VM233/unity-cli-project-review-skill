@@ -448,6 +448,27 @@ for(const phase of ['running','finishing'])test('pending file requests can end j
   assert.equal(log[2].state,phase);
 });
 
+test('a single ticket status reads only the active recipient inbox once',async t=>{
+  const {db,api,id}=fixture(t);
+  const expires=Date.now()+60000,outputs=[];
+  for(let i=0;i<64;i++){
+    const path=(i===1?'Docs/':'Assets/')+'Entry'+i+'.md',name=path.toLowerCase(),who=i<2?owner:'peer'+i;
+    const item={id:'ask'+i,side:'one',path,requester:'waiting',selection:'2',state:'pending',
+      owners:[{owner:who,tag:'unit',seq:null,expires}],accepted:[],expires};
+    db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run('one',name,path,who,'unit',expires);
+    db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(item.id,'one',name,item.requester,expires,JSON.stringify(item));
+  }
+  t.mock.method(console,'log',s=>outputs.push(JSON.parse(s)));
+  t.mock.method(console,'error',()=>{});
+  const sql=t.mock.method(db,'sql');
+  assert.equal(await api.main(['status',id],db),0);
+  assert.deepEqual(outputs[0].sectionRequests.map(s=>s.id),['ask0']);
+  const queries=sql.mock.calls.map(c=>c.arguments[0]);
+  assert.equal(queries.filter(q=>q.includes('JOIN file_claims c USING(side,name)')).length,1);
+  assert.equal(queries.filter(q=>q.startsWith('SELECT owner,tag,seq,expires FROM file_claims')).length,1);
+  assert.equal(queries.filter(q=>q.startsWith('SELECT side,name,body FROM file_sections')).length,0);
+});
+
 for(const mode of ['new','changed','accepted','expired','not my claim','owner changed','cross-side','none'])
 test('group watch surfaces the current inbox across a run of tickets: '+mode,async t=>{
   const {db,api,id,next}=fixture(t);

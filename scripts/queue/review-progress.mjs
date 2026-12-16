@@ -1,7 +1,7 @@
 // A local inbox. Do not mistake a timeout, a missing worker or a stale
 // report for evidence that a conversation has been abandoned.
 import {resumeCandidate} from './listener-recovery.mjs';
-import {sectionList} from './file-sections.mjs';
+import {incomingSections} from './file-sections.mjs';
 import {restartAdvice} from './review-resolution.mjs';
 import {repairInfo} from './migration-repair.mjs';
 
@@ -29,13 +29,7 @@ export function reviewView(db,row,roles,who,now=Date.now()){
 }
 
 export function pendingSections(db,who,sides){
-  // Most long-running waits have no requests. Do not deserialize every
-  // unrelated agreement on each poll.
-  const at=Date.now();
-  if(!has(db,'file_sections')||!db.sql(`SELECT 1 FROM file_sections s JOIN file_claims c USING(side,name)
-    WHERE c.owner=? AND s.requester<>? AND c.expires>? AND s.expires>? AND json_extract(s.body,'$.state')='pending'
-    LIMIT 1`).get(who,who,at,at))return;
-  const pending=sectionList(db,who,at).filter(r=>r.awaitingMe&&sides.includes(r.side))
+  const pending=incomingSections(db,who,sides,Date.now())
     .map(({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision})=>
       ({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision}));
   if(!pending.length)return;
