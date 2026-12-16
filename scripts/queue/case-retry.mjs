@@ -175,22 +175,52 @@ export function caseReview(db,id,binding,history=false){
   // Read only the original owner's bounded queue history on explicit request.
   // Correlation spans loads, while eligibility for a retry never does.
   const older=db.sql("SELECT id,seq,state,version FROM jobs WHERE owner=? AND kind='script' AND state='failed' "+
-    "AND finished BETWEEN ? AND ? AND seq<>? AND instr(output,'[ForcedWait]')>0 ORDER BY finished DESC LIMIT 64")
+    "AND finished BETWEEN ? AND ? AND seq<>? AND (instr(output,'[ForcedWait]')>0 OR instr(errors,'[ForcedWait]')>0) "+
+    "ORDER BY finished DESC,seq DESC LIMIT 64")
     .all(row.owner,row.started-86400000,row.started,row.seq);
   for(const prior of older){
     const other=db.testEntry(prior.id);
     if(!entry.binding||other?.casePlan?.entry!==view.entry||other.binding!==entry.binding)continue;
     const earlier=receipt(db,prior);
-    if(!earlier.summary)continue;
-    const previous=caseWaits(earlier.summary,earlier.rows);
+    const previous=caseWaits(earlier.summary,earlier.rows,earlier.result.errors);
     for(const current of waits)for(const w of previous){
-      if(current.site!==w.site||current.operation!==w.operation||current.detail!==w.detail||
-         current.resource!==w.resource||current.related?.length>=8)continue;
-      (current.related??=[]).push({seq:prior.seq,key:w.key,elapsedMs:w.elapsedMs,request:w.request,
-        sameLoad:row.state==='stale'?null:sameLoad(entry,row.version,other,prior.version)});
+      if(current.site!==w.site||current.operation!==w.operation||current.resource!==w.resource)continue;
+      const bucket=current.detail===w.detail?'related':'otherDetails';
+      if(current[bucket]?.length>=8)continue;
+      const diagnostic=!summary||!earlier.summary;
+      (current[bucket]??=[]).push({seq:prior.seq,key:w.key,elapsedMs:w.elapsedMs,request:w.request,
+        ...(bucket==='otherDetails'?{detail:w.detail}:{}),...(!earlier.summary?{evidence:'diagnostic-stderr'}:{}),
+        sameLoad:diagnostic?null:sameLoad(entry,row.version,other,prior.version)});
     }
   }
   return view;
+}
+
+// Compare retained reservations with the submission window. Two independent
+// jobs can overlap. Do not add their wall times or infer why admission waited.
+function ticketTiming(row,cases,retained,scopeName){
+  const elapsed=(from,to)=>from!=null&&to!=null&&to>=from?to-from:null;
+  const submittedToStartMs=elapsed(row.created,row.started);
+  const priorReservations=[];
+  let coveredMs=0,end=row.created;
+  if(submittedToStartMs!=null)for(const job of retained){
+    if(job.started==null)continue;
+    const a=Math.max(row.created,job.started),b=Math.min(row.started,job.finished??row.started);
+    if(b<=a)continue;
+    coveredMs+=Math.max(0,b-Math.max(a,end));
+    end=Math.max(end,b);
+    priorReservations.push({seq:job.seq,kind:job.kind,editors:scopeName(job.mask),overlapMs:b-a});
+  }
+  const longestGaps=[];
+  for(let i=1;i<cases.length;i++){
+    const prior=cases[i-1],current=cases[i],ms=elapsed(prior.observed,current.observed);
+    if(ms!=null)longestGaps.push({from:prior.name,to:current.name,ms});
+  }
+  return {submittedToStartMs,startToFinishMs:elapsed(row.started,row.finished),
+    startToFirstReportMs:elapsed(row.started,cases[0]?.observed),
+    lastReportToFinishMs:elapsed(cases.at(-1)?.observed,row.finished),
+    beforeStart:submittedToStartMs==null?null:{priorReservations,coveredMs,uncoveredMs:submittedToStartMs-coveredMs},
+    longestGaps:longestGaps.sort((a,b)=>b.ms-a.ms).slice(0,5)};
 }
 
 // Only on an explicit owner read. The gap between two reports can include
@@ -204,10 +234,12 @@ export function caseLoad(db,id,binding,keys,scopeName,verificationInfo,partial){
   if(keys.length>128||new Set(keys).size!==keys.length||keys.some(k=>!cases.some(r=>r.name===k)))
     throw Error('Select distinct cases already reported by this ticket.');
   const finished=partial?row.finished:null;
-  const retained=db.sql(`SELECT j.seq,j.started,j.finished,p.began,p.ended FROM jobs j
+  const retained=db.sql(`SELECT j.seq,j.kind,j.mask,j.started,j.finished,p.began,p.ended FROM jobs j
     LEFT JOIN test_preparations p USING(id)
-    WHERE j.id<>? AND j.created<=? AND (j.finished IS NULL OR j.finished>=?) ORDER BY j.seq`)
-    .all(id,finished??cases.at(-1)?.observed??row.started,row.started);
+    WHERE j.id<>? AND j.created<=? AND (j.finished IS NULL OR j.finished>=?) ORDER BY j.started,j.seq`)
+    .all(id,finished??cases.at(-1)?.observed??row.started,row.created);
+  const timing=ticketTiming(row,cases,retained,scopeName);
+  retained.sort((a,b)=>a.seq-b.seq);
   const interval=(prior,to)=>{
     const from=prior?.observed??row.started;
     if(from==null||from>to)return null;
@@ -230,10 +262,10 @@ export function caseLoad(db,id,binding,keys,scopeName,verificationInfo,partial){
         sincePrevious:sameRunner?{elapsedMs:Math.round(c.at-prior.at),
           runnerCpuMs:c.cpu!=null&&prior.cpu!=null&&c.cpu>=prior.cpu?(c.cpu-prior.cpu)/1000:null}:null}:null});
   }
-  return {after:verificationInfo(db.verification(id)),observations,
+  return {after:verificationInfo(db.verification(id)),timing,observations,
     afterLastReport:finished!=null?{ticketFinished:finished,retainedInterval:interval(cases.at(-1),finished)}:undefined,
     note:'Samples are taken at report boundaries only. Retained intervals use local ticket history. '+
-      'Reservations, recent grants and queued jobs do not measure Editor or machine CPU.'};
+      'Other reservations can be independent. Gaps include setup or teardown. Neither measures CPU or proves blocking.'};
 }
 
 export function retryScope(db,spec,binding,current){

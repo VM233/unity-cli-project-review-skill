@@ -5476,6 +5476,58 @@ test('case exit rejects missing and unexpected reports even with a zero exit or 
   }
 });
 
+test('case load separates submission, first report and restoration without double-counting independent reservations',async t=>{
+  const {db,api,log,fail}=retryFixture(t);
+  const added=[];
+  for(const who of ['A','B','C']){
+    const id=startBatch(db,'compile',who==='B'?2:1,who);
+    db.complete(id,'succeeded',{code:0});
+    added.push(id);
+  }
+  const row=await fail();
+  const set=(id,start,end)=>db.sql('UPDATE jobs SET created=?,started=?,finished=? WHERE id=?').run(start-100,start,end,id);
+  set(added[0],90,145);
+  set(added[1],140,170);
+  set(added[2],180,195);
+  set(row.id,200,350);
+  for(const [name,ms] of [['alpha',220],['beta',250],['gamma',330]])
+    db.sql('UPDATE test_cases SET observed=? WHERE id=? AND name=?').run(ms,row.id,name);
+  await api.main(['cases',row.id,'--load','beta'],db);
+  const {timing,observations}=log.at(-1).load;
+  assert.deepEqual(timing,{submittedToStartMs:100,startToFinishMs:150,startToFirstReportMs:20,lastReportToFinishMs:20,
+    beforeStart:{priorReservations:[
+      {seq:1,kind:'compile',editors:'left',overlapMs:45},
+      {seq:2,kind:'compile',editors:'right',overlapMs:30},
+      {seq:3,kind:'compile',editors:'left',overlapMs:15}],
+      coveredMs:85,uncoveredMs:15},
+    longestGaps:[{from:'beta',to:'gamma',ms:80},{from:'alpha',to:'beta',ms:30}]});
+  assert.deepEqual(observations.map(r=>r.key),['beta']);
+  assert.deepEqual(observations[0].retainedInterval.reservations,[]);
+});
+
+test('case load keeps different wait details and incomplete stderr evidence separate from exact matches',async t=>{
+  const {run,fail,review,suite,wait,change}=retryFixture(t);
+  const exact=await fail();
+  const earlier=await run(suite,publish=>{
+    publish('beta',false);
+    return {code:1,output:'Running beta',errors:'beta '+wait(224).replace('detail=12','detail=4')+' private'};
+  });
+  await run(suite,publish=>{
+    publish('beta',false);
+    return {code:1,errors:'beta '+wait(205).replace('resource=0','resource=2')};
+  });
+  change();
+  const row=await fail();
+  const result=await review(row.id);
+  const [w]=result.forcedWaits;
+  assert.deepEqual(w.related,[{seq:exact.seq,key:'beta',elapsedMs:201,request:'1',sameLoad:false}]);
+  assert.deepEqual(w.otherDetails,[{seq:earlier.seq,key:'beta',elapsedMs:224,request:'1',detail:'4',
+    evidence:'diagnostic-stderr',sameLoad:null}]);
+  assert.deepEqual(result.retryKeys,['beta']);
+  assert.doesNotMatch(JSON.stringify(result),/private/);
+  assert.equal((await review(earlier.id)).retryKeys,undefined);
+});
+
 test('case load separates pending work from overlap and reports the actual follow-latest scope',async t=>{
   const {api,db,log,run,suite}=retryFixture(t);
   let now=Date.now();
