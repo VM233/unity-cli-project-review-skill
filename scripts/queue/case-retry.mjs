@@ -1,6 +1,7 @@
 // An owner can ask for a smaller, separate run. Never convert evidence
 // from a different load (or an interrupted suite) into a passing result.
 import {caseResults} from './test-notices.mjs';
+import {validSource} from './repeated-exceptions.mjs';
 
 export const failedCasesReason=count=>'Failed cases: '+count+'. See caseResults.';
 
@@ -47,6 +48,48 @@ function sameLoad(entry,version,previous,previousVersion){
     entry.casePlan.entry===previous.casePlan?.entry&&!!version&&version===previousVersion;
 }
 
+// Completed suites may contain cases without a project contact. Keep a
+// runner's explicit association separate from the immutable verdict and
+// never override a declared stage (even if that stage did not fail).
+function unboundCases(db,row,entry,summary,binding){
+  if(row.kind!=='script'||row.state!=='failed'||!entry?.casePlan||entry.binding!==binding||
+     !entry.signature||!row.version||db.window(row.id)?.pending!==0||!summary||summary.interrupted||
+     summary.remaining.length||db.sql('SELECT 1 FROM review_events WHERE id=?').get(row.id))return [];
+  return summary.reports.filter(r=>!r.passed&&!Object.hasOwn(entry.casePlan.cases,r.key)).map(r=>r.key);
+}
+
+export function linkCases(db,id,args,binding,masks){
+  const remove=args[0]==='--remove';
+  const [side,path,contact]=args,keys=args.slice(remove?1:3,-1);
+  if(!id||args.at(-1)!=='--verified'||keys.length<1||keys.length>64||new Set(keys).size!==keys.length||
+     !remove&&(!Object.hasOwn(masks,side)||!validSource(path)||!/^[a-f0-9]{16}$/.test(contact))||
+     process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+    throw Error('Use link-cases <own failed ticket> <role> <Assets/file.cs> <current owner> <cases...> --verified or --remove <cases...> --verified.');
+  return db.transaction(()=>{
+    const row=db.mine(id),now=Date.now();
+    if(remove){
+      for(const key of keys)if(!db.sql('DELETE FROM test_case_contacts WHERE id=? AND name=?').run(id,key).changes)
+        throw Error('No matching case link. Check cases before removing.');
+      return {seq:row.seq,removed:keys};
+    }
+    const entry=db.testEntry(id);
+    const eligible=unboundCases(db,row,entry,receipt(db,row).summary,binding);
+    if(!(masks[side]&row.mask)||keys.some(k=>!eligible.includes(k)))
+      throw Error('Only completed failures without a registered contact rule in this test scope can be linked.');
+    const name=path.toLowerCase();
+    const claim=db.sql('SELECT tag FROM file_claims WHERE side=? AND name=? AND path=? AND owner=? AND expires>?')
+      .get(side,name,path,contact,now);
+    if(!claim)throw Error('Check the current exact source registration with files check before linking.');
+    for(const key of keys){
+      const result=db.sql(`INSERT OR IGNORE INTO test_case_contacts
+        SELECT id,name,?,?,?,?,?,? FROM test_cases WHERE id=? AND name=? AND passed=0 AND files='[]' AND observed>?`)
+        .run(side,name,contact,path,claim.tag,now,id,key,now-86400000);
+      if(!result.changes)throw Error('Case contact already set or older than 24 hours. Check cases first.');
+    }
+    return {seq:row.seq,side,path,contact,linked:keys};
+  });
+}
+
 export function caseReview(db,id,binding,history=false){
   const row=db.mine(id),entry=db.testEntry(id);
   if(row.kind!=='script'||!entry?.casePlan)throw Error('Expected your own script ticket with reported cases.');
@@ -65,6 +108,14 @@ export function caseReview(db,id,binding,history=false){
     view.blocked='Check interrupted work, whole-test evidence or restoration before a new run.';
   else view.retryKeys=failed;
   if(!history||!['failed','stale'].includes(row.state)||!failed.length)return view;
+  const unbound=unboundCases(db,row,entry,summary,binding);
+  if(unbound.length){
+    const links=db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='test_case_contacts'").get()?
+      db.sql('SELECT name AS key,side,path,contact FROM test_case_contacts WHERE id=? ORDER BY name').all(id):[];
+    if(links.length)view.caseContacts=links;
+    const unmapped=unbound.filter(k=>!links.some(r=>r.key===k));
+    if(unmapped.length)view.unmappedFailures=unmapped;
+  }
   const waits=caseWaits(summary,rows,summary?undefined:db.result(id).errors);
   if(!waits.length)return view;
   view.forcedWaits=waits;

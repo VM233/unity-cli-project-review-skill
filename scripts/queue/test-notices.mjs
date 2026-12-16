@@ -1,5 +1,5 @@
-// Share case names only through a registered project binding. A declaration
-// identifies a contact point, never causality, ownership or permission to edit.
+// Registered case rules and explicit local runner reviews identify
+// contact points, never causality, ownership or permission to edit.
 import {createHash} from 'node:crypto';
 import {validSource,exceptionReader,sourceHint} from './repeated-exceptions.mjs';
 
@@ -196,6 +196,29 @@ export function testNotices(db,sides,who,now=Date.now()){
     if(!row.passed){
       const files=JSON.parse(row.files);
       publish(row,files,{kind:'case',entry:row.entry,key:row.name,stage:files[0]?.stage});
+    }
+  }
+  // A reviewed association is visible only to its runner and the named
+  // active registration. A later settled pass clears just that suite/key.
+  if(has(db,'test_case_contacts')){
+    const links=db.sql(`SELECT j.seq,j.owner,j.state,c.entry,c.name,l.side,l.path,l.contact,l.linked
+      FROM test_case_contacts l JOIN test_cases c USING(id,name) JOIN jobs j USING(id)
+      JOIN file_claims f ON f.side=l.side AND f.name=l.source AND f.owner=l.contact
+      WHERE (l.contact=? OR j.owner=?) AND f.path=l.path AND f.tag IS l.tag AND f.expires>?
+        AND j.state='failed' AND c.passed=0 AND c.observed>?
+        AND NOT EXISTS(SELECT 1 FROM test_cases n JOIN jobs next ON n.id=next.id
+          WHERE n.entry=c.entry AND n.name=c.name AND next.state IN ('succeeded','failed')
+          AND (n.observed>c.observed OR n.observed=c.observed AND next.seq>j.seq)
+          AND (n.passed=1 OR n.files<>'[]'))
+      ORDER BY c.observed DESC,j.seq DESC`).all(who,who,now,since);
+    for(const row of links){
+      if(!sides.includes(row.side))continue;
+      const key=JSON.stringify([row.entry,row.name,row.side,row.path,row.contact]);
+      if(seen.has(key))continue;
+      seen.add(key);
+      output.push({seq:row.seq,state:row.state,ranByMe:row.owner===who,mine:row.contact===who,kind:'case',
+        association:'runner-reviewed',linkedAt:row.linked,entry:row.entry,key:row.name,
+        files:[{side:row.side,path:row.path,contacts:[row.contact]}]});
     }
   }
   // A single complete stack is provisional and visible only to the runner

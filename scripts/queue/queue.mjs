@@ -24,7 +24,7 @@ import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,f
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {inputTrace,inputChanges} from './test-inputs.mjs';
-import {caseReview,retryScope,failedCasesReason} from './case-retry.mjs';
+import {caseReview,retryScope,failedCasesReason,linkCases} from './case-retry.mjs';
 import {caseResults,recordCase,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
 import {burstPreflight,burstSince,burstMessage,testBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
@@ -1516,6 +1516,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'run|submit compile [scope] [--isolated] | probe [scope] | [verify <scope>] script <Tools file> [args...] '+Object.keys(actions).filter(k=>k!=='script').join(' ')+'\n'+
         'During your final compile or listener restoration, queue distinct tests separately. Each keeps its own position and checks.\n'+
         'review-entry <own ticket> <queued SHA256> <observed SHA256> --verified (inspect status first, keep position, then wait)\n'+
+        'link-cases <own failed ticket> <role> <Assets/file.cs> <current owner> <cases...> --verified | link-cases <id> --remove <cases...> --verified\n'+
         'cases <own ticket id> | run|submit verify <scope> --retry-cases <own failed id> script <file> [setup...] <retryKeys...> (same load only)\n'+
         'run|submit verify <scope> --unless-repeat <failed sequence> <registered Play test> (skip only on identical confirmed load)\n'+
         'run|submit verify <scope> --after <finish id> <test> (exact active finish required, otherwise no submission)\n'+
@@ -1655,16 +1656,22 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if((!files&&!ticket)||args.length>(files?1:2)||!/^\d+$/.test(seconds)||Number(seconds)>86400)
         throw Error(files?'Use files watch [seconds in 0..86400].':'Use reviews watch <own ticket>|--mine [seconds in 0..86400].');
       const until=clockMs()+Number(seconds)*1000;
+      let previousLinks;
       for(;;){
         const read=db=>{
           if(files)return watchFiles(db,roles,owner);
           if(ticket==='--mine'){
             const view=watchMine(db,roles,owner);
-            const issues=testInbox(db)?.filter(n=>n.state==='running'&&n.mine&&n.kind!=='case');
-            if(issues?.length){
-              view.testNotices=issues;
-              if(!view.waitReason||view.waitReason==='idle')view.waitReason='source-exception';
-            }
+            const inbox=testInbox(db)?.filter(n=>n.mine)??[];
+            const issues=inbox.filter(n=>n.state==='running'&&n.kind!=='case');
+            const linked=inbox.filter(n=>n.association==='runner-reviewed');
+            const keys=linked.map(n=>JSON.stringify([n.seq,n.key,n.linkedAt]));
+            // Existing contacts remain visible but must not wake every new wait.
+            const fresh=previousLinks&&keys.some(key=>!previousLinks.has(key));
+            previousLinks=new Set(keys);
+            if(issues.length||linked.length)view.testNotices=[...issues,...linked];
+            if((!view.waitReason||view.waitReason==='idle')&&(issues.length||fresh))
+              view.waitReason=issues.length?'source-exception':'case-contact';
             return view;
           }
           const row=db.mine(ticket);
@@ -1821,6 +1828,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(args.length>1||!Object.hasOwn(masks,args[0]??defaultScope))throw Error('Invalid native scope.');
         owned(db,masks[args[0]??defaultScope]);
         db.native(process.env.UNITY_QUEUE_TICKET,process.env.UNITY_QUEUE_PROOF,id==='begin');
+        return 0;
+      }
+      if(action==='link-cases'){
+        print(linkCases(db,id,args,binding,masks));
         return 0;
       }
       if(action==='review-entry'){

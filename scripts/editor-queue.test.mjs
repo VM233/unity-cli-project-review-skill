@@ -5419,6 +5419,92 @@ test('case review correlates a prefixed wait with an earlier case even when the 
   assert.doesNotMatch(JSON.stringify(view),/private/);
 });
 
+function contactFixture(t){
+  const f=retryFixture(t),path='Assets/Diagnostics/Check.cs',contact='2'.repeat(16);
+  const claim=()=>f.db.sql('INSERT INTO file_claims(side,name,path,owner,tag,expires) VALUES(?,?,?,?,?,?)')
+    .run('left',path.toLowerCase(),path,contact,'independent',Date.now()+86400000);
+  claim();
+  const command=(id,...keys)=>['link-cases',id,'left',path,contact,...keys,'--verified'];
+  const inbox=(who=contact,now)=>testNotices(f.db,['left'],who,now);
+  return {...f,path,contact,claim,command,inbox};
+}
+
+test('reviewed case contacts link only the named participant and preserve the exact run and retry result',async t=>{
+  const {api,db,review,suite,run,path,log,fail,command,inbox,contact}=contactFixture(t);
+  const row=await fail(),{id}=row,verdict=db.result(id);
+  const before=await review(id);
+  assert.deepEqual(before.unmappedFailures,['beta']);
+  assert.deepEqual(inbox(),[]);
+  const link=command(id,'beta');
+  await assert.rejects(api.main(link.slice(0,-1),db),/verified/);
+  await assert.rejects(api.main(command(id,'alpha','beta'),db),/completed failures/);
+  assert.equal(await api.main(link,db),0);
+  assert.deepEqual(log.at(-1).linked,['beta']);
+  const after=await review(id);
+  assert.equal(after.unmappedFailures,undefined);
+  assert.deepEqual(after.caseContacts,[{key:'beta',side:'left',path,contact}]);
+  assert.deepEqual(after.retryKeys,before.retryKeys);
+  assert.deepEqual(db.read(id),row);
+  assert.deepEqual(db.result(id),verdict);
+  assert.deepEqual(inbox('other'),[]);
+  assert.deepEqual(testNotices(db,['right'],contact),[]);
+  assert.equal(inbox(api.owner)[0].ranByMe,true);
+  assert.deepEqual(inbox()[0],{seq:row.seq,state:'failed',ranByMe:false,mine:true,kind:'case',
+    association:'runner-reviewed',linkedAt:inbox()[0].linkedAt,entry:'Tools/Suite.mjs',key:'beta',files:[{side:'left',path,contacts:[contact]}]});
+  assert.doesNotMatch(JSON.stringify(inbox()),/ForcedWait|alpha|gamma|Running Suite/);
+  assert.deepEqual(inbox(contact,Date.now()+86400001),[]);
+  await assert.rejects(api.main(link,db),/already set/);
+  await api.main(['link-cases',id,'--remove','beta','--verified'],db);
+  assert.deepEqual(inbox(),[]);
+  await api.main(link,db);
+  const next=await run(suite,publish=>{
+    publish('beta',true);
+    assert.equal(inbox().length,1);
+    return {code:0,output:'ok'};
+  });
+  assert.equal(next.state,'succeeded',next.reason);
+  assert.deepEqual(inbox(),[]);
+});
+
+test('reviewed case contacts wake an active watch once without making the next wait spin',async t=>{
+  const {api,db,command,fail,log}=contactFixture(t);
+  const {id}=await fail(),link=command(id,'beta');
+  db.sql('UPDATE file_claims SET owner=?').run(api.owner);
+  link[4]=api.owner;
+  db.create({kind:'compile',mask:1,token,version:null});
+  const waiting=api.main(['reviews','watch','--mine','3'],db);
+  await api.main(link,db);
+  assert.equal(await waiting,3);
+  assert.equal(log.at(-1).waitReason,'case-contact');
+  assert.equal(log.at(-1).testNotices[0].key,'beta');
+  await api.main(['reviews','watch','--mine','0'],db);
+  assert.equal(log.at(-1).waitReason,'timeout');
+  assert.equal(log.at(-1).testNotices[0].key,'beta');
+});
+
+for(const cause of ['owner','scope','path','tag','claim','replacement','stage','stale','inconsistent','expired']){
+  test('reviewed case contacts refuse or withdraw a mismatched '+cause,async t=>{
+    const {api,db,suite,command,inbox,claim,fail}=contactFixture(t);
+    if(cause==='stage')suite.casePlan.cases.beta=[{side:'left',path:'Assets/Other.cs',stage:'unrelated'}];
+    const {id}=await fail(),link=command(id,'beta');
+    if(['tag','replacement'].includes(cause)){
+      await api.main(link,db);
+      if(cause==='tag')db.sql("UPDATE file_claims SET tag='different'").run();
+      else{db.sql('DELETE FROM file_claims').run();claim();}
+    }else{
+      if(cause==='owner')db.sql("UPDATE jobs SET owner='other' WHERE id=?").run(id);
+      if(cause==='scope')link[2]='right';
+      if(cause==='path')link[3]='Assets/../Check.cs';
+      if(cause==='claim')link[4]='1'.repeat(16);
+      if(cause==='stale')db.sql("UPDATE jobs SET state='stale' WHERE id=?").run(id);
+      if(cause==='inconsistent')db.sql("UPDATE jobs SET output='bad' WHERE id=?").run(id);
+      if(cause==='expired')db.sql("UPDATE test_cases SET observed=0 WHERE id=?").run(id);
+      await assert.rejects(api.main(link,db),/case|registration|conversation|failures/i);
+    }
+    assert.deepEqual(inbox(),[]);
+  });
+}
+
 test('registered failures reach current contacts while independent cases continue and keep their own verdicts',async t=>{
   const {api,db,create,runtime,root}=fixture(t);
   const source='Assets/Scripts/Fixture.cs';
