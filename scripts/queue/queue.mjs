@@ -24,7 +24,7 @@ import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,f
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {inputTrace,inputChanges} from './test-inputs.mjs';
-import {caseReview,retryScope,failedCasesReason,linkCases} from './case-retry.mjs';
+import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad} from './case-retry.mjs';
 import {caseResults,recordCase,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
 import {burstPreflight,burstSince,burstMessage,testBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
@@ -1517,7 +1517,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'During your final compile or listener restoration, queue distinct tests separately. Each keeps its own position and checks.\n'+
         'review-entry <own ticket> <queued SHA256> <observed SHA256> --verified (inspect status first, keep position, then wait)\n'+
         'link-cases <own failed ticket> <role> <Assets/file.cs> <current owner> <cases...> --verified | link-cases <id> --remove <cases...> --verified\n'+
-        'cases <own ticket id> | run|submit verify <scope> --retry-cases <own failed id> script <file> [setup...] <retryKeys...> (same load only)\n'+
+        'cases <own ticket id> [--load [reported keys...]] | run|submit verify <scope> --retry-cases <own failed id> script <file> [setup...] <retryKeys...> (same load only)\n'+
         'run|submit verify <scope> --unless-repeat <failed sequence> <registered Play test> (skip only on identical confirmed load)\n'+
         'run|submit verify <scope> --after <finish id> <test> (exact active finish required, otherwise no submission)\n'+
         '--queue-exact after <scope> keeps a known dirty request for recheck only. No rebuild.\n'+
@@ -1630,8 +1630,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return 0;
     }
     if(action==='cases'){
-      if(!id||args.length)throw Error('Use cases <own ticket id>.');
-      const query=db=>caseReview(db,id,binding,true);
+      if(!id||args.length&&args[0]!=='--load')throw Error('Use cases <own ticket id> [--load [reported keys...]].');
+      const query=db=>{
+        const view=caseReview(db,id,binding,true);
+        if(args.length)view.load=caseLoad(db,id,binding,args.slice(1),scopeName,verificationInfo);
+        return view;
+      };
       const report=store?query(store):Queue.snapshot(query);
       if(!report?.seq)throw Error('Missing original case ticket.');
       print(report);

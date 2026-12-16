@@ -5345,6 +5345,94 @@ function retryFixture(t){
   return {api,db,runtime,run,fail,review,args,suite,wait,log,change:()=>{version=stamp('a','d');}};
 }
 
+test('case load separates pending work from overlap and reports the actual follow-latest scope',async t=>{
+  const {api,db,log,run,suite}=retryFixture(t);
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const prior=startBatch(db,'compile',3,'previous');
+  db.complete(prior,'succeeded',{code:0});
+  now+=100;
+  const row=await run(suite,publish=>{
+    const blocked=db.create({kind:'compile',mask:1,token,who:'other',version:null});
+    assert.ok(db.register(blocked,token));
+    assert.ok(!db.claim(blocked,token));
+    now+=100;
+    publish('alpha',true);
+    now+=100;
+    const concurrent=startBatch(db,'compile',2,'independent');
+    db.sql('INSERT INTO test_preparations(id,began,ended) VALUES(?,?,?)').run(blocked,now,now+20);
+    db.admitOffline(0,1,256,1024**3);
+    now+=100;
+    publish('beta',false);
+    now+=100;
+    db.complete(concurrent,'succeeded',{code:0});
+    db.cancel(blocked,'other');
+    now+=100;
+    publish('gamma',true);
+    return {code:1,output:JSON.stringify({passed:false,reports:[
+      {key:'alpha',passed:true},{key:'beta',passed:false},{key:'gamma',passed:true}]})};
+  });
+  db.sql('INSERT INTO verification_links(id,parent,seq,mask,versions) VALUES(?,?,?,?,?)')
+    .run(row.id,prior,1,3,'{}');
+  db.sql('INSERT INTO verification_policies(id,writers,allowed,files,adopted) VALUES(?,?,?,?,?)')
+    .run(row.id,'[{"seq":1,"kind":"compile","mask":1}]',1,32,1);
+  assert.equal(await api.main(['cases',row.id,'--load'],db),0);
+  const {load,retryKeys}=log.at(-1);
+  assert.deepEqual(retryKeys,['beta']);
+  assert.equal(load.after.adoptedEditors,'left');
+  assert.equal(load.after.exactEditors,'right');
+  assert.equal(load.after.protectedFiles,32);
+  assert.deepEqual(load.observations.map(r=>r.key),['beta']);
+  const {sample,retainedInterval}=load.observations[0];
+  assert.equal(retainedInterval.previousKey,'alpha');
+  assert.deepEqual(retainedInterval.reservations,[4]);
+  assert.deepEqual(retainedInterval.preparations,[3]);
+  assert.deepEqual(sample.active.sort((a,b)=>a.seq-b.seq),[
+    {seq:3,editors:'left',state:'queued',kind:'compile'},
+    {seq:4,editors:'right',state:'running',kind:'compile'}]);
+  assert.equal(sample.recentOfflineGrantMiB,256);
+  assert.ok(sample.availableMiB>=0&&sample.runnerRssMiB>0);
+  assert.ok(sample.sincePrevious.elapsedMs>=0&&Number.isFinite(sample.sincePrevious.runnerCpuMs));
+  assert.equal(await api.main(['cases',row.id,'--load','gamma','alpha'],db),0);
+  const list=log.at(-1).load.observations;
+  assert.deepEqual(list.map(r=>r.key),['alpha','gamma']);
+  assert.equal(list[0].sample.sincePrevious,null);
+  assert.equal(list[1].retainedInterval.previousKey,'beta');
+  assert.deepEqual(list[1].sample.active,[]);
+});
+
+test('case load leaves missing samples unknown, does not bridge processes or expose other tickets',async t=>{
+  const {api,db,log,fail}=retryFixture(t);
+  const row=await fail(),args=['cases',row.id,'--load'];
+  for(const invalid of [['alpha','alpha'],['missing']])
+    await assert.rejects(api.main([...args,...invalid],db),/already reported/);
+  db.sql("UPDATE test_case_samples SET runner='other' WHERE name='alpha'").run();
+  await api.main(args,db);
+  assert.equal(log.at(-1).load.observations[0].sample.sincePrevious,null);
+  db.db.exec('DROP TABLE test_case_samples');
+  await api.main(args,db);
+  const view=log.at(-1);
+  assert.deepEqual(view.retryKeys,['beta']);
+  assert.equal(view.load.observations[0].sample,null);
+  db.sql("UPDATE jobs SET owner='other' WHERE id=?").run(row.id);
+  await assert.rejects(api.main(args,db),/another conversation/);
+});
+
+test('case load tolerates unavailable resource counters and prunes samples with their verdicts',async t=>{
+  const {api,db,log,run,suite}=retryFixture(t);
+  const row=await run(suite,publish=>{
+    const unavailable=t.mock.method(process,'availableMemory',()=>{throw Error('unavailable');});
+    publish('alpha',true);
+    unavailable.mock.restore();
+    return {code:0};
+  });
+  assert.equal(row.state,'succeeded');
+  await api.main(['cases',row.id,'--load'],db);
+  assert.equal(log.at(-1).load.observations[0].sample.availableMiB,null);
+  db.sql('DELETE FROM jobs WHERE id=?').run(row.id);
+  assert.equal(db.sql('SELECT COUNT(*) AS n FROM test_case_samples').get().n,0);
+});
+
 for(const mode of ['same','new sources','new assemblies','new pid','lost proof','unexpected','missing','prior pruned'])
 test('a case retry is a separate exact-load ticket: '+mode,async t=>{
   const {api,db,runtime,run,fail,review,args,change,log}=retryFixture(t);

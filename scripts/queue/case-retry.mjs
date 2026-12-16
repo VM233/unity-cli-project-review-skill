@@ -141,6 +141,44 @@ export function caseReview(db,id,binding,history=false){
   return view;
 }
 
+// Only on an explicit owner read. The gap between two reports can include
+// setup and cleanup. A ticket's reservation is not proof of CPU usage.
+export function caseLoad(db,id,binding,keys,scopeName,verificationInfo){
+  const row=db.mine(id),entry=db.testEntry(id);
+  if(!entry?.casePlan||entry.binding!==binding)throw Error('Expected this project and the original test binding.');
+  const sampled=db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='test_case_samples'").get();
+  const cases=db.sql('SELECT c.name,c.passed,c.observed'+(sampled?',s.runner,s.at,s.cpu,s.rss,s.available,s.offline,s.peers':'')+
+    ' FROM test_cases c '+(sampled?'LEFT JOIN test_case_samples s USING(id,name) ':'')+'WHERE c.id=? ORDER BY c.rowid').all(id);
+  if(keys.length>128||new Set(keys).size!==keys.length||keys.some(k=>!cases.some(r=>r.name===k)))
+    throw Error('Select distinct cases already reported by this ticket.');
+  const retained=db.sql(`SELECT j.seq,j.kind,j.started,j.finished,p.began,p.ended FROM jobs j
+    LEFT JOIN test_preparations p USING(id)
+    WHERE j.id<>? AND j.created<=? AND (j.finished IS NULL OR j.finished>=?) ORDER BY j.seq`)
+    .all(id,cases.at(-1)?.observed??row.started,row.started);
+  const failed=cases.some(c=>!c.passed);
+  const observations=[];
+  for(const [index,c] of cases.entries()){
+    if(keys.length?!keys.includes(c.name):failed&&c.passed)continue;
+    const prior=cases[index-1],from=prior?.observed??row.started;
+    const overlaps=(a,b)=>a!=null&&a<=c.observed&&(b==null||b>from);
+    const sameRunner=prior&&c.runner&&prior.runner===c.runner&&c.at>=prior.at;
+    const active=c.peers&&JSON.parse(c.peers).map(([seq,kind,mask,state,preparing])=>
+      ({seq,kind,editors:scopeName(mask),state,...(preparing?{preparing:true}:{})}));
+    const interval=from==null||from>c.observed?null:{
+      from,previousKey:prior?.name,
+      reservations:retained.filter(r=>overlaps(r.started,r.finished)).map(r=>r.seq),
+      preparations:retained.filter(r=>overlaps(r.began,r.ended)).map(r=>r.seq)};
+    const mib=n=>n==null?null:Math.round(n/1048576);
+    observations.push({key:c.name,passed:!!c.passed,reportedAt:c.observed,retainedInterval:interval,
+      sample:active?{availableMiB:mib(c.available),runnerRssMiB:mib(c.rss),recentOfflineGrantMiB:mib(c.offline),active,
+        sincePrevious:sameRunner?{elapsedMs:Math.round(c.at-prior.at),
+          runnerCpuMs:c.cpu!=null&&prior.cpu!=null&&c.cpu>=prior.cpu?(c.cpu-prior.cpu)/1000:null}:null}:null});
+  }
+  return {after:verificationInfo(db.verification(id)),observations,
+    note:'Samples are taken at report boundaries only. Retained intervals use local ticket history. '+
+      'Reservations, recent grants and queued jobs do not measure Editor or machine CPU.'};
+}
+
 export function retryScope(db,spec,binding,current){
   const id=spec.retryCases,view=caseReview(db,id,binding),prior=db.mine(id);
   if(!view.retryKeys)throw Error(view.blocked);

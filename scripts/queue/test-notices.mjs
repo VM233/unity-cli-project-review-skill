@@ -1,6 +1,7 @@
 // Registered case rules and explicit local runner reviews identify
 // contact points, never causality, ownership or permission to edit.
 import {createHash} from 'node:crypto';
+import {availableBytes} from './compile-budget.mjs';
 import {validSource,exceptionReader,sourceHint} from './repeated-exceptions.mjs';
 
 const label=name=>typeof name==='string'&&/^[A-Za-z0-9_][\w.-]{0,79}$/.test(name);
@@ -29,8 +30,23 @@ export function casePlan(entry,sources,roots,masks,mask){
   return {entry:'Tools/'+entry,cases};
 }
 
+// The runner is already reporting this verdict. No extra polling or
+// Editor calls. Metrics are optional and are not an input to scheduling.
+function reportSample(){
+  let cpu=null,rss=null,available=null;
+  try{
+    const used=process.cpuUsage();
+    cpu=used.user+used.system;
+    rss=process.memoryUsage.rss();
+    available=availableBytes();
+  }catch{/* Missing resource counters cannot change a verdict. */}
+  const metric=n=>Number.isSafeInteger(n)&&n>=0?n:null;
+  return [process.pid+'/'+performance.timeOrigin,performance.now(),metric(cpu),metric(rss),metric(available)];
+}
+
 export function recordCase(db,id,token,key,passed,stage){
   if(!label(key)||typeof passed!=='boolean'||!id||!token)throw Error('Expected an owned case name and boolean verdict.');
+  const sample=reportSample();
   db.transaction(()=>{
     const row=db.read(id);
     const plan=db.testEntry(id)?.casePlan;
@@ -40,10 +56,15 @@ export function recordCase(db,id,token,key,passed,stage){
     // A failure elsewhere in a mixed case neither assigns this contact nor
     // clears its last finding. Never store an unregistered stage string.
     const files=passed||rule[0]?.stage===undefined||rule[0].stage===stage?rule:[];
+    const observed=Date.now();
     const added=db.sql('INSERT OR IGNORE INTO test_cases(id,entry,name,passed,files,observed) '+
       'SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM test_cases WHERE id=?)<128')
-      .run(id,plan.entry,key,+passed,JSON.stringify(files),Date.now(),id);
+      .run(id,plan.entry,key,+passed,JSON.stringify(files),observed,id);
     if(!added.changes)throw Error('Duplicate case or case limit exceeded.');
+    db.sql(`INSERT INTO test_case_samples SELECT ?,?,?,?,?,?,?,?,
+      json_group_array(json_array(seq,kind,mask,state,requested='preparing'))
+      FROM jobs WHERE finished IS NULL AND id<>?`)
+      .run(id,key,...sample,db.pendingBytes(observed),id);
   });
 }
 

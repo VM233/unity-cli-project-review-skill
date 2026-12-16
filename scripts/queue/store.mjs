@@ -246,6 +246,11 @@ export function createStore(directory,allMask,roots={}){
           id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,entry TEXT NOT NULL,name TEXT NOT NULL,
           passed INTEGER NOT NULL,files TEXT NOT NULL,observed INTEGER NOT NULL,PRIMARY KEY(id,name)
         );
+        CREATE TABLE IF NOT EXISTS test_case_samples(
+          id TEXT NOT NULL,name TEXT NOT NULL,runner TEXT,at REAL,cpu INTEGER,rss INTEGER,available INTEGER,
+          offline INTEGER,peers TEXT NOT NULL,PRIMARY KEY(id,name),
+          FOREIGN KEY(id,name) REFERENCES test_cases(id,name) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS test_case_contacts(
           id TEXT NOT NULL,name TEXT NOT NULL,side TEXT NOT NULL,source TEXT NOT NULL,
           contact TEXT NOT NULL,path TEXT NOT NULL,tag TEXT,linked INTEGER NOT NULL,
