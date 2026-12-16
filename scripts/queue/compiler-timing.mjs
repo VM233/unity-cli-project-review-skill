@@ -59,6 +59,7 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
   return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
     admission?'launch='+admission.mode+' initial='+admission.availableMiB+'MiB'+
       (admission.peer?' dispatch='+admission.dispatchMiB+'MiB':'')+
+      (admission.duringPeerConfirmation?' during-peer-confirmation':'')+
       (admission.sinceAdmissionMs!=null?' to-launch='+seconds(admission.sinceAdmissionMs):''):'',
     incremental?'unity=up_to_date'+(incremental.previousVerified?' previous-pass=verified':'')+
       (incremental.sameLoadAs?' same-load=#'+incremental.sameLoadAs:''):'',

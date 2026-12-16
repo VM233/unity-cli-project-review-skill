@@ -3381,6 +3381,97 @@ test('paired migration retry overlaps only confirmed up-to-date peer checks: '+m
   if(mode==='failed')assert.equal(b.phase,'failed');
 });
 
+// Keep the first CLI alive, then hold only its read-only confirmation.
+// The next official check may overlap the latter, never the former.
+for(const mode of ['unchanged','dip','after sampling','peer changed','neither changed','prior failure','checkpoint','explicit serial',
+  'one cpu','not completed','bad exit','no peer baseline','verification fails','lost reply','peer rebuild','peer fails']){
+  test('low-memory migration rechecks an unchanged peer during confirmation: '+mode,async t=>{
+    const {api,db,id,next,run,runtime,projects}=harness(t,{kind:'migration'});
+    const cli=Promise.withResolvers(),confirm=Promise.withResolvers();
+    const calls=[],reads=[0,0];
+    const overlap=['unchanged','dip','after sampling','verification fails','peer rebuild','peer fails'].includes(mode);
+    let round=0,checking=false,now=Date.now(),samples=0;
+    if(mode==='after sampling')t.mock.timers.enable({apis:['setInterval']});
+    const resources={...enough,serial:mode==='explicit serial',cpus:mode==='one cpu'?1:8,get free(){
+      if(round===2){
+        samples++;
+        if(mode==='dip'&&samples===1)return enough.free;
+        if(mode==='after sampling'&&samples>=2&&samples<=4)return recoveredFree;
+      }
+      return 3879*MiB;
+    }};
+    runtime.now=()=>now;
+    runtime.pause=async()=>{
+      assert.equal(db.read(id).state,'held');
+      if(++round>2){
+        assert.equal(db.read(id).code,1);
+        db.complete(id,'failed',{code:1,reason:'End of failed retry.'},['held']);
+      }else db.requestMigration(id,mode==='checkpoint'&&round===1?'checkpoint':'final');
+    };
+    runtime.revision=task=>task.kind!=='compile'?null:stamp('a',round===2&&
+      (task.mask===1?mode!=='neither changed':mode==='peer changed')?'c':'b');
+    runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,resources,
+      manual:target=>round===2&&(target===1||mode!=='no peer baseline'),
+      readRefresh:async target=>[reads[target-1]++?{...state,domains:2,compilations:3}:state],
+      readEditor:async()=>{
+        checking=true;
+        await confirm.promise;
+        return {...ready,side:'left'};
+      },
+      launch(_,args){
+        const left=args.includes(projects.left);
+        if(args.at(-1)==='recompile_status')return fakeProcess(21,
+          {status:'completed',failed:false,compilationFailed:mode==='verification fails',errors:[]});
+        calls.push([round,left?'left':'right']);
+        if(round===1)return fakeProcess(left?10:11,left||mode==='prior failure'?bad:good);
+        if(!left)return fakeProcess(22,mode==='peer fails'?bad:{...good,data:{...good.data,
+          status:mode==='peer rebuild'?'completed':'up_to_date'}});
+        const task=fakeProcess(20,cli.promise);
+        task.child.exitCode=null;
+        cli.promise.then(()=>{task.child.exitCode=mode==='bad exit'?1:0;});
+        return task;
+      }});
+    const work=run();
+    try{
+      await flush();
+      if(mode==='after sampling'){
+        t.mock.timers.tick(6000);await flush();
+        assert.match(db.compilers(id)[1].reason,/Headroom changed/);
+      }
+      assert.deepEqual(calls,[[1,'left'],[1,'right'],[2,'left']]);
+      assert.equal(db.claim(next,token),false);
+      now+=53538;
+      cli.resolve(mode==='lost reply'?null:{...flagged,data:{...flagged.data,status:mode==='not completed'?'triggered':'completed'}});
+      await flush();
+      assert.equal(checking,mode!=='lost reply');
+      assert.equal(db.claim(next,token),false);
+      assert.equal(calls.length,overlap?4:3);
+      if(overlap){
+        const [first,second]=db.compilers(id);
+        assert.equal(first.phase,'confirming');
+        assert.equal(first.pid,null);
+        assert.equal(second.timing.admission.mode,'serial');
+        assert.equal(second.timing.admission.duringPeerConfirmation,true);
+        assert.match(compilerDurations(second.timing),/during-peer-confirmation/);
+        assert.equal(second.editorCheck,'verified');
+        assert.equal(second.timing.incremental?.previousVerified,mode==='peer rebuild'||mode==='peer fails'?undefined:true);
+        assert.equal(db.read(id).state,'finishing');
+      }
+    }finally{
+      now+=61778;
+      cli.resolve(null);confirm.resolve();
+      await work;
+    }
+    const row=db.read(id);
+    assert.equal(row.state,mode==='lost reply'?'review':['verification fails','peer fails'].includes(mode)?'failed':'succeeded',row.reason);
+    assert.equal(db.claim(next,token),mode!=='lost reply');
+    assert.equal(calls.length,mode==='lost reply'?3:4);
+    const second=db.compilers(id)[1];
+    if(mode!=='lost reply')assert.equal(second.timing.admission.sinceAdmissionMs,overlap?53538:115316);
+    if(mode==='peer rebuild')assert.equal(reads[1],2);
+  });
+}
+
 test('large mixed compiler replies retain native up_to_date and completed states',t=>{
   const {api}=fixture(t);
   const results=['up_to_date','completed'].map((status,i)=>({side:['left','right'][i],
@@ -5868,7 +5959,12 @@ test('private repair during a staggered paired migration: '+mode,async t=>{
       const log=[];
       t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
       t.mock.method(console,'error',()=>{});
-      for(const wait of [['wait',id,'0','--until-repair'],['reviews','watch','--mine','0']]){
+      const following=api.info(db,db.read(child));
+      assert.deepEqual(following.after.repairWait,['wait',child,'--until-repair']);
+      assert.deepEqual(following.after.repairs,offers);
+      assert.equal(api.info(db,db.read(child),false).after.repairs,undefined);
+      assert.equal(api.info(db,{...db.read(child),owner:'other'}).after.repairs,undefined);
+      for(const wait of [['wait',id,'0','--until-repair'],['wait',child,'0','--until-repair'],['reviews','watch','--mine','0']]){
         assert.equal(await api.main(wait,db),3);
         assert.equal(log.pop().waitReason,'repair-root');
       }
@@ -5892,6 +5988,7 @@ test('private repair during a staggered paired migration: '+mode,async t=>{
       if(mode==='declare during reload'){
         const setOwner=db.sql('UPDATE jobs SET owner=? WHERE id=?');
         setOwner.run('another',id);
+        assert.equal(api.info(db,db.read(child)).after.repairs,undefined);
         await assert.rejects(register(),/another conversation/);
         setOwner.run(api.owner,id);
         const nested=path.join(projects.left,'Assets/Scripts/.git');
@@ -5908,6 +6005,11 @@ test('private repair during a staggered paired migration: '+mode,async t=>{
         await assert.rejects(register(),/No matching/);
         offers=api.info(db,db.read(id)).repairs;
         assert.equal(offers[0].pass,result.pass);
+        assert.equal(await api.main(['wait',child,'0','--until-repair'],db),3);
+        const waiting=log.pop();
+        assert.equal(waiting.waitReason,'repair');
+        assert.deepEqual(waiting.after.repairs[0].command,['repair',id,result.pass]);
+        assert.equal(waiting.id,child);
       }
     }
     if(['checkpoint','exclusive listener','other declared side'].includes(mode)){

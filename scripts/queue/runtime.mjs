@@ -672,7 +672,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     }));
   }
   async function compile(mask,child,{launch=promisify(execFile),resources={},pendingBytes=()=>0,
-    readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,onCompiled,editors,priorNotice,now=clockMs}={}){
+    readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,onCompiled,editors,priorNotice,retryPeer,now=clockMs}={}){
     const targets=selected(mask);
     function freeNow(){
       try{
@@ -688,6 +688,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     const initial=paired?freeNow():0;
     const sequential=paired?constraints(initial):'';
     const mib=n=>Math.floor(n/MiB);
+    // A retry still needs both official results. Only the memory lane
+    // can end at a known compiler exit rather than a later read-only check.
+    const confirming=paired&&retryPeer&&(!sequential||sequential===memoryReason)?Promise.withResolvers():null;
+    const lane=finished=>confirming?Promise.race([finished,confirming.promise]):finished;
     let leader,firstLaunch,samples=0,minimum=initial;
     function recovered(){
       const bytes=freeNow();
@@ -746,18 +750,29 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         if(peer&&!peer.done&&!first&&free<minimumFree){
           reason='Low memory after parallel preflight.';
           report('waiting',null,reason+' '+mib(free)+' MiB available. Waiting for '+peer.side+'. '+memoryReason);
-          await waitForHeadroom(peer.settled.promise,recovered);
+          await waitForHeadroom(lane(peer.settled.promise),recovered);
           free=freeNow();
         }
+        let overlap=false;
         if(peer&&!peer.done&&(first||reason)){
-          if(free<recoveredFree||constraints(free)){
+          if(!peer.confirming&&(free<recoveredFree||constraints(free))){
             report('waiting',null,'Headroom changed during preflight. Waiting for '+peer.side+'.');
-            await peer.settled.promise;
+            await lane(peer.settled.promise);
             free=freeNow();
+          }
+          if(!peer.done&&peer.confirming){
+            const limit=constraints(free);
+            overlap=side===retryPeer&&prior?.manual===true&&validPid(expectedPid)&&(!limit||limit===memoryReason);
+            if(!overlap){
+              report('waiting',null,'Waiting for '+peer.side+' confirmation. Incremental check conditions not met.');
+              await peer.settled.promise;
+              free=freeNow();
+            }
           }
         }
         if(first&&unknown()||peer?.done&&peer.issue)return skip(side);
-        admission={mode:!peer?'first':peer.done?'serial':reason?'recovered':'parallel',
+        admission={mode:!peer?'first':peer.done||overlap?'serial':reason?'recovered':'parallel',
+          ...(overlap?{duringPeerConfirmation:true}:{}),
           peer:peer?.side,reason:reason||undefined,availableMiB:mib(initial),minimumMiB:mib(Math.min(minimum,free)),
           ...(peer?{dispatchMiB:mib(free),samples}:{}),sinceAdmissionMs:Math.max(0,now()-admittedAt)};
         firstLaunch??=run;
@@ -785,6 +800,14 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       let confirmedEditor,postReload;
       if(prior&&data?.status==='completed')trace.expectDomain();
       if(prior&&data?.compilationFailed===true&&compilationPassed({...reply,data:{...data,compilationFailed:false}})){
+        // A completed, exited recompile with zero errors leaves only
+        // the native flag to confirm. Never release on a transport error,
+        // an unknown command state, or a still-live compiler process.
+        if(confirming&&run===firstLaunch&&side!==retryPeer&&validPid(expectedPid)&&
+           data.status==='completed'&&validPid(request.child.pid)&&request.child.exitCode===0&&!request.child.signalCode){
+          run.confirming=true;
+          confirming.resolve();
+        }
         // Keep the bound observation local. Only the counters and compiler
         // status belong in the durable receipt, never scene or host details.
         ({editor:confirmedEditor,...postReload}=await confirmAfterReload(root,target,prior,trace,
@@ -839,7 +862,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       const [first,next]=targets;
       child(null,{side:nameOf(next),phase:'waiting',reason:'Waiting for '+nameOf(first)+'. '+sequential+' '+mib(initial)+' MiB at admission.'});
       const firstDone=Promise.allSettled([attempt(first)]).then(([result])=>leader=result);
-      if(sequential===memoryReason)await waitForHeadroom(firstDone,recovered);
+      if(sequential===memoryReason)await waitForHeadroom(lane(firstDone),recovered);
       else await firstDone;
       const secondDone=Promise.allSettled([attempt(next,firstDone)]);
       settled=[await firstDone,...await secondDone];

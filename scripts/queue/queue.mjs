@@ -214,6 +214,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const entry=ownTest&&db.testEntry(row.id);
     const prior=ownTest&&!terminal(row.state)&&!entry&&includeNotices?
       recentStartups(db,roles.filter(s=>masks[s]&row.mask),masks):undefined;
+    const after=verificationInfo(link);
+    if(details&&row.owner===owner&&row.state==='queued'&&link&&!link.versions){
+      const parent=db.read(link.id);
+      if(parent.owner===owner&&parent.seq===link.seq&&parent.kind==='migration'&&parent.mask===3&&
+         parent.state==='finishing'&&parent.requested==='final'&&!db.exclusiveListener(parent.id)){
+        after.repairWait=['wait',row.id,'--until-repair'];
+        after.repairs=repairInfo(db,parent);
+      }
+    }
     return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===owner,kind:row.kind,
       editors:scopeName(row.mask),state:row.state,code:row.code,
       ...testDiagnostics(db,row,roots,ownTest,!!entry),
@@ -224,7 +233,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         offerWindow(db,row):undefined,
       blockingHold:blocking?.state==='held'?heldView(db,blocking.id):undefined,
       sourceWindow:details&&blocking?db.sourceWindow(row,blocking):undefined,
-      after:verificationInfo(link),preparation:preparationView(db,row),
+      after,preparation:preparationView(db,row),
       exclusiveListener:row.kind==='migration'&&db.exclusiveListener(row.id)||undefined,
       entryChange:ownTest&&row.state==='stale'?db.entryChange(row.id):undefined,
       prerequisites:details&&row.state==='stale'&&row.owner===owner?db.prerequisiteReport(row.id):undefined,
@@ -831,7 +840,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         // The intermediate compiler errors belong to this migration. The
         // current checkout is not a valid input to any other refresh until
         // the final compile passes. Source-only writers may still proceed.
-        let deadline=holdDeadline(db,id);
+        let deadline=holdDeadline(db,id),previousFinal;
         if(!handoff&&!spec.recovery){
           rememberEditors(db,id,token,before);
           db.publish(id,token,loaded);
@@ -859,10 +868,20 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const final=request.requested==='final';
           const written=capture(final);
           repairInputs=final&&job.mask===3&&!spec.exclusiveListener&&!spec.recovery?written:undefined;
-          const result=requireKnownCompile(await runtime.compile(job.mask,child,budget));
+          // Only an in-worker retry of one changed side can suggest a
+          // short peer check. Never infer the compiler result from a hash.
+          let retryPeer;
+          if(repairInputs&&previousFinal){
+            const same=roles.filter(side=>written[side]===previousFinal[side]);
+            if(same.length===1&&roles.every(s=>/^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(written[s]))&&
+               db.compilers(id,false).some(c=>c.side===same[0]&&c.previousTiming?.verifiedSuccess===true))
+              retryPeer=same[0];
+          }
+          const result=requireKnownCompile(await runtime.compile(job.mask,child,{...budget,retryPeer}));
           outcome=result;
           await awaitStable('Waiting for migration reload');
           const repaired=repairInputs?await finishRepairs(db,id,roots,masks,runtime,now,result.code):0;
+          previousFinal=result.code===1?repairInputs:undefined;
           repairInputs=undefined;
           if(changed(written,job.mask&~repaired,final))throw Error('Inputs changed during migration compile.');
           const output=redact(result.output);
@@ -1324,7 +1343,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         return row.code??0;
       }
-      const repairReason=untilRepair&&repairWaitReason(summary.repairs);
+      const repairs=summary.repairs??summary.after?.repairs;
+      const repairReason=untilRepair&&repairWaitReason(repairs);
       if(repairReason){
         print({...summary,waitReason:repairReason});
         return 3;
@@ -1346,11 +1366,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         reported.add(c.side);
         console.error('Editor queue',id,c.side,'read-only compiler result',JSON.stringify(c.diagnostics));
       }
-      for(const r of summary.repairs??[]){
+      for(const r of repairs??[]){
         const key=r.pass??r.candidate;
         if((!r.command&&!r.declare)||reported.has(key))continue;
         reported.add(key);
-        console.error('Editor queue',id,r.declare?'Only declare a directory verified private to this side. No write permission yet.':
+        console.error('Editor queue',summary.after?.repairs?summary.after.id:id,r.declare?'Only declare a directory verified private to this side. No write permission yet.':
           'optional private repair batch',JSON.stringify(r));
       }
       const progress=[row.state,row.reason,preparationLabel(summary.preparation),summary.blockedBy,holdMessage(summary.blockingHold),...summary.compilers.map(c=>
