@@ -365,6 +365,11 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     const polling=session??statusSession();
     const connection=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
     let instance;
+    function barrier(next){
+      const hold=polling.pipelineStopped?.(next);
+      if(hold)return {side:nameOf(root),pid:instance.pid,stable:false,pending:true,
+        pendingCode:'PIPELINE_STOPPED',busy:reloadWait(hold)};
+    }
     try{
       instance=await polling.read(root,expectedPid);
       // Do not submit another command to a domain the official status
@@ -372,9 +377,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(['compiling','reloading'].includes(instance.state))
         return {side:nameOf(root),pid:instance.pid,stable:false,pending:true,busy:'Unity status reports '+instance.state};
       // The Pipeline may have stopped while status itself was in flight.
-      const hold=polling.pipelineStopped?.();
-      if(hold)return {side:nameOf(root),pid:instance.pid,stable:false,pending:true,
-        pendingCode:'PIPELINE_STOPPED',busy:reloadWait(hold)};
+      const afterStatus=barrier('vm_auto_editor_state');
+      if(afterStatus)return afterStatus;
       step?.('vm_auto_editor_state');
       const {result:s}=await readState(root,'vm_auto_editor_state',()=>
         connection.automation('vm_auto_editor_state',{}, {timeoutMs:30000}));
@@ -385,6 +389,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         scene:s.activeScenePath,dirty:s.sceneDirty};
       if(!state.stable)state.busy=['isCompiling','isUpdating','isChangingPlayMode'].filter(key=>s[key]===true).join(', ')||
         (s.isIdle===false?'isIdle=false':'Idle state incomplete');
+      if(state.stable){
+        const afterState=barrier(state.playing&&inspectHost?'inspectHost':'editor_verification');
+        if(afterState)return afterState;
+      }
       if(state.playing&&state.stable&&inspectHost){
         // The project can distinguish an explicit startup failure from
         // ordinary warmup in this same read. Neither can authorize a stop.
@@ -555,6 +563,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           const current=await reloadObservation(mask,prior,readRefresh,trace);
           if(current.reason)return current;
           if(!current.waiting){
+            if(session.pipelineStopped?.('recompile_status'))continue;
             const request=launch(unity,['--json','--non-interactive','--no-banner','command',
               '--project-path',root,'--timeout','30','script','recompile_status'],
               {cwd:root,windowsHide:true,timeout:35000,maxBuffer:4*1024*1024});
@@ -774,6 +783,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       // The compiler process has exited. Its Editor can still be reloading.
       // A read-only confirmation has its own tracked PID.
       let confirmedEditor,postReload;
+      if(prior&&data?.status==='completed')trace.expectDomain();
       if(prior&&data?.compilationFailed===true&&compilationPassed({...reply,data:{...data,compilationFailed:false}})){
         // Keep the bound observation local. Only the counters and compiler
         // status belong in the durable receipt, never scene or host details.

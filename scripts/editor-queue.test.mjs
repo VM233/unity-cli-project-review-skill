@@ -3628,6 +3628,156 @@ test('an uncertain sibling drains the outstanding early probe before review with
 
 // The forced-reload line can precede Pipeline shutdown. A status launched
 // in that gap may spend its entire ten seconds on the outgoing domain.
+// Replay a completed CLI response with 32 seconds of build-to-stop time,
+// then 16 seconds of downtime. The control has no proof of a replaced DLL.
+for(const mode of ['control','updated','confirm','quiet','rotated','failed','up to date','unbound','before start',
+  'pdb','zero','multiple','reloaded','no baseline','wrong editor','changed counters']){
+  test('defer old Pipeline discovery after a verified assembly copy: '+mode,async t=>{
+    const {api,db,create,runtime,root}=fixture(t);
+    const id=create('compile'),next=create('compile','other');
+    db.register(next,token);
+    const copy='[2707/2708  0s] CopyFiles Library/ScriptAssemblies/Project.Runtime.dll\r\n';
+    const built='*** Tundra build success (117.98 seconds - 0:01:57), 9 items updated, 2708 evaluated\r\n';
+    const end='Start HTTP server: port:7801\nDomain Reload Profiling: 22161ms\n';
+    const disposed='Pipeline: unhandled error serving POST /api/exec: System.ObjectDisposedException: Cannot access a disposed object.\n';
+    const response="Object name: 'System.Net.HttpListenerResponse'.\n";
+    const log=editorLog(t,'EditorCli.log',copy+built);
+    let now=0,launched=0,reads=0,confirmations=0;
+    const probes=[],commands=[];
+    const replay=['control','updated','confirm','wrong editor','changed counters'].includes(mode);
+    const events=[[32000,'Reloading assemblies after forced synchronous recompile.\nBegin MonoManager ReloadAssembly\n'+
+      'Pipeline Server stopped\n'+disposed+response+disposed+"Object name: 'Other'.\n"],[48000,end+disposed+response]];
+    function advance(ms){
+      now+=ms;
+      if(replay)while(events.length&&now>=events[0][0])log.append(events.shift()[1]);
+      if(mode==='rotated'&&now===3000)log.rotate();
+      if(mode==='quiet')log.append('no progress\n');
+    }
+    t.mock.method(process,'kill',(pid,signal)=>{
+      assert.equal(signal,0);
+      if(mode==='unbound'&&pid===ready.pid)throw Object.assign(Error('missing'),{code:'ESRCH'});
+      return true;
+    });
+    runtime.now=()=>now;
+    runtime.pause=async ms=>{
+      assert.equal(db.claim(next,token),false);
+      assert.equal(ms,1000);
+      await flush();advance(ms);
+    };
+    runtime.inspectEditors=(mask,step,opts)=>step?api.services.inspectEditors(mask,step,opts):[ready];
+    runtime.execute=(spec,id,token,child,budget)=>api.services.compile(1,child,{...budget,manual:()=>mode!=='no baseline',
+      sleep:runtime.pause,readRefresh:async()=>[reads++?{...state,domains:2,compilations:mode==='changed counters'?4:3}:state],
+      launch(_,args){
+        if(args.at(-1)==='recompile_status'){
+          confirmations++;
+          return fakeProcess(23,{status:'completed',failed:false,compilationFailed:false,errors:[]});
+        }
+        launched++;
+        if(mode!=='before start'){
+          log.append(mode==='control'?'':mode==='pdb'?copy.replace('.dll','.pdb'):copy);
+          log.append(mode==='zero'?built.replace('9 items','0 items'):built);
+          if(mode==='multiple')log.append(built);
+          if(mode==='reloaded')log.append(end);
+        }
+        return fakeProcess(22,mode==='failed'?bad:{...good,data:{...good.data,status:mode==='up to date'?'up_to_date':'completed',
+          compilationFailed:mode==='confirm'}});
+      }});
+    t.mock.method(UnityCliClient.prototype,'request',async()=>{
+      probes.push(now);
+      if(replay&&now<48000){
+        advance(7000);
+        const code='STATUS_ALL_UNREACHABLE';
+        throw new UnityCliError('cli_command_failed',code,{response:{envelope:{errors:[{code}]}}});
+      }
+      return {envelope:{data:{instances:[{role:'main',projectPath:root,state:'ready',pid:mode==='wrong editor'?99:4}]}}};
+    });
+    t.mock.method(UnityCliClient.prototype,'automation',async()=>{
+      commands.push(now);
+      return {result:{projectPath:root,isPlaying:false,isPaused:false,isIdle:true,isCompiling:false,isUpdating:false,isChangingPlayMode:false}};
+    });
+    await api.work(db,id,token,{kind:'compile',mask:1},runtime);
+    const row=db.read(id),{timing}=db.compilers(id)[0],review=['wrong editor','changed counters'].includes(mode);
+    assert.equal(row.state,review?'review':mode==='failed'?'failed':'succeeded',row.reason);
+    assert.equal(db.claim(next,token),!review);
+    assert.equal(launched,1);
+    assert.equal(confirmations,Number(mode==='confirm'));
+    if(mode==='control')assert.deepEqual(probes,[0,7000,14000,21000,28000,48000]);
+    else if(replay){
+      assert.deepEqual(probes,mode==='confirm'?[48000,48000]:[48000]);
+      assert.equal(timing.assemblyWaitMs,32000);
+      assert.equal(timing.pipelineWaitMs,16000);
+      assert.match(compilerDurations(timing),/assembly-updated=32\.0s/);
+    }else assert.deepEqual(probes,[mode==='quiet'?40000:mode==='rotated'?3000:0]);
+    if(replay&&!review){
+      assert.equal(timing.engine.disposedExecResponses,3);
+      assert.equal(timing.engine.disposedWhileStopped,1);
+      assert.deepEqual(commands,mode==='confirm'?[48000,48000]:[48000]);
+      assert.equal(timing.exitToVerifiedMs,48000);
+    }
+    if(mode==='wrong editor')assert.deepEqual(commands,[]);
+  });
+}
+
+for(const mode of ['status','idle','counter','confirm idle','confirm counter','replace']){
+  test('do not chain a command across an in-flight Pipeline restart: '+mode,async t=>{
+    const {api,runtime,db,create,root}=fixture(t);
+    const id=create('compile'),next=create('compile','other');
+    db.register(next,token);
+    const log=editorLog(t,'Editor.log','before\n');
+    const stop='Begin MonoManager ReloadAssembly\nPipeline Server stopped\n';
+    const restart='Start HTTP server: port:7801\nDomain Reload Profiling: 4000ms\n';
+    let now=0,reads=0,queries=0,probes=0,launched=0,confirmations=0;
+    const confirm=mode.startsWith('confirm');
+    runtime.now=()=>now;
+    t.mock.method(process,'kill',()=>true);
+    runtime.pause=async ms=>{
+      assert.equal(db.claim(next,token),false);
+      assert.equal(ms,1000);
+      await flush();
+      now+=ms;
+      if(now===4000)log.append(restart);
+    };
+    runtime.inspectEditors=(mask,step,opts)=>step?api.services.inspectEditors(mask,step,opts):[ready];
+    runtime.execute=(spec,id,token,child,budget)=>api.services.compile(1,child,{...budget,manual:()=>true,
+      sleep:runtime.pause,readRefresh:async()=>{
+        if(!reads++)return [state];
+        if(mode.endsWith('counter')&&reads===2)log.append(stop);
+        else assert.ok(probes>=2,'old idle read must not trigger a counter query');
+        return [{...state,domains:2,compilations:3}];
+      },
+      launch(_,args){
+        if(args.at(-1)==='recompile_status'){
+          assert.equal(now,4000);
+          confirmations++;
+          return fakeProcess(23,{status:'completed',failed:false,compilationFailed:false,errors:[]});
+        }
+        launched++;
+        return fakeProcess(22,{...good,data:{...good.data,status:'completed',compilationFailed:confirm}});
+      }});
+    t.mock.method(UnityCliClient.prototype,'request',async()=>{
+      if(++probes===1&&mode==='status'){log.append(stop+restart);now=4000;}
+      const pid=mode==='replace'&&probes>1?99:4;
+      return {envelope:{data:{instances:[{role:'main',projectPath:root,state:'ready',pid}]}}};
+    });
+    t.mock.method(UnityCliClient.prototype,'automation',async()=>{
+      if(++queries===1&&['idle','confirm idle','replace'].includes(mode))log.append(stop);
+      if(mode==='status')assert.equal(probes,2);
+      return {result:{projectPath:root,isPlaying:false,isPaused:false,isIdle:true,isCompiling:false,isUpdating:false,isChangingPlayMode:false}};
+    });
+    await api.work(db,id,token,{kind:'compile',mask:1},runtime);
+    const row=db.read(id),{timing}=db.compilers(id)[0];
+    assert.equal(row.state,mode==='replace'?'review':'succeeded',row.reason);
+    assert.equal(launched,1);
+    assert.equal(confirmations,Number(confirm));
+    assert.equal(probes,confirm?3:2);
+    assert.equal(reads,mode==='replace'?1:mode.endsWith('counter')?3:2);
+    assert.equal(timing.reloadProgress.discardedReads,1);
+    assert.equal(timing.reloadProgress.before,mode==='status'?'vm_auto_editor_state':
+      mode==='confirm counter'?'recompile_status':mode==='counter'?'editor_acceptance':'editor_verification');
+    assert.equal(db.claim(next,token),mode!=='replace');
+  });
+}
+
 for(const mode of ['control','announced','silence','rotation','new instance','contradiction','current','failed']){
   test('defer outgoing-domain probes after Unity announces a forced reload: '+mode,async t=>{
     const {api,runtime,db,create,root}=fixture(t);
