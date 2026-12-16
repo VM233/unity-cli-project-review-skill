@@ -4801,6 +4801,99 @@ for(const kind of ['script','suite'])test('entry review yields early, notifies o
   assert.ok(db.claim(next,token));
 });
 
+for(const mode of ['changed','missing','pending finish','failed finish','settled finish','prior approval','legacy equal'])
+test('exact entry restoration only resumes the current approved bytes: '+mode,async t=>{
+  const linked=mode.endsWith('finish');
+  const {api,db,runtime,id,prior,first,spec,script,advance,run}=queuedEntry(t,{linked});
+  let step=0,tests=0,approved=first.version,body=script.body,review,later;
+  if(mode==='missing')script.canonical='unavailable';
+  else script.body='different';
+  runtime.execute=async()=>{
+    assert.equal(script.body,body);
+    assert.equal(api.services.entryRevision(spec),approved);
+    tests++;
+    return {code:0};
+  };
+  runtime.pause=async()=>{
+    assert.ok(++step<6,'exact entry remained parked');
+    assert.equal(tests,0);
+    if(step===1){
+      review=db.entryReview(id);
+      assert.ok(review);
+      if(mode==='prior approval'){
+        await api.main(review.confirm,db);
+        approved=review.observedSha256;
+        body=script.body;
+        script.body='original';
+        advance(5000);return;
+      }
+      if(mode==='settled finish')db.complete(prior,'succeeded',{code:0,compiled:{left:stamp()}});
+      if(mode==='legacy equal')db.sql('UPDATE test_entry_reviews SET observed=? WHERE id=?').run(approved,id);
+    }
+    if(step===1||step===2&&mode==='prior approval'){
+      review=db.entryReview(id);
+      assert.equal(review.queuedSha256,approved);
+      script.canonical=spec.file;
+      script.body=body;
+      advance(5000);
+      return;
+    }
+    if(db.entryReview(id)){advance(5000);return;}
+    const row=db.read(id);
+    assert.equal(row.requested,null);
+    assert.equal(row.state,'queued');
+    assert.equal(row.seq,first.seq);
+    assert.equal(row.created,first.created);
+    assert.equal(row.version,approved);
+    assert.equal(row.started,null);
+    assert.equal(db.window(id),undefined);
+    assert.equal(db.sql('SELECT count(*) AS n FROM test_entry_reviews WHERE id=?').get(id).n,0);
+    if(review.confirm)await assert.rejects(api.main(review.confirm,db),/No matching/);
+    if(mode==='settled finish'){
+      assert.equal(db.verification(id).versions.left,stamp());
+      return;
+    }
+    if(linked)assert.equal(db.verification(id).versions,null);
+    if(mode==='failed finish')db.complete(prior,'failed',{code:1});
+    else db.complete(prior,'succeeded',{code:0,compiled:linked?{left:stamp()}:undefined});
+    if(mode==='changed'){
+      later=db.create({kind:'compile',who:'other',token,mask:1,version:null});
+      assert.ok(db.register(later,token));
+      assert.equal(db.claim(later,token),false);
+    }
+  };
+  await run();
+  const row=db.read(id);
+  assert.equal(row.state,mode==='failed finish'?'stale':'succeeded',row.reason);
+  assert.equal(tests,mode==='failed finish'?0:1);
+  if(later)assert.equal(db.claim(later,token),true);
+});
+
+test('exact entry restoration rejects a changed worker, path, binding, expired review and unverified reads',async t=>{
+  const {db,runtime,prior,id,first,script,run,advance}=queuedEntry(t);
+  script.body='other';
+  runtime.pause=async()=>{
+    const review=db.entryReview(id);
+    const tryRestore=(proof=token,file=review.path,observed=first.version)=>
+      db.pauseEntry(id,proof,first.version,file,observed,review.deadline);
+    assert.equal(tryRestore('wrong token'),false);
+    assert.equal(tryRestore(token,'Tools/Other.mjs'),false);
+    db.sql("UPDATE test_entry_reviews SET binding='other' WHERE id=?").run(id);
+    assert.equal(tryRestore(),false);
+    db.sql('UPDATE test_entry_reviews SET binding=? WHERE id=?').run(db.constructor.projectBinding,id);
+    assert.equal(tryRestore(token,review.path,null),true);
+    assert.equal(db.read(id).requested,'entry-review');
+    advance(review.deadline-Date.now());
+    assert.equal(tryRestore(),false);
+    assert.equal(db.read(id).requested,'entry-review');
+    db.cancel(id);
+    assert.equal(tryRestore(),false);
+  };
+  await run();
+  assert.equal(db.read(id).state,'cancelled');
+  assert.equal(db.read(prior).state,'running');
+});
+
 test('entry review rechecks the last interval, rejects a moved target, replacement, wrong owner, expired or cancelled ticket',async t=>{
   const {api,db,runtime,id,prior,script,advance,run}=queuedEntry(t);
   let step=0;

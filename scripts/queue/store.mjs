@@ -1298,7 +1298,15 @@ export function createStore(directory,allMask,roots={}){
            row.started!==null||row.child!==null||row.version!==version||this.window(id)?.loaded!=null||
            (row.requested!==null&&row.requested!=='entry-review'))return false;
         const prior=row.requested==='entry-review'&&this.entryReview(id);
-        if(!prior&&version===observed)return false;
+        if(row.requested==='entry-review'&&(!prior||prior.path!==path||this.window(id)||
+           Date.now()>=Math.min(deadline,prior.deadline)))return false;
+        // The original worker observed the already approved bytes again.
+        // Clear only the pause. Never adopt a new digest or extend the wait.
+        if(version===observed){
+          if(!prior||!version||!/^[a-f0-9]{64}$/.test(version))return false;
+          this.#queueEntry(id,version);
+          return true;
+        }
         const unresolved=this.sql('SELECT 1 FROM verification_links WHERE id=? AND versions IS NULL').get(id);
         const state=unresolved?'queued':'waiting';
         this.unseal(id);
@@ -1322,6 +1330,10 @@ export function createStore(directory,allMask,roots={}){
         review.confirm=['review-entry',id,review.queuedSha256,review.observedSha256,'--verified'];
       return review;
     }
+    #queueEntry(id,version){
+      this.sql("UPDATE jobs SET state='queued',requested=NULL,version=?,reason='' WHERE id=?").run(version,id);
+      this.sql('DELETE FROM test_entry_reviews WHERE id=?').run(id);
+    }
     confirmEntry(id,pid,review){
       // The script was read outside the transaction. The worker checks it
       // again before any dispatch. No scopes, guard, order or times are reset.
@@ -1330,9 +1342,7 @@ export function createStore(directory,allMask,roots={}){
         if(!current?.confirm||row.pid!==pid||current.path!==review.path||current.changedAt!==review.changedAt||
            row.version!==review.queuedSha256||current.observedSha256!==review.observedSha256||this.window(id))
           throw Error('Entry review changed or expired. Inspect status again.');
-        this.sql("UPDATE jobs SET state='queued',requested=NULL,version=?,reason='' WHERE id=?")
-          .run(current.observedSha256,id);
-        this.sql('DELETE FROM test_entry_reviews WHERE id=?').run(id);
+        this.#queueEntry(id,current.observedSha256);
       });
     }
     entryChange(id){

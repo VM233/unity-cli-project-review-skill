@@ -465,10 +465,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         nextEntryCheck=Date.now()+checkInterval;
         const observed=sampleEntry(spec.file);
         if(row.requested==='entry-review'){
-          if(db.entryReview(id)?.observedSha256===observed&&
+          // Also handle an older review that already saw the file restored
+          // but kept waiting for confirmation of the same digest.
+          if(observed!==row.version&&db.entryReview(id)?.observedSha256===observed&&
              (row.state==='waiting'||db.verification(id)?.versions===null))return false;
         }else if(observed!==null&&observed===row.version){
-          // Only the owner's explicit review can advance the queued hash.
+          // Only the owner's explicit review can change the queued hash.
           if(row.state==='checking')job.version=row.version;
           return true;
         }
