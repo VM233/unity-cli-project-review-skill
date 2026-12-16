@@ -31,6 +31,32 @@ export function trackReviewWait(db,row,blocking,now=Date.now()){
   if(prior||next)db.sql('INSERT OR REPLACE INTO offer_waits VALUES(?,?,?,?)').run(row.id,next,next?now:null,credit);
 }
 
+// Only a completed predecessor returns time to an automatic waiter.
+// A later-finishing parallel job can contribute only its uncovered tail.
+// Never renew a stalled worker, a review, or an already expired wait.
+export function advanceAdmissions(db,prior,state,end){
+  if(!['succeeded','failed'].includes(state)||prior.started==null||prior.started>=end||
+     ['write','probe'].includes(prior.kind)||db.sql('SELECT 1 FROM review_events WHERE id=?').get(prior.id))return;
+  db.sql(`UPDATE admission_progress AS a SET
+      credit=min(?,a.credit+?-max(a.through,?)),through=?,via=?
+    FROM jobs AS w WHERE w.id=a.id AND w.seq>? AND (w.mask & ?)<>0 AND w.started IS NULL
+      AND w.state='queued' AND w.requested IS NULL AND w.finished IS NULL
+      AND a.through<? AND a.credit<? AND w.created+?+a.credit>?
+      AND NOT EXISTS(SELECT 1 FROM test_preparations p WHERE p.id=w.id AND p.began IS NOT NULL)
+      AND NOT EXISTS(SELECT 1 FROM preparation_rechecks r WHERE r.id=w.id)`)
+    .run(holdLimit,end,prior.started,end,prior.seq,prior.seq,prior.mask,end,holdLimit,holdLimit,end);
+}
+
+export function automaticWindow(db,row,now=Date.now()){
+  const progress=db.sql('SELECT credit,via FROM admission_progress WHERE id=?').get(row.id);
+  if(!progress)return;
+  const p=db.preparation(row.id);
+  const prepared=p?(db.preparationRecheck(row.id)?.elapsed??0)+
+    (p.began==null?0:Math.max(0,(p.ended??now)-p.began)):0;
+  return {progressMs:progress.credit,lastCompleted:progress.via,preparationMs:prepared,
+    deadline:row.created+holdLimit+progress.credit+prepared,latestDeadline:row.created+2*holdLimit+prepared};
+}
+
 export function startHold(db,id,at,event='granted'){
   db.sql('INSERT OR REPLACE INTO edit_holds(id,since,reviewAt,event) VALUES(?,?,?,?)')
     .run(id,at,at+holdLimit,event);

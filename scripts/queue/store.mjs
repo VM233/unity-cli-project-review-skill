@@ -9,7 +9,7 @@ import {recordPublication} from './file-claims.mjs';
 import {toolKey} from './tool-activity.mjs';
 import {compilerSites,recordNotice} from './compile-notices.mjs';
 import {recordCompilerErrors} from './compiler-errors.mjs';
-import {startHold,returnHold,holdLimit,offerWindow,trackReviewWait,endReviewWait} from './hold-progress.mjs';
+import {startHold,returnHold,holdLimit,offerWindow,trackReviewWait,endReviewWait,advanceAdmissions} from './hold-progress.mjs';
 
 export const digest=text=>createHash('sha256').update(text).digest('hex');
 export const terminal=state=>['succeeded','failed','cancelled','stale'].includes(state);
@@ -196,6 +196,9 @@ export function createStore(directory,allMask,roots={}){
         CREATE TABLE IF NOT EXISTS compiler_diagnostics(
           id TEXT NOT NULL,side TEXT NOT NULL,summary TEXT NOT NULL,PRIMARY KEY(id,side),
           FOREIGN KEY(id,side) REFERENCES editor_compilers(id,side) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS admission_progress(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,credit INTEGER NOT NULL,through INTEGER NOT NULL,via INTEGER
         );
         CREATE TABLE IF NOT EXISTS offer_waits(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,blocker TEXT,since INTEGER,credit INTEGER NOT NULL
@@ -566,6 +569,7 @@ export function createStore(directory,allMask,roots={}){
         this.sql(`INSERT INTO jobs(id,owner,kind,mask,proof,state,created,version)
           VALUES(?,?,?,?,?,?,?,?)`)
           .run(id,who,kind,mask,digest(token),kind==='write'?'held':'queued',now,version);
+        if(kind==='patch'||kind==='compile'||test)this.sql('INSERT INTO admission_progress VALUES(?,0,?,NULL)').run(id,now);
         if(tool)this.sql('INSERT INTO job_tools VALUES(?,?,?)').run(id,tool,!test?'action':retryCases?'exact':'test');
         if(exclusiveListener)this.sql('INSERT INTO exclusive_migrations VALUES(?)').run(id);
         if(test&&playMask){
@@ -1288,8 +1292,10 @@ export function createStore(directory,allMask,roots={}){
           .run(id,prerequisites.stage,JSON.stringify(prerequisites.issues));
         if(current.kind==='patch'&&state==='succeeded'&&published)recordPublication(this,current,published);
         if(pending)this.sql('UPDATE refresh_windows SET pending=1 WHERE id=?').run(id);
+        const end=terminal(state)?Date.now():null;
+        advanceAdmissions(this,current,state,end);
         this.sql(`UPDATE jobs SET state=?,reason=?,code=?,finished=?,output=?,errors=? WHERE id=?`)
-          .run(state,reason.slice(0,1200),code,terminal(state)?Date.now():null,(output??'').slice(-65536),(errors??'').slice(-32768),id);
+          .run(state,reason.slice(0,1200),code,end,(output??'').slice(-65536),(errors??'').slice(-32768),id);
         if(current.state==='review')endReviewWait(this,id);
         if(state==='review')this.sql('INSERT OR REPLACE INTO review_events(id,entered) VALUES(?,?)').run(id,Date.now());
         if(current.kind==='edit'||current.kind==='compile')this.closeInvitations(id);

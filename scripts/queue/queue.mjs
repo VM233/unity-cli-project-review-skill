@@ -20,7 +20,7 @@ import {compilerNotices,priorCompilerNotice} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
 import {checkPendingFiles,inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
-import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,holdLimit} from './hold-progress.mjs';
+import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs} from './migration-repair.mjs';
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
@@ -260,8 +260,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       queuedAt:row.created,startedAt:row.started,finishedAt:row.finished,version:row.version,
       expiresAt:row.state==='ready'?Number(row.requested):undefined,
       hold:row.state==='held'?heldView(db,row.id):undefined,
-      admission:['queued','waiting','checking'].includes(row.state)&&['edit','migration'].includes(row.kind)?
-        offerWindow(db,row):undefined,
+      admission:['queued','waiting','checking'].includes(row.state)?
+        (['edit','migration'].includes(row.kind)?offerWindow(db,row):automaticWindow(db,row)):undefined,
       blockingHold:blocking?.state==='held'?heldView(db,blocking.id):undefined,
       sourceWindow:details&&blocking?db.sourceWindow(row,blocking):undefined,
       after,preparation:preparationView(db,row),
@@ -408,6 +408,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return (db.preparationRecheck(id)?.elapsed??0)+(p?.ended==null?0:Math.max(0,p.ended-p.began));
       }
       if(spec.test)limit+=preparationTime();
+      function updateLimit(){
+        if(spec.offer)limit=offerWindow(db,job)?.deadline??limit;
+        else if(!spec.recovery)limit=automaticWindow(db,job)?.deadline??limit;
+      }
+      updateLimit();
       const interactive=['edit','migration'].includes(spec.kind)&&!spec.offer;
       function publishSource(invitation){
         let plan;
@@ -462,6 +467,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(row.state==='checking')job.version=row.version;
           return true;
         }
+        updateLimit();
         db.pauseEntry(id,token,row.version,path.relative(primary,spec.file).split(path.sep).join('/'),observed,limit);
         return false;
       }
@@ -478,13 +484,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(Date.now()>=nextEntryCheck)entryReady(row);
           }
           if(interactive)throw Error('Editor reserved. Use holds to inspect writers or --wait for an offer. No edit was granted.');
-          if(spec.offer&&Date.now()>=limit)limit=offerWindow(db,job)?.deadline??limit;
+          if(Date.now()>=limit)updateLimit();
           if(Date.now()>=limit)throw Error('Queue wait expired before dispatch.');
           if(spec.kind==='patch'&&await tryInvitation())return false;
           db.reap();
           await runtime.pause(500);
         }
-        if(spec.offer)limit=offerWindow(db,job)?.deadline??limit;
+        updateLimit();
         return true;
       }
       // Bind input content independently per Editor. A client-only successor
@@ -667,6 +673,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const drift=error?.code===75&&db.recheckPreparation(id,token);
           if(drift?.retry){
             limit=job.created+holdLimit+preparationTime();
+            updateLimit();
             continue;
           }
           if(drift){
@@ -684,6 +691,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         if(!db.endPreparation(id,token))return;
         limit=job.created+holdLimit+preparationTime();
+        updateLimit();
         // Keep the original sequence, entry hash, finish and manifest. Reclaim
         // normally and recompute all versions after the publisher has returned.
       }
@@ -1509,7 +1517,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         console.error('Editor queue',summary.after?.repairs?summary.after.id:id,r.declare?'Only declare a directory verified private to this side. No write permission yet.':
           'optional private repair batch',JSON.stringify(r));
       }
-      const progress=[row.state,summary.reason,preparationLabel(summary.preparation),summary.blockedBy,holdMessage(summary.blockingHold),...summary.compilers.map(c=>
+      const credit=summary.admission?.progressMs;
+      const progress=[row.state,summary.reason,credit?'prior-work='+Math.round(credit/1000)+'s through #'+summary.admission.lastCompleted:'',
+        preparationLabel(summary.preparation),summary.blockedBy,holdMessage(summary.blockingHold),...summary.compilers.map(c=>
         [c.side,c.phase,c.timing?.cliStatus,c.editorCheck&&'editor='+c.editorCheck,c.timing?.step,c.pid?'pid='+c.pid:'',c.reason,
           c.timing?.step&&c.timing.lastUnmet?'last unmet: '+c.timing.lastUnmet:'',
           c.timing?.peerCheck?.step,c.timing?.peerCheck?.step&&c.timing.peerCheck.lastUnmet?

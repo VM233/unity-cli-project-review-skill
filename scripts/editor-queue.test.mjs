@@ -6514,6 +6514,85 @@ function patchFixture(t,listener=false,options={}){
   return {...ctx,files,staged,original,edits,plan};
 }
 
+for(const kind of ['patch','compile','script'])test('completed work protects the original '+kind+' position across a long queue',async t=>{
+  const {db,api,runtime,plan,edits,files,projects}=patchFixture(t);
+  let now=10000000,step=0;
+  t.mock.method(Date,'now',()=>now);
+  const prior=['census','script','migration'].map((kind,i)=>{
+    const id=db.create({kind,mask:3,token,who:'other'+i,version:null});
+    db.register(id,token);return id;
+  });
+  const start=i=>{
+    assert.ok(db.claim(prior[i],token)&&db.start(prior[i],token,null));
+    if(i===2)db.requestMigration(prior[i],'final','other2');
+  };
+  start(0);
+  const patch=kind==='patch',test=kind==='script';
+  const spec={kind,mask:1,test,...(patch?{bytes:Buffer.from(JSON.stringify(edits.slice(0,1)))}:{})};
+  const created=now,id=db.create({...spec,version:patch?plan(edits.slice(0,1),1).version:null,token});
+  const tail=db.create({kind:'compile',mask:1,who:'later',version:null,token});
+  db.register(tail,token);
+  runtime.pause=async()=>{
+    assert.equal(db.read(id).state,'queued');
+    assert.equal(db.claim(tail,token),false);
+    if(step===0||step===1){
+      now+=step===0?259353:848000;
+      db.complete(prior[step],'failed',{code:1});
+      now+=10000;
+      start(++step);
+    }else if(step===2){
+      now=created+1800127;
+      const a=api.info(db,db.read(id)).admission;
+      assert.equal(a.progressMs,1107353);
+      assert.equal(a.deadline,created+1800000+1107353);
+      step++;
+    }else{
+      assert.equal(step++,3);
+      now=created+1820000;
+      db.complete(prior[2],'succeeded',{code:0});
+      assert.equal(api.info(db,db.read(id)).admission.progressMs,1800000);
+    }
+  };
+  await api.work(db,id,token,spec,runtime);
+  assert.equal(step,4);
+  const result=db.read(id);
+  assert.equal(result.state,'succeeded',result.reason);
+  assert.equal(result.started,created+1820000);
+  assert.equal(db.claim(tail,token),true);
+  if(patch)assert.match(files.get(path.join(projects.left,'Assets/A.cs')),/class B/);
+});
+
+test('admission credit is bounded and excludes disjoint, overlapping, reviewed and expired waits',t=>{
+  const {db,api}=fixture(t,true);
+  let now=10000000;
+  t.mock.method(Date,'now',()=>now);
+  const add=mask=>db.create({kind:'compile',mask,version:null,token});
+  const left=startBatch(db,'compile',1,'left'),right=startBatch(db,'compile',2,'right');
+  const reviewed=add(3),late=add(3);
+  const pair=add(3),single=add(1);
+  const view=id=>api.info(db,db.read(id)).admission;
+  const created=now;
+  now+=200000;
+  db.complete(right,'succeeded',{code:0});
+  assert.equal(view(pair).progressMs,200000);
+  assert.equal(view(single).progressMs,0);
+  now+=300000;
+  db.complete(left,'succeeded',{code:0});
+  for(const id of [pair,single])assert.equal(view(id).progressMs,500000);
+  db.register(reviewed,token);db.claim(reviewed,token);db.start(reviewed,token,null);
+  now+=200000;
+  db.complete(reviewed,'review',{});
+  now+=200000;
+  db.complete(reviewed,'failed',{},['review']);
+  assert.equal(view(pair).progressMs,500000);
+  db.register(late,token);db.claim(late,token);db.start(late,token,null);
+  now=created+2300000;
+  db.complete(late,'succeeded',{code:0});
+  assert.equal(view(pair).deadline,now);
+  assert.equal(view(pair).progressMs,500000);
+  assert.equal(view(pair).latestDeadline,created+3600000);
+});
+
 function noticeReader(t,db,files,read=async()=>{}){
   const io=fs.promises;
   t.mock.method(io,'realpath',async file=>file);
