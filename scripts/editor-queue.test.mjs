@@ -5345,6 +5345,137 @@ function retryFixture(t){
   return {api,db,runtime,run,fail,review,args,suite,wait,log,change:()=>{version=stamp('a','d');}};
 }
 
+test('case exit keeps a partial owner report when the last announced case never returns',async t=>{
+  const {api,db,run,review,suite,wait}=retryFixture(t);
+  suite.casePlan.cases.last=[];
+  const script=await run(suite,publish=>{
+    publish('alpha',true);
+    publish('beta',false);
+    return {code:1,output:'Running alpha\r\nRunning beta\nRunning private\nRunning last\r\nRunning last\n',
+      errors:'beta '+wait(224)+'\nUnityCliError: Official command returned no valid JSON.\r\n    at private-location\n'};
+  });
+  assert.equal(script.state,'failed');
+  assert.match(script.reason,/Failed cases: 1.*Invalid CLI JSON.*final case summary/);
+  const result=await review(script.id);
+  assert.deepEqual(result.failed,['beta']);
+  assert.equal(result.reported,2);
+  assert.equal(result.passed,1);
+  assert.equal(result.remaining,undefined);
+  assert.equal(result.coverage,undefined);
+  assert.equal(result.retryKeys,undefined);
+  assert.equal(result.unmappedFailures,undefined);
+  assert.equal(result.forcedWaits[0].elapsedMs,224);
+  assert.deepEqual(result.partial,{scriptExitCode:1,reports:[{key:'alpha',passed:true},{key:'beta',passed:false}],
+    lastReported:'beta',announcedWithoutResult:['last'],cliError:{code:'cli_protocol_invalid'}});
+  assert.doesNotMatch(JSON.stringify(result),/private/);
+  assert.equal(api.info(db,{...script,owner:'other'}).caseReview,undefined);
+});
+
+test('case exit counts 55 passes, three failures and a missing last case without granting a retry',async t=>{
+  const {api,db,log,run,suite}=retryFixture(t);
+  const keys=Array.from({length:59},(_,i)=>'sample-'+(i+1));
+  suite.casePlan.keys=keys;
+  const row=await run(suite,publish=>{
+    for(let i=0;i<58;i++)publish(keys[i],![12,30,56].includes(i));
+    return {code:1,output:keys.map(k=>'Running '+k+'\n').join(''),
+      errors:'UnityCliError: Official command returned no valid JSON. [command=vm_pt_profile, stdoutBytes=17, exitCode=1]\n'};
+  });
+  assert.equal(await api.main(['cases',row.id,'--load'],db),0);
+  const {partial,coverage,reported,passed,failed,load,retryKeys}=log.at(-1);
+  assert.equal(reported,58);
+  assert.equal(passed,55);
+  assert.deepEqual(failed,['sample-13','sample-31','sample-57']);
+  assert.deepEqual(coverage,{expected:59,missing:['sample-59'],unexpected:[]});
+  assert.deepEqual(partial.announcedWithoutResult,['sample-59']);
+  assert.equal(partial.reports.length,58);
+  assert.equal(partial.cliError.stdoutBytes,17);
+  assert.deepEqual(load.observations.map(s=>s.key),failed);
+  assert.equal(load.afterLastReport.retainedInterval.previousKey,'sample-58');
+  assert.equal(load.afterLastReport.ticketFinished,row.finished);
+  assert.equal(retryKeys,undefined);
+});
+
+test('case exit retains a signalled child tail in review without claiming its native work finished',async t=>{
+  const {api,db,run,review,suite}=retryFixture(t);
+  const row=await run({...suite,casePlan:{...suite.casePlan,keys:['alpha','beta']}},publish=>{
+    publish('alpha',true);
+    return {code:null,interrupted:true,output:'Running beta\n',
+      errors:'UnityCliError: Official command returned no valid JSON. [command=vm_job_status, stdoutBytes=0, exitCode=1]\n'};
+  });
+  assert.equal(row.state,'review');
+  assert.equal(db.testReport(row.id).scriptExitCode,null);
+  assert.deepEqual(api.info(db,row).caseReview,['cases',row.id]);
+  const result=await review(row.id);
+  assert.deepEqual(result.coverage,{expected:2,missing:['beta'],unexpected:[]});
+  assert.deepEqual(result.partial.announcedWithoutResult,['beta']);
+  assert.deepEqual(result.partial.cliError,{code:'cli_protocol_invalid',command:'vm_job_status',stdoutBytes:0,exitCode:1});
+  assert.equal(result.retryKeys,undefined);
+  assert.equal(db.read(row.id).state,'review');
+});
+
+test('case exit leaves an unresolved native dispatch and its follower isolated after a partial report',async t=>{
+  const {api,db,run,review,suite}=retryFixture(t);
+  const row=await run(suite,publish=>{
+    publish('alpha',true);
+    const current=db.list()[0];
+    db.native(current.id,token,true);
+    return {code:75,output:'Running beta\n',errors:'job_access_token: private'};
+  });
+  assert.equal(row.state,'review');
+  const next=db.create({kind:'compile',mask:1,who:'other',token,version:null});
+  assert.equal(db.blocker(db.read(next)).seq,row.seq);
+  const result=await review(row.id);
+  assert.equal(result.partial.scriptExitCode,75);
+  assert.deepEqual(result.partial.reports,[{key:'alpha',passed:true}]);
+  assert.equal(result.retryKeys,undefined);
+  assert.doesNotMatch(JSON.stringify(result),/private/);
+  assert.equal(api.info(db,db.read(row.id)).nativePending,true);
+  assert.equal(db.blocker(db.read(next)).seq,row.seq);
+});
+
+test('case exit reports early startup failure before the first result without guessing remaining work',async t=>{
+  const {run,review,suite}=retryFixture(t);
+  const row=await run(suite,()=>({code:1,errors:'private stderr',output:'Running unregistered\n'}));
+  const view=await review(row.id);
+  assert.deepEqual(view.partial,{scriptExitCode:1,reports:[],announcedWithoutResult:[]});
+  assert.equal(view.remaining,undefined);
+  assert.equal(view.retryKeys,undefined);
+});
+
+test('case exit validates a per-invocation manifest separately from contact rules and stdout',async t=>{
+  const select=args=>({scope:'left',caseKeys:args.slice(1)});
+  const {db,api,root}=fixture(t,true,{actions:{script:{caseScopes:{'Suite.mjs':select}}}});
+  const file=path.join(root,'Tools','Suite.mjs');
+  t.mock.method(fs,'realpathSync',p=>p);
+  const plan=keys=>api.services.describe('script',[file,'setup',...keys]).casePlan;
+  for(const invalid of [[],['bad key'],['duplicate','duplicate'],Array.from({length:129},(_,i)=>String(i))])
+    assert.throws(()=>plan(invalid),/distinct case keys/);
+  const keys=['alpha','beta'];
+  assert.deepEqual(plan(keys),{entry:'Tools/Suite.mjs',cases:Object.create(null),keys});
+  assert.equal(db.list().length,0);
+});
+
+test('case exit rejects missing and unexpected reports even with a zero exit or a consistent shorter summary',async t=>{
+  const {db,run,review,suite}=retryFixture(t);
+  suite.casePlan.keys=['alpha','beta'];
+  for(const mode of ['missing','unexpected','shorter','complete']){
+    const row=await run(suite,publish=>{
+      const reports=[{key:'alpha',passed:mode!=='shorter'}];
+      if(['complete','unexpected'].includes(mode))reports.push({key:'beta',passed:true});
+      if(mode==='unexpected')reports.push({key:'extra',passed:true});
+      for(const r of reports)publish(r.key,r.passed);
+      return {code:mode==='shorter'?1:0,output:JSON.stringify({passed:mode!=='shorter',reports})};
+    });
+    const result=await review(row.id);
+    assert.equal(row.state,mode==='complete'?'succeeded':'failed');
+    assert.equal(result.retryKeys,undefined);
+    assert.equal(result.unmappedFailures,undefined);
+    assert.deepEqual(result.coverage.missing,['shorter','missing'].includes(mode)?['beta']:[]);
+    assert.deepEqual(result.coverage.unexpected,mode==='unexpected'?['extra']:[]);
+    if(mode!=='complete')assert.match(db.read(row.id).reason,/registered selection/);
+  }
+});
+
 test('case load separates pending work from overlap and reports the actual follow-latest scope',async t=>{
   const {api,db,log,run,suite}=retryFixture(t);
   let now=Date.now();

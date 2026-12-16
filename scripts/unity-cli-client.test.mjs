@@ -178,6 +178,33 @@ test('single commands reject null and failures once and close the exact pending 
   assert.equal(calls[3].child.exitCode, -1);
 });
 
+test('invalid single-command JSON identifies the operation and byte count without replay or payloads',async()=>{
+  const {calls,client}=singleCommands();
+  const requests=[
+    client.automation('vm_pt_sample',{argument:'private-input'}),
+    client.poll({command:'vm_job_status',arguments:{job_access_token:'private-token'}}),
+    client.command('unsafe command name')
+  ];
+  const expected=['vm_pt_sample','vm_job_status','other'];
+  for(const [i,request] of requests.entries()){
+    const raw=i===1?'private-response 测':'';
+    const child=calls[i].child;
+    if(raw)child.stdout.write(raw);
+    child.emit('close',1);
+    await assert.rejects(request,error=>{
+      assert.equal(error.code,'cli_protocol_invalid');
+      assert.equal(error.details.command,expected[i]);
+      assert.equal(error.details.exitCode,1);
+      assert.equal(error.details.stdoutBytes,Buffer.byteLength(raw));
+      assert.ok(error.message.includes('[command='+expected[i]+', stdoutBytes='+Buffer.byteLength(raw)+', exitCode=1]'));
+      assert.doesNotMatch(JSON.stringify(error),/private|unsafe/);
+      return true;
+    });
+  }
+  assert.equal(calls.length,3);
+  client.close();
+});
+
 test('single command timeout keeps independent work alive without replay', async () => {
   const { calls, client, reply } = singleCommands();
   const slow = client.command('example', {}, { timeoutMs: 20 });

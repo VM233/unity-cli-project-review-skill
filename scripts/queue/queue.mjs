@@ -24,7 +24,7 @@ import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,f
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {inputTrace,inputChanges} from './test-inputs.mjs';
-import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad} from './case-retry.mjs';
+import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems} from './case-retry.mjs';
 import {caseResults,recordCase,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
 import {burstPreflight,burstSince,burstMessage,testBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
@@ -282,7 +282,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       patchListeners:row.kind==='patch'&&row.owner===owner&&!row.started&&!row.finished?
         patchHints(db,row.mask):undefined,
       caseResults:entry?.casePlan?caseResults(db,row.id):undefined,
-      caseRetry:entry?.retry,caseReview:entry?.casePlan&&['failed','stale'].includes(row.state)?['cases',row.id]:undefined,
+      caseRetry:entry?.retry,caseReview:entry?.casePlan&&['failed','stale','review'].includes(row.state)?['cases',row.id]:undefined,
       repeatedExceptions:entry?exceptions(db,row.id):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
       burst:details&&row.owner===owner?db.burst(row.id):undefined,
@@ -1095,6 +1095,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           monitor=watchExceptions(db,id,burst,masks,shared?.sourceNames);
           try{outcome=await runtime.execute(spec,id,token,child,budget);}
           finally{monitor?.stop();}
+          if(outcome.interrupted||outcome.code==null)throw Error('Test process interrupted. Inspect its original receipts.');
           if(spec.test){
             db.recordTest(id,outcome.code);
             const row=db.read(id);
@@ -1140,17 +1141,19 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       const burstIssue=recordBurst(job.mask);
       if(burstIssue)outcome={...outcome,code:outcome.code||1,reason:burstMessage(burstIssue)+' '+(outcome.reason??'')};
+      const scriptFailed=spec.test&&outcome.code&&db.testReport(id).scriptExitCode;
       if(spec.test){
         const first=exceptions(db,id)?.[0];
         const cases=spec.casePlan&&caseResults(db,id);
         const failed=cases?.filter(r=>!r.passed);
         const incomplete=retry&&(cases?.length!==retry.keys.length||cases.some(c=>!retry.keys.includes(c.key)));
         const problems=[first&&exceptionMessage(first),failed?.length&&failedCasesReason(failed.length),
-          incomplete&&'Reported cases differ from the requested retry. Check caseResults.'];
+          incomplete&&'Reported cases differ from the requested retry. Check caseResults.',
+          ...caseProblems(spec.casePlan,cases,outcome,scriptFailed)];
         if(problems.some(Boolean))outcome={...outcome,code:outcome.code||1,
           reason:[...problems,outcome.reason].filter(Boolean).join(' ')};
       }
-      if(spec.test&&outcome.code&&db.testReport(id).scriptExitCode){
+      if(scriptFailed){
         const sites=db.startupSites(id)?.filter(s=>masks[s.side]&job.mask);
         if(sites?.length)outcome.reason=[...sites.map(failureMessage),outcome.reason].filter(Boolean).join(' ');
       }
@@ -1633,7 +1636,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(!id||args.length&&args[0]!=='--load')throw Error('Use cases <own ticket id> [--load [reported keys...]].');
       const query=db=>{
         const view=caseReview(db,id,binding,true);
-        if(args.length)view.load=caseLoad(db,id,binding,args.slice(1),scopeName,verificationInfo);
+        if(args.length)view.load=caseLoad(db,id,binding,args.slice(1),scopeName,verificationInfo,view.partial);
         return view;
       };
       const report=store?query(store):Queue.snapshot(query);

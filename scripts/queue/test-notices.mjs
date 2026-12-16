@@ -6,9 +6,12 @@ import {validSource,exceptionReader,sourceHint} from './repeated-exceptions.mjs'
 
 const label=name=>typeof name==='string'&&/^[A-Za-z0-9_][\w.-]{0,79}$/.test(name);
 const has=(db,name)=>db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
-export function casePlan(entry,sources,roots,masks,mask){
-  if(!sources)return;
-  const items=Object.entries(sources);
+export function casePlan(entry,sources,roots,masks,mask,keys){
+  if(!sources&&keys===undefined)return;
+  if(keys!==undefined&&(!Array.isArray(keys)||!keys.length||keys.length>128||
+     new Set(keys).size!==keys.length||![...keys].every(label)))
+    throw Error('Declare 1 to 128 distinct case keys for this invocation.');
+  const items=Object.entries(sources??{});
   if(items.length>128||entry.length>320)throw Error('Too many registered cases or invalid test path.');
   const cases=Object.create(null);
   let total=0;
@@ -27,7 +30,7 @@ export function casePlan(entry,sources,roots,masks,mask){
     }
     cases[key]=files;
   }
-  return {entry:'Tools/'+entry,cases};
+  return {entry:'Tools/'+entry,cases,...(keys?{keys:[...keys]}:{})};
 }
 
 // The runner is already reporting this verdict. No extra polling or

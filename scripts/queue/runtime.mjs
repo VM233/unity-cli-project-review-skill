@@ -155,7 +155,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     const play=contract.play??action.play;
     if(play!==undefined&&(!action.test||typeof play!=='string'||!Object.hasOwn(masks,play)||(masks[play]&mask)!==masks[play]))
       throw Error('Register Play notices for a tested role within the action scope.');
-    const plan=casePlan(key,contract.caseSources,roots,masks,mask);
+    const plan=casePlan(key,contract.caseSources,roots,masks,mask,contract.caseKeys);
     return {kind,mask,file,args,release,watch,...(play?{playMask:masks[play]}:{}),...(plan?{casePlan:plan}:{}),...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
       allowHost:action.allowHost?.(args)===true,releaseHost:action.releaseHost?.(args)===true};
   }
@@ -909,7 +909,12 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       task.stderr.setEncoding('utf8').on('data',data=>{errors=(errors+data).slice(-32768);});
       task.once('close',(code,signal)=>{
         try{child(null);}catch(error){reject(error);return;}
-        if(signal||code===null){reject(Error('Test process interrupted. Inspect its original receipts.'));return;}
+        if(signal||code===null){
+          // The owner can still diagnose the partial run. No terminal code
+          // is known, so keep the ticket for the usual recovery checks.
+          resolve({code:null,interrupted:true,output,errors});
+          return;
+        }
         resolve({code,output,errors,reason:truncated?'Output tail only. Consult the original report.':''});
       });
       child(task.pid??null);

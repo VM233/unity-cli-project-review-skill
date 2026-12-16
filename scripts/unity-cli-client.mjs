@@ -143,7 +143,7 @@ export class UnityCliClient {
     return response;
   }
 
-  async #oneShot(argv, { timeoutMs = 15000 } = {}) {
+  async #oneShot(argv, { timeoutMs = 15000 } = {}, operation) {
     if (this.#failure?.code === 'client_closed') throw this.#failure;
     this.#checkTestScope(argv);
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
@@ -186,7 +186,14 @@ export class UnityCliClient {
         if (!this.#pending.has(id)) return;
         let result;
         try { result = JSON.parse(output.toString('utf8', 0, bytes)); }
-        catch { return fail('cli_protocol_invalid', 'Official command returned no valid JSON.', { exitCode }); }
+        catch {
+          // An empty stream and a malformed response need different investigation.
+          // Never include the command arguments, polling receipt or raw stdout.
+          const command = typeof operation === 'string' && /^vm_[a-z0-9_]{1,96}$/.test(operation) ? operation : 'other';
+          return fail('cli_protocol_invalid', 'Official command returned no valid JSON. ' +
+            '[command=' + command + ', stdoutBytes=' + bytes + ', exitCode=' + exitCode + ']',
+            { exitCode, stdoutBytes: bytes, command });
+        }
         if (exitCode !== 0 || result?.success === false) {
           const error = result?.errors?.[0];
           return fail('cli_command_failed', error ? error.code + ': ' + error.message :
@@ -209,7 +216,10 @@ export class UnityCliClient {
       throw new UnityCliError('invalid_native_arguments', 'Native parameters must be at most 64 scalar values.');
     const argv = ['command', '--project-path', this.projectPath, name, '--'];
     for (const [key, value] of entries) argv.push('--' + key, String(value));
-    if (this.#commandMode === 'oneshot') return this.#oneShot(argv, options);
+    if (this.#commandMode === 'oneshot') {
+      const operation = name === 'vm_automation_call' ? entries.find(([key]) => key === 'command')?.[1] : name;
+      return this.#oneShot(argv, options, operation);
+    }
     const response = await this.request(argv, options);
     if (!response.envelope.data || !Object.hasOwn(response.envelope.data, 'result'))
       throw new UnityCliError('cli_protocol_invalid', 'Official command response omitted its machine-readable result.', { response });

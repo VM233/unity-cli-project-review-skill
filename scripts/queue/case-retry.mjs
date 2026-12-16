@@ -37,10 +37,57 @@ export function caseWaits(summary,rows,errors){
   return waits;
 }
 
+// Contacts are intentionally sparse. Only a manifest explicitly returned
+// for this invocation can prove that a requested case is missing.
+function caseCoverage(plan,rows=[]){
+  if(!plan?.keys)return;
+  const expected=new Set(plan.keys),reported=new Set(rows.map(r=>r.key));
+  return {expected:expected.size,missing:plan.keys.filter(k=>!reported.has(k)),
+    unexpected:[...reported].filter(k=>!expected.has(k))};
+}
+const caseMismatch=coverage=>!!(coverage?.missing.length||coverage?.unexpected.length);
+
+function protocolFailure(errors){
+  // Older one-shot clients only identified the error. Never copy raw
+  // arguments, native receipts, arbitrary stderr or the original response.
+  const hit=/^UnityCliError: Official command returned no valid JSON\.(?: \[command=(vm_[a-z0-9_]{1,96}|other), stdoutBytes=(\d{1,8}), exitCode=(-?\d{1,10}|null)\])?\r?$/m.exec(errors??'');
+  if(hit)return {code:'cli_protocol_invalid',...(hit[1]?{command:hit[1],stdoutBytes:Number(hit[2]),
+    exitCode:hit[3]==='null'?null:Number(hit[3])}:{})};
+}
+
+export function caseProblems(plan,rows,outcome,scriptFailed){
+  if(!plan)return [];
+  const issues=[];
+  if(caseMismatch(caseCoverage(plan,rows)))
+    issues.push('Reported cases differ from the registered selection. Inspect cases.');
+  if(scriptFailed&&!settledCases(outcome.output,rows)){
+    const issue=protocolFailure(outcome.errors);
+    issues.push((issue?'Invalid CLI JSON. ':'')+'No matching final case summary. Inspect cases and original receipts.');
+  }
+  return issues;
+}
+
+function partialReport(db,row,entry,rows,result){
+  const code=db.testReport(row.id).scriptExitCode;
+  if(code===0||!['failed','stale','review'].includes(row.state))return;
+  const reported=new Set(rows.map(r=>r.key)),announced=new Set();
+  const known=new Set(entry.casePlan.keys??Object.keys(entry.casePlan.cases));
+  // Progress output can be truncated or printed before setup. A line is
+  // only a lead for the owner, never proof of execution or a verdict.
+  for(const line of (result.output??'').split(/\r?\n/)){
+    if(!line.startsWith('Running '))continue;
+    const key=line.slice(8);
+    if(known.has(key)&&!reported.has(key))announced.add(key);
+  }
+  return {scriptExitCode:code??null,reports:rows,lastReported:rows.at(-1)?.key,
+    announcedWithoutResult:[...announced],cliError:protocolFailure(result.errors)};
+}
+
 function receipt(db,row){
   const rows=caseResults(db,row.id)??[];
-  const summary=row.state==='failed'?settledCases(db.result(row.id).output,rows):undefined;
-  return {rows,summary};
+  const result=['failed','stale','review'].includes(row.state)?db.result(row.id):undefined;
+  const summary=row.state==='failed'?settledCases(result.output,rows):undefined;
+  return {rows,summary,result};
 }
 
 function sameLoad(entry,version,previous,previousVersion){
@@ -54,7 +101,8 @@ function sameLoad(entry,version,previous,previousVersion){
 function unboundCases(db,row,entry,summary,binding){
   if(row.kind!=='script'||row.state!=='failed'||!entry?.casePlan||entry.binding!==binding||
      !entry.signature||!row.version||db.window(row.id)?.pending!==0||!summary||summary.interrupted||
-     summary.remaining.length||db.sql('SELECT 1 FROM review_events WHERE id=?').get(row.id))return [];
+     summary.remaining.length||caseMismatch(caseCoverage(entry.casePlan,summary.reports))||
+     db.sql('SELECT 1 FROM review_events WHERE id=?').get(row.id))return [];
   return summary.reports.filter(r=>!r.passed&&!Object.hasOwn(entry.casePlan.cases,r.key)).map(r=>r.key);
 }
 
@@ -93,12 +141,16 @@ export function linkCases(db,id,args,binding,masks){
 export function caseReview(db,id,binding,history=false){
   const row=db.mine(id),entry=db.testEntry(id);
   if(row.kind!=='script'||!entry?.casePlan)throw Error('Expected your own script ticket with reported cases.');
-  const {rows,summary}=receipt(db,row);
+  const {rows,summary,result}=receipt(db,row);
   const failed=rows.filter(r=>!r.passed).map(r=>r.key);
   const view={seq:row.seq,state:row.state,entry:entry.casePlan.entry,reported:rows.length,
     passed:rows.length-failed.length,failed,remaining:summary?.remaining};
+  const coverage=caseCoverage(entry.casePlan,rows);
+  if(coverage)view.coverage=coverage;
+  if(history&&result&&!summary)view.partial=partialReport(db,row,entry,rows,result);
   if(row.state==='stale')view.blocked='Inputs changed. Discard all measurements, including passed cases.';
   else if(row.state!=='failed')view.blocked='Requires a finished failed ticket.';
+  else if(caseMismatch(coverage))view.blocked='Reported cases differ from the registered selection.';
   else if(!summary)view.blocked='Missing or inconsistent final case summary.';
   else if(!entry.signature||!row.version||entry.binding!==binding||db.window(id)?.pending!==0)
     view.blocked='Unconfirmed Editor load, binding or inputs.';
@@ -116,7 +168,7 @@ export function caseReview(db,id,binding,history=false){
     const unmapped=unbound.filter(k=>!links.some(r=>r.key===k));
     if(unmapped.length)view.unmappedFailures=unmapped;
   }
-  const waits=caseWaits(summary,rows,summary?undefined:db.result(id).errors);
+  const waits=caseWaits(summary,rows,summary?undefined:result.errors);
   if(!waits.length)return view;
   view.forcedWaits=waits;
   view.waitEvidence=summary?'summary':'diagnostic-stderr';
@@ -143,7 +195,7 @@ export function caseReview(db,id,binding,history=false){
 
 // Only on an explicit owner read. The gap between two reports can include
 // setup and cleanup. A ticket's reservation is not proof of CPU usage.
-export function caseLoad(db,id,binding,keys,scopeName,verificationInfo){
+export function caseLoad(db,id,binding,keys,scopeName,verificationInfo,partial){
   const row=db.mine(id),entry=db.testEntry(id);
   if(!entry?.casePlan||entry.binding!==binding)throw Error('Expected this project and the original test binding.');
   const sampled=db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='test_case_samples'").get();
@@ -151,30 +203,35 @@ export function caseLoad(db,id,binding,keys,scopeName,verificationInfo){
     ' FROM test_cases c '+(sampled?'LEFT JOIN test_case_samples s USING(id,name) ':'')+'WHERE c.id=? ORDER BY c.rowid').all(id);
   if(keys.length>128||new Set(keys).size!==keys.length||keys.some(k=>!cases.some(r=>r.name===k)))
     throw Error('Select distinct cases already reported by this ticket.');
-  const retained=db.sql(`SELECT j.seq,j.kind,j.started,j.finished,p.began,p.ended FROM jobs j
+  const finished=partial?row.finished:null;
+  const retained=db.sql(`SELECT j.seq,j.started,j.finished,p.began,p.ended FROM jobs j
     LEFT JOIN test_preparations p USING(id)
     WHERE j.id<>? AND j.created<=? AND (j.finished IS NULL OR j.finished>=?) ORDER BY j.seq`)
-    .all(id,cases.at(-1)?.observed??row.started,row.started);
+    .all(id,finished??cases.at(-1)?.observed??row.started,row.started);
+  const interval=(prior,to)=>{
+    const from=prior?.observed??row.started;
+    if(from==null||from>to)return null;
+    const overlaps=(a,b)=>a!=null&&a<=to&&(b==null||b>from);
+    return {from,previousKey:prior?.name,
+      reservations:retained.filter(r=>overlaps(r.started,r.finished)).map(r=>r.seq),
+      preparations:retained.filter(r=>overlaps(r.began,r.ended)).map(r=>r.seq)};
+  };
+  const mib=n=>n==null?null:Math.round(n/1048576);
   const failed=cases.some(c=>!c.passed);
   const observations=[];
   for(const [index,c] of cases.entries()){
     if(keys.length?!keys.includes(c.name):failed&&c.passed)continue;
-    const prior=cases[index-1],from=prior?.observed??row.started;
-    const overlaps=(a,b)=>a!=null&&a<=c.observed&&(b==null||b>from);
+    const prior=cases[index-1];
     const sameRunner=prior&&c.runner&&prior.runner===c.runner&&c.at>=prior.at;
     const active=c.peers&&JSON.parse(c.peers).map(([seq,kind,mask,state,preparing])=>
       ({seq,kind,editors:scopeName(mask),state,...(preparing?{preparing:true}:{})}));
-    const interval=from==null||from>c.observed?null:{
-      from,previousKey:prior?.name,
-      reservations:retained.filter(r=>overlaps(r.started,r.finished)).map(r=>r.seq),
-      preparations:retained.filter(r=>overlaps(r.began,r.ended)).map(r=>r.seq)};
-    const mib=n=>n==null?null:Math.round(n/1048576);
-    observations.push({key:c.name,passed:!!c.passed,reportedAt:c.observed,retainedInterval:interval,
+    observations.push({key:c.name,passed:!!c.passed,reportedAt:c.observed,retainedInterval:interval(prior,c.observed),
       sample:active?{availableMiB:mib(c.available),runnerRssMiB:mib(c.rss),recentOfflineGrantMiB:mib(c.offline),active,
         sincePrevious:sameRunner?{elapsedMs:Math.round(c.at-prior.at),
           runnerCpuMs:c.cpu!=null&&prior.cpu!=null&&c.cpu>=prior.cpu?(c.cpu-prior.cpu)/1000:null}:null}:null});
   }
   return {after:verificationInfo(db.verification(id)),observations,
+    afterLastReport:finished!=null?{ticketFinished:finished,retainedInterval:interval(cases.at(-1),finished)}:undefined,
     note:'Samples are taken at report boundaries only. Retained intervals use local ticket history. '+
       'Reservations, recent grants and queued jobs do not measure Editor or machine CPU.'};
 }
@@ -185,7 +242,8 @@ export function retryScope(db,spec,binding,current){
   if(spec.casePlan?.entry!==view.entry||spec.mask!==prior.mask||spec.release)
     throw Error('Retry the same registered script and Editor scope without early release.');
   const args=spec.args,keys=view.retryKeys,known=new Set(caseResults(db,id).map(c=>c.key));
-  if(args.length<keys.length||keys.some((key,i)=>args[args.length-keys.length+i]!==key)||
+  if(caseMismatch(caseCoverage(spec.casePlan,keys.map(key=>({key}))))||
+     args.length<keys.length||keys.some((key,i)=>args[args.length-keys.length+i]!==key)||
      args.slice(0,-keys.length).some(a=>known.has(a)))
     throw Error('Supply fresh setup arguments followed by exactly the retryKeys from cases <ticket>.');
   if(current&&!sameLoad(current.entry,current.version,db.testEntry(id),prior.version))
