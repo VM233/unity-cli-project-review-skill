@@ -44,8 +44,9 @@ export function readLogDelta(root,start,onLine,limit=64*1024*1024,headBytes=192)
       // already in progress at admission and matches inside stack traces.
       let position=offset,lineOffset=offset,head='',skip=partial;
       const line=()=>{
-        const message=head.replace(/^(?:\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.\dZ:+-]*\s+)?\s*/,'');
-        if(!skip)onLine(message,lineOffset);
+        // Keep indentation for hierarchical summaries after the optional timestamp.
+        const body=head.replace(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.\dZ:+-]*\s/,'');
+        if(!skip)onLine(body.trimStart(),lineOffset,body);
         head='';skip=false;
       };
       while(position<end){

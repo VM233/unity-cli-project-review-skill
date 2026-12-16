@@ -1,7 +1,8 @@
 // Observations only. Neither an Editor log nor a timer can authorize release.
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {startEvidence,readLogDelta} from './test-evidence.mjs';
-import {availableBytes,MiB} from './compile-budget.mjs';
+import os from 'node:os';
+import {availableBytes,MiB,minimumFree} from './compile-budget.mjs';
 
 export const clockMs=()=>Math.round(performance.timeOrigin+performance.now());
 
@@ -26,6 +27,9 @@ export function timingView(timing,live,now=Date.now()){
     const elapsed=step=>(timing.spentMs?.[step]??0)+(timing.step===step?view.stepElapsedMs??0:0);
     view.postCliElapsedMs=timing.exitToVerifiedMs??Math.max(0,(timing.verifiedAt??end)-timing.cliExitedAt);
     view.statusElapsedMs=elapsed('status');
+    view.editorReadMs=elapsed('vm_auto_editor_state');
+    view.refreshReadMs=elapsed('vm_pt_queue_refresh_state');
+    view.compilerStatusMs=elapsed('recompile_status');
     if(timing.step==='assembly_updated'||timing.spentMs?.assembly_updated!=null)
       view.assemblyWaitMs=elapsed('assembly_updated');
     if(timing.step==='reload_announced'||timing.spentMs?.reload_announced!=null)
@@ -54,7 +58,7 @@ export function passTotals(previous,current){
 
 export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
   assemblyWaitMs,announcedWaitMs,pipelineWaitMs,finalizingWaitMs,statusBreakdown,afterReloadStatus,shellRenewal,postCliMemory,
-  reusedReloadCheck,peerCheck,admission,incremental}){
+  reusedReloadCheck,peerCheck,admission,incremental,physicalMemory,engine,editorReadMs,refreshReadMs,compilerStatusMs}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
   return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
     admission?'launch='+admission.mode+' initial='+admission.availableMiB+'MiB'+
@@ -69,6 +73,16 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     afterReloadStatus?'post-reload-unavailable='+seconds(Object.values(afterReloadStatus).reduce((sum,r)=>sum+r.totalMs,0)):'',
     shellRenewal?'next-shell='+(shellRenewal.outcome?shellRenewal.outcome+'@'+seconds(shellRenewal.ms):'pending'):'',
     postCliMemory?'after-cli-min='+postCliMemory.minimumMiB+'MiB':'',
+    physicalMemory?.samples?'physical-min='+physicalMemory.minimumMiB+'MiB@'+physicalMemory.minimumStep:'',
+    editorReadMs?'editor-read='+seconds(editorReadMs):'',
+    refreshReadMs?'refresh-read='+seconds(refreshReadMs):'',
+    compilerStatusMs?'compiler-status='+seconds(compilerStatusMs):'',
+    engine?.tundraMs!=null?'tundra='+seconds(engine.tundraMs):'',
+    engine?.tundraReports>1?'tundra-reports='+engine.tundraReports:'',
+    engine?.domainReloadMs!=null?'domain='+seconds(engine.domainReloadMs):'',
+    engine?.reloadRefreshMs!=null?'refresh='+seconds(engine.reloadRefreshMs):'',
+    engine?.refresh?.actualImports!=null?'actual-imports='+engine.refresh.actualImports:'',
+    engine?.refresh?.importOutOfDateAssetsMs!=null?'import-stage='+seconds(engine.refresh.importOutOfDateAssetsMs):'',
     reusedReloadCheck?'reload-check=reused':'',
     peerCheck?'peer-check='+seconds(peerCheck.elapsedMs)+' probes='+peerCheck.probes:'',
     assemblyWaitMs!=null?'assembly-updated='+seconds(assemblyWaitMs):'',
@@ -95,7 +109,11 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
   function start(side,observer={}){
     waiting.delete(side);
     const session=openStatus?.(observer);
-    const task=poll(side,observer,session).finally(()=>session?.close()).catch(error=>{failure??=error;});
+    const stop=observer.watchMemory?.();
+    const task=poll(side,observer,session).finally(()=>{
+      stop?.();
+      session?.close();
+    }).catch(error=>{failure??=error;});
     active.add(task);
     task.then(()=>active.delete(task));
   }
@@ -449,13 +467,41 @@ function engineTimes(root,starts){
   const observed=[];
   for(const start of starts){
     const sample={file:start.name};
-    let loading=false,stopped=false,disposed=false;
+    let loading=false,stopped=false,disposed=false,section;
+    // Bind import details to one contiguous, indented ForceDomainReload
+    // summary. The ImportOutOfDateAssets timer also runs on zero imports.
+    function readRefresh(line,raw){
+      if(!/^ *\t/.test(raw)||--section.remaining<0){section=undefined;return;}
+      if(!section.summary){
+        if(/^\(Values over [\d.]+ms\)$/.test(line))return;
+        if(line==='Summary:')section.summary=true;
+        else section=undefined;
+        return;
+      }
+      if(!sample.refresh){
+        const count=/^Imports: total=(\d+) \(actual=(\d+), local cache=(\d+), cache server=(\d+)\)$/.exec(line);
+        if(!count){section=undefined;return;}
+        const counts=count.slice(1).map(Number),[imports,actualImports,local,server]=counts;
+        if(counts.every(Number.isSafeInteger)&&imports===actualImports+local+server)
+          sample.refresh={imports,actualImports};
+        else section=undefined;
+        return;
+      }
+      const duration=/^(CompileScripts|ImportOutOfDateAssets|PostProcessAllAssets): ([\d.]+)ms(?: \([\d.]+ms without children\))?$/.exec(line);
+      if(duration){
+        const key=duration[1][0].toLowerCase()+duration[1].slice(1)+'Ms';
+        const ms=Number(duration[2]),refresh=sample.refresh;
+        if(Number.isFinite(ms))refresh[key]=key in refresh?null:ms;
+        if(duration[1]==='PostProcessAllAssets')section=undefined;
+      }
+    }
     // An Editor can import more than once. Never pick one arbitrarily or
     // add a nested domain reload to the refresh which contains it.
     function observe(key,ms){
       if(Number.isSafeInteger(ms))sample[key]=key in sample?null:ms;
     }
-    const delta=readLogDelta(root,start,line=>{
+    const delta=readLogDelta(root,start,(line,_offset,raw)=>{
+      if(section)readRefresh(line.trimEnd(),raw);
       let match;
       if(/^Begin MonoManager ReloadAssembly\s*$/.test(line)){
         loading=true;stopped=false;
@@ -466,9 +512,10 @@ function engineTimes(root,starts){
       if(disposed&&line.trimEnd()==="Object name: 'System.Net.HttpListenerResponse'.")
         sample.disposedWhileStopped=(sample.disposedWhileStopped??0)+1;
       disposed=false;
-      if((match=/^\*\*\* Tundra build (?:success|failed) \(([\d.]+) seconds/.exec(line)))
+      if((match=/^\*\*\* Tundra build (?:success|failed) \(([\d.]+) seconds/.exec(line))){
+        sample.tundraReports=(sample.tundraReports??0)+1;
         observe('tundraMs',Math.round(Number(match[1])*1000));
-      else if(line.startsWith('Pipeline: unhandled error serving POST /api/exec: System.ObjectDisposedException')){
+      }else if(line.startsWith('Pipeline: unhandled error serving POST /api/exec: System.ObjectDisposedException')){
         sample.disposedExecResponses=(sample.disposedExecResponses??0)+1;
         disposed=stopped;
       }else if((match=/^Domain Reload Profiling:\s*(\d+)ms/.exec(line)))
@@ -476,8 +523,11 @@ function engineTimes(root,starts){
       else if(sample.domainReloadMs!=null&&(match=/^FinalizeReload \((\d+)ms\)/.exec(line)))observe('finalizeReloadMs',Number(match[1]));
       else if(sample.finalizeReloadMs!=null&&(match=/^AwakeInstancesAfterBackupRestoration \((\d+)ms\)/.exec(line)))observe('awakeInstancesMs',Number(match[1]));
       else if(sample.finalizeReloadMs!=null&&(match=/^ProcessInitializeOnLoadAttributes \((\d+)ms\)/.exec(line)))observe('initializeOnLoadMs',Number(match[1]));
-      else if((match=/^Asset Pipeline Refresh .*Total:\s*([\d.]+) seconds .*ForceDomainReload/.exec(line)))
+      else if((match=/^Asset Pipeline Refresh .*Total:\s*([\d.]+) seconds .*ForceDomainReload/.exec(line))){
         observe('reloadRefreshMs',Math.round(Number(match[1])*1000));
+        delete sample.refresh;
+        section=sample.reloadRefreshMs!=null?{remaining:64}:undefined;
+      }
     });
     if(sample.domainReloadMs==null)delete sample.finalizeReloadMs;
     if(sample.finalizeReloadMs==null){delete sample.initializeOnLoadMs;delete sample.awakeInstancesMs;}
@@ -509,6 +559,55 @@ function sampleDuration(results,outcome,ms){
   result.maxMs=Math.max(result.maxMs,ms);
 }
 
+// Diagnostics only. Observe physical free memory without subtracting reservations
+// or changing the launch budget. A tick never issues a command or writes SQLite.
+// Split observations at recovery, read failures, idle gaps and delayed timers.
+function physicalSamples(timing,now){
+  const intervalMs=2000,belowMiB=minimumFree/MiB;
+  const data=timing.physicalMemory={intervalMs,belowMiB,samples:0,lowSamples:0,stepMinimumMiB:{},lowWindows:[]};
+  let window;
+  function sample(step,at){
+    if(!step)return;
+    let free;
+    try{free=Math.floor(os.freemem()/MiB);}catch{/* diagnostic unavailable */}
+    if(!Number.isSafeInteger(free)||free<0||!Number.isFinite(at)){
+      data.missed=(data.missed??0)+1;
+      window=undefined;
+      return;
+    }
+    if(data.samples&&at===data.latestAt&&step===data.latestStep&&free===data.latestMiB)return;
+    if(!data.samples||free<data.minimumMiB){
+      data.minimumMiB=free;
+      data.minimumAt=at;
+      data.minimumStep=step;
+    }
+    const minima=data.stepMinimumMiB;
+    minima[step]=Math.min(minima[step]??free,free);
+    data.latestAt=at;
+    data.latestStep=step;
+    data.latestMiB=free;
+    data.samples++;
+    if(free>=belowMiB){window=undefined;return;}
+    data.lowSamples++;
+    if(!window||at<window.lastAt||at-window.lastAt>intervalMs*1.5){
+      if(data.lowWindows.length===8){
+        data.lowWindows.splice(4,1);
+        data.omittedWindows=(data.omittedWindows??0)+1;
+      }
+      window={firstAt:at,lastAt:at,minimumMiB:free,minimumAt:at,minimumStep:step};
+      data.lowWindows.push(window);
+    }
+    window.lastAt=at;
+    if(free<window.minimumMiB)Object.assign(window,{minimumMiB:free,minimumAt:at,minimumStep:step});
+  }
+  function watch(current){
+    const timer=setInterval(()=>sample(current(),now()),intervalMs);
+    timer.unref?.();
+    return ()=>clearInterval(timer);
+  }
+  return {sample,watch};
+}
+
 // One instance per actual recompile, including independent migration passes.
 // Keep the active child separate from historical process IDs and probe times.
 export function compilerTiming(root,side,child,now,originalAlive,admission){
@@ -516,9 +615,11 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
   const start=now();
   const timing={cliStartedAt:start,step:'recompile',stepSince:start,spentMs:{}};
   if(admission)timing.admission=admission;
-  let phase='compiling',reason='',afterMiss=false;
-  // Do not debit offline reservations again or turn a readback sample into
-  // a new launch gate. Only take samples on existing completion events.
+  const physical=physicalSamples(timing,now);
+  const watchMemory=()=>physical.watch(()=>timing.step);
+  let phase='compiling',reason='',afterMiss=false,stopMemory;
+  // Keep postCliMemory comparable to earlier runs. Use the launch budget's
+  // system/process minimum only at CLI exit and official status returns.
   function sampleMemory(){
     let free;
     try{free=Math.floor(availableBytes()/MiB);}catch{return;}
@@ -537,6 +638,7 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
   const send=(pid=null,diagnostics,locations)=>child(pid,{side,phase,reason,timing,diagnostics,locations});
   function move(step,at){
     const {step:prior,stepSince,spentMs}=timing;
+    physical.sample(prior,at);
     spentMs[prior]=(spentMs[prior]??0)+at-stepSince;
     if(afterMiss&&prior==='status')timing.refreshChecks.recheckStatusMs+=at-stepSince;
     if(afterMiss&&prior==='vm_auto_editor_state')timing.refreshChecks.recheckEditorMs+=at-stepSince;
@@ -570,6 +672,8 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
   }
   function verdict(result,message='',unresolvedPid=null,diagnostics,locations){
     const at=now();
+    stopMemory?.();
+    stopMemory=undefined;
     phase=result;
     reason=message;
     if(timing.confirmingAt!=null)timing.confirmationMs=at-timing.confirmingAt;
@@ -619,6 +723,7 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
     delete peer.lastUnmet;
     function record(step,editor){
       const at=now();
+      if(peer.step)physical.sample('peer.'+peer.step,at);
       if(peer.step)peer.spentMs[peer.step]=(peer.spentMs[peer.step]??0)+Math.max(0,at-peer.stepSince);
       if(step==='status')peer.probes++;
       if(editor){
@@ -631,20 +736,21 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
       peer.stepSince=at;
       send();
     }
-    return {record,recheck,statusResult(outcome,ms,fresh,rechecking){
-      statusSample(peer,outcome,ms,fresh);
-      if(outcome==='error'||outcome==='STATUS_NO_INSTANCES'&&!rechecking){
-        peer.lastUnmet='Official status failed ('+outcome+')';
-        record('status_failed');
-      }
-    }};
+    return {record,recheck,watchMemory:()=>physical.watch(()=>peer.step&&'peer.'+peer.step),
+      statusResult(outcome,ms,fresh,rechecking){
+        statusSample(peer,outcome,ms,fresh);
+        if(outcome==='error'||outcome==='STATUS_NO_INSTANCES'&&!rechecking){
+          peer.lastUnmet='Official status failed ('+outcome+')';
+          record('status_failed');
+        }
+      }};
   }
   const reload=watchReload(root,logs,now,originalAlive,progress=>{
     timing.reloadProgress={...timing.reloadProgress,...progress};
     if((timing.step==='pipeline_stopped'||timing.step==='reload_announced')&&progress.stage)send();
   });
   return {
-    recheck,pipelineStopped:reload.poll,reloadDeadline:reload.reloadDeadline,
+    recheck,watchMemory,pipelineStopped:reload.poll,reloadDeadline:reload.reloadDeadline,
     expectDomain:()=>reload.expectDomain(timing.cliExitedAt),
     observedReload:()=>timing.reloadProgress?.reloadedAt!=null,
     statusResult(outcome,ms,fresh,rechecking,unavailable,renew){
@@ -663,7 +769,12 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
         send();
       }
     },
-    started(pid){timing.cliPid=pid;send(pid);},
+    started(pid){
+      timing.cliPid=pid;
+      physical.sample(timing.step,now());
+      stopMemory=watchMemory();
+      send(pid);
+    },
     exited(){
       const at=now();
       timing.cliExitedAt=at;

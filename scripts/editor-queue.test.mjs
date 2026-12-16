@@ -1586,7 +1586,168 @@ test('reload confirmation separates drained PIDs, unresolved conditions, nested 
   assert.equal(timing.spentMs.retry_reload,0);
   assert.equal(timing.spentMs.recompile_status,9000);
   assert.equal(timing.spentMs.vm_auto_editor_state,14000);
-  assert.deepEqual(timing.engine,{file:'Editor.log',tundraMs:38130,domainReloadMs:26624,reloadRefreshMs:31070});
+  assert.deepEqual(timing.engine,{file:'Editor.log',tundraReports:1,tundraMs:38130,domainReloadMs:26624,reloadRefreshMs:31070});
+});
+
+function memoryClock(t,start=10000){
+  let time=start,free=6100;
+  const timers=new Set();
+  t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>{
+    if(free==null)throw Error('no sample');
+    return free*MiB;
+  });
+  t.mock.method(globalThis,'setInterval',(fn,interval)=>{
+    assert.equal(interval,2000);
+    timers.add(fn);
+    return fn;
+  });
+  t.mock.method(globalThis,'clearInterval',fn=>timers.delete(fn));
+  return {now:()=>time,timers,tick(mib,ms=2000){
+    time+=ms;
+    free=mib;
+    for(const tick of timers)tick();
+  }};
+}
+
+test('physical memory samples cover long compile, stopped Pipeline, status and reads without extra SQL or commands',async t=>{
+  const {api,db,create,runtime}=fixture(t),id=create('compile');
+  const log=editorLog(t,'EditorCli.log','unrelated\n');
+  const {timers,tick,now}=memoryClock(t);
+  const cli=Promise.withResolvers(),editor={...ready,pid:process.pid};
+  let launches=0,reads=0,probes=0;
+  runtime.now=now;
+  runtime.execute=(spec,id,token,child,budget)=>api.services.compile(spec.mask,child,{...budget,
+    manual:()=>true,launch(){launches++;return fakeProcess(345,cli.promise);},
+    readRefresh:async()=>{
+      if(!reads++)return [state];
+      tick(6000);
+      return [{...state,domains:2,compilations:3}];
+    }});
+  runtime.inspectEditors=async(_,step)=>{
+    if(step){
+      probes++;
+      tick(2000);
+      tick(5900);
+      step('project','vm_auto_editor_state');
+      tick(2300);
+    }
+    return [editor];
+  };
+  runtime.pause=async ms=>{
+    assert.equal(ms,1000);
+    assert.equal(probes,0);
+    tick(697);
+    tick(5872);
+    log.append('Domain Reload Profiling: 21029ms\n');
+  };
+  const work=api.work(db,id,token,{kind:'compile',mask:1},runtime);
+  await flush();
+  assert.equal(timers.size,1);
+  const changes=()=>db.sql('SELECT total_changes() AS n').get().n;
+  const count=changes();
+  tick(2000);tick(1200);tick(5800);
+  assert.equal(changes(),count);
+  assert.equal(db.compilers(id)[0].pid,345);
+  log.append('Begin MonoManager ReloadAssembly\nPipeline Server stopped\n');
+  cli.resolve({...good,data:{...good.data,status:'completed'}});
+  await work;
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.deepEqual([launches,probes,reads,timers.size],[1,1,2,0]);
+  const {timing}=db.compilers(id)[0],m=timing.physicalMemory;
+  assert.equal(timing.cliMs,6000);
+  assert.equal(timing.pipelineWaitMs,4000);
+  assert.equal(timing.statusElapsedMs,4000);
+  assert.equal(timing.editorReadMs,2000);
+  assert.equal(timing.refreshReadMs,2000);
+  assert.equal(timing.postCliElapsedMs,12000);
+  assert.equal(m.minimumMiB,697);
+  assert.equal(m.minimumAt,18000);
+  assert.equal(m.minimumStep,'pipeline_stopped');
+  assert.equal(m.stepMinimumMiB.recompile,1200);
+  assert.equal(m.stepMinimumMiB.status,2000);
+  assert.deepEqual(m.lowWindows.map(w=>[w.firstAt,w.lastAt]),[[12000,14000],[18000,18000],[22000,22000],[26000,26000]]);
+  assert.equal(m.belowMiB,4096);
+  assert.match(compilerDurations(timing),/physical-min=697MiB@pipeline_stopped/);
+  assert.match(compilerDurations(timing),/editor-read=2.0s refresh-read=2.0s/);
+  assert.deepEqual(db.compilers(id)[0].timing.physicalMemory,m);
+});
+
+for(const mode of ['failed probe','unknown CLI','normal'])
+test('physical memory windows stay bounded and stop on '+mode,async t=>{
+  const {api,db,create,runtime}=fixture(t),id=create('compile');
+  const {timers,tick,now}=memoryClock(t);
+  const cli=Promise.withResolvers();
+  runtime.now=now;
+  runtime.execute=(spec,id,token,child,budget)=>api.services.compile(1,child,{...budget,manual:()=>false,
+    launch:()=>fakeProcess(567,cli.promise)});
+  runtime.inspectEditors=async(_,step)=>{
+    if(step&&mode==='failed probe')throw Error('lost probe');
+    return [ready];
+  };
+  const work=api.work(db,id,token,{kind:'compile',mask:1},runtime);
+  await flush();
+  tick(4096);tick(4095);tick(null);tick(1000);tick(1001,4500);
+  for(let i=0;i<10;i++){tick(5000);tick(i===3?1:1600);}
+  tick(5300);
+  cli.resolve(mode==='unknown CLI'?{}:good);
+  await work;
+  const {timing}=db.compilers(id)[0],m=timing.physicalMemory;
+  assert.equal(db.read(id).state,mode==='normal'?'succeeded':'review',db.read(id).reason);
+  assert.equal(timers.size,0);
+  assert.equal(m.lowWindows.length,8);
+  assert.equal(m.lowWindows[0].firstAt,14000);
+  assert.equal(m.lowWindows[1].firstAt,18000);
+  assert.equal(m.lowWindows[2].firstAt,22500);
+  assert.equal(m.minimumMiB,1);
+  assert.equal(m.missed,1);
+  assert.equal(m.omittedWindows,5);
+  assert.equal(m.lowSamples,13);
+  assert.ok(JSON.stringify(m).length<1600);
+});
+
+for(const mode of ['normal','timestamped','inconsistent','missing summary','multiple','interrupted','partial','rotate'])
+test('compiler refresh detail stays within its own forced reload summary: '+mode,async t=>{
+  const {api,db,create,runtime}=fixture(t),id=create('compile');
+  const log=editorLog(t,'EditorCli.log','*** Tundra build failed (1.25 seconds)\n');
+  const force='Asset Pipeline Refresh (id=123): Total: 22.356 seconds - Initiated by StopAssetImportingV2(ForceSynchronousImport | ForceDomainReload)\n';
+  const reported='*** Tundra build success (115.82 seconds - 0:01:55), 9 items updated, 2708 evaluated\n';
+  const summary='\t(Values over 0.05ms)\n\tSummary:\n\t\tImports: total=0 (actual=0, local cache=0, cache server=0)\n';
+  const details='\tCompileScripts: 2.798ms\n\tImportOutOfDateAssets: 15009.159ms (14996.631ms without children)\n\tPostProcessAllAssets: 50.872ms\n';
+  runtime.execute=(spec,id,token,child,budget)=>api.services.compile(1,child,{...budget,manual:()=>false,launch(){
+    log.append(reported+'Domain Reload Profiling: 21029ms\n'+force);
+    if(mode==='timestamped'){
+      log.append(summary.replace('total=0 (actual=0, local cache=0','total=5 (actual=3, local cache=2')
+        .replace(/^\t/gm,'2026-12-17T07:00:01.561Z \t'));
+    }else if(mode==='inconsistent')log.append(summary.replace('total=0','total=1'));
+    else if(mode!=='missing summary')log.append(summary);
+    if(mode==='partial')log.append('\tCompileScripts: 1.1ms\n');
+    if(mode==='interrupted')log.append('unrelated log\n');
+    log.append(details);
+    if(mode==='multiple')log.append(reported+force+summary+details);
+    log.append('Asset Pipeline Refresh (id=456): Total: 0.9 seconds - Initiated by RefreshV2\n'+summary+details);
+    if(mode==='rotate')log.rotate();
+    return fakeProcess(123,good);
+  }});
+  await api.work(db,id,token,{kind:'compile',mask:1},runtime);
+  assert.equal(db.read(id).state,'succeeded');
+  const {timing}=db.compilers(id)[0],engine=timing.engine;
+  if(mode==='rotate'){assert.match(engine.reason,/No verified/);return;}
+  assert.equal(engine.tundraReports,mode==='multiple'?2:1);
+  if(mode==='multiple'){
+    assert.equal(engine.tundraMs,null);
+    assert.equal(engine.reloadRefreshMs,null);
+    assert.match(compilerDurations(timing),/tundra-reports=2/);
+  }
+  if(mode==='timestamped'){
+    assert.equal(engine.refresh.imports,5);
+    assert.equal(engine.refresh.actualImports,3);
+    assert.match(compilerDurations(timing),/actual-imports=3/);
+  }else if(mode==='normal'||mode==='partial'){
+    assert.deepEqual(engine.refresh,{imports:0,actualImports:0,compileScriptsMs:mode==='partial'?null:2.798,
+      importOutOfDateAssetsMs:15009.159,postProcessAllAssetsMs:50.872});
+    assert.match(compilerDurations(timing),/tundra=115.8s domain=21.0s refresh=22.4s actual-imports=0 import-stage=15.0s/);
+  }else if(mode==='interrupted')assert.deepEqual(engine.refresh,{imports:0,actualImports:0});
+  else assert.equal(engine.refresh,undefined);
 });
 
 test('official busy states never dispatch an Editor command across reload',async t=>{
@@ -2608,7 +2769,7 @@ for(const mode of ['unique','rotate','multiple'])test('ordinary compilation reco
   assert.equal(pid,null);
   assert.equal(timing.confirmationMs,undefined);
   if(mode==='rotate')assert.match(timing.engine.reason,/No verified/);
-  else assert.deepEqual(timing.engine,{file:'EditorCli.log',tundraMs:61830,domainReloadMs:mode==='multiple'?null:22297,
+  else assert.deepEqual(timing.engine,{file:'EditorCli.log',tundraReports:1,tundraMs:61830,domainReloadMs:mode==='multiple'?null:22297,
     ...(mode==='unique'?{finalizeReloadMs:16315,initializeOnLoadMs:3114}:{})});
 });
 

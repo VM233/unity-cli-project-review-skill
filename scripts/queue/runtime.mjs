@@ -841,7 +841,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         if(observed.reason)throw Error(side+' '+observed.reason);
         return observed;
       }:undefined;
-      onCompiled?.(side,{record:trace.inspect,domain,statusResult:trace.statusResult,recheck:trace.recheck,
+      onCompiled?.(side,{record:trace.inspect,domain,statusResult:trace.statusResult,recheck:trace.recheck,watchMemory:trace.watchMemory,
         observedReload:trace.observedReload,
         upToDate:passed&&validPid(expectedPid)&&data.status==='up_to_date'&&data.compilationFailed!==true,
         confirmedEditor:passed&&validPid(expectedPid)&&confirmedEditor?.pid===expectedPid&&

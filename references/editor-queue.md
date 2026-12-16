@@ -720,11 +720,13 @@ node $q --project $p resume-migration $ticket --verified
 | `cliElapsedMs` | 从启动编译命令起计时，命令结束后固定为 `cliMs` |
 | `postCliElapsedMs` | 命令退出后累计到本端首次复核通过，重试不清零。中断时保留最后一次记录，须同时看 `editorCheck` |
 | `statusElapsedMs` | 历次官方状态查询的累计耗时，含当前查询。CLI 通信和等待引擎应答均计入 |
+| `editorReadMs`、`refreshReadMs`、`compilerStatusMs` | 首次复核期间读取 Editor 状态、读取手动刷新计数、只读复核编译回执的各自累计耗时，含当前请求。复核回执不会再次发起编译 |
 | `retryElapsedMs` | 矛盾回执和稳定性复核两类重试间隔的累计时间，含当前间隔 |
 | `statusBreakdown` | 首次确认前已返回的官方状态调用按结果分组。看 `shellStarts`、`shellReuses` 及 `results` 中各组的次数 `calls`、总毫秒 `totalMs` 和最长一次 `maxMs` |
 | `afterReloadStatus` | 观察到同一日志中 Pipeline 停止、重启和域重载结束后才开始的查询，单列 `STATUS_ALL_UNREACHABLE` 与 `STATUS_PIPELINE_LOAD_PENDING`。观察时刻为 `reloadProgress.reloadedAt`。耗时已计入 `statusBreakdown`，不可重复相加。缺少完整证据时不作推断，日志标记不能证明 Editor 已就绪 |
 | `shellRenewal` | 同一查询进程跨域重载仍不可达时，`retiredAt`、`trigger` 和 `triggerMs` 记录何时关闭它、触发原因和当次耗时。下一次例行查询返回后才有 `outcome` 和 `ms`，等待输出显示为 `next-shell`。均已计入状态查询总时长 |
 | `postCliMemory` | 编译命令退出和首次复核期间每次状态查询返回时，记录系统与进程两者可用内存的较小值。看退出时的 `exitMiB`、已采样最低值 `minimumMiB`、最近一次 `latestMiB` 和样本数 `samples`。仅用于诊断，未扣离线预留，不能用派工前余量推断重载时的峰值 |
+| `physicalMemory` | 本端本轮编译及复核期间的系统可用物理内存。最低值、时刻和队列步骤看 `minimumMiB`、`minimumAt`、`minimumStep`，各步骤最低值看 `stepMinimumMiB`，双端追加复核用 `peer.` 前缀。等待摘要显示 `physical-min` |
 | `refreshChecks` | 刷新计数查询按结果分组。看 `results` 的次数和耗时。计数未确认后重新查实例与空闲状态的累计时间分别为 `recheckStatusMs`、`recheckEditorMs` |
 | `reusedReloadCheck` | 为 true 时，先完成的一端已在核实矛盾回执时完成首次稳定检查。等待命令显示 `reload-check=reused`，双端交还前仍须共同复核 |
 | `peerCheck` | 首次确认后，为双端共同复核额外发起的查询。记录最近触发端 `trigger`、轮数 `rounds`、实际状态查询次数 `probes`、各步耗时和独立的 `statusBreakdown` |
@@ -757,4 +759,7 @@ node $q --project $p resume-migration $ticket --verified
 - 刷新计数的 `confirmed` 表示观察到新域和恰好一次编译，`previous_domain` 表示仍在旧域，`unexpected_count` 表示出现意外的编译次数。未应答与超时按实际错误分组。计数读取失败后，原空闲状态不能用于交还。双端检查时，首次计数丢失后重新确认原实例和空闲状态，再让已就绪对端的最终复查与本端下一次计数读取重叠。持续失败时不逐轮唤醒对端。重查耗时已计入 `spentMs`，含引擎响应和 CLI 通信，不能全归入工具开销。
 - 开测前可复用本票最后一次联合复核中，编译端确认新域并核实手动刷新的计数。仅限同一实例、稳定且未暂停的 Edit 状态，读数距采用不超过一次探测间隔。其他端单独读取。复查替换旧读数，应答丢失后重新核实原实例并读取所有所占端。退出时始终重新读取。进程身份、Editor 空闲状态和新域计数仍分别核验。
 - `cliMs` 记录编译命令耗时。从该命令退出起，`exitToResultMs` 量到形成分端判定，`exitToProbeMs` 量到第一次查询，`exitToStableMs` 量到首次观察到空闲，`exitToVerifiedMs` 量到该端首次通过稳定检查。矛盾回执先查询后判定，另记 `confirmationMs`。首次空闲时域计数仍可能未变。`spentMs` 按步骤累计已结束区间，`status` 和 `vm_auto_editor_state` 包含 CLI 通信及引擎应答时间。迁移的 `previousTiming` 保留同端上一轮计时。
-- `timing.engine` 只读该项目 `Logs/Editor.log` 和 `Logs/EditorCli.log` 从派工前到该端稳定检查之间的增量，每文件最多 64 MiB。记录唯一可辨的 Tundra 构建、域重载和强制重载刷新耗时。域重载明细中的 `finalizeReloadMs` 表示收尾耗时，`initializeOnLoadMs` 表示其中处理 InitializeOnLoad 特性的耗时，`awakeInstancesMs` 表示其中唤醒还原对象的耗时。重复的耗时项为 null，缺失、轮转或多份日志均有记录时不推算。`disposedExecResponses` 统计同区间 `/api/exec` 响应已释放的异常行。其中在域重载停服后、服务重启或重载结束前，下一行明确指向 `System.Net.HttpListenerResponse` 的次数另记为 `disposedWhileStopped`。这些计数无法确定请求归属。刷新可能包含域重载，构建也可能已计入 CLI，不能把它们相加或倒推队列空耗。日志计时不改变编译判定，脚本的 `watch` 仍单独验收。
+- `timing.physicalMemory` 在编译启动、步骤结束及活动期间约每 2 秒采样，随下一次常规状态回执写入。低于 `belowMiB`（当前 4096 MiB）的连续样本归入 `lowWindows`，记录首末采样时刻和该段最低点。可用内存恢复、读数失败或间隔超过 3 秒时分段。最多保留前四段和最后四段，省略数看 `omittedWindows`，全程最低点仍保留。单点无法证明持续时长，采样可能漏过短暂低点。与 `postCliMemory` 的采样口径不同，均不改变派工或复核条件。
+- `timing.engine` 只读该项目 `Logs/Editor.log` 和 `Logs/EditorCli.log` 从派工前到该端稳定检查之间的增量，每文件最多 64 MiB。记录唯一可辨的 Tundra 构建、域重载和强制重载刷新耗时。域重载明细中的 `finalizeReloadMs` 表示收尾耗时，`initializeOnLoadMs` 表示其中处理 InitializeOnLoad 特性的耗时，`awakeInstancesMs` 表示其中唤醒还原对象的耗时。重复的耗时项为 null，缺失、轮转或多份日志均有记录时不推算。`tundraReports` 统计本段匹配到的构建结果行数，不能单凭行数认定发生了重复编译。
+- `engine.refresh` 仅取唯一一次强制域重载刷新紧随的缩进摘要。总导入数和实际导入数看 `imports`、`actualImports`，脚本编译、过期资源导入和后处理耗时分别看 `compileScriptsMs`、`importOutOfDateAssetsMs`、`postProcessAllAssetsMs`。等待摘要的 `import-stage` 即使在 `actual-imports=0` 时也可能很长。阶段计时可能相互包含，内存低点与等待重叠只能帮助定位时段。
+- `disposedExecResponses` 统计同区间 `/api/exec` 响应已释放的异常行。其中在域重载停服后、服务重启或重载结束前，下一行明确指向 `System.Net.HttpListenerResponse` 的次数另记为 `disposedWhileStopped`。这些计数无法确定请求归属。刷新可能包含域重载，构建也可能已计入 CLI，不能把它们相加或倒推队列空耗。日志计时不改变编译判定，脚本的 `watch` 仍单独验收。
