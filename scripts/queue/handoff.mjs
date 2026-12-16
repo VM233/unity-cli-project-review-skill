@@ -64,7 +64,7 @@ export function handoff(db,roles,[action,id,previous,tag,review,flag,...extra]){
       for(const partner of item.owners)if(partner.owner===from)partner.owner=to;
       item.owners.sort((a,b)=>a.owner<b.owner?-1:a.owner>b.owner?1:0);
       if(item.requester===from)item.requester=to;
-      item.accepted=[];item.state='pending';delete item.expected;delete item.approval;
+      item.accepted=[];item.state='pending';delete item.expected;delete item.approval;delete item.pendingProof;
       db.sql('UPDATE file_sections SET requester=?,body=? WHERE id=?').run(item.requester,JSON.stringify(item),r.id);
     }
     if(!db.sql("UPDATE jobs SET owner=?,proof=? WHERE id=? AND owner=? AND state='review' AND proof=?")

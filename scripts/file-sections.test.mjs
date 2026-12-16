@@ -5,7 +5,7 @@ import {createStore} from './queue/store.mjs';
 import {fileCommand} from './queue/file-claims.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import {inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
+import {checkPendingFiles,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
 import {publicationCommand} from './queue/publication.mjs';
 
 const side='project',roots={project:'local'},file='Assets/Surface/Example.shader';
@@ -386,6 +386,110 @@ test('anchored edits span a large file without whole-file alignment and preserve
   assert.equal(result.expected,blob(encode(rows)));
   assert.deepEqual(result.mapping.map(x=>x.baseAfter),[0,400,4000,5000]);
 });
+
+
+// A document's proposed line can be surrounded by edits from two unrelated
+// tasks and new lines above. Recheck may move the request, never accept it.
+for(const mode of ['before','existing','anchored','existing anchor','renewal','partial','unchanged']){
+  test('pending recheck preserves the exact base and leaves approval to participants: '+mode,async t=>{
+    const anchored=mode.includes('anchor'),late=mode.startsWith('existing');
+    const f=await anchorFixture(t,late&&anchored);
+    const {db,ask,source,list,updated}=f;
+    source.meta=null;
+    source.binding='a'.repeat(64);
+    if(mode==='partial'||mode==='unchanged')await f.files('second','share');
+    const original=textRows.slice();
+    original[10]='proposed line';
+    const applied=encode(original);
+    const other=textRows.slice();
+    other.splice(1,0,'earlier one','earlier two');
+    if(late)other[12]='proposed line';
+    if(!anchored)source.bytes=encode(other,'\r\n');
+    const request=anchored?await f.start():await ask(mover,'propose',side,file,'13','--tag','doc',...(late?['--existing']:[]));
+    const {id,expires}=request;
+    if(mode==='partial'||mode==='unchanged')await ask('second','accept',id);
+    if(mode==='renewal'){f.fixture.now+=100;await f.files(existing,'claim');}
+    source.commit='2'.repeat(40);
+    if(mode!=='unchanged'){
+      source.bytes=anchored?Buffer.from(source.bytes.toString().replace('unrelated uncommitted','someone else')):
+        Buffer.from(source.bytes.toString().replace('earlier two','earlier two\r\nnew third').replace('base 21','someone else'));
+      await assert.rejects(ask(existing,'accept',id),/files recheck/);
+    }
+    const pending=list(existing);
+    checkPendingFiles(roots,pending,(_name,optional)=>optional?null:source.bytes);
+    assert.equal(pending[0].pendingSnapshot.worktree,mode==='unchanged'?'same':'file-changed');
+    checkPendingFiles(roots,pending,(_name,optional)=>optional?Buffer.from('meta'):source.bytes);
+    assert.equal(pending[0].pendingSnapshot.worktree,'metadata-changed');
+    assert.equal(pending[0].pendingSnapshot.mapping,'proposal');
+    assert.equal((await ask('stranger','recheck',id)).conflicts.length,1);
+    const result=await ask(mode==='existing'?mover:existing,'recheck',id);
+    assert.deepEqual(result.conflicts,[]);
+    const [receipt]=result.checked;
+    assert.equal(receipt.state,'pending');
+    assert.equal(receipt.expires,expires);
+    assert.equal(receipt.cleared,Number(mode==='partial'));
+    assert.equal(receipt.changed,mode!=='unchanged');
+    if(!anchored){
+      assert.equal(receipt.previous,'13');
+      assert.equal(receipt.selection,mode==='unchanged'?'13':'14');
+      assert.equal(receipt.mapping[0].baseLine,11);
+    }
+    assert.equal(list(mover)[0].state,'pending');
+    if(mode==='partial')assert.equal((await ask('second','accept',id)).state,'pending');
+    assert.equal((await ask(existing,'accept',id)).state,'accepted');
+    if(anchored)source.bytes=Buffer.from(updated.toString().replace('unrelated uncommitted','someone else'));
+    else if(!late)source.bytes=Buffer.from(source.bytes.toString().replace('base 11','proposed line'));
+    const review=await ask(mover,'review',id);
+    assert.equal(review.expected,blob(anchored?f.projected:applied));
+    assert.doesNotMatch(db.sql('SELECT body FROM file_sections').get().body,/someone else|proposed line|earlier two/);
+  });
+}
+
+for(const mode of ['target','deleted','duplicate','metadata','binding','mode','git object','owner','reclaimed',
+  'expired','closed','anchor','old proof','different eol','existing content','during read']){
+  test('pending recheck refuses changed inputs or approvals: '+mode,async t=>{
+    const f=await anchorFixture(t),{ask,source,db,files}=f;
+    source.binding='f'.repeat(64);
+    const late=mode==='existing content';
+    if(late)source.bytes=Buffer.from(source.bytes.toString().replace('base 12','my replacement'));
+    const {id,expires}=mode==='anchor'?await f.start():
+      await ask(mover,'propose',side,file,'12','--tag','doc',...(late?['--existing']:[]));
+    const change=(old,value)=>{source.bytes=Buffer.from(source.bytes.toString().replace(old,value));};
+    if(mode==='target')change('base 12','other task');
+    if(mode==='duplicate')change('base 12','base 12\r\nbase 12');
+    if(mode==='deleted')change('base 12\r\n','');
+    if(mode==='different eol')change('base 12\r\n','base 12\n');
+    if(mode==='existing content')change('my replacement','other replacement');
+    if(mode==='anchor')change('base 6','anchor changed');
+    if(mode==='metadata')source.meta=null;
+    if(mode==='binding')source.binding='1'.repeat(64);
+    if(mode==='mode')source.mode='100755';
+    if(mode==='git object')source.base='1'.repeat(40);
+    if(mode==='expired')f.fixture.now=expires;
+    if(mode==='closed')await ask(mover,'close',id);
+    if(mode==='owner')await files('third','share');
+    if(mode==='reclaimed'){await files(existing,'release');await files(existing,'claim');}
+    if(mode==='old proof')db.sql("UPDATE file_sections SET body=json_remove(body,'$.pendingProof') WHERE id=?").run(id);
+    const previous=db.sql('SELECT body FROM file_sections WHERE id=?').get(id);
+    if(mode==='during read'){
+      const wait=Promise.withResolvers(),ready=Promise.withResolvers();
+      f.fixture.read=async()=>{ready.resolve();await wait.promise;return source;};
+      const request=ask(mover,'recheck',id);
+      await ready.promise;
+      assert.equal(db.db.isTransaction,false);
+      await ask(existing,'close',id);
+      wait.resolve();
+      assert.match((await request).conflicts[0].reason,/changed or expired/);
+      assert.equal(db.sql('SELECT body FROM file_sections WHERE id=?').get(id),undefined);
+      return;
+    }
+    const result=await ask(existing,'recheck',id);
+    assert.equal(result.conflicts.length,1,mode);
+    assert.equal(result.checked.length,0);
+    assert.deepEqual(db.sql('SELECT body FROM file_sections WHERE id=?').get(id),previous);
+    if(mode==='reclaimed')await assert.rejects(ask(existing,'accept',id),/owners changed/);
+  });
+}
 
 async function reviewed(t){
   const f=await fixture(t);

@@ -32,8 +32,8 @@ export function pendingSections(db,who,sides){
     WHERE c.owner=? AND s.requester<>? AND c.expires>? AND s.expires>? AND json_extract(s.body,'$.state')='pending'
     LIMIT 1`).get(who,who,at,at))return;
   const pending=sectionList(db,who,at).filter(r=>r.awaitingMe&&sides.includes(r.side))
-    .map(({id,side,path,selection,route,tag,requester,anchored,existing,expires})=>
-      ({id,side,path,selection,route,tag,requester,anchored,existing,expires}));
+    .map(({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision})=>
+      ({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision}));
   return pending.length?pending:undefined;
 }
 

@@ -80,7 +80,10 @@ node $q --project $p files recheck $requestId $anotherId
 
 1. 等行替换走 `route=split` 时，`mapping` 显示基线行 `baseLine`。默认只提议尚未改动的行，`--existing` 要求选定行都在等行数的替换区间内。未跟踪或无法对齐时，普通行号请求可走 `route=owner`，由唯一的其他登记者处理请求并负责文件和 `.meta` 的提交。未跟踪文件不能拆成两个首次提交。已有暂存或合并冲突时先核清索引。
    - 整行增删须得到 `route=split`、`anchored=true`。逐处核对 `after`、`baseAfter`、`insert` 和 `remove`。每侧使用三行上下文，靠近文件边缘时连同边界核对。两侧必须分别唯一对应，间隔至少保留三行。未落盘的删除目标必须与 HEAD 一致。登记重叠、其他改动占用上下文、重复区段、超出范围或基线不明时拒绝，不自动转成整文件交接。可重新划分区段，确需交回原作者时先协调。
-2. 发起者用短任务名说明意图。原登记者在 `files`、`files check` 查 `sections`。用 `files pending` 只读查看需要本人确认的请求。本人票运行、编译和收尾期间也会在 `sectionRequests` 提示。持续 `wait` 时每个请求只在标准错误流提示一次。用 `wait <id> [秒数] --until-request` 可在有待确认请求时提前结束本次等待，退出码为 3，`waitReason=section-request`。原票继续执行，查看请求后用原 ID 接着等。接受前核对工作文件、原差异、任务名和拟提交范围。所有其他有效登记者都接受才进入 `accepted`。交回原登记者的请求进入 `assigned`，发起者不能代提。登记续期、人员或文件版本改变后重新核对，必要时关闭重提。因协作需要等待时先在票外准备，禁止持有发布权等回复。
+2. 发起者用短任务名说明意图。原登记者在 `files`、`files check` 查 `sections`。用 `files pending` 只读查看需要本人确认的请求。本人票运行、编译和收尾期间也会在 `sectionRequests` 提示。持续 `wait` 时同一请求的每个 `revision` 在标准错误流提示一次。用 `wait <id> [秒数] --until-request` 可在有待确认请求时提前结束本次等待，退出码为 3，`waitReason=section-request`。原票继续执行，查看请求后用原 ID 接着等。接受前核对工作文件、原差异、任务名和拟提交范围。所有其他有效登记者都接受才进入 `accepted`。交回原登记者的请求进入 `assigned`，发起者不能代提。因协作需要等待时先在票外准备，禁止持有发布权等回复。
+   - `mapping[].changed` 只描述提议时该行与 Git 基线的差异。参与者用 `files check` 查看 `pendingSnapshot.worktree` 的当前文件摘要比对结果。取值为 `same`、`file-changed`、`metadata-changed` 或 `unknown`，其他入口未读取文件时为 `unchecked`。这次只读检查最多读取 16 MiB，不确认 Git 基线或代替接受。
+   - 新的 `pending` 分段若仅有其他行改动或原登记续期，发起人和原登记者均可用 `files recheck <请求 id>`。从原 HEAD 行或锚点重新定位，核对 `checked[].previous`、`selection`、`mapping`。普通待写行须在两边唯一，已落盘的独立修改还须投影为相同 Git 对象。目标、行尾、锚点、文件对象、模式、导入信息或登记身份改变，重叠、已过期、已关闭或旧请求缺少依据时，按 `conflicts` 核对后重新提议。
+   - 重核通过仍为 `pending`，保留原编号和截止时间。工作区或登记基线变化时会更新 `revision`，清除本申请原有的部分确认，数量见 `cleared`。所有原登记者须查看新范围，再执行 `files accept <请求 id>`。已经全部接受、尚未 `review` 的阶段仍按下步核验。
 3. 确认只表示协作约定。按原规则用 `files share` 并列登记，持相应写票后再写入。按登记内容逐行替换或增删完整行。保留其他字节、文件开头的编码标记、原行尾和导入信息。新增行沿用相邻的工作区换行，推算独立提交时沿用相邻 HEAD 行的换行。`--existing` 的双方确认后不再改文件。发起者在暂存前执行 `files review`，按 HEAD 和选定行计算独立提交应有的 Git 对象 `expected`，不写入 Git。首次复核前若其他人又修改了文件、基线或导入信息，停止复核并重新划分。
    - 已经 `reviewed` 的分段遇到续期或其他位置改动时，原发起者可用 `files recheck` 一次重核 1 至 64 个不同请求。逐条查看 `checked` 中的原行号、新行号和 `expected`。任一项未通过时退出码为 3，`conflicts` 给出原因，其他已通过项仍然生效。
    - 重核要求同一仓库和路径、同一文件对象、模式和导入信息。新请求在确认、复核时允许 HEAD 仅因无关提交前移，仍检查工作区摘要、对应 `.meta` 的提交对象和工作区内容。旧锚点请求缺少这些依据时仍须原提交一致。重新对齐后须仍是原基准行或原基准间隔，选定的内容、行尾和锚点上下文保持不变，且只提交这些行的 Git 对象完全相同。仅允许原登记者同任务续期，不延长原请求期限。撤销后重登、交接换人、变更目标行、无法精确对齐或旧记录缺少复核摘要时，核清后按原流程重新确认。命令不改源码、索引或发布权。
@@ -219,6 +222,10 @@ if ($result.compileTicket) {
 分析和准备先在票外完成。需要先删除旧接口、用编译器定位调用者、再迁移时，先确认手动刷新，使用 `begin --migration`。涉及多端显式选 `begin both --migration`。只在拿到 held 后删除旧入口，立即执行 `checkpoint <id>`。它在原票中编译每个目标并保留结果，预期的编译错误会返回非零，状态仍为 held。等待时可用 [errors 按端和轮次读取编译错误位置](#读取各轮编译错误位置)，在可导入目录外准备修改。检查点期间必须等本票重新回到 `held` 并核对 `output` 后才能落盘。迁完消费者再 `finish <id> compile`。最后一次编译失败仍保留票，修复后再次 finish。成功才归还。
 
 两次编译间保护的是同一 checkout 的未完成版本，不能让其他刷新、测试或独占修改采用它。此时仍接受其他对话的独立源码写入，不占用其他项目或无关的 Editor。编译前才暂停新增写入并等已开批次归还。不要持票做长时间调研。迁移中断时先查原票、修复并核实版本，不能直接放行中间版本。
+
+同票连续 `checkpoint` 或重新 `finish` 时，由各端当前的官方 `recompile` 判断是否需要编译。上轮成功或源码摘要相同不足以证明导入器、配置与当前加载状态仍有效。Unity 明确成功且返回 `up_to_date` 时，`compilers[].timing.incremental` 表示本轮无需重编，`previousVerified` 表示同端上轮的成功和稳定检查是否都已确认，缺历史证据时为 `null`。新轮次仍须核验原实例、稳定状态、输入和监听。前一轮失败、结果不明或状态未就绪不能替代本轮核验。
+
+双端迁移派工前若仅一端忙，单独复查该端，恢复时重新核实两端。先前就绪的观察只用来减少探测，不能放行编译。沿用原 3 分钟复查窗口，成功的两端检查区间须重叠。`wait` 的 `to-launch` 对应 `admission.sinceAdmissionMs`，包含预检、等候内存和另一端结果的时间。另看 `cli` 和 `after-cli` 区分本端命令与退出后的确认时间。
 
 ### 双端最终编译期间提前修复失败端
 
@@ -359,7 +366,8 @@ const prior = editorQueue.startupNotices()
 
 - `initial` 按所占角色给出 `pid`、`scene`、`stable`、`playing`、`paused`、`dirty` 和 `idleHost`。PowerShell 可从 `$env:UNITY_QUEUE_TEST_INPUTS | ConvertFrom-Json` 读取 `initialEditors` 和可选的 `startupNotices`。本人详细票面保留初始快照。提前归还成功后，脚本重新读取时只会看到保留端，禁止拿旧快照继续操作已归还端。
 - 快照只供制定计划。启动或恢复前实时复核原实例、场景、保存状态和会话。复用原有空闲监听的脚本须保留该监听。从 Edit Mode 临时启动监听的脚本须在同票内收齐原生终态，再恢复原 Edit Mode。快照缺失、现场冲突或任务未终结时不能据此切换 Play。
-- 可靠日志增量里，异常后 48 行内的连续托管调用栈若能定位本项目 `Assets` 下的 `Start` 或 `Awake`，本人票面的 `startupEvidence` 每端记录首个异常类型、最先定位的源码位置、入口及字节偏移。脚本非零退出且票为 `failed` 时，仍占用的相关端向后续测试提示。不会转发异常正文、参数或整段日志。日志不完整、异步断栈及未记录的旧票可能没有提示。
+- 共享启动提示须有初始化调用证据。队列只读已核验的本票日志增量，每端取首条能在 48 行内沿连续托管栈定位到本项目 `Assets` 下 `Start` 或 `Awake` 的异常。仅当相邻的内层项目帧来自同一文件、同一类型的 `Init`、`Initialize`、`Initialise` 或 `Bootstrap` 系列方法，且栈中未发现命令调用，才进入 `startupEvidence`。本人可核对 `origin`、`via`、`entry` 和日志偏移。脚本非零退出且票为 `failed` 时，仍占用的相关端才会向后续测试提示。其他命名、断栈和日志不完整时可能没有提示。
+- 测试可以在 `Start` 中跑完整个场次。其余可定位的异常只在本票显示为 `runtimeEvidence`。若首帧是命令方法，队列从本人脚本的标准错误尾部核对唯一的失败回执。异常类型、返回的首行摘要、项目路径、命令方法、调用位置和入口均匹配时，`status <id>` 和 `wait <id>` 会显示 `phase=command`、命令名 `operation` 和调用者 `caller`。缺证据或有歧义时只报 `runtime`。原始结果和参数留在本人回执，不跨票传播。旧票没有初始化帧证据时不再转发，旧命令可按原有异常类型、首帧、入口与唯一回执补充显示，保留原记录。
 - `status`、`wait` 和提交回执中的 `recent` 提醒尚未比对输入。若此后该端已结束写入、打开或成功测试，旧提示不再转发。派工时还会比对占用范围、进程、已保存场景与监听状态、手动刷新计数、程序集、源码和项目输入元数据。只有匹配的 `same-load` 才会传给脚本的 `prior`，按 `seq`、`side`、`origin` 和 `entry` 核查。测试脚本本身可以不同。脚本可在首次进场前识别必经的相同入口并明确报告跳过原因。提示不证明本轮一定复现，队列不会据此自动中断、改判或放宽验收。
 
 ### Burst 编译与用例边界
@@ -531,6 +539,7 @@ node $q --project $p resume-migration $ticket --verified
 - 编译后的每段连续轮询按端复用官方 `unity shell` 进程。按[CLI 绑定约定](cli-and-jobs.md#绑定与参数)，状态查询、单次命令、`recompile` 和只读 `recompile_status` 都从各自目标项目的根目录启动。每次 `status` 仍指定绝对项目路径并核对主实例。收到 `STATUS_PIPELINE_LOAD_PENDING` 等结构化应答后可以复用进程。单次状态查询超时 20 秒，超时、管道关闭或协议错误时回收该端查询进程。核验收尾时关闭，不跨票共享。动态命令继续单独调用官方 CLI，沿用[命令回执约定](cli-and-jobs.md)。
 - `shellStarts` 与 `shellReuses` 分别统计新建和复用外层官方 shell 的请求。CLI 仍可能为每条 `status` 启动独立进程。这两个数字无法说明内部进程数、Pipeline 重连次数或握手耗时。`reachable` 仅表示能从状态应答识别主实例，仍须核实是否空闲。对照 `spentMs.vm_auto_editor_state`、`spentMs.vm_pt_queue_refresh_state` 和 `timing.engine` 分析同一时间段。
 - `verifiedAt` 和 `exitToVerifiedMs` 保留首次确认时间。`lastUnmet` 是最近一次未满足的条件，确认成功后仍保留。检查当前阻塞时看 `editorCheck`、当前步骤和票的 `reason`。有 `peerCheck` 时，它的 `startedAt`、`step`、`verifiedAt` 反映最近一轮，`elapsedMs` 和 `statusElapsedMs` 只累计额外复查期间的时间。两轮间空闲时间、脚本收尾及另行核验监听的时间单独处理。
+- 同一份可信的本轮增量日志出现 `Reloading assemblies after forced synchronous recompile.`，且原 PID 仍在时，`reload_announced` 表示 Unity 已宣布强制重载。每秒复查，最多暂缓 20 秒，避免查询即将退出的旧域。`announcedWaitMs` 单独计时。停服后改用下述阶段。普通输出、重复宣告均不续期，重载结束、服务重启、证据有歧义或无进展到期时恢复官方查询。所有暂缓都计入原有复核窗口。
 - 本轮唯一日志依次出现域重载开始和 `Pipeline Server stopped`，且能确认原 PID 仍在时，队列每秒检查日志和进程，暂缓状态查询。`step` 显示 `pipeline_stopped`，`reloadProgress` 记录最近阶段、观察时间、暂缓期限与恢复查询的原因。停服、插件刷新、模式初始化、类型初始化依次为 `stopped`、`plugins`、`modes`、`types`。停服时只有新阶段才能从观察时起再暂缓最多 20 秒。没有进展就恢复查询。重复行、普通输出与单独的失联提示均不能续期。停服与重启后收尾共用首次观察停服起的 80 秒观察窗口，计入原复核期限。
 - HTTP 服务启动或 Pipeline 描述文件写入后立即查一次官方状态。服务可能在 InitializeOnLoad 阶段启动，随后 Unity 仍在唤醒对象。只有本轮同一日志已明确出现停服与重启、原 PID 仍在、域重载尚未完成，且重启后的官方状态只返回 `STATUS_ALL_UNREACHABLE` 或 `STATUS_PIPELINE_LOAD_PENDING` 时，才进入 `domain_finalizing`。每次这样的应答最多暂缓下一次查询 20 秒。期间逐秒复查，见到域重置完成、域重载剖析或强制重载刷新结束就恢复查询。仅有错误文本、混合错误或其他故障均不据此延后查询。
 - 原 PID 无法确认、日志轮转或重载区间不明确时，立即恢复官方查询。每份日志仅读本轮新增的最多 512 KiB，超限时直接查 CLI。日志及进程存在性均不能证明服务就绪、批准派工或归还 Editor。

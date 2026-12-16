@@ -8,7 +8,7 @@ import {promisify} from 'node:util';
 import {createUnityCliClient,UnityCliError} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {MiB,availableBytes,minimumFree,recoveredFree,waitForHeadroom} from './compile-budget.mjs';
-import {clockMs,compilerTiming,editorWait,waitForNextProbe,pipelineWait,reloadWait} from './compiler-timing.mjs';
+import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait} from './compiler-timing.mjs';
 import {listenerIssue,outsidePlay,idlePlay} from './listener.mjs';
 import {alive} from './store.mjs';
 import {collectCompilerErrors,pipelineStamp} from './compiler-errors.mjs';
@@ -317,8 +317,9 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(['compiling','reloading'].includes(instance.state))
         return {side:nameOf(root),pid:instance.pid,stable:false,pending:true,busy:'Unity status reports '+instance.state};
       // The Pipeline may have stopped while status itself was in flight.
-      if(polling.pipelineStopped?.())return {side:nameOf(root),pid:instance.pid,stable:false,pending:true,
-        pendingCode:'PIPELINE_STOPPED',busy:pipelineWait};
+      const hold=polling.pipelineStopped?.();
+      if(hold)return {side:nameOf(root),pid:instance.pid,stable:false,pending:true,
+        pendingCode:'PIPELINE_STOPPED',busy:reloadWait(hold)};
       step?.('vm_auto_editor_state');
       const {result:s}=await readState(root,'vm_auto_editor_state',()=>
         connection.automation('vm_auto_editor_state',{}, {timeoutMs:30000}));

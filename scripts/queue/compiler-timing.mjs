@@ -25,6 +25,8 @@ export function timingView(timing,live,now=Date.now()){
     const elapsed=step=>(timing.spentMs?.[step]??0)+(timing.step===step?view.stepElapsedMs??0:0);
     view.postCliElapsedMs=timing.exitToVerifiedMs??Math.max(0,(timing.verifiedAt??end)-timing.cliExitedAt);
     view.statusElapsedMs=elapsed('status');
+    if(timing.step==='reload_announced'||timing.spentMs?.reload_announced!=null)
+      view.announcedWaitMs=elapsed('reload_announced');
     if(timing.step==='pipeline_stopped'||timing.spentMs?.pipeline_stopped!=null)
       view.pipelineWaitMs=elapsed('pipeline_stopped');
     if(timing.step==='domain_finalizing'||timing.spentMs?.domain_finalizing!=null)
@@ -48,16 +50,19 @@ export function passTotals(previous,current){
 }
 
 export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
-  pipelineWaitMs,finalizingWaitMs,statusBreakdown,reusedReloadCheck,peerCheck,admission}){
+  announcedWaitMs,pipelineWaitMs,finalizingWaitMs,statusBreakdown,reusedReloadCheck,peerCheck,admission,incremental}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
   return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
     admission?'launch='+admission.mode+' initial='+admission.availableMiB+'MiB'+
-      (admission.peer?' dispatch='+admission.dispatchMiB+'MiB':''):'',
+      (admission.peer?' dispatch='+admission.dispatchMiB+'MiB':'')+
+      (admission.sinceAdmissionMs!=null?' to-launch='+seconds(admission.sinceAdmissionMs):''):'',
+    incremental?'unity=up_to_date'+(incremental.previousVerified?' previous-pass=verified':''):'',
     postCliElapsedMs!=null?'after-cli='+seconds(postCliElapsedMs):'',
     statusElapsedMs!=null?'status='+seconds(statusElapsedMs):'',
     statusBreakdown?'status-shells='+statusBreakdown.shellStarts+' reused='+statusBreakdown.shellReuses:'',
     reusedReloadCheck?'reload-check=reused':'',
     peerCheck?'peer-check='+seconds(peerCheck.elapsedMs)+' probes='+peerCheck.probes:'',
+    announcedWaitMs!=null?'reload-announced='+seconds(announcedWaitMs):'',
     pipelineWaitMs!=null?'pipeline-stopped='+seconds(pipelineWaitMs):'',
     finalizingWaitMs!=null?'domain-finalizing='+seconds(finalizingWaitMs):'',
     retryElapsedMs!=null?'retry-timer='+seconds(retryElapsedMs):''].filter(Boolean).join(' ');
@@ -195,8 +200,19 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
   }
   return {
     start,
-    async finish(useSnapshot){
-      deadline=now()+180000;
+    async finish(useSnapshot,{preflight,until}={}){
+      deadline=until??now()+180000;
+      // A paired migration preflight can arrive with one busy Editor.
+      // Its earlier stable peer is a reason to defer redundant reads, never
+      // a release observation. Only overlapping new reads can fill state.
+      if(preflight){
+        for(const editor of preflight){
+          const reason=issue(editor);
+          if(reason)blocked.set(editor.side,reason);
+          else if(waiting.delete(editor.side))ready.set(editor.side,{end:++order});
+        }
+        if(!waiting.size)throw Error('Missing busy Editor in preflight retry.');
+      }
       for(const [side,observer] of waiting)start(side,observer);
       await drain();
       if(failure)throw failure;
@@ -214,7 +230,8 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
 }
 
 export const pipelineWait='Pipeline stopped during domain reload. Waiting for a fresh status check.';
-export const reloadWait=step=>step==='domain_finalizing'?
+export const reloadWait=step=>step==='reload_announced'?
+  'Unity announced a forced assembly reload. Waiting for the Pipeline transition.':step==='domain_finalizing'?
   'Pipeline restarted but status is unavailable. Waiting for domain finalization.':pipelineWait;
 
 // The same stopped server can span a slow assembly load and finalization.
@@ -223,7 +240,7 @@ export const reloadWait=step=>step==='domain_finalizing'?
 const reloadStages=['stopped','plugins','modes','types'];
 const quietMs=20000;
 function watchReload(root,starts,now,originalAlive,observe){
-  let activeLog,first,until,highest=-1,paused=false,done=false,restarted=false,miss;
+  let activeLog,announcedAt,first,until,highest=-1,paused=false,done=false,restarted=false,miss;
   const cache=new Map();
   // A listener can reopen in InitializeOnLoad, well before Unity finishes
   // restoring objects. Always probe on restart. Only an explicit negative
@@ -242,7 +259,7 @@ function watchReload(root,starts,now,originalAlive,observe){
   function poll(){
     if(done)return false;
     const at=now();
-    if(activeLog&&at>=first+reloadStages.length*quietMs)return resume('limit');
+    if(first!=null&&at>=first+reloadStages.length*quietMs)return resume('limit');
     let active;
     for(const start of starts){
       if(start.missing)continue;
@@ -251,20 +268,26 @@ function watchReload(root,starts,now,originalAlive,observe){
       if(tail.offset===start.offset)continue;
       let sample=cache.get(start.name);
       if(!sample||sample.offset!==tail.offset||sample.hash!==tail.hash){
-        let began=false,stage=-1,started=false,ended;
+        let announced=false,began=false,stage=-1,started=false,ended;
         const delta=readLogDelta(root,start,line=>{
           line=line.trimEnd();
+          if(line==='Reloading assemblies after forced synchronous recompile.'){
+            if(began)ended='ambiguous';
+            announced=true;
+          }
           if(line==='Begin MonoManager ReloadAssembly'){
             if(began)ended='ambiguous';
             began=true;
           }
-          if(!began||ended)return;
+          if((!began&&!announced)||ended)return;
           if(/^(Domain Reload Profiling:|- Finished resetting the current domain,|Asset Pipeline Refresh .*ForceDomainReload)/.test(line)||
              !started&&line.startsWith('Scripting: successfully reloaded assembly'))ended='reloaded';
-          else if(line==='Pipeline Server stopped'){
+          else if(began&&line==='Pipeline Server stopped'){
             if(stage>=0)ended='ambiguous';
             stage=0;
-          }else if(stage>=0){
+          }else if(stage<0&&announced&&/^(Start HTTP server: port:|Pipeline: Descriptor written to )/.test(line))
+            ended='server_start';
+          else if(stage>=0){
             if(/^(Start HTTP server: port:\d+|Pipeline: Descriptor written to )/.test(line))started=true;
             else if(/^Refreshing native plugins compatible for Editor in /.test(line))stage=Math.max(stage,1);
             else if(/^\[MODES\] ModeService\[[^\]]*\]\.Initialize$/.test(line))stage=Math.max(stage,2);
@@ -272,11 +295,11 @@ function watchReload(root,starts,now,originalAlive,observe){
           }
         },512*1024);
         if(delta.state!=='clear'||delta.end!==tail.offset)return resume('incomplete');
-        sample={name:start.name,offset:tail.offset,hash:tail.hash,stage,ended,started};
+        sample={name:start.name,offset:tail.offset,hash:tail.hash,stage,ended,started,announced};
         cache.set(start.name,sample);
       }
       if(sample.ended)return resume(sample.ended);
-      if(sample.stage<0)continue;
+      if(sample.stage<0&&!sample.announced)continue;
       if(active||activeLog&&activeLog!==start.name)return resume('ambiguous');
       active=sample;
     }
@@ -286,6 +309,20 @@ function watchReload(root,starts,now,originalAlive,observe){
     try{if(!originalAlive())return resume('pid_unconfirmed');}
     catch{return resume('pid_unconfirmed');}
     activeLog=active.name;
+    // The old Pipeline can still answer status just as Unity tears it
+    // down. The exact forced reload announcement gets one bounded pause.
+    // Never extend it on silence, and keep the original stop budget intact.
+    if(active.stage<0){
+      if(first!=null)return resume('log_changed');
+      if(announcedAt==null){
+        announcedAt=at;
+        paused=true;
+        observe({stage:'announced',announcedAt,observedAt:at,until:at+quietMs});
+      }
+      if(at<announcedAt+quietMs)return 'reload_announced';
+      if(paused){paused=false;observe({resumedBy:'no_progress'});}
+      return false;
+    }
     first??=at;
     if(active.started){
       if(!restarted){
@@ -391,7 +428,7 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
     if(afterMiss&&prior==='vm_auto_editor_state')timing.refreshChecks.recheckEditorMs+=at-stepSince;
     timing.step=step;
     timing.stepSince=at;
-    if(step==='pipeline_stopped'||step==='domain_finalizing')timing.lastUnmet=reloadWait(step);
+    if(step==='reload_announced'||step==='pipeline_stopped'||step==='domain_finalizing')timing.lastUnmet=reloadWait(step);
     if(step==='vm_auto_editor_state'){
       timing.exitToEditorStateMs??=at-timing.cliExitedAt;
       timing.editorStateQueries=(timing.editorStateQueries??0)+1;
@@ -490,7 +527,7 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
   }
   const reload=watchReload(root,logs,now,originalAlive,progress=>{
     timing.reloadProgress={...timing.reloadProgress,...progress};
-    if(timing.step==='pipeline_stopped'&&progress.stage)send();
+    if((timing.step==='pipeline_stopped'||timing.step==='reload_announced')&&progress.stage)send();
   });
   return {
     recheck,pipelineStopped:reload.poll,

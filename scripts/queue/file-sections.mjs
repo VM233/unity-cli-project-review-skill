@@ -121,7 +121,8 @@ export async function inspectLines(roots,[side,file,selection,...extra],read=obs
     const {mapping,lines,outside}=plan,version=sha(bytes);
     const expected=existing?blob(plan.bytes,base.length):undefined;
     if(existing&&expected===base)throw Error('No independent anchored change to publish.');
-    return {side,path:file,selection:plan.selection,commit,binding,base,mode,existing,version,outside,meta,
+    const span=digest(mapping.map(m=>working.slice(m.after,m.after+(existing?m.insert:m.remove))));
+    return {side,path:file,selection:plan.selection,commit,binding,base,mode,existing,version,outside,meta,span,
       anchored:true,route:'split',reason:'anchored',mapping,lines,
       project(previous){
         if(!existing||!previous.anchored||!sameBase(previous,{commit,binding})||previous.base!==base||previous.mode!==mode||
@@ -136,7 +137,7 @@ export async function inspectLines(roots,[side,file,selection,...extra],read=obs
   const delta=base?lineChanges(a,b,{cells:2_000_000}):null;
   if(priorMapping){
     if(!delta)throw Error('Tracked file changed.');
-    selected=locateReplacements(delta,priorMapping);
+    selected=existing?locateReplacements(delta,priorMapping):locateUnchanged(delta,priorMapping,a,b);
     selection=selected.join(',');
     numbers(selection);
   }
@@ -187,8 +188,11 @@ const contacts=(db,side,name,who,now)=>db.sql('SELECT owner,tag,seq,expires FROM
 const table=(db,name)=>db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 
 function display(item,who){
-  const {outside,project,approval,owners,accepted,requester,...summary}=item;
-  return {...summary,requester,owners,accepted,mine:requester===who,
+  const {outside,project,approval,pendingProof,owners,accepted,requester,...summary}=item;
+  const pendingSnapshot=(item.state==='pending'||item.state==='recheck-owners'&&pendingProof)&&
+    (who===requester||owners.some(o=>o.owner===who))?
+    {mapping:'proposal',worktree:'unchecked',recheck:pendingProof?'files recheck '+item.id:undefined}:undefined;
+  return {...summary,requester,owners,accepted,mine:requester===who,pendingSnapshot,
     awaitingMe:item.state==='pending'&&owners.some(c=>c.owner===who)&&!accepted.includes(who)};
 }
 
@@ -198,11 +202,36 @@ export function sectionList(db,who,now=Date.now(),targets){
   return rows.flatMap(({side,name,body})=>{
     if(targets&&!targets.some(f=>f.side===side&&key(f.path??f.relative)===name))return [];
     const item=JSON.parse(body);
+    const proof=item.approval??item.pendingProof;
     if(stringify(contacts(db,side,name,item.requester,now))!==stringify(item.owners)||
-       item.approval&&(!table(db,'section_registrations')||
-         stringify(registrationKeys(db,item,false))!==stringify(item.approval.contacts)))item.state='recheck-owners';
+       proof&&(!table(db,'section_registrations')||
+         stringify(registrationKeys(db,item,false))!==stringify(proof.contacts)))item.state='recheck-owners';
     return [display(item,who)];
   });
+}
+
+// The proposal's mapping.changed describes a Git delta at proposal time.
+// A files check is read-only. Report drift separately without touching the
+// agreement, querying Git again or reading files during queue polling.
+export function checkPendingFiles(roots,sections,read=readFile){
+  let budget=16*1024*1024;
+  const seen=new Map();
+  for(const item of sections){
+    if(!item.pendingSnapshot||!Object.hasOwn(roots,item.side))continue;
+    const name=path.join(roots[item.side],item.path);
+    if(!seen.has(name)){
+      let result;
+      if(budget>=2*max)try{
+        const source=read(name),meta=read(name+'.meta',true);
+        budget-=source.length+(meta?.length??0);
+        result={version:sha(source),meta:meta===null?null:sha(meta)};
+      }catch{budget-=2*max;}
+      seen.set(name,result);
+    }
+    const current=seen.get(name);
+    item.pendingSnapshot.worktree=!current?'unknown':item.meta!==current.meta?'metadata-changed':
+      item.version!==current.version?'file-changed':'same';
+  }
 }
 
 export function linePreview(db,who,plan,now=Date.now()){
@@ -222,6 +251,27 @@ function locateReplacements(delta,mapping){
   });
 }
 
+// Pending lines name the unchanged row in the Git blob. Never infer a
+// line's identity by searching for similar text elsewhere in the file.
+function locateUnchanged(delta,mapping,a,b){
+  if(delta.mode!=='ranges'&&!(delta.mode==='unavailable'&&a.length===b.length&&a.every((s,i)=>s===b[i])))
+    throw Error('No exact line alignment. Inspect the new diff and propose again.');
+  const selected=new Map(mapping.map(m=>[a[m.baseLine-1],0]));
+  for(const line of a)if(selected.has(line))selected.set(line,selected.get(line)+1);
+  for(const line of b)if(selected.has(line))selected.set(line,selected.get(line)+1);
+  return mapping.map(({baseLine})=>{
+    let line=baseLine;
+    for(const r of delta.ranges??[]){
+      if(baseLine<r.oldStart)break;
+      if(baseLine<r.oldStart+r.oldCount)throw Error('Requested HEAD line '+baseLine+' was changed or deleted. Inspect and propose again.');
+      line+=r.newCount-r.oldCount;
+    }
+    if(a[baseLine-1]!==b[line-1]||selected.get(a[baseLine-1])!==2)
+      throw Error('Ambiguous or repeated HEAD line '+baseLine+'. Inspect and propose again.');
+    return line;
+  });
+}
+
 function registrationKeys(db,item,create){
   return item.owners.map(({owner})=>{
     const args=[item.side,key(item.path),owner];
@@ -230,10 +280,64 @@ function registrationKeys(db,item,create){
   });
 }
 
+function checkBase(item,current){
+  if(item.base!==current.base)throw Error('Git file object changed. Review the new base and propose again.');
+  if(item.mode!==current.mode)throw Error('Git file mode changed. Review and propose again.');
+  if(item.anchored&&!item.binding&&item.commit!==current.commit)
+    throw Error('Git base changed. This older anchor has no repository or metadata binding. Review and propose again.');
+  if(item.binding&&!sameBase(item,current))
+    throw Error('Repository or committed metadata changed. Review and propose again.');
+  if(item.meta!==current.meta)throw Error('Working metadata changed. Review and propose again.');
+}
+
+function renewedOwners(db,item,at,keys){
+  const owners=contacts(db,item.side,key(item.path),item.requester,at);
+  if(owners.length!==item.owners.length||!owners.every((c,i)=>{
+    const prior=item.owners[i];
+    return c.owner===prior.owner&&c.tag===prior.tag&&c.seq===prior.seq&&c.expires>=prior.expires;
+  })||stringify(registrationKeys(db,item,false))!==stringify(keys))
+    throw Error('File registration changed. Obtain new approval.');
+  return owners;
+}
+
+async function recheckPending(db,roots,item,saved,read,now){
+  const {id,side,path:file,pendingProof:proof}=item;
+  if(item.route!=='split'||!item.binding||!proof?.contacts||!item.lines)
+    throw Error('Pending remapping needs a tracked split and an original registration proof. Review and propose again.');
+  const snapshot=await read(roots[side],file);
+  checkBase(item,snapshot);
+  const current=await inspectLines(roots,[side,file,item.selection,...(item.existing?['--existing']:[])],
+    async()=>snapshot,item.mapping);
+  if(current.route!=='split'||current.lines!==item.lines||current.span!==item.span||
+     item.existing&&current.project(current)!==proof.expected)
+    throw Error('Target lines, line endings, anchor context or projected object changed. Review and propose again.');
+  return db.transaction(()=>{
+    const at=now(),row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
+    if(row?.body!==saved.body)throw Error('The pending request changed or expired during review.');
+    const owners=renewedOwners(db,item,at,proof.contacts);
+    const overlap=sectionList(db,item.requester,at,[item]).some(other=>other.id!==id&&other.route==='split'&&(
+      anchorOverlap(current,other)||!current.anchored&&!other.anchored&&
+        (other.base!==current.base||other.mapping.some(a=>current.mapping.some(b=>a.baseLine===b.baseLine)))));
+    if(overlap)throw Error('Overlapping request. Coordinate the affected HEAD lines first.');
+    const previous=item.selection;
+    const changed=current.version!==item.version||stringify(item.owners)!==stringify(owners);
+    const cleared=changed?item.accepted.length:0;
+    if(changed){
+      Object.assign(item,current,{owners,accepted:[],revision:(item.revision??0)+1});
+      db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
+    }
+    return {id,side,path:file,previous,selection:item.selection,state:'pending',changed,cleared,
+      mapping:item.mapping,accepted:item.accepted,expires:item.expires,next:'files accept '+id};
+  });
+}
+
 async function recheckOne(db,roots,who,id,read,now){
-  const saved=db.sql('SELECT body FROM file_sections WHERE id=? AND requester=? AND expires>?').get(id,who,now());
-  if(!saved)throw Error('Unknown, expired or foreign section.');
-  const item=JSON.parse(saved.body),{side,path:file,approval}=item;
+  const saved=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,now());
+  const item=saved&&JSON.parse(saved.body);
+  if(!item||item.requester!==who&&!(item.state==='pending'&&item.owners.some(o=>o.owner===who)))
+    throw Error('Unknown, expired or foreign section.');
+  if(item.state==='pending')return recheckPending(db,roots,item,saved,read,now);
+  const {side,path:file,approval}=item;
   if(item.state!=='reviewed'||item.route!=='split'||!item.expected||!approval?.commit||!approval.lines||
      !item.owners.every(c=>item.accepted.includes(c.owner)))throw Error('Requires a reviewed split with its original commit and line hashes.');
   const current=await inspectLines(roots,[side,file,item.selection,'--existing'],read,item.mapping);
@@ -243,12 +347,7 @@ async function recheckOne(db,roots,who,id,read,now){
   return db.transaction(()=>{
     const at=now(),row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
     if(row?.body!==saved.body)throw Error('The original request changed or expired during review.');
-    const owners=contacts(db,side,key(file),who,at);
-    if(owners.length!==item.owners.length||!owners.every((c,i)=>{
-      const prior=item.owners[i];
-      return c.owner===prior.owner&&c.tag===prior.tag&&c.seq===prior.seq&&c.expires>=prior.expires;
-    })||stringify(registrationKeys(db,item,false))!==stringify(approval.contacts))
-      throw Error('File registration changed. Obtain new approval.');
+    const owners=renewedOwners(db,item,at,approval.contacts);
     const previous=item.selection;
     Object.assign(item,current,{owners});
     db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
@@ -284,6 +383,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     const plan=await inspectLines(roots,[side,file,selection,...(existing?['--existing']:[])],read);
     if(existing&&plan.route!=='split')throw Error('An existing split requires only one-for-one replacements on tracked lines.');
     const name=key(file);
+    const expected=plan.binding&&existing?plan.project(plan):undefined;
     return db.transaction(()=>{
       const at=now(),owners=contacts(db,side,name,who,at);
       if(!owners.length||plan.route==='owner'&&owners.length!==1)
@@ -296,6 +396,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
         throw Error('Overlapping file request or anchor context. Coordinate the existing section first.');
       const expires=Math.min(at+86400000,...owners.map(c=>c.expires));
       const item={...plan,id:randomUUID(),requester:who,tag,owners,accepted:[],expires,state:'pending'};
+      if(plan.route==='split'&&plan.binding)item.pendingProof={contacts:registrationKeys(db,item,true),expected};
       db.sql('INSERT INTO file_sections(id,side,name,requester,expires,body) VALUES(?,?,?,?,?,?)')
         .run(item.id,side,name,who,expires,stringify(item));
       return display(item,who);
@@ -322,18 +423,29 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
   const {side,path:file,selection}=original;
   const applied=original.anchored&&action==='review'&&!original.existing;
   const current=await inspectLines(roots,[side,file,applied?appliedSelection(original.mapping):selection,
-    ...(applied||original.existing?['--existing']:[])],read);
+    ...(applied||original.existing?['--existing']:[])],async(root,path)=>{
+      const observed=await read(root,path);
+      if(action==='accept'){
+        checkBase(original,observed);
+        if(sha(observed.bytes)!==original.version)throw Error('Working file changed since proposal. '+
+          (original.pendingProof?'Check the remapped selection with files recheck '+id+' before accepting.':'Review and propose again.'));
+      }
+      return observed;
+    });
   return db.transaction(()=>{
     const item=lookup();
-    if(item.requester!==original.requester||item.selection!==original.selection||item.version!==original.version)
+    if(item.requester!==original.requester||item.selection!==original.selection||item.version!==original.version||
+       item.revision!==original.revision)
       throw Error('Section identity changed during inspection.');
-    if(stringify(contacts(db,side,key(file),item.requester,now()))!==stringify(item.owners))
-      throw Error('File owners changed. Review and propose again.');
+    if(stringify(contacts(db,side,key(file),item.requester,now()))!==stringify(item.owners)||
+       item.pendingProof&&stringify(registrationKeys(db,item,false))!==stringify(item.pendingProof.contacts))
+      throw Error('File owners changed. '+(item.pendingProof&&item.state==='pending'?
+        'Check registration continuity with files recheck '+id+'.':'Review and propose again.'));
     if(action==='accept'){
       if(item.state!=='pending'||item.accepted.includes(who))throw Error('Already answered.');
-      if(['base','mode','version','meta','route'].some(k=>current[k]!==item[k])||
-         (item.binding||item.anchored)&&!sameBase(item,current)||item.anchored&&current.lines!==item.lines)
-        throw Error('File or Git base changed since proposal.');
+      checkBase(item,current);
+      if(current.version!==item.version||current.route!==item.route||item.anchored&&current.lines!==item.lines)
+        throw Error('Selected file section changed since proposal. Review and propose again.');
       if(item.binding)item.commit=current.commit;
       item.accepted.push(who);
       if(item.accepted.length===item.owners.length)item.state=item.route==='split'?'accepted':'assigned';
@@ -349,6 +461,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
         item.commit=current.commit;
         item.approval={commit:current.commit,lines:current.lines,contacts:registrationKeys(db,item,true)};
       }
+      delete item.pendingProof;
       item.state='reviewed';
     }
     db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);

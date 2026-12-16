@@ -835,6 +835,10 @@ export function createStore(directory,allMask,roots={}){
           row.pid=null;
         }
         if(kind==='migration'&&(previous||timing)){
+          // Do not infer reuse from file stamps or the previous verdict.
+          // Only Unity's own current successful incremental reply counts.
+          if(row.phase==='succeeded'&&row.timing?.cliStatus==='up_to_date')
+            row.timing.incremental={previousVerified:row.previousTiming?.verifiedSuccess??null};
           row.totals=passTotals(row.previousTiming,row.timing);
           if(row.previousTiming)delete row.previousTiming.totals;
         }
@@ -965,8 +969,10 @@ export function createStore(directory,allMask,roots={}){
       // writers finish. Do not present the previous pass as this one.
       this.sql('DELETE FROM compiler_diagnostics WHERE id=?').run(id);
       this.sql('DELETE FROM migration_repairs WHERE id=?').run(id);
-      for(const {side,timing,previous} of this.sql('SELECT side,timing,previous FROM compiler_times WHERE id=? AND timing IS NOT NULL').all(id)){
+      for(const {side,timing,previous,phase} of this.sql(`SELECT side,timing,previous,phase FROM compiler_times
+        JOIN editor_compilers USING(id,side) WHERE id=? AND timing IS NOT NULL`).all(id)){
         const pass=JSON.parse(timing);
+        pass.verifiedSuccess=phase==='succeeded'&&pass.verifiedAt!=null&&(!pass.peerCheck||pass.peerCheck.verifiedAt!=null);
         pass.totals=passTotals(previous&&timingView(JSON.parse(previous),false),timingView(pass,false));
         this.sql('UPDATE compiler_times SET previous=?,timing=NULL WHERE id=? AND side=?').run(JSON.stringify(pass),id,side);
       }

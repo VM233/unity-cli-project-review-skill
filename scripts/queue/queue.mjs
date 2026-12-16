@@ -16,13 +16,14 @@ import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {fileCommand,fileNotice,patchConflicts} from './file-claims.mjs';
 import {compilerNotices} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
-import {inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
+import {checkPendingFiles,inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,holdLimit} from './hold-progress.mjs';
 import {offerRepair,repairInfo,repairSource,finishRepairs} from './migration-repair.mjs';
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
 import {burstPreflight,burstSince,burstMessage,testBoundary} from './burst-evidence.mjs';
-import {entryContext,initialEditors,recentStartups,startupMessage,startupNotices,warnStartups} from './test-context.mjs';
+import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
+  testDiagnostics,warnStartups} from './test-context.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel} from './test-preparation.mjs';
 import {readManifest,captureManifest,manifestIssue} from './verification-inputs.mjs';
@@ -171,7 +172,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const prior=ownTest&&!terminal(row.state)&&!entry&&includeNotices?
       recentStartups(db,roles.filter(s=>masks[s]&row.mask),masks):undefined;
     return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===owner,kind:row.kind,
-      editors:scopeName(row.mask),state:row.state,reason:row.reason,code:row.code,
+      editors:scopeName(row.mask),state:row.state,code:row.code,
+      ...testDiagnostics(db,row,roots,ownTest,!!entry),
       queuedAt:row.created,startedAt:row.started,finishedAt:row.finished,version:row.version,
       expiresAt:row.state==='ready'?Number(row.requested):undefined,
       hold:row.state==='held'?heldView(db,row.id):undefined,
@@ -192,8 +194,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       compileNotices:includeNotices&&row.owner===owner?notices(db,row.mask):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
       burst:details&&row.owner===owner?db.burst(row.id):undefined,
-      initialEditors:entry?.initialEditors,startupNotices:entry?.startupNotices??prior,
-      startupEvidence:entry?db.startupSites(row.id):undefined,
+      initialEditors:entry?.initialEditors,startupNotices:confirmedStartups(entry?.startupNotices)??prior,
       loaded:window?.loaded??null,pendingSources:window?.pending===1?true:row.finished?false:null,
       workerReload:db.reloadInfo(row.id),
       workerPid:row.pid,childPid:row.child,compilers:db.compilers(row.id,details),testStage:testStage(row,report),...report,
@@ -242,7 +243,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const start=db.testEntry(id);
       const guard=JSON.stringify({roots:[roots[keep.side]],file,mask:keep.mask,
         initialEditors:start&&{[keep.side]:start.initialEditors[keep.side]},
-        startupNotices:start?.startupNotices?.filter(n=>n.side===keep.side),
+        startupNotices:confirmedStartups(start?.startupNotices)?.filter(n=>n.side===keep.side),
         version:keep.version,assemblies:keep.assemblies,burst:burst.filter(entry=>entry.cursor.side===keep.side)});
       db.releaseSide(id,token,evidence);
       reserved=false;
@@ -636,6 +637,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           db.note(id,phase+': '+issue);
           if(now()>=deadline)throw Error(phase+': '+issue);
           await waitForNextProbe(started,checkInterval,deadline,runtime.pause,now);
+          if(spec.kind==='migration'&&job.mask===3&&!restoreTest){
+            checks=checkEditors(phase+': ');
+            const fresh=await checks.finish(undefined,{preflight:states,until:deadline});
+            checks=undefined;
+            db.note(id,'');
+            return fresh;
+          }
         }
       }
       async function testCounters(confirmed){
@@ -915,7 +923,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(burstIssue)outcome={...outcome,code:outcome.code||1,reason:burstMessage(burstIssue)+' '+(outcome.reason??'')};
       if(spec.test&&outcome.code&&db.testReport(id).scriptExitCode){
         const sites=db.startupSites(id)?.filter(s=>masks[s.side]&job.mask);
-        if(sites?.length)outcome.reason=[...sites.map(startupMessage),outcome.reason].filter(Boolean).join(' ');
+        if(sites?.length)outcome.reason=[...sites.map(failureMessage),outcome.reason].filter(Boolean).join(' ');
       }
       const observed=loaded&&loadedRevision(await testCounters());
       const after=runtime.revision(spec);
@@ -1124,8 +1132,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const summary=info(db,row,true,done||polls%10===1||Date.now()>=until);
       if(!done||raw)warnNotices(summary.compileNotices,reported);
       warnStartups(summary.startupNotices,reported);
-      for(const request of summary.sectionRequests??[])if(!reported.has(request.id)){
-        reported.add(request.id);
+      for(const request of summary.sectionRequests??[]){
+        const notice=request.id+'/'+(request.revision??0);
+        if(reported.has(notice))continue;
+        reported.add(notice);
         console.error('File request while waiting. Inspect with files pending. The job continues independently.',JSON.stringify(request));
       }
       if(summary.review)console.error('Editor queue review',JSON.stringify(summary.review));
@@ -1134,7 +1144,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(raw){
           if(result.output)process.stdout.write(result.output.endsWith('\n')?result.output:result.output+'\n');
           if(result.errors)process.stderr.write(result.errors);
-          if(row.reason)console.error(row.reason);
+          if(summary.reason)console.error(summary.reason);
           if(summary.protectedChanges)console.error(JSON.stringify({protectedChanges:summary.protectedChanges}));
           if(summary.prerequisites)console.error(JSON.stringify({prerequisites:summary.prerequisites}));
         }else{
@@ -1384,6 +1394,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         const result=await fileCommand(db,roots,owner,id?[id,...args]:[]);
         const sections=sectionList(db,owner,Date.now(),result.files);
+        if(id==='check')checkPendingFiles(roots,sections);
         if(sections.length)result.sections=sections;
         result.activeContacts=fileWaits(db,roles,owner,result);
         const affected=result.files??result.changed;

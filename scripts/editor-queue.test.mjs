@@ -2453,6 +2453,7 @@ test('paired migration retry overlaps only confirmed up-to-date peer checks: '+m
   const [a,b]=db.compilers(id);
   assert.equal(a.timing.peerCheck.trigger,'right');
   assert.equal(b.timing.cliStatus,mode==='changed'?'completed':'up_to_date');
+  assert.equal(b.timing.incremental?.previousVerified,current?true:undefined);
   assert.equal(b.totals.passes,2);
   if(mode==='replaced')assert.match(row.reason,/instance changed/);
   if(mode==='failed')assert.equal(b.phase,'failed');
@@ -2702,6 +2703,157 @@ test('an uncertain sibling drains the outstanding early probe before review with
   assert.match(db.read(id).reason,/Unconfirmed compilation/);
   assert.equal(db.claim(next,token),false);
 });
+
+// The forced-reload line can precede Pipeline shutdown. A status launched
+// in that gap may spend its entire ten seconds on the outgoing domain.
+for(const mode of ['control','announced','silence','rotation','new instance','contradiction','current','failed']){
+  test('defer outgoing-domain probes after Unity announces a forced reload: '+mode,async t=>{
+    const {api,runtime,db,create,root}=fixture(t);
+    const id=create('compile'),next=create('compile','other');
+    db.register(next,token);
+    const forced='Reloading assemblies after forced synchronous recompile.\n';
+    const log=editorLog(t,'EditorCli.log',forced);
+    const probes=[];
+    let now=0,reads=0,launched=0;
+    const stableAt=mode==='silence'?20000:mode==='rotation'?3000:mode==='current'||mode==='failed'?0:6500;
+    const events=[[3000,'Begin MonoManager ReloadAssembly\nPipeline Server stopped\n'],
+      [6500,'Start HTTP server: port:7777\nDomain Reload Profiling: 3456ms\n']];
+    function advance(ms){
+      now+=ms;
+      if(mode==='silence'){log.append(forced);return;}
+      while(events.length&&now>=events[0][0]){
+        if(mode==='rotation')log.rotate();
+        log.append(events.shift()[1]);
+      }
+    }
+    t.mock.method(process,'kill',(_pid,signal)=>{assert.equal(signal,0);return true;});
+    runtime.now=()=>now;
+    runtime.pause=async ms=>{
+      assert.equal(db.claim(next,token),false);
+      if(now<3000){
+        const {timing}=db.compilers(id)[0];
+        assert.equal(timing.step,'reload_announced');
+        assert.equal(timing.reloadProgress.announcedAt,0);
+        assert.match(timing.lastUnmet,/forced assembly reload/);
+      }
+      await flush();
+      advance(ms);
+    };
+    runtime.inspectEditors=(mask,step,opts)=>step?api.services.inspectEditors(mask,step,opts):[ready];
+    runtime.execute=(spec,id,token,child,budget)=>api.services.compile(1,child,{...budget,manual:()=>true,
+      sleep:runtime.pause,readRefresh:async()=>[reads++?{...state,domains:2,compilations:3}:state],
+      launch(_,args){
+        if(args.at(-1)==='recompile_status')return fakeProcess(23,{status:'completed',failed:false,compilationFailed:false,errors:[]});
+        launched++;
+        if(mode!=='control')log.append(forced);
+        return fakeProcess(22,mode==='failed'?bad:{...good,data:{...good.data,status:mode==='current'?'up_to_date':'completed',
+          compilationFailed:mode==='contradiction'}});
+      }});
+    t.mock.method(UnityCliClient.prototype,'request',async()=>{
+      probes.push(now);
+      if(now<stableAt){
+        advance(10000);
+        const code='STATUS_ALL_UNREACHABLE';
+        throw new UnityCliError('cli_command_failed',code,{response:{envelope:{errors:[{code}]}}});
+      }
+      return {envelope:{data:{instances:[{role:'main',projectPath:root,state:'ready',pid:mode==='new instance'?99:4}]}}};
+    });
+    t.mock.method(UnityCliClient.prototype,'automation',async()=>({result:{projectPath:root,isPlaying:false,
+      isPaused:false,isIdle:true,isCompiling:false,isUpdating:false,isChangingPlayMode:false}}));
+    await api.work(db,id,token,{kind:'compile',mask:1},runtime);
+    const row=db.read(id),{timing}=db.compilers(id)[0];
+    assert.equal(row.state,mode==='new instance'?'review':mode==='failed'?'failed':'succeeded',row.reason);
+    assert.equal(launched,1);
+    assert.equal(db.claim(next,token),mode!=='new instance');
+    if(mode==='control')assert.deepEqual(probes,[0,10000]);
+    else if(mode==='current'||mode==='failed')assert.deepEqual(probes,[0]);
+    else{
+      assert.deepEqual(probes,mode==='contradiction'?[7000,7000]:[mode==='silence'?20000:mode==='rotation'?3000:7000]);
+      assert.equal(timing.announcedWaitMs,mode==='silence'?20000:3000);
+      assert.match(compilerDurations(timing),/reload-announced=/);
+    }
+  });
+}
+
+for(const sample of ['recover','both busy','new peer','deadline']){
+  test('only retry the blocked migration preflight, then recheck both identities: '+sample,async t=>{
+    const {runtime,db,id,next,run,started,left,right}=harness(t,{kind:'migration'});
+    const inspect=runtime.inspectEditors;
+    let now=0,pass=0,healthy=0,busy=0;
+    runtime.now=()=>now;
+    runtime.pause=async ms=>{
+      assert.equal(db.claim(next,token),false);
+      if(db.read(id).state==='held'){db.requestMigration(id,'final');pass++;return;}
+      assert.equal(db.read(id).state,'finishing');
+      assert.deepEqual(started,[]);
+      if(sample!=='both busy')assert.equal(healthy,1);
+      now+=ms;
+      await flush();
+    };
+    runtime.inspectEditors=async(mask,step)=>{
+      const states=await inspect(mask);
+      if(!pass||started.length)return states.filter(e=>mask&(e.side==='left'?1:2));
+      const pending=side=>({side,pending:true,busy:'temporarily unreachable'});
+      if(mask===3){
+        healthy++;busy++;
+        return [sample==='both busy'?pending('left'):states[0],pending('right')];
+      }
+      if(mask===2){
+        if(++busy<6||sample==='deadline')return [pending('right')];
+        step('right','vm_auto_editor_state');
+        return [states[1]];
+      }
+      healthy++;
+      if(sample!=='both busy')assert.equal(busy,6);
+      step('left','vm_auto_editor_state');
+      return [sample==='new peer'?{...states[0],pid:99}:states[0]];
+    };
+    left.resolve(good);right.resolve(good);
+    await run();
+    const job=db.read(id);
+    const ok=sample==='recover'||sample==='both busy';
+    assert.equal(job.state,ok?'succeeded':'review',job.reason);
+    assert.equal(db.claim(next,token),ok);
+    assert.deepEqual(started,ok?['left','right']:[]);
+    if(sample==='deadline'){
+      assert.equal(now,180000);
+      assert.equal(healthy,1);
+      assert.match(job.reason,/unreachable/);
+    }else{
+      assert.equal(busy,6);
+      assert.ok(healthy<=3);
+      if(sample==='new peer')assert.match(job.reason,/instance changed/);
+    }
+  });
+}
+
+for(const mode of ['success','failure','unconfirmed','changed']){
+  test('only a fresh Unity result identifies incremental compilation after a checkpoint: '+mode,t=>{
+    const {db,create}=fixture(t);
+    const id=create('migration');
+    db.register(id,token);db.claim(id,token);db.start(id,token,null);
+    db.requestMigration(id,'checkpoint');
+    const finish=(phase,cliStatus,verified=true)=>{
+      db.child(id,null,{side:'project',phase:'preparing'});
+      db.child(id,null,{side:'project',phase,timing:{cliStatus,cliStartedAt:10,cliExitedAt:20,cliMs:10,
+        verifiedAt:verified?44:undefined,exitToResultMs:1,stepSince:44,step:null,spentMs:{}}});
+    };
+    finish(mode==='failure'?'failed':'succeeded','completed',mode!=='unconfirmed');
+    db.resumeMigration(id,token,{code:1,reason:'other side failed',output:'failed'});
+    db.requestMigration(id,'checkpoint');
+    const pending=db.compilers(id)[0];
+    assert.equal(pending.timing,undefined);
+    assert.equal(pending.previousTiming.verifiedSuccess,!['failure','unconfirmed'].includes(mode));
+    finish('succeeded',mode==='changed'?'completed':'up_to_date');
+    const current=db.compilers(id)[0];
+    if(mode==='changed')assert.equal(current.timing.incremental,undefined);
+    else{
+      assert.equal(current.timing.incremental.previousVerified,mode==='success');
+      assert.match(compilerDurations(current.timing),/unity=up_to_date/);
+    }
+    assert.equal(current.totals.passes,2);
+  });
+}
 
 test('a failed paired checkpoint collects both diagnostics, keeps its ticket and then accepts a clean final pass',async t=>{
   const {api,db,id,next,run,left,right,runtime,started}=harness(t,{kind:'migration'});
@@ -3309,6 +3461,8 @@ test('initialization diagnostics are scoped to failed tests with a verified log 
   if(traced){
     const [site]=info.startupEvidence;
     assert.equal(site.exception,'InvalidDataException');
+    assert.equal(site.phase,'startup');
+    assert.equal(site.via.method,'Demo.World.InitializeAsync');
     assert.equal(site.origin.method,'Demo.Library.Decode');
     assert.equal(site.origin.path,'Assets/Library.cs');
     assert.equal(site.entry.line,285);
@@ -3373,6 +3527,87 @@ test('initialization diagnostics are scoped to failed tests with a verified log 
   assert.equal(api.info(db,db.read(create('script'))).startupNotices,undefined);
 });
 
+for(const sample of ['command','same component','different component','runtime','bare','unparsed','missing result',
+  'wrong result','wrong caller','different project','legacy','legacy ambiguous','legacy queued','initializer command'])
+test('distinguish a test failure under Start from shared initialization, '+sample,async t=>{
+  const {api,runtime,db,root,create}=fixture(t);
+  const log=editorLog(t,'Editor.log',burstHeader+domainLog(root));
+  const frame=(name,file,line)=>'  at Example.'+name+' (System.String privateArg) [0x003] in '+
+    path.join(root,'Assets',file+'.cs')+':'+line+' \r\n';
+  const command=frame('Runner.Command','Runner',441);
+  const caller=frame('CameraCase.Run','CameraCase',56);
+  const initialize=frame('Runner.InitializeAsync','Runner',40);
+  const entry=frame('Runner.Start','Runner',228);
+  const failure='InvalidOperationException: fill -1 -2 private-material: region unavailable 区域未加载\r\n';
+  const stack=sample==='bare'?entry:
+    sample==='same component'?initialize+caller+entry:
+    sample==='different component'?frame('Unrelated.InitializeAsync','Runner',40)+entry:
+    sample==='runtime'?caller+entry:
+    sample==='unparsed'?initialize+frame('Caller.Run[T]','Caller',42)+entry:
+    command+caller+(sample==='initializer command'?initialize:'')+entry;
+  const text=failure+stack;
+  let errors='case System.'+text;
+  if(sample==='missing result')errors='';
+  if(sample==='wrong result')errors=errors.replace('region unavailable','something else');
+  if(sample==='wrong caller')errors=errors.replace('CameraCase.cs:56','CameraCase.cs:57');
+  if(sample==='different project')errors=errors.replaceAll(root,root+'-other');
+  if(sample==='legacy ambiguous')errors+=errors.replace('fill ','move ');
+  const id=create('script');
+  runtime.inspectEditors=async()=>[{...ready,dirty:false,scene:'Assets/Main.unity'}];
+  runtime.revision=(_spec,shared)=>{if(shared)shared.metadata='a'.repeat(64);return stamp();};
+  runtime.execute=async()=>{log.append(text);return {code:1,errors};};
+  await api.work(db,id,token,{kind:'script',mask:1,test:true},runtime);
+  assert.equal(db.read(id).state,'failed');
+  const [recorded]=db.startupSites(id);
+  const {origin,entry:boundary,side,offset,exception}=recorded;
+  const old={origin,entry:boundary,side,offset,exception};
+  if(sample.startsWith('legacy')){
+    const reason=side+' startup: '+exception+' at '+origin.method+' ('+origin.path+':'+origin.line+'), via '+boundary.method+'.';
+    db.sql('UPDATE jobs SET reason=? WHERE id=?').run(reason,id);
+    db.sql('UPDATE startup_evidence SET site=? WHERE id=?').run(JSON.stringify(old),id);
+  }
+  const row=db.read(id),view=api.info(db,row),other=api.info(db,{...row,owner:'another'});
+  assert.equal(view.startupEvidence,undefined);
+  assert.equal(other.runtimeEvidence,undefined);
+  assert.doesNotMatch(other.reason,/fill|startup:/);
+  const [evidence]=view.runtimeEvidence;
+  const matched=['command','legacy','legacy queued','initializer command'].includes(sample);
+  assert.equal(evidence.operation,matched?'fill':undefined);
+  if(!matched){
+    assert.equal(evidence.phase,'runtime');
+    assert.match(view.reason,/project runtime:/);
+  }
+  if(matched){
+    assert.equal(evidence.phase,'command');
+    assert.equal(evidence.caller.line,56);
+    assert.match(view.reason,/test command fill: .*called by Example.CameraCase.Run/);
+  }
+  assert.doesNotMatch(view.reason+JSON.stringify(evidence),/startup:|private-|region unavailable|resultHash|single-project-fixture/);
+  assert.equal(db.read(id).reason,row.reason);
+  if(sample==='legacy'||sample==='command'){
+    const receipts=[],warnings=[];
+    t.mock.method(console,'log',value=>receipts.push(JSON.parse(value)));
+    t.mock.method(console,'error',(...args)=>warnings.push(args.join(' ')));
+    assert.equal(await api.main(['wait',id,'0'],db),1);
+    assert.equal(receipts.at(-1).reason,view.reason);
+    assert.equal(receipts.at(-1).runtimeEvidence[0].operation,'fill');
+    assert.doesNotMatch(warnings.join(' '),/startup:/);
+  }
+  const next=create('script');
+  assert.equal(api.info(db,db.read(next)).startupNotices,undefined);
+  runtime.execute=async(_spec,ticket,proof,child,budget)=>{
+    assert.equal(budget.guard.startupNotices,undefined);
+    if(sample==='legacy queued'){
+      const entry={...db.testEntry(ticket),startupNotices:[{...old,seq:row.seq,match:'same-load'}]};
+      db.sql('UPDATE test_entries SET context=? WHERE id=?').run(JSON.stringify(entry),ticket);
+      assert.equal(api.info(db,db.read(ticket)).startupNotices,undefined);
+    }
+    return {code:0};
+  };
+  await api.work(db,next,token,{kind:'script',mask:1,test:true},runtime);
+  assert.equal(db.read(next).state,'succeeded',db.read(next).reason);
+});
+
 test('initialization diagnostics never attribute suffix failure to a successfully released Editor',async t=>{
   const {db,api,run,id,runtime,release,create}=pairedTail(t);
   runtime.execute=async(spec,ticket,proof,child)=>{
@@ -3385,7 +3620,7 @@ test('initialization diagnostics never attribute suffix failure to a successfull
   await run();
   const row=db.read(id);
   assert.equal(row.state,'failed',row.reason);
-  assert.equal(api.info(db,row).startupEvidence[0].side,'right');
+  assert.equal(api.info(db,row).runtimeEvidence[0].side,'right');
   assert.doesNotMatch(row.reason,/Host.Awake/);
   assert.equal(api.info(db,db.read(create('script'))).startupNotices,undefined);
 });
