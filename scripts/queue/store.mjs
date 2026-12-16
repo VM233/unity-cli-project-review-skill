@@ -779,6 +779,14 @@ export function createStore(directory,allMask,roots={}){
       return this.sql(`UPDATE jobs SET state='waiting',reason=? WHERE id=? AND proof=? AND pid=?
         AND state='checking'`).run(reason,id,digest(token),process.pid).changes===1;
     }
+    retryAdmission(id,token){
+      // Only the worker returning from a transient check may recover its
+      // original FIFO position. A sleeping worker reserves neither Editor.
+      return this.sql(`UPDATE jobs SET state='queued',reason='' WHERE id=? AND owner=? AND proof=? AND pid=?
+        AND state='waiting' AND requested IS NULL AND started IS NULL AND child IS NULL
+        AND NOT EXISTS(SELECT 1 FROM refresh_windows WHERE id=jobs.id)`)
+        .run(id,owner,digest(token),process.pid).changes===1;
+    }
     claim(id,token,offer=false){
       // Ordinary waiters cannot acquire a currently occupied role. Avoid
       // contending with compiler receipts for a write lock every half second.
@@ -795,7 +803,7 @@ export function createStore(directory,allMask,roots={}){
         if(offer&&['edit','migration'].includes(row.kind)&&this.ownsWorker(id,token))
           trackReviewWait(this,row,blocking);
         if(blocking)return false;
-        return this.sql(`UPDATE jobs SET state='checking' WHERE id=? AND proof=? AND pid=?
+        return this.sql(`UPDATE jobs SET state='checking',reason='' WHERE id=? AND proof=? AND pid=?
           AND state IN ('queued','waiting')`).run(id,digest(token),process.pid).changes===1;
       });
     }

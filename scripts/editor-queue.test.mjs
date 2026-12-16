@@ -1027,9 +1027,121 @@ test('registered test plans and idle listener advice keep the explicit build mas
   await assert.rejects(api.main(['plan','compile','both']),/registered test/);
 });
 
+test('a transient admission retry regains FIFO behind a running test even if the next worker polls first',async t=>{
+  const {db,api,runtime,create}=fixture(t,true);
+  const id=create('script'),running=create('script','second'),next=create('script','third');
+  const original=db.read(id),inspect=runtime.inspectEditors;
+  for(const job of [running,next])db.register(job,token);
+  const pauses=[],checks=[],runs=[],views=[];
+  runtime.inspectEditors=async mask=>{
+    checks.push(db.read(id).reason);
+    const pair=await inspect(mask);
+    if(checks.length===1)pair[1]={side:'right',pending:true,pendingCode:'STATUS_ALL_UNREACHABLE'};
+    return pair;
+  };
+  runtime.execute=async()=>{runs.push(id);return {code:0};};
+  runtime.pause=async ms=>{
+    pauses.push(ms);
+    if(pauses.length===1){
+      // The retry timer is not an Editor reservation.
+      assert.ok(db.claim(running,token));
+      db.start(running,token,null);
+      views.push(api.info(db,db.read(id),false));
+    }else{
+      // Hold the second worker past the retry timer. Let the third try
+      // first after release, before the first worker can poll again.
+      assert.equal(pauses.length,2);
+      views.push(api.info(db,db.read(id)));
+      assert.equal(db.read(id).started,null);
+      assert.equal(db.window(id),undefined);
+      assert.equal(db.claim(next,token),false);
+      assert.equal(checks.length,1);
+      db.complete(running,'succeeded',{code:0});
+      assert.equal(db.claim(next,token),false,'a third job overtook the due retry');
+      assert.equal(db.blocker(db.read(next)).id,id);
+    }
+  };
+  await api.work(db,id,token,{kind:'script',mask:3,test:true},runtime);
+  const job=db.read(id);
+  assert.equal(job.state,'succeeded',job.reason);
+  assert.deepEqual(pauses,[5000,500]);
+  assert.equal(job.seq,original.seq);
+  assert.equal(job.created,original.created);
+  assert.deepEqual(runs,[id]);
+  assert.ok(checks.length>=2);
+  assert.equal(checks[1],'');
+  assert.deepEqual(views.map(v=>v.state),['waiting','queued']);
+  for(const view of views){
+    assert.equal(view.blockedBy,running);
+    assert.equal(view.blockingState,'running');
+    assert.match(view.reason,/#2.*running/);
+    assert.doesNotMatch(view.reason,/unreachable/);
+  }
+  assert.match(views[0].lastCheckReason,/right Unity CLI temporarily unreachable/);
+  assert.ok(db.claim(next,token));
+});
+
+test('a transient admission retry still gives an independent side a turn and yields again on another outage',async t=>{
+  const {db,api,runtime,create}=fixture(t,true);
+  const id=create('script');
+  const single=mask=>{
+    const ticket=db.create({kind:'probe',mask,who:'side'+mask,version:null,token});
+    db.register(ticket,token);
+    return ticket;
+  };
+  const right=single(2),left=single(1),pair=create('script','later');
+  db.register(pair,token);
+  const inspect=runtime.inspectEditors,pauses=[];
+  let attempts=0;
+  runtime.inspectEditors=async mask=>{
+    const states=await inspect(mask);
+    if(++attempts<=2)states[1]={side:'right',pending:true,busy:'Unity status reports reloading'};
+    return states;
+  };
+  runtime.pause=async ms=>{
+    pauses.push(ms);
+    if(pauses.length===1){
+      assert.ok(db.claim(right,token));
+      db.start(right,token,null);
+    }else if(pauses.length===2){
+      assert.equal(db.read(id).state,'queued');
+      assert.ok(db.claim(left,token));
+      assert.equal(db.claim(pair,token),false);
+      db.complete(left,'succeeded',{code:0},['checking']);
+      db.complete(right,'succeeded',{code:0});
+    }else{
+      assert.equal(pauses.length,3);
+      assert.equal(db.read(id).state,'waiting');
+      assert.ok(db.claim(pair,token));
+      db.complete(pair,'succeeded',{code:0},['checking']);
+    }
+  };
+  await api.work(db,id,token,{kind:'script',mask:3,test:true},runtime);
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.deepEqual(pauses,[5000,500,5000]);
+});
+
+test('a transient admission retry cannot revive a cancelled ticket or claim on behalf of another worker',async t=>{
+  const {db,api,runtime,create}=fixture(t);
+  const id=create('script'),next=create('script','next');
+  db.register(next,token);
+  runtime.inspectEditors=async()=>[{side:'project',pending:true}];
+  runtime.execute=assert.fail;
+  runtime.pause=async()=>{
+    assert.equal(db.retryAdmission(id,'wrong'),false);
+    db.cancel(id);
+  };
+  await api.work(db,id,token,{kind:'script',mask:1,test:true},runtime);
+  assert.equal(db.read(id).state,'cancelled');
+  assert.equal(db.read(id).started,null);
+  assert.ok(db.claim(next,token));
+});
+
 test('external Play parks without touching the listener, distinguishes another queued owner, and allows an independent turn',async t=>{
   const {api,db,id,other,run,left,right,calls,runtime}=listenerFixture(t);
   left.playing=true;
+  right.pending=true;
+  const retry=t.mock.method(db,'retryAdmission');
   const pause=runtime.pause;
   runtime.pause=async()=>{
     if(db.read(id).state!=='waiting')return pause();
@@ -1046,10 +1158,14 @@ test('external Play parks without touching the listener, distinguishes another q
     assert.equal(occupied.blockingSource,'ticket');
     assert.equal(occupied.blockedBy,single);
     assert.equal(occupied.blockedByKind,'probe');
+    assert.match(occupied.lastCheckReason,/outside this queue/);
+    assert.doesNotMatch(occupied.reason,/outside this queue/);
     db.complete(single,'succeeded',{code:0},['checking']);
     left.playing=false;
+    right.pending=false;
   };
   await run();
+  assert.equal(retry.mock.callCount(),0);
   assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
   assert.deepEqual(calls,['stop','play']);
 });
@@ -4404,6 +4520,7 @@ test('two writers finish independently, a real refresh seals admission without g
   const work=api.work(db,compile,token,{kind:'compile',mask:1},runtime);
   await sealed.promise;
   assert.equal(db.blocker(db.read(compile)).id,b);
+  assert.equal(db.retryAdmission(compile,token),false);
   assert.equal(create('write','third'),null);
   assert.equal((await api.beginWrite(db,1,assert.fail)).blockedBy,compile);
   assert.equal(db.read(compile).started,null);
@@ -6326,6 +6443,7 @@ test('tracked verification prepares only eligible newer inputs, '+scenario,async
       assert.equal(db.read(id).state,'waiting');
       assert.equal(db.read(id).started,null);
       assert.equal(db.claim(id,token),false);
+      assert.equal(db.retryAdmission(id,token),false);
       assert.equal(db.writeBlocker(3),undefined);
       assert.equal(db.window(id),undefined);
       assert.equal(db.owns(id,token,1),false);

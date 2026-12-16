@@ -387,7 +387,9 @@ node Tools/Verification/EditorQueue.mjs finish $id compile
 - 工具核对旧进程退出、双端编译通过、无在途原生操作，并只读回查原始 Play 作业成功、实际切换且终态已确认。双方项目、原 PID、已保存场景和手动刷新必须匹配。对端须空闲 Edit，监听端须稳定 Play。项目必须显式注册 `inspectFailedHost(connection,side)`，只在当前项目明确启动失败、未就绪、无世界、零会话时返回 true。只返回未就绪不够。项目的 `inspectHost(connection,side,reportFailure)` 可在同一次状态查询已查明上述故障时调用可选的 `reportFailure?.()` 并返回 false。原票正常恢复监听时，一旦核实是原实例、原场景、稳定 Play 和该故障，直接转入 `review` 并提示恢复命令，无须等满 180 秒。普通启动中仍按原窗口等待。提前报告既不停止 Play，也不替代恢复时独立重读。
 - 复核通过才停止本次失败监听，确认双端稳定 Edit、场景与手动刷新无误后回到原票 `held`。原票继续占用两端，按正常迁移流程修复并 `finish <id> compile`，两端重编成功且原监听恢复空闲后才放行。上次失效的后继验证需另行提交。任一核验失败保留 `review`，原生切换结果未知时不得重发。原票私有回执按每次尝试分别保留。
 
-`status` 的 `blockingSource` 为 `ticket` 时看 `blockedBySeq` 和 `blockedByKind`。`idle-listener` 表示检测到了空闲监听，提示里的票号只表示最近在同一进程和场景确认过监听的启动或恢复票。`outside-queue-play` 表示检查时未发现其他票占用，但观察到了 Play，不能判定由用户还是队列外脚本发起。任何历史记录都不能代替实时检查。已登记的单独停监听动作执行时也会占用双端复查，单独启动监听仍只需监听端。
+入场检查遇到 Unity CLI 暂不可达或 Editor 正在重载时，原票进入 `waiting`，让出所有申请端。工作进程等 5 秒再按原序号进入 `queued`，恢复与普通票相同的顺位。已经拿到 Editor 的票继续执行。原票到号后重新检查所有申请端和版本，仍不可用就再次让行。5 秒是重试间隔，实际开测时间还取决于占用和就绪情况。外部 Play、空闲监听、未归还的写票和离线准备各自沿用原有规则。
+
+`status` 的 `blockingSource` 为 `ticket` 时看 `blockedBySeq`、`blockedByKind` 和 `blockingState`。让行时已有其他票占用，`status` 和 `wait` 的 `reason` 显示当前阻塞票，`lastCheckReason` 单列上次检查结果。恢复排队或重新检查时清除旧原因。`idle-listener` 表示检测到了空闲监听，提示里的票号只表示最近在同一进程和场景确认过监听的启动或恢复票。`outside-queue-play` 表示检查时未发现其他票占用，但观察到了 Play，不能判定由用户还是队列外脚本发起。任何历史记录都不能代替实时检查。已登记的单独停监听动作执行时也会占用双端复查，单独启动监听仍只需监听端。
 
 ## 测试与恢复
 

@@ -207,6 +207,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
   }
 
+  const playSource=reason=>reason?.includes(idlePlay)?'idle-listener':
+    reason?.includes(outsidePlay)?'outside-queue-play':undefined;
+
   function info(db,row,details=true,includeNotices=details){
     const blocking=terminal(row.state)?null:db.blocker(row);
     const window=db.window(row.id),link=db.verification(row.id),report=db.testReport(row.id);
@@ -214,6 +217,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const entry=ownTest&&db.testEntry(row.id);
     const prior=ownTest&&!terminal(row.state)&&!entry&&includeNotices?
       recentStartups(db,roles.filter(s=>masks[s]&row.mask),masks):undefined;
+    const diagnostic=testDiagnostics(db,row,roots,ownTest,!!entry);
+    if(blocking&&(row.state==='waiting'&&!window||row.state==='queued'&&!row.reason)){
+      if(row.reason)diagnostic.lastCheckReason=row.reason;
+      diagnostic.reason='Waiting for #'+blocking.seq+' ('+blocking.kind+', '+blocking.state+').';
+    }
     const after=verificationInfo(link);
     if(details&&row.owner===owner&&row.state==='queued'&&link&&!link.versions){
       const parent=db.read(link.id);
@@ -225,7 +233,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===owner,kind:row.kind,
       editors:scopeName(row.mask),state:row.state,code:row.code,
-      ...testDiagnostics(db,row,roots,ownTest,!!entry),
+      ...diagnostic,
       queuedAt:row.created,startedAt:row.started,finishedAt:row.finished,version:row.version,
       expiresAt:row.state==='ready'?Number(row.requested):undefined,
       hold:row.state==='held'?heldView(db,row.id):undefined,
@@ -260,8 +268,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       workerPid:row.pid,childPid:row.child,compilers:db.compilers(row.id,details),testStage:testStage(row,report),...report,
       ...(['compile','edit','patch'].includes(row.kind)?db.patchBatch(row.id):{}),
       listener:db.listener(row.id),nativePending:row.requested==='native',
-      blockingSource:blocking?'ticket':row.reason?.includes(idlePlay)?'idle-listener':
-        row.reason?.includes(outsidePlay)?'outside-queue-play':undefined,
+      blockingSource:blocking?'ticket':playSource(row.reason),
       blockedBy:blocking?.id,blockedBySeq:blocking?.seq,blockedByKind:blocking?.kind,blockingState:blocking?.state,
       blockingReview:reviewBlocker(db,blocking)};
   }
@@ -507,6 +514,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           db.unseal(id);
           if(!db.park(id,token,reason))return;
           await runtime.pause(checkInterval);
+          // Restore eligibility before polling a busy Editor. Otherwise a
+          // later waiter can win every race after a transient CLI failure.
+          // A listener check can report external Play on one side even
+          // when a different side happens to be reloading.
+          if(before.some(s=>s.pending)&&!playSource(reason)&&!db.retryAdmission(id,token))return;
         }
         const beforeChecks=outdated();
         if(beforeChecks)return await reload(beforeChecks);
@@ -1378,7 +1390,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         console.error('Editor queue',summary.after?.repairs?summary.after.id:id,r.declare?'Only declare a directory verified private to this side. No write permission yet.':
           'optional private repair batch',JSON.stringify(r));
       }
-      const progress=[row.state,row.reason,preparationLabel(summary.preparation),summary.blockedBy,holdMessage(summary.blockingHold),...summary.compilers.map(c=>
+      const progress=[row.state,summary.reason,preparationLabel(summary.preparation),summary.blockedBy,holdMessage(summary.blockingHold),...summary.compilers.map(c=>
         [c.side,c.phase,c.timing?.cliStatus,c.editorCheck&&'editor='+c.editorCheck,c.timing?.step,c.pid?'pid='+c.pid:'',c.reason,
           c.timing?.step&&c.timing.lastUnmet?'last unmet: '+c.timing.lastUnmet:'',
           c.timing?.peerCheck?.step,c.timing?.peerCheck?.step&&c.timing.peerCheck.lastUnmet?
