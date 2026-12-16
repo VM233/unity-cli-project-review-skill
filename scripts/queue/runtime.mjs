@@ -278,13 +278,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   // A single polling loop owns one official NDJSON shell per Editor. Only
   // status runs there. Each request still discovers and validates the main
   // instance. Dynamic commands keep their separate one-shot envelopes.
-  function statusSession({statusResult,pipelineStopped}={},now=clockMs){
-    let client,root;
+  function statusSession({statusResult,pipelineStopped,observedReload}={},now=clockMs){
+    let client,root,unreachableBeforeReload=false;
     function close(){client?.close();client=undefined;}
     async function read(project,expectedPid){
       if(root&&root!==project)throw Error('Cannot share a status session between Editors.');
       root=project;
-      const started=now(),fresh=!client;
+      const started=now(),fresh=!client,afterReload=observedReload?.()===true;
       client??=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
       let outcome='error',rechecking=false,unavailable=false;
       try{
@@ -311,7 +311,16 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         // On timeout, EOF or a broken frame discard only this side's shell.
         if(!rechecking&&(error.code!=='cli_command_failed'||!code))close();
         throw issue;
-      }finally{statusResult?.(outcome,now()-started,fresh,rechecking,unavailable);}
+      }finally{
+        // One discovery process returned a single unreachable error on both
+        // sides of a witnessed domain boundary. Retire only this idle shell.
+        // The next normal poll must still resolve the same project and PID.
+        const unreachable=unavailable&&outcome==='STATUS_ALL_UNREACHABLE';
+        const renew=afterReload&&!fresh&&unreachableBeforeReload&&unreachable&&validPid(expectedPid);
+        unreachableBeforeReload=!afterReload&&unreachable;
+        if(renew)close();
+        statusResult?.(outcome,now()-started,fresh,rechecking,unavailable,renew);
+      }
     }
     return {read,close,pipelineStopped};
   }
@@ -772,6 +781,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         return observed;
       }:undefined;
       onCompiled?.(side,{record:trace.inspect,domain,statusResult:trace.statusResult,recheck:trace.recheck,
+        observedReload:trace.observedReload,
         upToDate:passed&&validPid(expectedPid)&&data.status==='up_to_date'&&data.compilationFailed!==true,
         confirmedEditor:passed&&validPid(expectedPid)&&confirmedEditor?.pid===expectedPid&&
           confirmedEditor.side===side&&confirmedEditor.playing===false?confirmedEditor:undefined,

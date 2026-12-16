@@ -596,6 +596,8 @@ node $q --project $p resume-migration $ticket --verified
 | `retryElapsedMs` | 矛盾回执和稳定性复核两类重试间隔的累计时间，含当前间隔 |
 | `statusBreakdown` | 首次确认前已返回的官方状态调用按结果分组。看 `shellStarts`、`shellReuses` 及 `results` 中各组的次数 `calls`、总毫秒 `totalMs` 和最长一次 `maxMs` |
 | `afterReloadStatus` | 观察到同一日志中 Pipeline 停止、重启和域重载结束后才开始的查询，单列 `STATUS_ALL_UNREACHABLE` 与 `STATUS_PIPELINE_LOAD_PENDING`。观察时刻为 `reloadProgress.reloadedAt`。耗时已计入 `statusBreakdown`，不可重复相加。缺少完整证据时不作推断，日志标记不能证明 Editor 已就绪 |
+| `shellRenewal` | 同一查询进程跨域重载仍不可达时，`retiredAt`、`trigger` 和 `triggerMs` 记录何时关闭它、触发原因和当次耗时。下一次例行查询返回后才有 `outcome` 和 `ms`，等待输出显示为 `next-shell`。均已计入状态查询总时长 |
+| `postCliMemory` | 编译命令退出和首次复核期间每次状态查询返回时，记录系统与进程两者可用内存的较小值。看退出时的 `exitMiB`、已采样最低值 `minimumMiB`、最近一次 `latestMiB` 和样本数 `samples`。仅用于诊断，未扣离线预留，不能用派工前余量推断重载时的峰值 |
 | `refreshChecks` | 刷新计数查询按结果分组。看 `results` 的次数和耗时。计数未确认后重新查实例与空闲状态的累计时间分别为 `recheckStatusMs`、`recheckEditorMs` |
 | `reusedReloadCheck` | 为 true 时，先完成的一端已在核实矛盾回执时完成首次稳定检查。等待命令显示 `reload-check=reused`，双端交还前仍须共同复核 |
 | `peerCheck` | 首次确认后，为双端共同复核额外发起的查询。记录最近触发端 `trigger`、轮数 `rounds`、实际状态查询次数 `probes`、各步耗时和独立的 `statusBreakdown` |
@@ -607,7 +609,8 @@ node $q --project $p resume-migration $ticket --verified
 
 - 每次迁移检查点和最终编译都通过官方刷新确认各端当前输入。`timing.cliStatus` 保留 Unity 返回的状态，长回执截短时也保留该字段。同票修复一端后重复 `finish <id> compile` 时，仍由 Unity 检查两端。只有本轮成功的 `up_to_date` 才表示该端沿用已有编译产物，无需新域重载。上一轮通过、磁盘摘要相同或仅一端有源码改动都不能代替本轮检查。
 - 官方 `status` 明确报告 `compiling` 或 `reloading` 时不继续发送 Editor 查询。`exitToEditorStateMs` 记录编译命令结束到首次请求 `vm_auto_editor_state` 的时间，`editorStateQueries` 记录请求次数。`completed` 成功回执可能先于域重载。已取得手动刷新基线时，还要确认新域和恰好一次新编译。
-- 编译后的每段连续轮询按端复用官方 `unity shell` 进程。按[CLI 绑定约定](cli-and-jobs.md#绑定与参数)，状态查询、单次命令、`recompile` 和只读 `recompile_status` 都从各自目标项目的根目录启动。每次 `status` 仍指定绝对项目路径并核对主实例。收到 `STATUS_PIPELINE_LOAD_PENDING` 等结构化应答后可以复用进程。单次状态查询超时 20 秒，超时、管道关闭或协议错误时回收该端查询进程。核验收尾时关闭，不跨票共享。动态命令继续单独调用官方 CLI，沿用[命令回执约定](cli-and-jobs.md)。
+- 编译后的每段连续轮询按端复用官方 `unity shell` 进程。按[CLI 绑定约定](cli-and-jobs.md#绑定与参数)，状态查询、单次命令、`recompile` 和只读 `recompile_status` 都从各自目标项目的根目录启动。每次 `status` 仍指定绝对项目路径并核对主实例。收到 `STATUS_PIPELINE_LOAD_PENDING` 等结构化应答后可以复用进程。若同一查询进程在观察到域重载结束前的最后一次和结束后的首次查询都只报 `STATUS_ALL_UNREACHABLE`，且已绑定原 PID，则关闭该端的查询进程。下一次例行查询使用新进程，仍按原项目和 PID 核验。每端每轮至多这样换一次，不额外探测、不延长时限，也不重发编译。仅凭重载日志、低内存或另一端忙碌都不会换进程或放行。
+- 单次状态查询超时 20 秒，超时、管道关闭或协议错误时回收该端查询进程。核验收尾时关闭，不跨票共享。动态命令继续单独调用官方 CLI，沿用[命令回执约定](cli-and-jobs.md)。
 - `shellStarts` 与 `shellReuses` 分别统计新建和复用外层官方 shell 的请求。CLI 仍可能为每条 `status` 启动独立进程。这两个数字无法说明内部进程数、Pipeline 重连次数或握手耗时。`reachable` 仅表示能从状态应答识别主实例，仍须核实是否空闲。对照 `spentMs.vm_auto_editor_state`、`spentMs.vm_pt_queue_refresh_state` 和 `timing.engine` 分析同一时间段。
 - `verifiedAt` 和 `exitToVerifiedMs` 保留首次确认时间。`lastUnmet` 是最近一次未满足的条件，确认成功后仍保留。检查当前阻塞时看 `editorCheck`、当前步骤和票的 `reason`。有 `peerCheck` 时，它的 `startedAt`、`step`、`verifiedAt` 反映最近一轮，`elapsedMs` 和 `statusElapsedMs` 只累计额外复查期间的时间。两轮间空闲时间、脚本收尾及另行核验监听的时间单独处理。
 - 同一份可信的本轮增量日志出现 `Reloading assemblies after forced synchronous recompile.`，且原 PID 仍在时，`reload_announced` 表示 Unity 已宣布强制重载。每秒复查，最多暂缓 20 秒，避免查询即将退出的旧域。`announcedWaitMs` 单独计时。停服后改用下述阶段。普通输出、重复宣告均不续期，重载结束、服务重启、证据有歧义或无进展到期时恢复官方查询。所有暂缓都计入原有复核窗口。

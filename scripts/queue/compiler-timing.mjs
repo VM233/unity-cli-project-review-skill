@@ -1,6 +1,7 @@
 // Observations only. Neither an Editor log nor a timer can authorize release.
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {startEvidence,readLogDelta} from './test-evidence.mjs';
+import {availableBytes,MiB} from './compile-budget.mjs';
 
 export const clockMs=()=>Math.round(performance.timeOrigin+performance.now());
 
@@ -50,7 +51,8 @@ export function passTotals(previous,current){
 }
 
 export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
-  announcedWaitMs,pipelineWaitMs,finalizingWaitMs,statusBreakdown,afterReloadStatus,reusedReloadCheck,peerCheck,admission,incremental}){
+  announcedWaitMs,pipelineWaitMs,finalizingWaitMs,statusBreakdown,afterReloadStatus,shellRenewal,postCliMemory,
+  reusedReloadCheck,peerCheck,admission,incremental}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
   return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
     admission?'launch='+admission.mode+' initial='+admission.availableMiB+'MiB'+
@@ -62,6 +64,8 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     statusElapsedMs!=null?'status='+seconds(statusElapsedMs):'',
     statusBreakdown?'status-shells='+statusBreakdown.shellStarts+' reused='+statusBreakdown.shellReuses:'',
     afterReloadStatus?'post-reload-unavailable='+seconds(Object.values(afterReloadStatus).reduce((sum,r)=>sum+r.totalMs,0)):'',
+    shellRenewal?'next-shell='+(shellRenewal.outcome?shellRenewal.outcome+'@'+seconds(shellRenewal.ms):'pending'):'',
+    postCliMemory?'after-cli-min='+postCliMemory.minimumMiB+'MiB':'',
     reusedReloadCheck?'reload-check=reused':'',
     peerCheck?'peer-check='+seconds(peerCheck.elapsedMs)+' probes='+peerCheck.probes:'',
     announcedWaitMs!=null?'reload-announced='+seconds(announcedWaitMs):'',
@@ -458,6 +462,18 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
   const timing={cliStartedAt:start,step:'recompile',stepSince:start,spentMs:{}};
   if(admission)timing.admission=admission;
   let phase='compiling',reason='',afterMiss=false;
+  // Do not debit offline reservations again or turn a readback sample into
+  // a new launch gate. Only take samples on existing completion events.
+  function sampleMemory(){
+    let free;
+    try{free=Math.floor(availableBytes()/MiB);}catch{return;}
+    if(!Number.isSafeInteger(free)||free<0)return;
+    const memory=timing.postCliMemory??={minimumMiB:free,samples:0};
+    if(!memory.samples&&timing.step==='recompile')memory.exitMiB=free;
+    memory.minimumMiB=Math.min(memory.minimumMiB,free);
+    memory.latestMiB=free;
+    memory.samples++;
+  }
   function refreshResult(outcome){
     const checks=timing.refreshChecks??={results:{},recheckStatusMs:0,recheckEditorMs:0};
     sampleDuration(checks.results,outcome,Math.max(0,now()-timing.stepSince));
@@ -574,7 +590,12 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
   });
   return {
     recheck,pipelineStopped:reload.poll,reloadDeadline:reload.reloadDeadline,
-    statusResult(outcome,ms,fresh,rechecking,unavailable){
+    observedReload:()=>timing.reloadProgress?.reloadedAt!=null,
+    statusResult(outcome,ms,fresh,rechecking,unavailable,renew){
+      sampleMemory();
+      if(renew)timing.shellRenewal={retiredAt:now(),trigger:outcome,triggerMs:ms};
+      else if(fresh&&timing.shellRenewal&&!timing.shellRenewal.outcome)
+        Object.assign(timing.shellRenewal,{outcome,ms});
       reload.response(outcome,unavailable);
       statusSample(timing,outcome,ms,fresh);
       if(unavailable&&timing.reloadProgress?.reloadedAt!=null&&timing.stepSince>=timing.reloadProgress.reloadedAt)
@@ -591,6 +612,7 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
       const at=now();
       timing.cliExitedAt=at;
       timing.cliMs=at-start;
+      sampleMemory();
       move('read_result',at);
       send();
     },

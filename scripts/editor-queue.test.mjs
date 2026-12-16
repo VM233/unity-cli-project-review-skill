@@ -2683,13 +2683,25 @@ for(const mode of ['baseline','progress','previous failure','late progress','sil
 // Pipeline starts in InitializeOnLoad. The main thread can still spend
 // tens of seconds restoring instances. Simulate identical response costs
 // with and without a usable post-start signal and drain the same checks.
-for(const mode of ['unstructured','restart','contradiction','pending','early','rotate','silence','new instance','after reset']){
+for(const mode of ['unstructured','restart','contradiction','pending','early','rotate','silence','new instance','after reset',
+  'stale shell','new pid on renewal','renew confirmation','still loading','mixed errors']){
   test('post-start domain finalization: '+mode,async t=>{
     const {api,db,create,runtime,root}=fixture(t);
     const id=create('compile'),next=create('compile','other');
     db.register(next,token);
     const log=editorLog(t,'Editor.log','old\n');
-    const probes=[];
+    const probes=[],shells=[],closed=[];
+    const replace=['stale shell','new pid on renewal','renew confirmation'].includes(mode);
+    const ordinary=['still loading','mixed errors'].includes(mode);
+    const changed=['new instance','new pid on renewal'].includes(mode);
+    const contradiction=['contradiction','renew confirmation'].includes(mode);
+    const close=UnityCliClient.prototype.close;
+    t.mock.method(UnityCliClient.prototype,'close',function(){
+      if(shells.includes(this))closed.push(this);
+      close.call(this);
+    });
+    t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>8192*MiB);
+    t.mock.method(process,'availableMemory',()=>[5710,3100,2790,1024,4000][Math.min(shells.length,4)]*MiB);
     let time=0,reads=0,automation=0,launches=0,sawWait=false,afterReset=0;
     const done=mode==='early'||mode==='rotate'?38500:79000;
     const events=[
@@ -2734,22 +2746,30 @@ for(const mode of ['unstructured','restart','contradiction','pending','early','r
         if(args.at(-1)==='recompile_status')return fakeProcess(14,{status:'completed',failed:false,compilationFailed:false,errors:[]});
         launches++;
         log.append('Begin MonoManager ReloadAssembly\nPipeline Server stopped\n');
-        return fakeProcess(13,{...good,data:{...good.data,status:'completed',compilationFailed:mode==='contradiction'}});
+        return fakeProcess(13,{...good,data:{...good.data,status:'completed',compilationFailed:contradiction}});
       }});
     t.mock.method(UnityCliClient.prototype,'request',async function(args){
       assert.deepEqual(args,['status','--project-path',root]);
       probes.push(time);
+      shells.push(this);
+      assert.equal(this.projectPath,root);
+      assert.equal(db.claim(next,token),false);
       if(time<done){
         advance(8500);
         const code=mode==='pending'?'STATUS_PIPELINE_LOAD_PENDING':'STATUS_ALL_UNREACHABLE';
         throw new UnityCliError('cli_command_failed',code,mode==='unstructured'?{}:{response:{envelope:{errors:[{code}]}}});
       }
-      if(mode==='after reset'&&afterReset++<14){
+      if(mode==='after reset'&&afterReset++<14||ordinary&&afterReset++===0||replace&&this===shells[0]){
         advance(6500);
-        const code='STATUS_ALL_UNREACHABLE';
-        throw new UnityCliError('cli_command_failed',code,{response:{envelope:{errors:[{code}]}}});
+        const code=mode==='still loading'?'STATUS_PIPELINE_LOAD_PENDING':'STATUS_ALL_UNREACHABLE';
+        const errors=mode==='mixed errors'?[{code},{code:'STATUS_NOT_READY'}]:[{code}];
+        throw new UnityCliError('cli_command_failed',code,{response:{envelope:{errors}}});
       }
-      return {envelope:{data:{instances:[{role:'main',projectPath:root,state:'ready',pid:mode==='new instance'?99:4}]}}};
+      if(replace){
+        assert.ok(closed.includes(shells[0]));
+        advance(1300);
+      }
+      return {envelope:{data:{instances:[{role:'main',projectPath:root,state:'ready',pid:changed?99:4}]}}};
     });
     t.mock.method(UnityCliClient.prototype,'automation',async name=>{
       assert.equal(name,'vm_auto_editor_state');
@@ -2759,11 +2779,23 @@ for(const mode of ['unstructured','restart','contradiction','pending','early','r
     });
     await api.work(db,id,token,{kind:'compile',mask:1},runtime);
     const row=db.read(id),{timing}=db.compilers(id)[0];
-    const ok=mode!=='new instance';
+    const ok=!changed;
     assert.equal(row.state,ok?'succeeded':'review',row.reason);
     assert.equal(db.claim(next,token),ok);
     assert.equal(launches,1);
-    assert.equal(automation,mode==='contradiction'?2:Number(ok));
+    assert.equal(automation,contradiction?2:Number(ok));
+    assert.deepEqual(closed,[...new Set(shells)]);
+    if(replace||mode==='after reset'){
+      assert.equal(shells[0],shells[2]);
+      assert.notEqual(shells[2],shells[3]);
+      assert.equal(timing.statusBreakdown.shellStarts,contradiction?3:2);
+      const outcome=changed?'error':replace?'reachable':'STATUS_ALL_UNREACHABLE';
+      assert.deepEqual(timing.shellRenewal,{retiredAt:85500,trigger:'STATUS_ALL_UNREACHABLE',triggerMs:6500,
+        outcome,ms:replace?1300:6500});
+      assert.match(compilerDurations(timing),new RegExp('next-shell='+outcome));
+      assert.deepEqual(timing.postCliMemory,{exitMiB:5710,minimumMiB:1024,latestMiB:4000,samples:1+probes.length});
+      assert.match(compilerDurations(timing),/after-cli-min=1024MiB/);
+    }else assert.equal(timing.shellRenewal,undefined);
     assert.equal(reads,ok?2:1);
     assert.equal(timing.pipelineWaitMs,26000);
     assert.equal(sawWait,mode!=='unstructured');
@@ -2781,11 +2813,14 @@ for(const mode of ['unstructured','restart','contradiction','pending','early','r
         assert.equal(timing.statusBreakdown.results.STATUS_ALL_UNREACHABLE.calls,16);
         assert.deepEqual(timing.afterReloadStatus,{STATUS_ALL_UNREACHABLE:{calls:14,totalMs:91000,maxMs:6500}});
         assert.match(compilerDurations(timing),/post-reload-unavailable=91\.0s/);
+      }else if(replace||ordinary){
+        assert.deepEqual(probes,[26000,54500,last,85500,...(contradiction?[86800]:[])]);
+        if(ordinary)assert.equal(new Set(shells).size,1);
       }else assert.deepEqual(probes,mode==='contradiction'?[26000,54500,last,last]:[26000,54500,last]);
       assert.equal(timing.finalizingWaitMs,last-43000);
       assert.match(compilerDurations(timing),/domain-finalizing=/);
     }
-    if(mode!=='after reset')assert.equal(timing.afterReloadStatus,undefined);
+    if(mode!=='after reset'&&!replace&&mode!=='still loading')assert.equal(timing.afterReloadStatus,undefined);
     if(ok&&!['rotate','silence'].includes(mode))assert.equal(timing.engine.awakeInstancesMs,50267);
   });
 }
