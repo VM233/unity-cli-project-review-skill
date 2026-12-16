@@ -2,6 +2,7 @@
 // report for evidence that a conversation has been abandoned.
 import {resumeCandidate} from './listener-recovery.mjs';
 import {incomingSections} from './file-sections.mjs';
+import {directPath} from './file-claims.mjs';
 import {restartAdvice} from './review-resolution.mjs';
 import {repairInfo,repairWaitReason} from './migration-repair.mjs';
 
@@ -28,10 +29,14 @@ export function reviewView(db,row,roles,who,now=Date.now()){
     listener:listener?{side:listener.side,stage:listener.stage}:undefined};
 }
 
-export function pendingSections(db,who,sides){
-  const pending=incomingSections(db,who,sides,Date.now())
-    .map(({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision})=>
-      ({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision}));
+export function pendingSections(db,who,sides,now=Date.now()){
+  const pending=incomingSections(db,who,sides,now)
+    .map(({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision,pendingSince})=>{
+      // An owner's earlier expiry may cap the lifetime. It cannot date the request.
+      const pendingMs=Number.isSafeInteger(pendingSince)?Math.max(0,now-pendingSince):null;
+      return {id,side,path,selection,route,tag,requester,anchored,existing,expires,revision,pendingSince,
+        pendingMs,longPending:pendingMs>=delay||undefined,inspect:['files','check',side,path]};
+    });
   if(!pending.length)return;
   // Correlate only direct scheduler edges. An application never grants a
   // write or implies that a queued job is going to edit this file.
@@ -44,6 +49,21 @@ export function pendingSections(db,who,sides){
       (p.waitingBehindYou??=[]).push({seq:row.seq,blockedBySeq:blocker.seq});
   }
   return pending;
+}
+
+// File registrations can outlive a whole series of tests. Never hold a
+// snapshot, start an Editor or renew the registration while waiting.
+function watchesFiles(db,who,sides,now){
+  if(!has(db,'file_claims'))return false;
+  for(const row of db.sql('SELECT side,path FROM file_claims WHERE owner=? AND expires>?').iterate(who,now))
+    if(sides.includes(row.side)&&!directPath(row.path))return true;
+  return false;
+}
+
+export function watchFiles(db,sides,who,now=Date.now()){
+  if(!watchesFiles(db,who,sides,now))return {waitReason:'idle',sectionRequests:[]};
+  const sectionRequests=pendingSections(db,who,sides,now)??[];
+  return {waitReason:sectionRequests.length?'section-request':undefined,sectionRequests};
 }
 
 const active=db=>db.sql('SELECT id,seq,kind,state,owner,mask,created,requested FROM jobs WHERE finished IS NULL ORDER BY seq').all();
@@ -64,7 +84,8 @@ export function watchMine(db,roles,who){
   const waitReason=tickets.some(t=>t.state==='ready')?'ready':tickets.some(t=>t.review)?'review':
     repairWaitReason(tickets.flatMap(t=>t.repairs??[]))??
     (sectionRequests?'section-request':tickets.some(t=>t.blockingReview)?'blocking-review':tickets.length?undefined:'idle');
-  return {waitReason,tickets,sectionRequests};
+  const fileWatch=waitReason==='idle'&&watchesFiles(db,who,roles,Date.now())?['files','watch']:undefined;
+  return {waitReason,tickets,sectionRequests,...(fileWatch?{fileWatch}:{})};
 }
 export function reviews(db,roles,scope,who,now=Date.now()){
   const rows=active(db),list=new Map();

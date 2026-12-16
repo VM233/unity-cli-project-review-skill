@@ -429,7 +429,7 @@ async function recheckPending(db,roots,item,saved,read,now){
     const changed=current.version!==item.version||stringify(item.owners)!==stringify(owners);
     const cleared=changed?item.accepted.length:0;
     if(changed){
-      Object.assign(item,current,{owners,accepted:[],revision:(item.revision??0)+1});
+      Object.assign(item,current,{owners,accepted:[],pendingSince:at,revision:(item.revision??0)+1});
       db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
     }
     return {id,side,path:file,previous,selection:item.selection,state:'pending',changed,cleared,
@@ -514,7 +514,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
       const mappedSections=checkOthers(at);
       db.sql('DELETE FROM file_sections WHERE expires<=?').run(at);
       const expires=Math.min(at+86400000,...owners.map(c=>c.expires));
-      const item={...plan,id:randomUUID(),requester:who,tag,owners,accepted:[],expires,state:'pending'};
+      const item={...plan,id:randomUUID(),requester:who,tag,owners,accepted:[],expires,pendingSince:at,state:'pending'};
       if(plan.route==='split'&&plan.binding)item.pendingProof={contacts:registrationKeys(db,item,true),expected};
       db.sql('INSERT INTO file_sections(id,side,name,requester,expires,body) VALUES(?,?,?,?,?,?)')
         .run(item.id,side,name,who,expires,stringify(item));

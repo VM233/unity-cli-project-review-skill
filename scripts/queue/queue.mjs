@@ -11,7 +11,7 @@ import {createRuntime} from './runtime.mjs';
 import {idleMemory} from './idle-memory.mjs';
 import {handoff} from './handoff.mjs';
 import {resolveReview} from './review-resolution.mjs';
-import {reviewView,reviews,watchMine,acknowledge,pendingSections,fileWaits} from './review-progress.mjs';
+import {reviewView,reviews,watchMine,watchFiles,acknowledge,pendingSections,fileWaits} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {directPath,fileCommand,fileNotice,patchConflicts} from './file-claims.mjs';
@@ -1312,12 +1312,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(!done||raw)warnNotices(summary.compileNotices,reported);
       warnStartups(summary.startupNotices,reported);
       warnTests(summary.testNotices,reported);
-      for(const request of summary.sectionRequests??[]){
-        const notice=JSON.stringify([request.revision,request.waitingBehindYou]);
+      for(const request of done&&raw?[]:summary.sectionRequests??[]){
+        const notice=JSON.stringify([request.revision,request.waitingBehindYou,request.longPending]);
         const prior=reminders.get(request.id);
         if(prior?.notice===notice&&clockMs()<prior.next)continue;
         reminders.set(request.id,{notice,next:clockMs()+60000});
-        console.error('File request while waiting. Inspect with files pending. The job continues independently.',JSON.stringify(request));
+        console.error(request.longPending?'File request pending for at least five minutes.':'File request while waiting.',
+          'Inspect with files pending. The job continues independently.',JSON.stringify(request));
       }
       if(summary.sourceWindow&&!reported.has(summary.sourceWindow.command)){
         reported.add(summary.sourceWindow.command);
@@ -1334,6 +1335,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(summary.entryChange)console.error(JSON.stringify({entryChange:summary.entryChange}));
           if(summary.protectedChanges)console.error(JSON.stringify({protectedChanges:summary.protectedChanges}));
           if(summary.prerequisites)console.error(JSON.stringify({prerequisites:summary.prerequisites}));
+          // A long raw script receipt can push earlier reminders out of
+          // the terminal. Keep the command's output and exit code intact.
+          if(summary.sectionRequests?.length)
+            console.error('Pending file requests ('+summary.sectionRequests.length+'). Inspect with files pending.');
         }else{
           if(row.kind==='migration')for(const c of summary.compilers){
             const set=c.diagnostics?.locations;
@@ -1433,7 +1438,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'notices [scope] (read-only C# failures) | files written <held id> <scope> <Assets/file.cs...|->\n'+
         'files [check|claim|share|release <scope> [--tag <task>] <file...|->] (advisory, 24h, use - for JSON paths)\n'+
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
-        'files pending (read-only incoming section requests for this conversation)\n'+
+        'files pending | files watch [seconds] (read-only incoming section requests, even with no active ticket)\n'+
         'files claim <role> --tag <task> --lines <selection> <file> [--existing] (request a split only, awaits owners)\n'+
         'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|close <section id> | files recheck <section ids...>\n'+
         'Select replacements 12,20-22 or anchored whole-line edits after:12+2,after:90-3 (insert 2, delete 3).\n'+
@@ -1534,13 +1539,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       print(Queue.snapshot(db=>notices(db,masks[id??defaultScope])??[]));
       return 0;
     }
-    if(action==='reviews'&&id==='watch'){
-      const [ticket,seconds='3600']=args;
-      if(!ticket||args.length>2||!/^\d+$/.test(seconds)||Number(seconds)>86400)
-        throw Error('Use reviews watch <own ticket>|--mine [seconds in 0..86400].');
+    if((action==='reviews'||action==='files')&&id==='watch'){
+      const files=action==='files';
+      const ticket=files?undefined:args[0];
+      const seconds=args[files?0:1]??'3600';
+      if((!files&&!ticket)||args.length>(files?1:2)||!/^\d+$/.test(seconds)||Number(seconds)>86400)
+        throw Error(files?'Use files watch [seconds in 0..86400].':'Use reviews watch <own ticket>|--mine [seconds in 0..86400].');
       const until=clockMs()+Number(seconds)*1000;
       for(;;){
         const read=db=>{
+          if(files)return watchFiles(db,roles,owner);
           if(ticket==='--mine'){
             const view=watchMine(db,roles,owner);
             const issues=testInbox(db)?.filter(n=>n.state==='running'&&n.mine&&n.kind!=='case');
@@ -1551,19 +1559,23 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             return view;
           }
           const row=db.mine(ticket);
+          const sectionRequests=requestsForMe(db);
+          const waitReason=row.state==='ready'?'ready':
+            sectionRequests&&!terminal(row.state)&&row.state!=='review'?'section-request':undefined;
           return {id:ticket,seq:row.seq,state:row.state,review:reviewView(db,row,roles,owner),
-            sectionRequests:requestsForMe(db)};
+            expiresAt:row.state==='ready'?Number(row.requested):undefined,sectionRequests,waitReason};
         };
         const current=store?read(store):Queue.snapshot(read);
         if(Array.isArray(current)){
+          if(files){print({waitReason:'idle',sectionRequests:[]});return 0;}
           if(ticket==='--mine'){print({waitReason:'idle',tickets:[]});return 0;}
           throw Error('No recorded queue history.');
         }
         if(current.waitReason){print(current);return current.waitReason==='idle'?0:3;}
         if(current.review||terminal(current.state)){print(current);return current.review?3:0;}
         const ms=until-clockMs();
-        if(ms<=0){print(ticket==='--mine'?{...current,waitReason:'timeout'}:current);return 3;}
-        await pause(Math.min(ms,ticket==='--mine'?1000:5000));
+        if(ms<=0){print(files||ticket==='--mine'?{...current,waitReason:'timeout'}:current);return 3;}
+        await pause(Math.min(ms,1000));
       }
     }
     if(action==='reviews'&&id!=='ack'){
@@ -1659,6 +1671,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           print(result);
           return 0;
         }
+        if(['claim','share','written'].includes(id)&&result.changed?.length)result.fileWatch=['files','watch'];
         const sections=sectionList(db,owner,Date.now(),result.files);
         if(id==='check')checkPendingFiles(roots,sections);
         if(sections.length)result.sections=sections;

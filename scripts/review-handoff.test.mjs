@@ -498,6 +498,11 @@ test('group watch surfaces the current inbox across a run of tickets: '+mode,asy
   assert.equal(result.tickets.length,3);
   assert.ok(!result.tickets.some(t=>t.id===next));
   assert.equal(result.waitReason,notify?'section-request':'timeout');
+  const absent=['not my claim','expired','none'].includes(mode);
+  assert.equal(await api.main(['files','watch','0'],db),absent?0:3);
+  const files=log.pop();
+  assert.equal(files.waitReason,notify?'section-request':absent?'idle':'timeout');
+  assert.deepEqual(files.sectionRequests,result.sectionRequests??[]);
   if(notify){
     const [inbox]=result.sectionRequests;
     assert.deepEqual(inbox.waitingBehindYou,[{seq:db.read(next).seq,blockedBySeq:db.read(id).seq}]);
@@ -515,6 +520,76 @@ test('group watch surfaces the current inbox across a run of tickets: '+mode,asy
   }
   assert.equal(db.read(id).state,'running');
   assert.equal(db.read(next).state,'queued');
+});
+
+test('file watch stays available without any owned ticket and detects an owner handoff request',async t=>{
+  const {db,api,advance}=fixture(t,'another');
+  const log=[];
+  t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
+  for(const args of [['-1'],['86401'],['1','2']])
+    await assert.rejects(api.main(['files','watch',...args],db),/files watch/);
+  const expires=Date.now()+900000;
+  const claim=db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)');
+  claim.run('one','docs/test.md','Docs/Test.md',owner,'notes',expires);
+  claim.run('one',name,source,'other','other',expires);
+  assert.equal(await api.main(['files','watch','5'],db),0);
+  assert.deepEqual(log.pop(),{waitReason:'idle',sectionRequests:[]});
+  claim.run('two',name,source,owner,'paint',expires);
+  assert.equal(await api.main(['reviews','watch','--mine','0'],db),0);
+  const info=log.pop();
+  assert.equal(info.waitReason,'idle');
+  assert.deepEqual(info.fileWatch,['files','watch']);
+  assert.equal(await api.main([...info.fileWatch,'0'],db),3);
+  assert.equal(log.pop().waitReason,'timeout');
+  const watching=api.main([...info.fileWatch,'5'],db);
+  assert.equal(log.length,0);
+  assert.equal(db.db.isTransaction,false);
+  const item={id:'ask',requester:'flight',route:'owner',side:'two',path:source,selection:'3',
+    state:'pending',accepted:[],owners:[{owner,tag:'paint',seq:null,expires}],expires,pendingSince:Date.now(),
+    outside:'private',project:'private'};
+  db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(item.id,'two',name,item.requester,expires,JSON.stringify(item));
+  const changes=db.sql('SELECT total_changes() AS n').get().n;
+  advance(300001);
+  assert.equal(await watching,3);
+  const response=log.pop(),[request]=response.sectionRequests;
+  assert.equal(response.waitReason,'section-request');
+  assert.equal(request.pendingMs,300001);
+  assert.equal(request.longPending,true);
+  assert.equal(request.route,'owner');
+  assert.deepEqual(request.inspect,['files','check','two',source]);
+  assert.doesNotMatch(JSON.stringify(response),/private/);
+  assert.equal(db.sql('SELECT total_changes() AS n').get().n,changes);
+  advance(600000);
+  assert.equal(await api.main([...info.fileWatch,'5'],db),0);
+  assert.equal(log.pop().waitReason,'idle');
+});
+
+test('a single review watch wakes on a new file request before the long test ends',async t=>{
+  const {db,api,id}=fixture(t);
+  const log=[];
+  t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
+  db.sql("UPDATE jobs SET kind='script',state='running',mask=2 WHERE id=?").run(id);
+  const expires=Date.now()+60000;
+  db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run('one',name,source,owner,'unit',expires);
+  const watching=api.main(['reviews','watch',id,'3'],db);
+  assert.equal(log.length,0);
+  const item={id:'ask',requester:'other',side:'one',path:source,selection:'12',route:'split',
+    owners:[{owner,tag:'unit',seq:null,expires}],accepted:[],state:'pending',expires};
+  db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(item.id,'one',name,item.requester,expires,JSON.stringify(item));
+  const before=db.list();
+  assert.equal(await watching,3);
+  const view=log.pop();
+  assert.equal(view.waitReason,'section-request');
+  assert.equal(view.state,'running');
+  assert.equal(view.sectionRequests[0].pendingMs,null);
+  assert.equal(view.sectionRequests[0].longPending,undefined);
+  assert.deepEqual(db.list(),before);
+  db.sql("UPDATE jobs SET state='ready',requested=? WHERE id=?").run(String(expires),id);
+  assert.equal(await api.main(['reviews','watch',id,'3'],db),3);
+  assert.equal(log.pop().waitReason,'ready');
+  db.sql("UPDATE jobs SET state='succeeded',finished=? WHERE id=?").run(Date.now(),id);
+  assert.equal(await api.main(['reviews','watch',id,'3'],db),0);
+  assert.equal(log.pop().state,'succeeded');
 });
 
 test('group watch catches a new request in the handover from one long test to another',async t=>{

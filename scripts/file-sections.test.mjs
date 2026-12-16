@@ -816,6 +816,8 @@ for(const mode of ['before','existing','anchored','existing anchor','renewal','p
     if(!anchored)source.bytes=encode(other,'\r\n');
     const request=anchored?await f.start():await ask(mover,'propose',side,file,'13','--tag','doc',...(late?['--existing']:[]));
     const {id,expires}=request;
+    assert.equal(request.pendingSince,f.fixture.now);
+    f.fixture.now+=5000;
     if(mode==='partial'||mode==='unchanged')await ask('second','accept',id);
     if(mode==='renewal'){f.fixture.now+=100;await f.files(existing,'claim');}
     source.commit='2'.repeat(40);
@@ -837,6 +839,7 @@ for(const mode of ['before','existing','anchored','existing anchor','renewal','p
     assert.equal(receipt.state,'pending');
     assert.equal(receipt.expires,expires);
     assert.equal(receipt.cleared,Number(mode==='partial'));
+    assert.equal(list(existing)[0].pendingSince,mode==='unchanged'?request.pendingSince:f.fixture.now);
     assert.equal(receipt.changed,mode!=='unchanged');
     if(!anchored){
       assert.equal(receipt.previous,'13');
