@@ -21,7 +21,7 @@ import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notic
 import {errorReceipt} from './compiler-errors.mjs';
 import {callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,inspectLines,linePreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
-import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,restorationProgress,testProgressSnapshot,testProgressMessage} from './hold-progress.mjs';
+import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,restorationProgress,testProgressSnapshot,testProgressMessage,startRunnerHeartbeat} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
 import {startEvidence,finishEvidence,scriptWaitMonitor,scriptWaitDiagnostic} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
@@ -1954,14 +1954,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   // scripts inherit a live ticket, never a global "skip queue" switch.
   async function queueEntry(kind,args=process.argv.slice(2)){
     const db=new Queue();
+    let retained=false;
     try{
       if(process.env.UNITY_QUEUE_TICKET){
-        owned(db,dispatchSpec(kind,args).mask);
+        const spec=dispatchSpec(kind,args);
+        owned(db,spec.mask);
+        if(spec.test&&!spec.casePlan)
+          retained=startRunnerHeartbeat(db,process.env.UNITY_QUEUE_TICKET,process.env.UNITY_QUEUE_PROOF);
         return;
       }
       const id=await enqueue(db,kind,args);
       process.exitCode=await wait(db,id,waitSeconds,{raw:true});
-    }finally{db.close();}
+    }finally{if(!retained)db.close();}
     process.exit(process.exitCode);
   }
 

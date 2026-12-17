@@ -162,6 +162,30 @@ function publicRestoration(json){
     ({side,attempts,step,since}))};
 }
 
+// Take over the script entry connection only when a timer is scheduled.
+// A busy store drops a pulse. No retries on the hot path, no timer in the
+// parent worker, no Editor calls and no lease or queue deadline changes.
+export function startRunnerHeartbeat(db,id,token){
+  let attached=false;
+  function pulse(){
+    try{
+      attached=db.runnerPulse(id,token,attached);
+      return attached;
+    }catch(error){
+      return [5,6].includes(error.errcode&255); // SQLITE_BUSY or SQLITE_LOCKED
+    }
+  }
+  db.db.exec('PRAGMA busy_timeout=0');
+  if(!pulse())return false;
+  const timer=setInterval(()=>{
+    if(pulse())return;
+    clearInterval(timer);
+    db.close();
+  },30000);
+  timer.unref();
+  return true;
+}
+
 // Only return counters from armed, still-running tests. Do not fetch a runner's
 // payload, diagnostics, case names or contacts into a waiter's response. Read
 // the full active set once per status listing, including independent Editors.
@@ -170,6 +194,7 @@ export function testProgressSnapshot(db){
   if(db.sql(`SELECT count(*) AS n FROM sqlite_schema WHERE type='table'
     AND name IN ('test_entries','test_reports','test_cases')`).get().n!==3)return progress;
   const rows=db.sql(`SELECT j.id,r.script_code IS NOT NULL AS exited,j.requested='native' AS native,
+      ${db.hasTestRunners?'h.entered,h.heartbeat,h.native_since,h.native_returns,h.last_return,':''}
       json_type(e.context,'$.casePlan')='object' AS reports,
       json_array_length(e.context,'$.casePlan.keys') AS expected,
       json_extract(e.context,'$.caseProgress.total') AS declared,
@@ -180,6 +205,7 @@ export function testProgressSnapshot(db){
         JOIN test_cases c ON c.id=j.id AND c.name=k.value) AS matched,
       count(t.name) AS completed,max(t.observed) AS observed
     FROM jobs j JOIN test_reports r ON r.id=j.id
+    ${db.hasTestRunners?'LEFT JOIN test_runners h ON h.id=j.id AND h.pid=j.child':''}
     LEFT JOIN test_entries e ON e.id=j.id LEFT JOIN test_cases t ON t.id=j.id
     WHERE j.state='running' AND j.finished IS NULL GROUP BY j.id`).all();
   for(const row of rows){
@@ -193,11 +219,15 @@ export function testProgressSnapshot(db){
     const total=Number.isSafeInteger(target)&&target>0&&(!known||completed<=target)?target:null;
     // A total is only a display hint. Reaching it never implies that the
     // runner has exited, that restoration succeeded, or that the test passed.
-    const stage=row.exited?'script-exited':!known||!completed?'armed':
+    const runner=!row.exited&&!known&&row.entered!=null?{
+      enteredAt:row.entered,heartbeatAt:row.heartbeat,nativeStartedAt:row.native_since,
+      nativeReturns:row.native_returns,lastNativeReturnAt:row.last_return
+    }:undefined;
+    const stage=row.exited?'script-exited':runner?(row.native?'native-active':'script-running'):!known||!completed?'armed':
       total===completed?'cases-reported':'reporting-cases';
     const native=row.native&&nativeView(db,row.id);
     progress.set(row.id,{
-      stage,...(row.exited&&row.restoration?{restoration:publicRestoration(row.restoration)}:{}),
+      stage,...(runner?{runner}:{}),...(row.exited&&row.restoration?{restoration:publicRestoration(row.restoration)}:{}),
       completed:known?completed:null,total,...(row.native?{nativePending:true}:{}),...(native?{native}:{}),
       lastProgressAt:known&&completed>0&&Number.isSafeInteger(at)&&at>0&&at<=8640000000000000?at:null
     });
@@ -207,11 +237,14 @@ export function testProgressSnapshot(db){
 
 export function testProgressMessage(seq,progress){
   if(!progress)return '';
-  const {completed,total,lastProgressAt,stage,native,restoration}=progress;
+  const {completed,total,lastProgressAt,stage,native,restoration,runner}=progress;
+  const activity=runner&&['heartbeat='+new Date(runner.heartbeatAt).toISOString(),'native-returns='+runner.nativeReturns,
+    runner.nativeStartedAt&&'native-since='+new Date(runner.nativeStartedAt).toISOString(),
+    runner.lastNativeReturnAt&&'last-native-return='+new Date(runner.lastNativeReturnAt).toISOString()].filter(Boolean).join(' ');
   const job=native&&['native='+native.status,'last-step='+new Date(native.progressed).toISOString(),
     native.cancellation&&'cancel='+native.cancellation,native.deadline&&'until='+new Date(native.deadline).toISOString()].filter(Boolean).join(' ');
   return ['#'+seq,stage,completed==null?'case progress unknown':'cases='+completed+'/'+(total??'?'),
-    lastProgressAt?'last-progress='+new Date(lastProgressAt).toISOString():'',job,
+    lastProgressAt?'last-progress='+new Date(lastProgressAt).toISOString():'',activity,job,
     restoration?.editors.map(s=>s.side+'='+s.step+'#'+s.attempts).join(' ')].filter(Boolean).join(' ');
 }
 

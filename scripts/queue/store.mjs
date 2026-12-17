@@ -74,6 +74,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       const {DatabaseSync}=process.getBuiltinModule('node:sqlite');
       this.db=new DatabaseSync(file,{timeout:5000,readOnly});
       this.queries=new Map();
+      this.hasTestRunners=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='test_runners'").get();
       this.hasSectionPatches=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='section_patches'").get();
       this.hasPatchLinks=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='patch_dependencies'").get();
       this.hasListenerChoices=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_choices'").get();
@@ -393,6 +394,11 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS test_reports(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           script_code INTEGER,evidence TEXT,plan TEXT,released INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS test_runners(
+          id TEXT PRIMARY KEY REFERENCES test_reports(id) ON DELETE CASCADE,
+          pid INTEGER NOT NULL,entered INTEGER NOT NULL,heartbeat INTEGER NOT NULL,
+          native_since INTEGER,native_returns INTEGER NOT NULL DEFAULT 0,last_return INTEGER
         )`);
     }
     sql(query){
@@ -1456,6 +1462,18 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.sql('INSERT OR IGNORE INTO queue_memory SELECT id,?,mask,?,? FROM jobs WHERE id=?')
         .run(phase,at,Number.isSafeInteger(free)&&free>=0?free:null,id);
     }
+    // A nested script also inherits the ticket. Only the child recorded by
+    // execute() can attest to its own event loop. One timer per test at most.
+    runnerPulse(id,token,attached){
+      const at=Date.now();
+      return this.sql(`INSERT INTO test_runners(id,pid,entered,heartbeat)
+        SELECT j.id,j.child,?,? FROM jobs j JOIN test_reports r USING(id) JOIN test_entries e USING(id)
+        WHERE j.id=? AND j.proof=? AND j.owner=? AND j.child=? AND j.state='running'
+          AND j.finished IS NULL AND r.script_code IS NULL
+          AND json_type(e.context,'$.casePlan') IS NULL AND json_type(e.context,'$.caseProgress') IS NULL
+        ON CONFLICT(id) DO UPDATE SET heartbeat=excluded.heartbeat WHERE test_runners.pid=excluded.pid AND ?`)
+        .run(at,at,id,digest(token),owner,process.pid,attached?1:0).changes===1;
+    }
     armTest(id,token,plan,entry){
       if(!this.db.isTransaction)return this.transaction(()=>this.armTest(id,token,plan,entry));
       const result=this.sql(`INSERT INTO test_reports(id,plan)
@@ -1523,6 +1541,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
         AND state='running' AND requested IS ? AND (mask & ?)=?`)
         .run(begin?'native':null,id,digest(token),owner,begin?null:'native',required,required);
       if(!changed.changes)throw Error('Native job ownership is missing or a previous operation is still unresolved.');
+      // Observe the gate in the transaction that actually moved it. A return
+      // includes known failures and local rejections. It is not a verdict.
+      this.sql(begin?
+        'UPDATE test_runners SET native_since=? WHERE id=?':
+        'UPDATE test_runners SET native_since=NULL,native_returns=native_returns+1,last_return=? WHERE id=? AND native_since IS NOT NULL')
+        .run(Date.now(),id);
       this.sql('DELETE FROM native_operations WHERE id=?').run(id);
     }
     requestMigration(id,stage,who=owner){

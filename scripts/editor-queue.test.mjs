@@ -19,7 +19,7 @@ import {planSectionPatch} from './queue/section-patch.mjs';
 import {sectionCommand} from './queue/file-sections.mjs';
 import {compilerNotices} from './queue/compile-notices.mjs';
 import {testNotices,casePlan} from './queue/test-notices.mjs';
-import {heldView,holdSnapshot,holdMessage,reportProgress} from './queue/hold-progress.mjs';
+import {heldView,holdSnapshot,holdMessage,reportProgress,startRunnerHeartbeat,testProgressMessage} from './queue/hold-progress.mjs';
 import {repairSource,finishRepairs} from './queue/migration-repair.mjs';
 import {readManifest,captureManifest,manifestIssue} from './queue/verification-inputs.mjs';
 import {assemblyRevision,checkPlayRequest,inputRevision,inputTrace,inputChanges,beforeTestChanges} from './queue/test-inputs.mjs';
@@ -5681,6 +5681,168 @@ function progressFixture(t,{keys,total,paired=false,boundaries=false}={}){
   const changes=()=>db.sql('SELECT total_changes() AS n').get().n;
   return {api,db,id,report,boundary,view,changes};
 }
+
+test('census runner heartbeat starts through the registered paired queueEntry and does not keep Node alive',async t=>{
+  const actions={census:{file:'Capture.mjs',test:true,play:'left',verify:true,allowHost:()=>true}};
+  const {api,db,root,create}=fixture(t,true,{actions,directory:process.cwd()});
+  const file=path.join(root,'Tools/Capture.mjs'),real=fs.realpathSync;
+  t.mock.method(fs,'realpathSync',(name,...args)=>name===file?file:real(name,...args));
+  const id=create('census');
+  assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,'revision'));
+  db.armTest(id,token,null,{privateValue:'private'});
+  db.child(id,process.pid);
+  // Use the fixture's in-memory database for the script's separate entry
+  // connection. Neither an Editor nor an on-disk queue participates.
+  const sqlite=process.getBuiltinModule('node:sqlite');
+  t.mock.method(sqlite,'DatabaseSync',function(){return db.db;});
+  const previous={UNITY_QUEUE_TICKET:process.env.UNITY_QUEUE_TICKET,UNITY_QUEUE_PROOF:process.env.UNITY_QUEUE_PROOF};
+  let timer;
+  const interval=globalThis.setInterval;
+  t.mock.method(globalThis,'setInterval',(...args)=>timer=interval(...args));
+  try{
+    process.env.UNITY_QUEUE_TICKET=id;
+    process.env.UNITY_QUEUE_PROOF=token;
+    await api.queueEntry('census',['--private-setting']);
+    assert.equal(timer.hasRef(),false);
+    const progress=api.info(db,db.read(id)).testProgress;
+    assert.equal(progress.stage,'script-running');
+    assert.ok(progress.runner.heartbeatAt>0);
+    assert.doesNotMatch(JSON.stringify(progress),/private|Capture|\.mjs|pid|owner/i);
+  }finally{
+    clearInterval(timer);
+    for(const [key,value] of Object.entries(previous)){
+      if(value===undefined)delete process.env[key];
+      else process.env[key]=value;
+    }
+  }
+});
+
+test('census runner heartbeat distinguishes a responsive loop from case progress and actual native boundaries',async t=>{
+  const {api,db,id,view,changes}=progressFixture(t,{boundaries:true});
+  db.child(id,process.pid);
+  let at=Date.now(),tick,unrefs=0;
+  const first=at;
+  t.mock.method(Date,'now',()=>at);
+  const clock=t.mock.method(globalThis,'setInterval',(callback,ms)=>{
+    tick=callback;
+    assert.equal(ms,30000);
+    return {unref(){unrefs++;}};
+  });
+  const original=db.read(id);
+  assert.equal(startRunnerHeartbeat(db,id,token),true);
+  assert.equal(startRunnerHeartbeat(db,id,token),false);
+  assert.equal(unrefs,1);
+  assert.equal(clock.mock.calls.length,1);
+  assert.equal(db.sql('PRAGMA busy_timeout').get().timeout,0);
+  const unknown={completed:null,total:null,lastProgressAt:null};
+  const runner={enteredAt:first,heartbeatAt:first,nativeStartedAt:null,nativeReturns:0,lastNativeReturnAt:null};
+  assert.deepEqual(view(),{stage:'script-running',...unknown,runner});
+  at+=1000;
+  db.native(id,token,true);
+  runner.nativeStartedAt=at;
+  assert.deepEqual(view(),{stage:'native-active',...unknown,runner,nativePending:true});
+  assert.throws(()=>db.native(id,token,true),/unresolved/);
+  at+=2000;
+  db.native(id,token,false);
+  Object.assign(runner,{nativeStartedAt:null,nativeReturns:1,lastNativeReturnAt:at});
+  const before=changes();
+  for(let n=1;n<=13;n++){at=first+n*30000;tick();}
+  at=first+405000;
+  assert.equal(changes()-before,13);
+  assert.equal(db.sql('SELECT count(*) AS n FROM test_runners').get().n,1);
+  assert.deepEqual(db.read(id),original);
+  runner.heartbeatAt=first+390000;
+  const expected={stage:'script-running',...unknown,runner};
+  assert.deepEqual(view(),expected);
+  assert.equal(api.info(db,db.read(id)).testStage,'armed');
+  const line=testProgressMessage(1,expected);
+  assert.match(line,/script-running case progress unknown heartbeat=.* native-returns=1 last-native-return=/);
+  assert.doesNotMatch(line,/last-progress=|passed/);
+
+  const waiter=db.create({kind:'compile',mask:1,token,version:null});
+  db.register(waiter,token);
+  db.sql('UPDATE jobs SET owner=? WHERE id=?').run('other-owner',id);
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  const reads=changes();
+  db.db.exec('PRAGMA query_only=ON');
+  for(const args of [['status',waiter],['status',id],['holds'],['list'],['wait',waiter,'0']]){
+    assert.equal(await api.main(args,db),args[0]==='wait'?3:0);
+    const data=output.pop(),subject=Array.isArray(data)?data[0]:data;
+    assert.deepEqual(subject.blockingTest??subject.testProgress,expected);
+  }
+  assert.equal(changes(),reads);
+});
+
+test('census runner heartbeat cannot be attached by helpers, unarmed scripts, other owners or case suites',t=>{
+  const {db,id,view}=progressFixture(t,{boundaries:true});
+  assert.equal(db.runnerPulse(id,token,false),false);
+  db.child(id,process.pid+1);
+  assert.equal(db.runnerPulse(id,token,false),false);
+  db.child(id,process.pid);
+  assert.equal(db.runnerPulse(id,'wrong',false),false);
+  const unarmed=db.create({kind:'compile',mask:1,token,version:null});
+  db.register(unarmed,token);
+  db.sql("UPDATE jobs SET state='running',child=? WHERE id=?").run(process.pid,unarmed);
+  assert.equal(db.runnerPulse(unarmed,token,false),false);
+  db.sql('UPDATE jobs SET owner=? WHERE id=?').run('other-owner',id);
+  assert.equal(db.runnerPulse(id,token,false),false);
+  assert.equal(view().stage,'armed');
+  assert.equal(db.sql('SELECT count(*) AS n FROM test_runners').get().n,0);
+  const suite=progressFixture(t,{keys:['privateA']});
+  suite.db.child(suite.id,process.pid);
+  assert.equal(startRunnerHeartbeat(suite.db,suite.id,token),false);
+  assert.deepEqual(suite.view(),{stage:'armed',completed:0,total:1,lastProgressAt:null});
+});
+
+for(const end of ['exit','child replaced','owner changed','case boundary','review'])
+test('census runner heartbeat skips busy writes and retires on '+end,t=>{
+  const {db,id,view,boundary}=progressFixture(t,{boundaries:true});
+  db.child(id,process.pid);
+  const timers=[],stopped=[];
+  t.mock.method(globalThis,'setInterval',fn=>{timers.push(fn);return {unref(){}};});
+  t.mock.method(globalThis,'clearInterval',timer=>stopped.push(timer));
+  const saved=db.runnerPulse.bind(db);
+  let busy=true;
+  t.mock.method(db,'runnerPulse',(...args)=>{
+    if(busy)throw Object.assign(Error('locked'),{errcode:5});
+    return saved(...args);
+  });
+  assert.equal(startRunnerHeartbeat(db,id,token),true);
+  assert.equal(view().stage,'armed');
+  busy=false;
+  const [tick]=timers;
+  tick();
+  const expected=view();
+  assert.equal(expected.stage,'script-running');
+  busy=true;
+  tick();
+  assert.deepEqual(view(),expected);
+  assert.equal(stopped.length,0);
+  busy=false;
+  if(end==='exit')db.recordTest(id,0);
+  if(end==='child replaced')db.child(id,process.pid+1);
+  if(end==='owner changed')db.sql("UPDATE jobs SET owner='new' WHERE id=?").run(id);
+  if(end==='case boundary')boundary({total:4,completed:1});
+  if(end==='review')db.sql("UPDATE jobs SET state='review' WHERE id=?").run(id);
+  const close=t.mock.method(db,'close',()=>{});
+  tick();
+  assert.equal(stopped.length,1);
+  assert.equal(close.mock.calls.length,1);
+  close.mock.restore();
+  if(end==='exit')assert.deepEqual(view(),{stage:'script-exited',completed:null,total:null,lastProgressAt:null});
+  if(end==='child replaced')assert.equal(view().stage,'armed');
+  if(end==='case boundary')assert.equal(view().stage,'reporting-cases');
+  if(end==='review')assert.equal(view(),undefined);
+});
+
+test('census runner heartbeat is optional on an older read-only queue',t=>{
+  const {db,id,view}=progressFixture(t,{boundaries:true});
+  db.child(id,process.pid);
+  db.hasTestRunners=false;
+  db.db.exec('DROP TABLE test_runners; PRAGMA query_only=ON');
+  assert.deepEqual(view(),{stage:'armed',completed:null,total:null,lastProgressAt:null});
+});
 
 test('anonymous test progress reaches a real waiter and holds snapshot without disclosing case data or writing',async t=>{
   const {api,db,id,report,changes}=progressFixture(t,{keys:['privateA','privateB','privateC']});

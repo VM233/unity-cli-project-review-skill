@@ -302,9 +302,11 @@ node $q --project $p progress $edit.id reviewing
 - `testProgress.native` 和 `blockingTest.native` 显示持久任务的匿名状态、开始时间 `started`、最近读数 `observed` 和最近变化 `progressed`，时间为 Unix 毫秒。状态、阶段文本或进度值变化会立即更新。相同读数每五秒至多记一次。持续可读且没有变化时，先查原任务的执行条件。仅凭等待时长不能认定任务卡死。详见[原生任务的限时等待与取消](#原生任务的限时等待与取消)。
 - `script-exited` 后，`testProgress.restoration` 和 `blockingTest.restoration` 按端显示恢复检查的 `step`、起始时间 `since` 和探测次数 `attempts`。原先在 Edit 的一端需重新回到 Edit，原有监听仍须确认空闲。仍在 Play 时不推定进入者或代为停止。脚本退出码为零也要等原实例复核。
 - 原持票人用 `status <id>` 查看 `restoration`。每端 `spentMs` 分开累计已结束的 `status` 实例查询、`vm_auto_editor_state` 状态读取、`inspectHost` 监听核验、`retry` 重试间隔和 `waiting` 等待同轮其他读数。当前阶段看 `since`，上一次未满足的条件看 `lastUnmet` 和 `lastUnmetStep`。检查结束后的 `elapsedMs` 是本轮检查墙钟，两端同时工作，不能相加。各项包含引擎应答时间。此处的 `confirmed` 只代表恢复检查结果，另须核对刷新计数、日志证据、输入版本和票的最终状态。旧票缺少这些分段时无法从总时长还原。
-- `testProgress.stage` 区分已允许派工但尚无分项进度的 `armed`、已有分项进度的 `reporting-cases`、声明数量已报齐的 `cases-reported` 和已读到脚本退出码的 `script-exited`。原生任务仍待确认时另有 `nativePending=true`。进度不改变 `testStage` 的派工记录。报齐不代表通过、恢复完成或已交还 Editor。
+- `testProgress.stage` 从已登记派工的 `armed` 开始。带分项回执的脚本显示 `reporting-cases`，声明数量已报齐后显示 `cases-reported`。读到脚本退出码后显示 `script-exited`，原生操作仍待确认时另有 `nativePending=true`。
+- 未登记分项的 Node 测试（如 `census`）由队列直接启动的脚本调用 `queueEntry` 后显示 `script-running`，进入 `nativeJob` 后显示 `native-active`。看 `testProgress.runner` 或 `blockingTest.runner` 的 `enteredAt`、`heartbeatAt`（Unix 毫秒）。脚本约每 30 秒更新一次心跳，数据库忙时跳过。心跳只说明该脚本当时能运行定时器，可能正在等子进程或报告文件。子进程、排队者和 Editor 不代发心跳。
+- `runner.nativeStartedAt` 标记当前原生操作的开始，`nativeReturns` 和 `lastNativeReturnAt` 记录已归还的次数和最后一次归还时间。明确失败、本地拒绝也可能归还。仅凭心跳和归还次数不能推断采样帧、完成比例或通过状态。脚本开始报告分项进度后优先看分项，退出后看恢复检查。
 - `completed` 统计已收到的分项终态，含成功和失败。`total` 取本次完整选择或脚本明确提供的总数。缺少总数、出现清单外用例或完成数超出声明时显示 `null`，等待提示用 `?`。没有分项登记和进度报告时完成数也未知。`lastProgressAt` 是最近一次收到新进度的 UTC 毫秒时间戳，无记录时为 `null`。日志更新、反复检查边界或查询状态都不刷新它。
-- `stage=armed` 表示已登记派工，`script-exited` 表示脚本已退出，队列仍在核验或恢复。完成数达到总数不能证明验证通过或 Editor 已归还。长时间没有新回执也不能据此认定脚本挂起。进度不改变顺位、超时、失败判定或交接条件。
+- 完成数达到总数或脚本退出不能证明验证通过或 Editor 已归还。长时间没有新回执或心跳也不能据此认定脚本挂起。进度不改变 `testStage` 派工记录、顺位、超时、失败判定或交接条件。
 - `since` 与 `heldMs` 只计当前可写阶段。`event` 表示最近一次取得写权的原因，包括初次取得、检查点完成、最终编译后待修和监听恢复后重新取得写权。迁移回到 `held` 时重新计算这段时长并清除旧报告。检查点和失败重试不重置原迁移期限。
 - `blocking` 按调度器当前实际判定列出票号与排队时间。每张等待票只显示当前直接阻塞者，排队时长可能包括之前等待其他票的时间。常规 `status` 在持票行显示 `hold`，在等待行显示 `blockingHold`。`wait` 遇到持票阻塞时，在阶段变化及持票分钟数变化时向标准错误流提示。已启动的旧版等待进程可另开终端用 `holds` 查。
 - `report` 是原持票人最后一次主动说明。`preparing` 表示仍在准备，`editing` 表示正在改动，`reviewing` 表示写后核对。可选的 `done total` 是同一批次的非负整数计数。用 `reportedAt` 和 `ageMs` 看报告时间与距今多久。没有报告时为 null，无法判断对话当前是否在工作。报告只保留最近一次，不续期、不申请写权、不改变队列顺序。不得按工作进程存活、持票时间或缺少报告认定原对话中断。
