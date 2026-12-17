@@ -6,7 +6,7 @@ import {observeUnityDispatch,UnityCliError} from '../unity-cli-client.mjs';
 import {nativeOperation} from './native-operation.mjs';
 import {casePolls} from './case-polls.mjs';
 import {availableBytes,MiB,offlineGrant} from './compile-budget.mjs';
-import {timingView,passTotals} from './compiler-timing.mjs';
+import {timingView,passTotals,recheckTail} from './compiler-timing.mjs';
 import {parkSectionPatch} from './section-patch.mjs';
 import {recordPublication,sectionOwnersMatch} from './file-claims.mjs';
 import {toolKey} from './tool-activity.mjs';
@@ -1374,7 +1374,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         LEFT JOIN compiler_diagnostics d ON d.id=c.id AND d.side=c.side
         WHERE c.id=? ORDER BY c.side`).all(owner,Number(details),id);
       let priorLoad;
-      return rows.map(({timing,previous,state,kind,diagnostics,...row})=>{
+      return recheckTail(rows.map(({timing,previous,state,kind,diagnostics,...row})=>{
         if(diagnostics)row.diagnostics=JSON.parse(diagnostics);
         if(previous)row.previousTiming=timingView(JSON.parse(previous),false);
         if(timing){
@@ -1401,7 +1401,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           if(row.previousTiming)delete row.previousTiming.totals;
         }
         return row;
-      });
+      }));
     }
     pendingBytes(now=Date.now()){
       return this.sql('SELECT COALESCE(SUM(bytes),0) AS bytes FROM offline_starts WHERE second BETWEEN ? AND ?')

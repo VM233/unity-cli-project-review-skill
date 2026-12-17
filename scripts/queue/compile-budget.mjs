@@ -9,7 +9,7 @@ export const availableBytes=()=>Math.min(os.freemem(),process.availableMemory())
 
 const pressureLabel='Paired reload pressure';
 const lifetime=4*60*60*1000;
-const reserveMiB=(recoveredFree-minimumFree)/MiB;
+export const reserveMiB=(recoveredFree-minimumFree)/MiB;
 
 export function memoryBudget(pressure){
   const parallel=Math.max(minimumFree,(pressure?.floorMiB??0)*MiB);

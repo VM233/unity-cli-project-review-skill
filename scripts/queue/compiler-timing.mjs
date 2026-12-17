@@ -63,6 +63,24 @@ export function timingView(timing,live,now=Date.now()){
   return view;
 }
 
+// The first peer recheck often fits entirely inside the other Editor's
+// final read. Attribute only its observed suffix, never a simulated saving.
+// Do not estimate across multiple rounds or a missing/unfinished response.
+export function recheckTail(rows){
+  if(rows.length!==2)return rows;
+  for(const field of ['timing','previousTiming'])for(const row of rows){
+    const check=row[field]?.peerCheck;
+    if(check?.rounds!==1||check.step||check.verifiedAt==null)continue;
+    const peer=rows.find(r=>r!==row&&r.side===check.trigger)?.[field];
+    if(!peer||peer.peerCheck||peer.step||peer.verifiedAt==null)continue;
+    if(![row[field].verifiedAt,peer.cliStartedAt,peer.verifiedAt,check.startedAt,check.verifiedAt].every(Number.isSafeInteger)||
+       !(row[field].verifiedAt<=check.startedAt&&check.startedAt<=check.verifiedAt&&
+       peer.cliStartedAt<=check.startedAt&&check.startedAt<=peer.verifiedAt))continue;
+    check.afterPeerMs=Math.max(0,check.verifiedAt-peer.verifiedAt);
+  }
+  return rows;
+}
+
 // Fold only completed rows at migration rollover. The current pass is added
 // to a read-only view, so repeated status calls cannot inflate the totals.
 export function passTotals(previous,current){
@@ -120,11 +138,13 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     engine?.refresh?.importOutOfDateAssetsMs!=null?'import-stage='+seconds(engine.refresh.importOutOfDateAssetsMs):'',
     reusedReloadCheck?'reload-check=reused':'',
     peerCheck?'peer-check='+seconds(peerCheck.elapsedMs)+' probes='+peerCheck.probes:'',
+    peerCheck?.afterPeerMs!=null?'peer-check-tail='+seconds(peerCheck.afterPeerMs):'',
     peerCheck?.overlapAfterStateTimeout?'peer-overlap=editor-read-timeout':'',
     assemblyWaitMs!=null?'assembly-updated='+seconds(assemblyWaitMs):'',
     announcedWaitMs!=null?'reload-announced='+seconds(announcedWaitMs):'',
     pipelineWaitMs!=null?'pipeline-stopped='+seconds(pipelineWaitMs):'',
     finalizingWaitMs!=null?'domain-finalizing='+seconds(finalizingWaitMs):'',
+    reloadProgress?.criticalAtRestart?'critical-memory-at-restart':'',
     retryElapsedMs!=null?'retry-timer='+seconds(retryElapsedMs):'',
     probes?'status-requests='+probes:'',
     editorStateQueries?'editor-requests='+editorStateQueries:''].filter(Boolean).join(' ');
@@ -338,8 +358,8 @@ function watchReload(root,starts,now,originalAlive,observe){
   let activeLog,announcedAt,first,until,highest=-1,paused=false,done=false,restarted=false,miss;
   const cache=new Map();
   // A listener can reopen in InitializeOnLoad, well before Unity finishes
-  // restoring objects. Always probe on restart. Only an explicit negative
-  // answer to that probe can defer its next retry within the original cap.
+  // restoring objects. Normally probe on restart. A critical-memory
+  // reservation may cover that first probe, never an in-flight response.
   let retryAt,loadPendingPauses=0;
   function response(outcome,unavailable,ms){
     if(done)return;
@@ -349,7 +369,7 @@ function watchReload(root,starts,now,originalAlive,observe){
       // negative reply, never a timeout, a missing instance or mere silence.
       // Keep the existing 20s cadence ceiling and 80s observation limit.
       const gap=Math.floor(Math.min(ms,quietMs-ms)/1000)*1000;
-      if(first!=null&&highest===0&&!paused&&unavailable&&outcome==='STATUS_PIPELINE_LOAD_PENDING'&&gap>0)
+      if(first!=null&&highest>=0&&!paused&&unavailable&&outcome==='STATUS_PIPELINE_LOAD_PENDING'&&gap>0)
         retryAt=now()+gap;
       return;
     }
@@ -357,11 +377,11 @@ function watchReload(root,starts,now,originalAlive,observe){
     miss=outcome;
   }
   let baseline,extension;
-  let buildUntil,discarded=0;
+  let buildUntil,reserveOnRestart,discarded=0;
   // A completed recompile with a manual counter baseline must observe a
   // new domain. Limit the pre-announcement watch from CLI exit, even if
   // the first sign of the copied assembly arrives much later.
-  function expectDomain(exit){buildUntil=exit+2*quietMs;}
+  function expectDomain(exit,reserve){buildUntil=exit+2*quietMs;reserveOnRestart=reserve;}
   function guard(next){
     const wasRestarted=restarted;
     const hold=poll();
@@ -503,6 +523,14 @@ function watchReload(root,starts,now,originalAlive,observe){
     if(active.started){
       if(!restarted){
         restarted=true;
+        if(reserveOnRestart?.()){
+          // Positive stop + restart evidence in the same bound log. Do not
+          // extend on silence or let the initial reservation reach status.
+          until=Math.min(at+quietMs,first+reloadStages.length*quietMs);
+          paused=true;
+          observe({serverAt:at,stage:'finalizing',observedAt:at,until,criticalAtRestart:true,resumedBy:undefined});
+          return 'domain_finalizing';
+        }
         paused=false;
         observe({serverAt:at,resumedBy:'server_start'});
         return false;
@@ -520,7 +548,7 @@ function watchReload(root,starts,now,originalAlive,observe){
       paused=true;
       observe({stage:reloadStages[highest],observedAt:at,until,resumedBy:undefined});
     }
-    else if(!paused&&highest===0&&pendingUntil>at){
+    else if(!paused&&highest>=0&&pendingUntil>at){
       until=Math.min(pendingUntil,first+reloadStages.length*quietMs);
       paused=true;
       observe({loadPendingPauses:++loadPendingPauses,until,resumedBy:undefined});
@@ -903,8 +931,8 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
   });
   return {
     recheck,watchMemory,pipelineStopped:reload.poll,reloadDeadline:reload.reloadDeadline,
-    expectDomain(){
-      reload.expectDomain(timing.cliExitedAt);
+    expectDomain(reserve){
+      reload.expectDomain(timing.cliExitedAt,reserve?()=>timing.firstProbeAt==null&&reserve():undefined);
       sampleProgress=sampleReload(root,logs,originalAlive,timing,now);
     },
     observedReload:()=>timing.reloadProgress?.reloadedAt!=null,
@@ -914,7 +942,9 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
       if(renew)timing.shellRenewal={retiredAt:now(),trigger:outcome,triggerMs:ms};
       else if(fresh&&timing.shellRenewal&&!timing.shellRenewal.outcome)
         Object.assign(timing.shellRenewal,{outcome,ms});
-      reload.response(outcome,unavailable,ms);
+      // STATUS_NOT_READY must have passed the structured single-error
+      // and original-PID checks. It is neither a shell fault nor an exit.
+      reload.response(outcome,unavailable||rechecking&&outcome==='STATUS_NOT_READY',ms);
       statusSample(timing,outcome,ms,fresh);
       if(unavailable&&timing.reloadProgress?.reloadedAt!=null&&timing.stepSince>=timing.reloadProgress.reloadedAt)
         sampleDuration(timing.afterReloadStatus??={},outcome,ms);

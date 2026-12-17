@@ -9,7 +9,7 @@ import {setImmediate as flush} from 'node:timers/promises';
 import {standalone,bind,createEditorQueue} from './editor-queue.mjs';
 import {createRuntime,serialReason} from './queue/runtime.mjs';
 import {reserveRecovery,failedListenerMessage} from './queue/listener-recovery.mjs';
-import {compilerTiming,timingView,compilerDurations} from './queue/compiler-timing.mjs';
+import {compilerTiming,timingView,compilerDurations,recheckTail} from './queue/compiler-timing.mjs';
 import {testPreparation,preparationProgress} from './queue/test-preparation.mjs';
 import {MiB,minimumFree,recoveredFree,recentReloadPressure} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
@@ -3519,7 +3519,7 @@ test('a migration gets at most one extra check window for a recent reload milest
 // 40 or 50s takes 10s and cannot succeed before the server restarts at 57s.
 for(const mode of ['baseline','progress','previous failure','late progress','silent','repeat','replaced',
   'gone','unknown PID','ambiguous','descriptor','input changed','deadline','timer deadline',
-  'slow pending','pending restart','pending rotation','pending mixed']){
+  'slow pending','pending restart','pending rotation','pending mixed','pending plugins','pending modes','pending types']){
   test('bounded Pipeline pause: '+mode,async t=>{
     const {api,db,create,runtime,root}=fixture(t);
     const id=create('compile'),next=create('compile','other');
@@ -3533,11 +3533,12 @@ for(const mode of ['baseline','progress','previous failure','late progress','sil
       [48000,'TypeManager.Initialize took: 1487ms'],
       [57000,'Start HTTP server: port:7801']
     ];
+    const stage=['pending plugins','pending modes','pending types'].indexOf(mode);
     function advance(ms){
       now+=ms;
       if(mode==='repeat')log.append(steps[0][1]+'\nnot a stage\n');
       if(mode==='ambiguous'&&now===3000)log.append('Begin MonoManager ReloadAssembly\n');
-      if(mode==='descriptor'&&now===6000||mode==='pending restart'&&now===29000)
+      if(mode==='descriptor'&&now===6000||(mode==='pending restart'||stage>=0)&&now===29000)
         log.append('Pipeline: Descriptor written to project\n');
       if(mode==='pending rotation'&&now===29000)log.rotate();
       if(['progress','previous failure','replaced','input changed','late progress'].includes(mode)){
@@ -3579,6 +3580,7 @@ for(const mode of ['baseline','progress','previous failure','late progress','sil
         }
         dispatches++;
         log.append('Begin MonoManager ReloadAssembly\nPipeline Server stopped\n');
+        if(stage>=0)log.append(steps[stage][1]+'\n');
         if(mode==='repeat')log.append(steps[0][1]+'\n');
         return fakeProcess(13,{...good,data:{...good.data,status:'completed',compilationFailed:mode==='previous failure'}});
       }});
@@ -3654,7 +3656,7 @@ for(const mode of ['baseline','progress','previous failure','late progress','sil
       assert.deepEqual(blocker.compilers[0].pendingPipeline,timing.pendingPipeline);
     }
     if(mode==='pending mixed')assert.deepEqual(probes,[20000,27000,34000]);
-    if(['pending restart','pending rotation'].includes(mode)){
+    if(stage>=0||['pending restart','pending rotation'].includes(mode)){
       assert.deepEqual(probes,[20000,29000]);
       assert.equal(evidence.loadPendingPauses,1);
       assert.equal(timing.pendingPipeline,undefined);
@@ -3675,7 +3677,7 @@ for(const mode of ['baseline','progress','previous failure','late progress','sil
 // tens of seconds restoring instances. Simulate identical response costs
 // with and without a usable post-start signal and drain the same checks.
 for(const mode of ['unstructured','restart','contradiction','pending','early','rotate','silence','new instance','after reset',
-  'stale shell','new pid on renewal','renew confirmation','still loading','mixed errors']){
+  'stale shell','new pid on renewal','renew confirmation','still loading','mixed errors','main thread busy']){
   test('post-start domain finalization: '+mode,async t=>{
     const {api,db,create,runtime,root}=fixture(t);
     const id=create('compile'),next=create('compile','other');
@@ -3747,6 +3749,7 @@ for(const mode of ['unstructured','restart','contradiction','pending','early','r
       assert.equal(db.claim(next,token),false);
       if(time<done){
         advance(8500);
+        if(mode==='main thread busy')throw notReady();
         const code=mode==='pending'?'STATUS_PIPELINE_LOAD_PENDING':'STATUS_ALL_UNREACHABLE';
         throw new UnityCliError('cli_command_failed',code,mode==='unstructured'?{}:{response:{envelope:{errors:[{code}]}}});
       }
@@ -3790,6 +3793,10 @@ for(const mode of ['unstructured','restart','contradiction','pending','early','r
     assert.equal(reads,ok?2:1);
     assert.equal(timing.pipelineWaitMs,26000);
     assert.equal(sawWait,mode!=='unstructured');
+    if(mode==='main thread busy'){
+      assert.equal(timing.reloadProgress.afterStatus,'STATUS_NOT_READY');
+      assert.equal(timing.statusBreakdown.results.STATUS_NOT_READY.calls,2);
+    }
     if(mode==='unstructured'){
       assert.deepEqual(probes,[26000,34500,43000,51500,60000,68500,77000,85500]);
       assert.equal(timing.finalizingWaitMs,undefined);
@@ -4756,6 +4763,7 @@ for(const mode of ['ready','replacement','busy'])test('the peer check is indepen
     assert.equal(check.rounds,1);
     assert.equal(check.probes,1);
     assert.equal(check.statusElapsedMs,4100);
+    assert.equal(check.afterPeerMs,mode==='replacement'?undefined:0);
     if(mode==='replacement'){
       assert.equal(commands[1],1);
       assert.match(db.read(id).reason,/instance changed/);
@@ -5452,6 +5460,111 @@ test('a suspended first preflight does not delay the ready peer and cannot start
   pending.resolve(good);
   assert.equal((await work).code,0);
   assert.deepEqual(launched,['right','left']);
+});
+
+test('peer timing shows only a measured suffix of one completed recheck',()=>{
+  const left={cliStartedAt:200,verifiedAt:4200,step:null};
+  const right={cliStartedAt:400,verifiedAt:2000,step:null,peerCheck:{
+    startedAt:3000,verifiedAt:4500,trigger:'left',elapsedMs:1500,step:null,rounds:1,probes:1}};
+  const pair=[{side:'left',timing:left},{side:'right',timing:right}];
+  const view=recheckTail(structuredClone(pair));
+  assert.equal(view[1].timing.peerCheck.afterPeerMs,300);
+  assert.match(compilerDurations(view[1].timing),/peer-check-tail=0\.3s/);
+  for(const invalid of [{rounds:2},{verifiedAt:null},{step:'status'},{trigger:'other'},{startedAt:4300}]){
+    const changed=structuredClone(pair);
+    Object.assign(changed[1].timing.peerCheck,invalid);
+    assert.equal(recheckTail(changed)[1].timing.peerCheck.afterPeerMs,undefined);
+  }
+  left.peerCheck={...right.peerCheck,trigger:'right'};
+  assert.equal(recheckTail(pair)[1].timing.peerCheck.afterPeerMs,undefined);
+});
+
+// Reopening the Pipeline can precede completion by tens of seconds.
+// Freeze the first official read to prove it cannot hold the launch lane.
+for(const mode of ['reset','quiet','rotate','sufficient','recovered','no restart proof','pid gone','bad counter','unchanged retry'])
+test('critical paired reload observes a bounded finalization stage before competing for memory: '+mode,async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  const {api,db,id,next,runtime,projects,run}=harness(t);
+  const log=editorLog(t,'EditorCli.log','old\n');
+  const hold=Promise.withResolvers(),probe=Promise.withResolvers();
+  const calls=[],reads=[0,0],probes=[];
+  let now=1000,free=(mode==='sufficient'?1024:741)*MiB;
+  const guard=['reset','quiet','rotate','recovered','bad counter'].includes(mode);
+  const editors=[{...ready,side:'left',pid:process.pid},{...ready,side:'right',pid:5}];
+  runtime.now=()=>now;
+  runtime.pause=async ms=>{
+    assert.equal(ms,1000);
+    await hold.promise;
+    now+=ms;
+    if(now===10000){
+      if(mode==='rotate')log.rotate();
+      else if(mode!=='quiet')log.append('- Finished resetting the current domain, in 9.0 seconds\nDomain Reload Profiling: 12000ms\n');
+    }
+  };
+  runtime.inspectEditors=async(mask,step)=>{
+    if(step&&mask===1){
+      probes.push(now);
+      await probe.promise;
+      if(mode==='pid gone')return [{side:'left',closed:true}];
+    }
+    return editors.filter((_,i)=>mask&(1<<i));
+  };
+  t.mock.method(process,'kill',(pid,signal)=>{
+    assert.equal(signal,0);
+    if(mode==='pid gone'&&pid===412345)throw Object.assign(Error('gone'),{code:'ESRCH'});
+    return true;
+  });
+  if(mode==='pid gone')editors[0].pid=412345;
+  runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,manual:()=>true,
+    resources:{...enough,get free(){return free;}},retryPeer:mode==='unchanged retry'?'right':undefined,
+    readRefresh:async mask=>{
+      const n=++reads[mask-1];
+      return [{...state,side:mask===1?'left':'right',domains:n,
+        compilations:n+1+Number(mask===1&&mode==='bad counter'&&n>1)}];
+    },
+    launch(_,args){
+      const left=args.includes(projects.left);
+      calls.push([left?'left':'right',now]);
+      if(left){
+        if(mode!=='no restart proof')log.append('Begin MonoManager ReloadAssembly\nPipeline Server stopped\n');
+        log.append('Start HTTP server: port:7801\nPipeline: Descriptor written to original project\n');
+      }
+      return fakeProcess(left?20:21,{...good,data:{...good.data,status:left?'completed':'up_to_date'}});
+    }});
+  const work=run();
+  try{
+    await flush();
+    assert.equal(db.claim(next,token),false);
+    if(guard){
+      assert.deepEqual(calls,[['left',1000]]);
+      assert.deepEqual(probes,[]);
+      const row=db.compilers(id)[0];
+      assert.equal(row.timing.step,'domain_finalizing');
+      assert.equal(row.timing.reloadProgress.criticalAtRestart,true);
+      assert.match(compilerDurations(row.timing),/critical-memory-at-restart/);
+      if(mode==='recovered'){
+        free=recoveredFree;
+        now+=4000;t.mock.timers.tick(4000);await flush();
+        assert.equal(calls.length,1);
+        now+=2000;t.mock.timers.tick(2000);await flush();
+        assert.deepEqual(calls[1],['right',7000]);
+        assert.deepEqual(probes,[]);
+      }
+    }
+    hold.resolve();
+    await flush();
+    const at=mode==='quiet'?21000:guard?10000:1000;
+    assert.deepEqual(probes,[at]);
+    assert.deepEqual(calls,[['left',1000],['right',mode==='recovered'?7000:at]]);
+    assert.equal(db.claim(next,token),false);
+    assert.equal(db.compilers(id)[0].timing.verifiedAt,undefined);
+  }finally{hold.resolve();probe.resolve();await work;}
+  const row=db.read(id);
+  const review=['bad counter','pid gone'].includes(mode);
+  assert.equal(row.state,review?'review':'succeeded',row.reason);
+  assert.equal(db.claim(next,token),!review);
+  assert.equal(reads[0],mode==='pid gone'?1:2);
+  assert.equal(calls.length,2);
 });
 
 // A successful CLI can leave the first Editor updating assemblies. Hold

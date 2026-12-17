@@ -7,7 +7,7 @@ import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createUnityCliClient,UnityCliError,unansweredCommand,unansweredRead} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
-import {MiB,availableBytes,minimumFree,memoryBudget,waitForHeadroom,memoryReason,reloadReason} from './compile-budget.mjs';
+import {MiB,availableBytes,minimumFree,reserveMiB,memoryBudget,waitForHeadroom,memoryReason,reloadReason} from './compile-budget.mjs';
 import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait} from './compiler-timing.mjs';
 import {listenerIssue,outsidePlay,idlePlay,patchAdvice} from './listener.mjs';
 import {alive} from './store.mjs';
@@ -899,6 +899,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           ...(preflightTiming?{preflight:preflightTiming}:{}),
           peer:peer?.side,reason:reason||undefined,availableMiB:mib(initial),minimumMiB:mib(Math.min(minimum,free)),
           ...(peer?{dispatchMiB:mib(free),samples}:{}),sinceAdmissionMs:Math.max(0,now()-admittedAt)};
+        if(peer)peer.dispatchedPeer=true;
         firstLaunch??=run;
       }
       // A large import can still be reloading at the old three-minute mark.
@@ -922,7 +923,14 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       // The compiler process has exited. Its Editor can still be reloading.
       // A read-only confirmation has its own tracked PID.
       let confirmedEditor,postReload;
-      if(prior&&data?.status==='completed')trace.expectDomain();
+      if(prior&&data?.status==='completed'){
+        // The HTTP listener can start before the domain finishes restoring.
+        // At critical pressure keep the existing pre-probe reservation for
+        // one bounded stage. A dispatched peer must never depend on this.
+        const guard=paired&&run===firstLaunch&&!retryPeer&&prior.manual===true&&
+          validPid(expectedPid)&&compilationPassed(reply);
+        trace.expectDomain(guard?()=>!run.dispatchedPeer&&freeNow()<reserveMiB*MiB:undefined);
+      }
       if(prior&&data?.compilationFailed===true&&compilationPassed({...reply,data:{...data,compilationFailed:false}})){
         // A completed, exited recompile with zero errors leaves only
         // the native flag to confirm. Never release on a transport error,
