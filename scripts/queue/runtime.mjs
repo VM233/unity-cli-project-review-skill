@@ -5,7 +5,7 @@ import os from 'node:os';
 import {assemblyRevision,entryRevision,inputRevision} from './test-inputs.mjs';
 import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
-import {createUnityCliClient,UnityCliError} from '../unity-cli-client.mjs';
+import {createUnityCliClient,UnityCliError,unansweredCommand,unansweredRead} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {MiB,availableBytes,minimumFree,memoryBudget,waitForHeadroom,memoryReason,reloadReason} from './compile-budget.mjs';
 import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait} from './compiler-timing.mjs';
@@ -222,21 +222,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       return pendingInstance(pid,'STATUS_NOT_READY')??Error('Original Editor PID '+pid+' exited during STATUS_NOT_READY.');
     return error;
   }
-  function unansweredCommand(error){
-    if(error?.code!=='COMMAND_FAILED'||typeof error.message!=='string')return;
-    const match=/^Failed to execute command '([^'\r\n]+)': the Editor closed the connection (.+)$/.exec(error.message);
-    if(!match)return;
-    if(/^before the command finished; it may not have run\.?$/.test(match[2])||
-       /^without answering(?:, as it does for an evalToken it doesn['’]t accept)?; the command may not have run\.?$/.test(match[2]))
-      return match[1];
-  }
   async function readState(root,name,read){
     try{return await read();}
     catch(error){
-      const result=error?.details?.result,errors=result?.errors;
-      if(error instanceof UnityCliError&&error.code==='cli_command_failed'&&error.details.commandMode==='oneshot'&&
-         result?.success===false&&result.data==null&&Array.isArray(errors)&&errors.length===1&&
-         unansweredCommand(errors[0])==='vm_automation_call')
+      if(unansweredRead(error)==='vm_automation_call')
         throw new UnansweredRead('EDITOR_NO_REPLY on '+nameOf(root)+' '+name);
       throw error;
     }

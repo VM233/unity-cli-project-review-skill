@@ -1,6 +1,7 @@
 // An owner can ask for a smaller, separate run. Never convert evidence
 // from a different load (or an interrupted suite) into a passing result.
 import {caseResults} from './test-notices.mjs';
+import {protocolFailure} from './native-review.mjs';
 import {casePollDetails} from './case-polls.mjs';
 import {forcedWait} from './test-evidence.mjs';
 import {MiB,minimumFree} from './compile-budget.mjs';
@@ -47,14 +48,6 @@ function caseCoverage(plan,rows=[]){
     unexpected:[...reported].filter(k=>!expected.has(k))};
 }
 const caseMismatch=coverage=>!!(coverage?.missing.length||coverage?.unexpected.length);
-
-function protocolFailure(errors){
-  // Older one-shot clients only identified the error. Never copy raw
-  // arguments, native receipts, arbitrary stderr or the original response.
-  const hit=/^UnityCliError: Official command returned no valid JSON\.(?: \[command=(vm_[a-z0-9_]{1,96}|other), stdoutBytes=(\d{1,8}), exitCode=(-?\d{1,10}|null)\])?\r?$/m.exec(errors??'');
-  if(hit)return {code:'cli_protocol_invalid',...(hit[1]?{command:hit[1],stdoutBytes:Number(hit[2]),
-    exitCode:hit[3]==='null'?null:Number(hit[3])}:{})};
-}
 
 export function caseProblems(plan,rows,outcome,scriptFailed){
   if(!plan)return [];

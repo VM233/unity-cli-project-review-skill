@@ -31,6 +31,31 @@ export class UnityCliError extends Error {
   }
 }
 
+export function unansweredCommand(error){
+  if(error?.code!=='COMMAND_FAILED'||typeof error.message!=='string')return;
+  const match=/^Failed to execute command '([^'\r\n]+)': the Editor closed the connection (.+)$/.exec(error.message);
+  if(!match)return;
+  if(/^before the command finished; it may not have run\.?$/.test(match[2])||
+     /^without answering(?:, as it does for an evalToken it doesn['’]t accept)?; the command may not have run\.?$/.test(match[2]))
+    return match[1];
+}
+
+// Only an unambiguous transport error identifies the interrupted command.
+// Callers must separately establish that it is safe to repeat that read.
+export function unansweredRead(error){
+  const result=error?.details?.result,errors=result?.errors;
+  if(error instanceof UnityCliError&&error.code==='cli_command_failed'&&error.details.commandMode==='oneshot'&&
+     result?.success===false&&result.data==null&&Array.isArray(errors)&&errors.length===1)
+    return unansweredCommand(errors[0]);
+}
+
+function lostStatus(error){
+  if(!(error instanceof UnityCliError)||error.details?.stderrTail)return false;
+  const d=error.details;
+  return unansweredRead(error)==='vm_job_status'||error.code==='cli_protocol_invalid'&&
+    d.commandMode==='oneshot'&&d.command==='vm_job_status'&&d.stdoutBytes===0&&[0,1].includes(d.exitCode);
+}
+
 export class UnityCliClient {
   #child;
   #pending = new Map();
@@ -279,12 +304,28 @@ export class UnityCliClient {
       throw new UnityCliError('invalid_polling_receipt', 'Keep the original published polling command and arguments.');
     const operation = context?.operation;
     operation?.beforePoll(this, polling);
-    const measure = operation?.timePoll?.();
+    const started = performance.now();
+    const read = async (command, args, opt) => {
+      const measure = operation?.timePoll?.();
+      let reply;
+      try {
+        reply = await this.command(command, args, opt);
+        return reply;
+      } finally {
+        measure?.(reply !== undefined);
+      }
+    };
     let state;
     try {
-      state = await this.command(polling.command, polling.arguments, options);
-    } finally {
-      measure?.(state !== undefined);
+      state = await read(polling.command, polling.arguments, options);
+    } catch (error) {
+      // No retry of a submission, Play, cancellation or an unbound poll.
+      // The original caller still owns the timeout and the terminal checks.
+      if (!operation?.retryPoll || this.#commandMode !== 'oneshot' || !lostStatus(error)) throw error;
+      const args = operation.retryPoll(this, polling);
+      const remaining = Math.floor((options?.timeoutMs ?? 15000) - (performance.now() - started));
+      if (!args || remaining < 1) throw error;
+      state = await read('vm_job_status', args, { timeoutMs: remaining });
     }
     const pendingCleanup = await operation?.observed(this, polling, state);
     if (pendingCleanup) return pendingCleanup;

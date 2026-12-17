@@ -6916,6 +6916,44 @@ test('case exit retains a signalled child tail in review without claiming its na
   assert.equal(db.read(row.id).state,'review');
 });
 
+for(const [cli,exit,bytes,text,issue] of [
+  ['vm_auto_editor_play_mode',18,0,'A modal dialog is currently open. Fatal Error: Unrecoverable GPU device error!','fatal-gpu'],
+  ['vm_auto_editor_play_mode',18,0,'A modal dialog is currently open.','modal'],
+  ['vm_auto_editor_play_mode',1,0,'Unrecoverable GPU device error!','play-mode'],
+  ['vm_auto_editor_play_mode',18,12,'A modal dialog is currently open.','dispatch'],
+  ['vm_pt_test',18,0,'A modal dialog is currently open. Unrecoverable GPU device error!','dispatch']
+])test('an interrupted native call reports only its safe category and keeps later tickets isolated: '+issue+' '+cli,async t=>{
+  const {api,db,run,review,suite}=retryFixture(t);
+  const row=await run(suite,publish=>{
+    publish('alpha',true);
+    db.native(db.list()[0].id,token,true);
+    return {code:1,output:'Running beta\n',errors:'UnityCliError: Official command returned no valid JSON. '+
+      '[command='+cli+', stdoutBytes='+bytes+', exitCode='+exit+']\n    stderrTail: \''+text+' private-value\'\n'};
+  });
+  assert.equal(row.state,'review');
+  db.sql('UPDATE jobs SET pid=NULL,child=NULL WHERE id=?').run(row.id);
+  const mine=api.info(db,db.read(row.id));
+  assert.equal(mine.review.nativeIssue,issue,row.reason);
+  assert.equal(mine.nativePending,true);
+  assert.equal(mine.review.recovery,undefined);
+  if(issue!=='dispatch'){
+    assert.equal(mine.review.hint,'verify-play-transition');
+    assert.doesNotMatch(mine.review.nativeRecovery,/vm_job_status|vm_auto_jobs_cancel/);
+    assert.match(mine.review.nativeRecovery,/Do not reuse.*resolve --verified as failed/);
+  }
+  const next=db.create({kind:'compile',mask:1,who:'other',token,version:null});
+  const peer=api.info(db,{...db.read(row.id),owner:'foreign'});
+  assert.equal(peer.review.nativeIssue,issue);
+  assert.equal(peer.review.nativeRecovery,undefined);
+  assert.equal(db.blocker(db.read(next)).seq,row.seq);
+  assert.doesNotMatch(JSON.stringify([peer.review,row.reason]),/private-value|stderrTail/);
+  const {partial,retryKeys}=await review(row.id);
+  assert.equal(partial.cliError.dialog,['modal','fatal-gpu'].includes(issue)?issue:undefined);
+  assert.equal(partial.reports.length,1);
+  assert.equal(retryKeys,undefined);
+  assert.equal(db.read(row.id).state,'review');
+});
+
 test('case exit leaves an unresolved native dispatch and its follower isolated after a partial report',async t=>{
   const {api,db,run,review,suite}=retryFixture(t);
   const row=await run(suite,publish=>{

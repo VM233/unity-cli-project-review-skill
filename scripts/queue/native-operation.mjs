@@ -89,7 +89,8 @@ export function nativeOperation(db,id,token,roots,settled,polls){
     const test=!!db.sql('SELECT 1 FROM test_reports WHERE id=? AND script_code IS NULL').get(id);
     const canCancel=test&&requested===true&&/^vm_pt_[a-z0-9_]+$/.test(command)&&present(a.job_access_token)&&
       result.jobAccessToken===a.job_access_token;
-    current={...a,operation,client,mask:1<<index,side,canCancel,terminal:false};
+    current={...a,operation,client,mask:1<<index,side,canCancel,terminal:false,
+      original:Object.freeze({...a}),retried:false};
     if(result)trackCleanup(current,result);
     db.sql("INSERT INTO native_operations(id,operation,side,started,progressed,status,can_cancel) "+
       "VALUES(?,?,?,?,?,'submitted',?)").run(id,operation,side,now,now,Number(canCancel));
@@ -102,7 +103,15 @@ export function nativeOperation(db,id,token,roots,settled,polls){
     const state=snapshot.status;
     const cleanup=['queued','running'].includes(snapshot.cleanupStatus);
     if(!cleanup&&confirmed(state)){
-      requireRetirement(c,snapshot);
+      try{requireRetirement(c,snapshot);}
+      catch(error){
+        // The job has already stopped. A missing retirement proof must
+        // never leave the previous running snapshot open to cancellation.
+        c.canCancel=false;
+        db.sql("UPDATE native_operations SET status='cleanup',can_cancel=0,observed=? WHERE id=? AND operation=?")
+          .run(Date.now(),id,c.operation);
+        throw error;
+      }
       c.terminal=true;
       return;
     }
@@ -195,5 +204,13 @@ export function nativeOperation(db,id,token,roots,settled,polls){
   function timePoll(){
     if(current&&!current.terminal)return polls?.start(id,current.mask);
   }
-  return {admitted,beforePoll,timePoll,observed,waitForJob,unresolved:()=>current&&!current.terminal};
+  function retryPoll(client,poll){
+    if(!current)return;
+    const c=check(client,poll);
+    if(c.terminal||c.retried)return;
+    if(JSON.stringify(c.original)!==JSON.stringify(poll.arguments))throw mismatch();
+    c.retried=true;
+    return c.original;
+  }
+  return {admitted,beforePoll,retryPoll,timePoll,observed,waitForJob,unresolved:()=>current&&!current.terminal};
 }

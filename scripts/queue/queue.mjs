@@ -35,6 +35,7 @@ import {compilerActivity,compilerActivityLabel,recentReloadPressure} from './com
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure} from './test-preparation.mjs';
 import {nativeView,requestNativeCancel} from './native-operation.mjs';
+import {nativeFailure} from './native-review.mjs';
 import {readManifest,captureManifest,manifestIssue,inputProposal,publicationGuard} from './verification-inputs.mjs';
 import {listenerHandoff,outsidePlay,idlePlay,patchListeners,warnPatchListeners} from './listener.mjs';
 import {reserveRecovery,attachRecovery,reserveResume,verifyStoppedEditors,rememberEditors,parkForTransfer} from './listener-recovery.mjs';
@@ -1449,7 +1450,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       outcome.errors=redact(outcome.errors);
       if(spec.kind==='compile')requireKnownCompile(outcome);
       if(outcome.code===75||db.read(id).requested==='native')
-        throw Error('Native job outcome is uncertain. Check its original receipt.');
+        throw Error(nativeFailure(db,id,outcome.errors));
       // Keep ownership until the same Editor instances finish importing and
       // the runner's own Play / profiling cleanup has actually taken effect.
       const restored=await awaitStable('Restoring',spec.test);

@@ -4,6 +4,7 @@ import {resumeCandidate,listenerFailureAdvice} from './listener-recovery.mjs';
 import {incomingSections} from './file-sections.mjs';
 import {directPath} from './file-claims.mjs';
 import {restartAdvice} from './review-resolution.mjs';
+import {nativeAdvice} from './native-review.mjs';
 import {repairInfo,repairWaitReason} from './migration-repair.mjs';
 
 const has=(db,name)=>!!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
@@ -19,19 +20,15 @@ export function reviewView(db,row,roles,who,now=Date.now()){
   const nativePending=row.requested==='native',live=db.hasLiveProcess(row);
   const recovery=!nativePending&&!live&&!listener&&row.kind!=='migration'&&has(db,'test_entries')?
     restartAdvice(db,row,roles,row.owner===who):undefined;
-  const hint=nativePending?'verify-native-job':live?'check-worker-first':recovery?'check-exited-test':
+  const native=nativePending?nativeAdvice(row,row.owner===who,live):undefined;
+  const hint=native?.hint??(live?'check-worker-first':recovery?'check-exited-test':
     (!listener||has(db,'listener_peers'))&&hold&&resumeCandidate(db,row,roles,true)?'resume-migration':
-    listener?.stage==='restoring'?'check-original-listener':'verify-original-work';
+    listener?.stage==='restoring'?'check-original-listener':'verify-original-work');
   const warning=acknowledged!==null?(now-acknowledged>=delay?'review-update-due':'review-acknowledged'):
     ageMs>=delay?'long-review':ageMs===null?'review-time-unknown':'review-needed';
   return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===who,kind:row.kind,entered,ageMs,acknowledged,
     elapsedSinceDeadlineMs,event:hold?.event,workerOrChildLive:live,nativePending,warning,hint,recovery,
-    nativeRecovery:row.owner===who&&nativePending?
-      (live?'Wait for the original worker and its saved receipt. Do not retry or release.':
-        'Check the original saved receipt. For a job, read vm_job_status with the same identity. '+
-        'Only the holder may request vm_auto_jobs_cancel (jobs/cancel) for their own pending cancellable work. '+
-        'Confirm succeeded, failed, canceled, cancelled or interrupted on the original poll. '+
-        'Verify cleanup and restore only your own Play before resolve --verified. Unknown outcome stays in review.'):undefined,
+    nativeIssue:native?.nativeIssue,nativeRecovery:native?.nativeRecovery,
     listenerFailure:row.owner===who?listenerFailureAdvice(db,row,roles,listener,live):undefined,
     listener:listener?{side:listener.side,stage:listener.stage}:undefined};
 }

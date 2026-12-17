@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createEditorQueue} from './editor-queue.mjs';
+import {nativeFailure} from './queue/native-review.mjs';
 import {casePolls,saveCasePolls} from './queue/case-polls.mjs';
 import {createUnityCliClient,UnityCliError,nativeJobFailed} from './unity-cli-client.mjs';
 
@@ -267,6 +268,77 @@ const cleanupOwner={asyncCleanupContract:'async-cleanup-receipt-v1',resourceOwne
   startedAt:'start',cleanupToken:'retirement-proof'};
 const released={JobID:identity.jobId,CleanupToken:cleanupOwner.cleanupToken,ResourcesReleased:true};
 
+const lostReply=(command='vm_job_status')=>new UnityCliError('cli_command_failed','connection closed',{
+  commandMode:'oneshot',result:{success:false,errors:[{code:'COMMAND_FAILED',
+    message:"Failed to execute command '"+command+"': the Editor closed the connection before the command finished; it may not have run."}]}});
+const noOutput=(extra={})=>new UnityCliError('cli_protocol_invalid','no JSON',{
+  commandMode:'oneshot',command:'vm_job_status',exitCode:1,stdoutBytes:0,stderrTail:'',...extra});
+
+for(const [label,lost,terminal] of [['disconnect',lostReply,'succeeded'],['empty',noOutput,'canceled']])
+test('original poll recovers a single '+label+' inside its original budget with cleanup confirmed',async t=>{
+  const {api,db,id,client,start,run,backend,commands,reads,view,report,output}=fixture(t);
+  let now=100;
+  t.mock.method(performance,'now',()=>now);
+  api.testBoundary(undefined,db,id,token);
+  backend.poll=()=>{
+    if(reads.length===1){now+=800;throw lost();}
+    return {...cleanupOwner,status:terminal,cleanupStatus:'succeeded',cleanupResult:released};
+  };
+  const result=run(async settled=>settled.waitForJob(client,await start(),{timeoutMs:3000}));
+  if(terminal==='succeeded')assert.equal((await result).status,terminal);
+  else await assert.rejects(result,/confirmed canceled/);
+  assert.equal(view().nativePending,false);
+  assert.deepEqual(commands,['vm_pt_verify']);
+  assert.deepEqual(reads,[3000,2200]);
+  if(terminal==='canceled'){
+    report('A',false);
+    assert.equal(await api.main(['cases',id,'--load','A'],db),0);
+    const {polling}=output.at(-1).load.observations[0];
+    assert.deepEqual(polling.calls.map(c=>c.received),[false,true]);
+  }
+});
+
+for(const mode of ['again','second loss','wrong response','missing cleanup','still running','expired',
+  'dialog','stderr','other command','mixed','malformed','revoked','poll edited','different project'])
+test('an inconclusive job status cannot clear the native guard: '+mode,async t=>{
+  const {db,id,client,start,run,backend,commands,reads,view}=fixture(t);
+  let now=1,p;
+  t.mock.method(performance,'now',()=>now);
+  backend.poll=()=>{
+    if(reads.length===1){
+      if(mode==='expired')now+=1001;
+      if(mode==='dialog')throw noOutput({exitCode:18});
+      if(mode==='stderr')throw noOutput({stderrTail:'a modal dialog is currently open'});
+      if(mode==='other command')throw lostReply('vm_automation_call');
+      if(mode==='mixed'){
+        const error=lostReply();
+        error.details.result.errors.push({code:'project_mismatch'});
+        throw error;
+      }
+      if(mode==='malformed')throw noOutput({stdoutBytes:1});
+      if(mode==='revoked')db.sql("UPDATE jobs SET owner='different' WHERE id=?").run(id);
+      if(mode==='poll edited')p.arguments.extra='changed';
+      if(mode==='different project')client.projectPath=projectPath+'-other';
+      throw lostReply();
+    }
+    if(mode==='wrong response')return {status:'succeeded',jobId:'replacement'};
+    if(mode==='missing cleanup')return {...cleanupOwner,status:'succeeded',cleanupStatus:'succeeded'};
+    if(mode==='still running'||mode==='second loss'&&reads.length===2)return {status:'running'};
+    throw noOutput();
+  };
+  await assert.rejects(run(async()=>{
+    p=await start();
+    const state=await client.poll(p,{timeoutMs:1000});
+    if(mode==='second loss')return client.poll(p,{timeoutMs:1000});
+    return state;
+  }),UnityCliError);
+  assert.equal(view().nativePending,true);
+  assert.deepEqual(commands,['vm_pt_verify']);
+  assert.equal(reads.length,mode==='second loss'?3:
+    ['again','wrong response','missing cleanup','still running'].includes(mode)?2:1);
+});
+
+
 test('cancellation while retirement is in progress cannot release the ticket or stop cleanup',async t=>{
   const {api,db,client,start,view,run,backend,commands}=fixture(t);
   await assert.rejects(run(async settled=>{
@@ -327,6 +399,28 @@ for(const [name,change] of Object.entries({
   }),{code:['other owner','contract changed'].includes(name)?'native_job_mismatch':'native_cleanup_unconfirmed'});
   assert.ok(view().nativePending);
   await assert.rejects(run(()=>42),/unresolved/);
+});
+
+test('a confirmed job with failed retirement withdraws the existing cancellation offer',async t=>{
+  const {db,id,api,view,client,start,run,backend,commands}=fixture(t);
+  let cancel;
+  await assert.rejects(run(async()=>{
+    const p=await start();
+    await client.poll(p);
+    cancel=view().nativeOperation.cancel;
+    backend.poll=()=>({...cleanupOwner,status:'failed',cleanupStatus:'failed'});
+    return client.poll(p);
+  }),{code:'native_cleanup_unconfirmed'});
+  assert.ok(cancel);
+  assert.equal(view().nativeOperation.status,'cleanup');
+  assert.equal(view().nativeOperation.cancel,undefined);
+  await assert.rejects(api.main(cancel,db),/No matching/);
+  db.complete(id,'review',{reason:nativeFailure(db,id)},['running']);
+  db.sql('UPDATE jobs SET pid=NULL,child=NULL WHERE id=?').run(id);
+  assert.equal(view().review.nativeIssue,'cleanup');
+  assert.equal(view().review.nativePending,true);
+  assert.doesNotMatch(view().review.nativeRecovery,/vm_auto_jobs_cancel/);
+  assert.deepEqual(commands,['vm_pt_verify']);
 });
 
 test('an owner can prove retirement on a recovered original job',async t=>{
