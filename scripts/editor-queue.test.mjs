@@ -7809,6 +7809,42 @@ function retryFixture(t){
   return {api,db,runtime,run,fail,review,args,suite,wait,log,change:()=>{version=stamp('a','d');}};
 }
 
+for(const mode of ['first','middle','last','missing','reordered','wrong stage','already reported','other case','inconsistent verdict']){
+  test('case exit distinguishes a lost capture from unstarted work without allowing a partial retry: '+mode,async t=>{
+    const {run,review,suite}=retryFixture(t);
+    const valid=['first','middle','last'].includes(mode);
+    const row=await run(suite,publish=>{
+      const reports=mode==='first'?[]:[{key:'alpha',passed:false}];
+      for(const r of reports)publish(r.key,r.passed);
+      if(mode==='inconsistent verdict')reports[0].passed=true;
+      const capture={key:mode==='already reported'?'alpha':mode==='other case'?'unknown':'beta',
+        stage:mode==='wrong stage'?'private-detail':mode==='last'?'reading-capture':'waiting-for-capture',private:'private-detail'};
+      const tail=mode==='last'?[]:['gamma','delta'];
+      const unstarted=mode==='missing'?undefined:mode==='reordered'?[...tail].reverse():tail;
+      return {code:1,output:JSON.stringify({passed:false,interrupted:'capture_incomplete',reports,capture,
+        remaining:['beta',...tail],unstarted})};
+    });
+    assert.equal(row.state,'failed');
+    const view=await review(row.id);
+    assert.equal(view.reported,mode==='first'?0:1);
+    assert.deepEqual(view.failed,mode==='first'?[]:['alpha']);
+    assert.equal(view.retryKeys,undefined);
+    assert.doesNotMatch(JSON.stringify(view),/private-detail/);
+    assert.doesNotMatch(row.reason,/alpha|beta|gamma|delta/);
+    if(!valid){
+      assert.match(row.reason,/No matching final case summary/);
+      assert.equal(view.capture,undefined);
+      assert.equal(view.remaining,undefined);
+      assert.equal(view.unstarted,undefined);
+      return;
+    }
+    assert.match(row.reason,/Capture interrupted/);
+    assert.deepEqual(view.capture,{key:'beta',stage:mode==='last'?'reading-capture':'waiting-for-capture'});
+    assert.deepEqual(view.unstarted,mode==='last'?[]:['gamma','delta']);
+    assert.deepEqual(view.remaining,['beta',...view.unstarted]);
+  });
+}
+
 test('case exit keeps a partial owner report when the last announced case never returns',async t=>{
   const {api,db,run,review,suite,wait}=retryFixture(t);
   suite.casePlan.cases.last=[];

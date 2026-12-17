@@ -11,8 +11,8 @@ export const failedCasesReason=count=>'Failed cases: '+count+'. See caseResults.
 
 // The case contacts in a binding are not a test manifest. Only accept the
 // runner's final single-line JSON when every settled verdict agrees in order.
-export function settledCases(output,rows){
-  if(!rows?.length||!output)return;
+export function settledCases(output,rows=[]){
+  if(!Array.isArray(rows)||!output)return;
   const text=output.trimEnd();
   let doc;
   try{doc=JSON.parse(text.slice(text.lastIndexOf('\n')+1));}catch{return;}
@@ -22,6 +22,17 @@ export function settledCases(output,rows){
   if(!Array.isArray(remaining)||remaining.length+rows.length>128||
      remaining.some(k=>typeof k!=='string'||!/^[A-Za-z0-9_][\w.-]{0,79}$/.test(k))||
      new Set([...rows.map(r=>r.key),...remaining]).size!==rows.length+remaining.length)return;
+  if(doc.interrupted==='capture_incomplete'){
+    // The current case never returned a verdict, even if it was the first
+    // one. Keep it outstanding and verify the exact complement in order.
+    const {key,stage}=doc.capture??{};
+    const unstarted=remaining.filter(name=>name!==key);
+    if(!remaining.includes(key)||!['waiting-for-capture','reading-capture'].includes(stage)||
+       !Array.isArray(doc.unstarted)||doc.unstarted.length!==unstarted.length||
+       unstarted.some((name,i)=>doc.unstarted[i]!==name))return;
+    return {remaining,interrupted:true,reports:doc.reports,capture:{key,stage},unstarted};
+  }
+  if(!rows.length)return;
   return {remaining,interrupted:!!doc.interrupted,reports:doc.reports};
 }
 
@@ -79,7 +90,9 @@ export function caseProblems(plan,rows,outcome,scriptFailed){
   const issues=[];
   if(caseMismatch(caseCoverage(plan,rows)))
     issues.push('Reported cases differ from the registered selection. Inspect cases.');
-  if(scriptFailed&&!settledCases(outcome.output,rows)){
+  const summary=scriptFailed&&settledCases(outcome.output,rows);
+  if(summary?.capture)issues.push('Capture interrupted before a case verdict. Inspect cases for outstanding work.');
+  if(scriptFailed&&!summary){
     const issue=protocolFailure(outcome.errors);
     issues.push((issue?'Invalid CLI JSON. ':'')+'No matching final case summary. Inspect cases and original receipts.');
   }
@@ -164,6 +177,10 @@ export function caseReview(db,id,binding,history=false){
   const failed=rows.filter(r=>!r.passed).map(r=>r.key);
   const view={seq:row.seq,state:row.state,entry:entry.casePlan.entry,reported:rows.length,
     passed:rows.length-failed.length,failed,remaining:summary?.remaining};
+  if(summary?.capture){
+    view.capture=summary.capture;
+    view.unstarted=summary.unstarted;
+  }
   const coverage=caseCoverage(entry.casePlan,rows);
   if(coverage)view.coverage=coverage;
   if(history&&failed.length){
