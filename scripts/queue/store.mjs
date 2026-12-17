@@ -171,6 +171,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS test_entry_changes(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,path TEXT NOT NULL,observed TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS test_input_changes(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,report TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS test_prerequisites(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,stage TEXT NOT NULL,issues TEXT NOT NULL
         );
@@ -1761,6 +1764,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
       return this.sql(`SELECT e.path,j.version AS queuedSha256,e.observed AS observedSha256
         FROM test_entry_changes e JOIN jobs j ON j.id=e.id WHERE e.id=? AND j.owner=?`).get(id,owner);
     }
+    beforeTestChanges(id){
+      if(!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='test_input_changes'").get())return;
+      const row=this.sql(`SELECT c.report FROM test_input_changes c JOIN jobs j ON j.id=c.id
+        WHERE c.id=? AND j.owner=? AND j.state='stale'`).get(id,owner);
+      if(row)return JSON.parse(row.report);
+    }
     prerequisiteReport(id){
       const row=this.sql('SELECT stage,issues FROM test_prerequisites WHERE id=?').get(id);
       if(!row)return;
@@ -1786,8 +1795,13 @@ export function createStore(directory,allMask,roots={},presentJobs){
         this.recordChanges(current,protectedReport);
         if(state==='failed'&&firstScriptWait)this.sql("UPDATE test_entries SET context=json_set(context,'$.firstScriptWait',json(?)) WHERE id=?")
           .run(JSON.stringify(firstScriptWait),id);
-        if(state==='stale'&&inputChanges)this.sql("UPDATE test_entries SET context=json_set(context,'$.inputChanges',json(?)) WHERE id=?")
-          .run(JSON.stringify(inputChanges),id);
+        if(state==='stale'&&inputChanges){
+          // Do not manufacture a test entry for a run rejected before armTest.
+          if(inputChanges.stage==='before-test')this.sql('INSERT INTO test_input_changes VALUES(?,?)')
+            .run(id,JSON.stringify(inputChanges));
+          else this.sql("UPDATE test_entries SET context=json_set(context,'$.inputChanges',json(?)) WHERE id=?")
+            .run(JSON.stringify(inputChanges),id);
+        }
         if(state==='stale'&&entryChange)this.sql('INSERT INTO test_entry_changes VALUES(?,?,?)')
           .run(id,entryChange.path,entryChange.observed);
         if((state==='stale'||state==='failed')&&prerequisites)this.sql('INSERT INTO test_prerequisites VALUES(?,?,?)')

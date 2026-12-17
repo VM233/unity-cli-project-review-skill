@@ -21,7 +21,7 @@ import {testNotices,casePlan} from './queue/test-notices.mjs';
 import {heldView,holdSnapshot,holdMessage,reportProgress} from './queue/hold-progress.mjs';
 import {repairSource,finishRepairs} from './queue/migration-repair.mjs';
 import {readManifest,captureManifest,manifestIssue} from './queue/verification-inputs.mjs';
-import {assemblyRevision,checkPlayRequest,inputRevision,inputTrace,inputChanges} from './queue/test-inputs.mjs';
+import {assemblyRevision,checkPlayRequest,inputRevision,inputTrace,inputChanges,beforeTestChanges} from './queue/test-inputs.mjs';
 import {EventEmitter} from 'node:events';
 import {createUnityCliClient,UnityCliClient,UnityCliError} from './unity-cli-client.mjs';
 
@@ -6446,6 +6446,7 @@ test('entry review rejects a different script inside a matching full stamp befor
   assert.equal(db.read(id).state,'stale',db.read(id).reason);
   assert.match(db.read(id).reason,/during compilation/);
   assert.equal(db.testEntry(id),undefined);
+  assert.deepEqual(api.info(db,db.read(id)).inputChanges.categories,['script']);
 });
 
 for(const kind of ['script','suite'])test('changed queued entry reports both hashes only to the owner before dispatch: '+kind,async t=>{
@@ -8540,10 +8541,16 @@ test('input traces use existing reads and ignore Git, docs, generated asset meta
     {side:'left',path:'Assets/New.json',change:'added'},
     {side:'left',path:'Assets/Old.json',change:'removed'}
   ]);
+  const initial=beforeTestChanges(pair,null,before,after,null);
+  assert.deepEqual(initial.categories,['metadata','sources']);
+  assert.deepEqual(initial.changes,diff.changes);
   const limited=inputTrace();
   limited.chars=2097152;
   run([pair.left],limited);
   assert.deepEqual(inputChanges(pair,null,before,limited),{stage:'restore',count:0,changes:[],truncated:true});
+  assert.deepEqual(beforeTestChanges(pair,null,before,limited,null),
+    {stage:'before-test',categories:['metadata','sources'],count:0,changes:[],truncated:true});
+  assert.equal(opens,4);
 });
 
 test('initialization diagnostics compare project metadata independently of the test script without changing revision bytes',t=>{
@@ -8624,6 +8631,54 @@ function patchPair(t,paired=false,options={}){
   const publish=()=>api.work(db,parent,token,request,runtime);
   return {...ctx,parent,submit,spec,publish};
 }
+
+for(const mode of ['entry','timestamp','failed-compile'])test('after-patch keeps private pre-test drift without arming: '+mode,async t=>{
+  const {api,db,submit,parent,publish,spec,runtime,files,projects}=patchPair(t);
+  spec.file=path.join(projects.left,'Tools','Suite.mjs');
+  const scene=path.join(projects.right,'Assets','Keep.unity');
+  files.set(spec.file,'old');
+  files.set(scene,'unchanged');
+  t.mock.method(fs,'statSync',file=>({size:files.get(file).length}));
+  const id=submit({version:api.services.entryRevision(spec)});
+  await publish();
+  assert.equal(db.read(parent).state,'succeeded');
+  let scans=0,mtimeNs=1n,compiled=false;
+  const stat=fs.lstatSync;
+  t.mock.method(fs,'lstatSync',(file,...args)=>file===scene?
+    {...stat(file,...args),mtimeNs}:stat(file,...args));
+  t.mock.method(fs,'opendirSync',dir=>{
+    let next=dir===path.dirname(scene);
+    if(next)scans++;
+    return {closeSync(){},readSync(){
+      if(!next)return null;
+      next=false;
+      return {name:'Keep.unity',isSymbolicLink:()=>false,isDirectory:()=>false};
+    }};
+  });
+  const entry=mode!=='timestamp';
+  await api.work(db,id,token,spec,{...runtime,revision:api.services.revision,
+    async compile(mask){
+      assert.equal(mask,1);
+      compiled=true;
+      if(entry)files.set(spec.file,'new');
+      else mtimeNs++;
+      return {code:mode==='failed-compile'?1:0};
+    },
+    async execute(){assert.fail('changed inputs reached the test');}
+  });
+  const row=db.read(id),info=api.info(db,row);
+  assert.equal(row.state,'stale',row.reason);
+  assert.equal(compiled,true);
+  assert.equal(scans,2);
+  assert.equal(info.testStage,'not-armed');
+  assert.equal(db.testEntry(id),undefined);
+  assert.doesNotMatch(row.reason,/Suite|Keep/);
+  assert.equal(api.info(db,{...row,owner:'other'}).inputChanges,undefined);
+  assert.equal(api.info(db,row,false).inputChanges,undefined);
+  assert.deepEqual(info.inputChanges,{stage:'before-test',count:1,truncated:false,
+    categories:[entry?'script':'metadata'],changes:[entry?{side:'left',path:'Tools/Suite.mjs',change:'script'}:
+      {side:'right',path:'Assets/Keep.unity',change:'mtime'}]});
+});
 
 for(const when of ['queued','published','history','paired'])test('after-patch binds the exact publication and compiles before testing: '+when,async t=>{
   const {api,db,submit,parent,publish,spec,runtime,files,projects}=patchPair(t,when==='paired');

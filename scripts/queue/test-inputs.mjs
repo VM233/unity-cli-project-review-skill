@@ -44,6 +44,19 @@ export function inputChanges(roots,file,before,after){
   return {stage:'restore',changes,count,truncated:before.truncated||after.truncated||count>changes.length};
 }
 
+// A separate entry read can see the approved revision between two scans
+// of the same unapproved bytes. Report that mismatch even in this case.
+export function beforeTestChanges(roots,file,before,after,approved){
+  const from=file&&after.entry&&after.entry!==approved&&before.entry===after.entry?
+    {...before,entry:approved}:before;
+  const report=inputChanges(roots,file,from,after);
+  const categories=[];
+  if(file&&from.entry!==after.entry)categories.push('script');
+  if(before.metadata!==after.metadata)categories.push('metadata');
+  if(before.sources!==after.sources)categories.push('sources');
+  return {...report,stage:'before-test',categories:categories.length?categories:['unclassified']};
+}
+
 function addContent(hash,name,expected,buffer,individual,project){
   const fd=fs.openSync(name,'r');
   try{
@@ -143,7 +156,13 @@ export function inputRevision(roots,spec,shared){
     if(contacts)shared.sourceNames.set(root,contacts);
   }
   if(metadata)shared.metadata=metadata.digest('hex');
-  return hash.digest('hex')+'.'+sources.digest('hex');
+  const sourceStamp=sources.digest('hex');
+  if(trace){
+    // Retain the two independent digests even beyond the inventory cap.
+    trace.metadata=shared.metadata;
+    trace.sources=sourceStamp;
+  }
+  return hash.digest('hex')+'.'+sourceStamp;
 }
 
 // The Editor's import/compilation counters can survive a normal Play reload.

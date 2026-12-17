@@ -24,7 +24,7 @@ import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindo
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
 import {startEvidence,finishEvidence,scriptWaitMonitor,scriptWaitDiagnostic} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
-import {inputTrace,inputChanges} from './test-inputs.mjs';
+import {inputTrace,inputChanges,beforeTestChanges} from './test-inputs.mjs';
 import {caseEvidence,waitReportStage,caseWaitSource,caseWaitReport} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems} from './case-retry.mjs';
 import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,requestedListener,caseListener,warnRisks} from './test-notices.mjs';
@@ -450,7 +450,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       entryGuard:['queued','waiting'].includes(row.state)?db.entryGuard(row.id):undefined,
       entryReview:row.owner===owner&&row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(row.id):undefined,
       entryChange:ownTest&&row.state==='stale'?db.entryChange(row.id):undefined,
-      inputChanges:ownTest&&row.state==='stale'?entry?.inputChanges:undefined,
+      inputChanges:ownTest&&row.state==='stale'?(entry?.inputChanges??db.beforeTestChanges(row.id)):undefined,
       prerequisites:details&&row.owner===owner&&['stale','failed'].includes(row.state)?db.prerequisiteReport(row.id):undefined,
       protectedChanges:details&&row.owner===owner&&(link?.allowed||afterPatch)&&['stale','review'].includes(row.state)?
         db.protectedChanges(row.id):undefined,
@@ -693,7 +693,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         .map(role=>[role,compileStamp(role,content)]));
       const changed=(versions,mask,content=true)=>roles.find(role=>
         (masks[role]&mask)&&versions[role]!==compileStamp(role,content));
-      let before,loaded,link,protection,edited,repairInputs,reusing,adopted=0;
+      let before,loaded,link,protection,edited,repairInputs,reusing,admissionTrace,adopted=0;
       function sameAssembly(parts){
         if(!reusing)return true;
         try{
@@ -833,8 +833,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const prerequisites=blockedInputs?{stage:'admission',issues:blockedInputs.privateIssues??blockedInputs.issues}:undefined;
         // Derive linked compile stamps from this scan. With dirty products
         // there is no joint version yet. Check the exact roles independently.
-        const admission=link&&!blockedInputs?{perRoot:new Map(roles.filter(role=>link.mask&masks[role])
-          .map(role=>[roots[role],{}]))}:undefined;
+        const admission=spec.test&&!blockedInputs?{trace:inputTrace(),perRoot:link?
+          new Map(roles.filter(role=>link.mask&masks[role]).map(role=>[roots[role],{}])):undefined}:undefined;
         if(!blockedInputs)version=runtime.revision(spec,admission);
         const observed=spec.test?entryRevision(spec):version;
         if(spec.kind!=='compile'&&job.version!==observed){
@@ -851,7 +851,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             prerequisites,protectedReport:checkProtected(job.mask,protection,'admission').protectedReport},['checking']);
           return;
         }
-        const observedVersion=role=>admission?.perRoot.get(roots[role])?.version??compileStamp(role,true);
+        const observedVersion=role=>admission?.perRoot?.get(roots[role])?.version??compileStamp(role,true);
         adopted=0;
         if(protection){
           const {conflict,protectedReport,proposal}=checkProtected(job.mask,protection,'admission',spec.latest?id:undefined,db);
@@ -917,7 +917,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             '. Test not started.'},['checking']);
           return;
         }
-        if(!blockedInputs)break;
+        if(!blockedInputs){
+          admissionTrace=admission?.trace;
+          break;
+        }
         const mask=preparation.scope(spec,link,blockedInputs.issues);
         const plan=db.preparation(id);
         const priorIssues=plan?.phase==='rechecking'&&JSON.parse(plan.issues);
@@ -1342,11 +1345,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           // entry read straddled a save and temporarily saw approved bytes.
           const versionChanged=!prerequisitesChanged&&(build||spec.test)&&
             (runtime.revision(spec,shared)!==version||shared?.trace.entry&&shared.trace.entry!==job.version);
+          const changes=versionChanged&&admissionTrace?
+            beforeTestChanges(roots,spec.file,admissionTrace,shared.trace,job.version):undefined;
+          admissionTrace=undefined;
           const {conflict,protectedReport}=checkProtected(job.mask,protection,'before-test');
           if(conflict||prerequisitesChanged||versionChanged){
             const reason=conflict||(prerequisitesChanged?'Test prerequisites changed during compilation':
               'Inputs changed during compilation');
-            db.complete(id,'stale',{code:1,reason:reason+'.'+(prerequisitesChanged?.detail??'')+' Test not started.',protectedReport,
+            db.complete(id,'stale',{code:1,reason:reason+'.'+(prerequisitesChanged?.detail??'')+' Test not started.',protectedReport,inputChanges:changes,
               prerequisites:prerequisitesChanged&&{stage:'before-test',issues:prerequisitesChanged.privateIssues??prerequisitesChanged.issues}});
             return;
           }
@@ -1489,7 +1495,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(sites?.length)outcome.reason=[...sites.map(failureMessage),outcome.reason].filter(Boolean).join(' ');
       }
       const observed=loaded&&loadedRevision(await testCounters());
-      const restoredInputs=baseline?{trace:inputTrace()}:undefined;
+      // When compilation failed, the final read is still a pre-test comparison.
+      const restoredInputs=baseline||admissionTrace?{trace:inputTrace()}:undefined;
       const after=runtime.revision(spec,restoredInputs);
       const assemblies=budget.guard&&runtime.assemblies(job.mask);
       const pending=pendingSources(version,after);
@@ -1502,7 +1509,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(budget.guard&&assemblies!==budget.guard.assemblies)drift.push('script assemblies');
       if(budget.guard&&db.window(id)?.pending===2)drift.push('pre-Play or release version check');
       if(outcome.stale||drift.length){
-        const changes=after!==version&&baseline?inputChanges(roots,spec.file,baseline,restoredInputs.trace):undefined;
+        const changes=after===version||!restoredInputs?undefined:baseline?
+          inputChanges(roots,spec.file,baseline,restoredInputs.trace):
+          beforeTestChanges(roots,spec.file,admissionTrace,restoredInputs.trace,job.version);
         if(changes?.changes.some(c=>c.change==='script'))drift.push('test entry script');
         db.complete(id,'stale',{...outcome,pending,protectedReport,inputChanges:changes,code:1,reason:'Inputs changed while the Editor was in use ('+
           (drift.join(', ')||'compile')+'). Discard measurements.'});
