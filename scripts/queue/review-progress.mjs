@@ -41,11 +41,22 @@ export function finishFailure(db,row,roles,who,link){
   if(parent)return listenerFailureAdvice(db,parent,roles,db.listener(parent.id),db.hasLiveProcess(parent));
 }
 
+const requestAge=(since,now)=>Number.isSafeInteger(since)?Math.max(0,now-since):null;
+
+// Use the same inbox and age threshold as files pending. Keep anonymous
+// progress private even when stderr is merged into the terminal transcript.
+export function sectionReminder(items,now=Date.now()){
+  if(!items?.length)return '';
+  const long=items.filter(r=>requestAge(r.pendingSince,now)>=delay).length;
+  return items.length+' pending file request'+(items.length===1?'':'s')+
+    (long?' ('+long+' waiting at least 5 min)':'')+'. Inspect with files pending.';
+}
+
 export function pendingSections(db,who,sides,now=Date.now()){
   const pending=incomingSections(db,who,sides,now)
     .map(({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision,pendingSince})=>{
       // An owner's earlier expiry may cap the lifetime. It cannot date the request.
-      const pendingMs=Number.isSafeInteger(pendingSince)?Math.max(0,now-pendingSince):null;
+      const pendingMs=requestAge(pendingSince,now);
       return {id,side,path,selection,route,tag,requester,anchored,existing,expires,revision,pendingSince,
         pendingMs,longPending:pendingMs>=delay||undefined,inspect:['files','check',side,path]};
     });

@@ -11,14 +11,14 @@ import {createRuntime} from './runtime.mjs';
 import {idleMemory} from './idle-memory.mjs';
 import {handoff} from './handoff.mjs';
 import {resolveReview} from './review-resolution.mjs';
-import {reviewView,reviews,watchMine,watchFiles,acknowledge,pendingSections,fileWaits,finishFailure} from './review-progress.mjs';
+import {reviewView,reviews,watchMine,watchFiles,acknowledge,pendingSections,fileWaits,finishFailure,sectionReminder} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor} from './file-claims.mjs';
 import {toolActivity,warnToolActivity,warnToolPlans} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
-import {checkPendingFiles,inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
+import {checkPendingFiles,incomingSections,inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,testProgressSnapshot,testProgressMessage} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
@@ -250,6 +250,21 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
   function requestsForMe(db,mask=masks[defaultScope]){
     return pendingSections(db,owner,roles.filter(role=>masks[role]&mask));
+  }
+  // Do not hold a database snapshot across terminal I/O or append private
+  // requests to anyone's progress row. No extra scheduler or Git scan.
+  function printProgress(store,query,missing){
+    let reminder;
+    const read=db=>{
+      const report=query(db),now=Date.now();
+      reminder=sectionReminder(incomingSections(db,owner,roles,now),now);
+      return report;
+    };
+    const report=store?read(store):Queue.snapshot(read);
+    if(missing&&!report?.seq)throw Error(missing);
+    print(report);
+    if(reminder)console.error(reminder);
+    return 0;
   }
   function warnNotices(list,reported=new Set()){
     for(const notice of list??[]){
@@ -1663,6 +1678,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(progress!==last||now>=nextTiming&&activity){
         const times=summary.compilers.filter(c=>c.timing).map(c=>c.side+' '+compilerDurations(c.timing));
         if(activity?.freePhysicalMiB!=null)times.push('physical-free='+activity.freePhysicalMiB+'MiB');
+        const reminder=sectionReminder(summary.sectionRequests);
+        if(reminder)times.push(reminder);
         console.error('Editor queue',id,progress.trim(),...times);
         last=progress;
         nextTiming=now+15000;
@@ -1832,17 +1849,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(args.length)view.load=caseLoad(db,id,binding,args.slice(1),scopeName,verificationInfo,view.partial);
         return view;
       };
-      const report=store?query(store):Queue.snapshot(query);
-      if(!report?.seq)throw Error('Missing original case ticket.');
-      print(report);
-      return 0;
+      return printProgress(store,query,'Missing original case ticket.');
     }
     if(action==='notices'&&id==='--tests'){
       const scope=args[0]??defaultScope;
       if(args.length>1||!Object.hasOwn(masks,scope))throw Error('Use notices --tests [scope].');
-      const query=db=>testNotices(db,roles.filter(r=>masks[r]&masks[scope]),owner);
-      print(store?query(store):Queue.snapshot(query));
-      return 0;
+      return printProgress(store,db=>testNotices(db,roles.filter(r=>masks[r]&masks[scope]),owner));
     }
     if(action==='notices'){
       if(args.length||!Object.hasOwn(masks,id??defaultScope))throw Error('Use notices [scope].');
@@ -1899,15 +1911,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     if(action==='reviews'&&id!=='ack'){
       if(id!==undefined)throw Error('Use reviews or reviews ack <ticket>.');
-      const read=db=>reviews(db,roles,scopeName,owner);
-      print(store?read(store):Queue.snapshot(read));
-      return 0;
+      return printProgress(store,db=>reviews(db,roles,scopeName,owner));
     }
     if(action==='holds'){
       if(id!==undefined)throw Error('Use holds to inspect open edit batches, active tests and their direct waiters.');
-      const read=db=>holdSnapshot(db,scopeName);
-      print(store?read(store):Queue.snapshot(read));
-      return 0;
+      return printProgress(store,db=>holdSnapshot(db,scopeName));
     }
     if(action==='publish'&&id==='scan'){
       const result=await scanPublication(roots,args,undefined,plan=>store?

@@ -448,6 +448,59 @@ for(const phase of ['running','finishing'])test('pending file requests can end j
   assert.equal(log[2].state,phase);
 });
 
+test('long script progress reminds the recipient across sides without changing any result or publishing a path',async t=>{
+  const {db,api,id,next,advance}=fixture(t);
+  assert.ok(db.register(next,token));
+  db.sql("UPDATE jobs SET state='running',kind='script',mask=2 WHERE id=?").run(id);
+  db.armTest(id,token,null,{casePlan:{entry:'Tools/Runner.mjs',keys:['a','b'],cases:{}}});
+  const expires=Date.now()+900000,log=[],errors=[];
+  t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
+  t.mock.method(console,'error',(...args)=>errors.push(args.join(' ')));
+  const ask=(key,since)=>{
+    const file='Assets/Private'+key+'.cs',lower=file.toLowerCase();
+    const r={id:key,side:'one',path:file,requester:'another',selection:'12',state:'pending',pendingSince:since,
+      owners:[{owner,tag:'unit',seq:null,expires}],accepted:[],expires};
+    db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run('one',lower,file,owner,'unit',expires);
+    db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(key,'one',lower,r.requester,expires,JSON.stringify(r));
+  };
+  const commands=[['holds'],['reviews'],['cases',id],['notices','--tests']];
+  const read=async()=>{
+    const writes=()=>db.sql('SELECT total_changes() AS n').get().n,before=writes();
+    for(const args of commands)assert.equal(await api.main(args,db),0);
+    assert.equal(writes(),before);
+    return log.splice(0);
+  };
+  const original=await read();
+  assert.equal(original[0][0].testProgress.stage,'armed');
+  assert.deepEqual(errors,[]);
+  ask('first',Date.now()-300000);
+  ask('second',Date.now());
+  assert.deepEqual(await read(),original);
+  assert.equal(errors.length,commands.length);
+  for(const message of errors){
+    assert.match(message,/2 pending file requests.*1.*5 min.*files pending/);
+    assert.doesNotMatch(message,/Private|another|first|second|unit|\.cs/);
+  }
+  errors.length=0;
+  const live=api.main(['wait',id,'5'],db);
+  advance(5000);
+  assert.equal(await live,3);
+  assert.equal(log.pop().state,'running');
+  const progress=errors.find(line=>line.startsWith('Editor queue '+id+' running'));
+  assert.match(progress,/cases=0\/2.*2 pending file requests.*files pending/);
+  assert.doesNotMatch(progress,/Private|another|first|second|unit|\.cs/);
+  errors.length=0;
+  db.sql("UPDATE file_sections SET body=json_set(body,'$.state','accepted') WHERE id=?").run('first');
+  assert.deepEqual(await read(),original);
+  assert.equal(errors.length,commands.length);
+  assert.ok(errors.every(s=>s.includes('1 pending file request')&&!s.includes('5 min')));
+  advance(900001);
+  errors.length=0;
+  assert.deepEqual(await read(),original);
+  assert.deepEqual(errors,[]);
+  assert.equal(db.read(id).state,'running');
+});
+
 test('a single ticket status reads only the active recipient inbox once',async t=>{
   const {db,api,id}=fixture(t);
   const expires=Date.now()+60000,outputs=[];
@@ -510,6 +563,9 @@ test('group watch surfaces the current inbox across a run of tickets: '+mode,asy
   }else assert.equal(result.sectionRequests,undefined);
   assert.deepEqual(db.list(),original);
   assert.deepEqual(errors,[]);
+  assert.equal(await api.main(['holds'],db),0);
+  assert.equal(errors.some(line=>line.includes('files pending')),notify);
+  errors.length=0;
   for(const args of [[],['--recent'],[id],[next]]){
     await api.main(['status',...args],db);
     const rows=[log.pop()].flat(),shown=rows.filter(r=>r.sectionRequests);
