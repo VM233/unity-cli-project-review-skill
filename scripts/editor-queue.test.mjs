@@ -5381,7 +5381,7 @@ test('an unmarked project runs a test exclusively without claiming manual refres
   assert.equal(db.window(id).loaded,null);
 });
 
-function pairedTail(t){
+function pairedTail(t,watch){
   const ctx=fixture(t,true),{db,api,runtime,projects,create}=ctx;
   const id=create('script');
   const previous=process.env.UNITY_QUEUE_TEST_INPUTS;
@@ -5391,7 +5391,7 @@ function pairedTail(t){
   });
   const guard=JSON.stringify({roots:Object.values(projects),mask:3});
   process.env.UNITY_QUEUE_TEST_INPUTS=guard;
-  const spec={kind:'script',mask:3,test:true,build:1,allowHost:true,release:'right'};
+  const spec={kind:'script',mask:3,test:true,build:1,allowHost:true,release:'right',watch};
   const editors=[{...ready,side:'left',dirty:false,scene:'main'},
     {...ready,side:'right',dirty:false,scene:'host',pid:5,playing:true,idleHost:true}];
   const versions=['left-v1','right-v1'];
@@ -5476,21 +5476,31 @@ for(const problem of ['busy','stopped','dirty','pid','source','reload'])test('re
 });
 
 function editorLog(t,name,initial){
-  let content=Buffer.from(initial),inode=1n;
+  const files=new Map(),handles=new Map();
   t.mock.method(fs,'lstatSync',()=>({isSymbolicLink:()=>false,isFile:()=>true}));
   t.mock.method(fs,'openSync',file=>{
-    if(path.basename(file)!==name)throw Error('Unavailable');
-    return 42;
+    const fd=files.get(path.basename(file));
+    if(!fd)throw Error('Unavailable');
+    return fd;
   });
   t.mock.method(fs,'closeSync',()=>{});
-  t.mock.method(fs,'fstatSync',(_fd,opts)=>({isFile:()=>true,ino:inode,dev:1n,birthtimeNs:1n,
-    size:opts?.bigint?BigInt(content.length):content.length}));
-  t.mock.method(fs,'readSync',(_fd,buf,offset,n,at)=>content.copy(buf,offset,at,at+n));
-  return {
-    append(text){content=Buffer.concat([content,Buffer.from(text)]);},
-    rotate(){inode++;},
-    truncate(){content=Buffer.from('new log\n');}
-  };
+  t.mock.method(fs,'fstatSync',(fd,opts)=>{
+    const {content,inode}=handles.get(fd);
+    return {isFile:()=>true,ino:inode,dev:1n,birthtimeNs:1n,size:opts?.bigint?BigInt(content.length):content.length};
+  });
+  t.mock.method(fs,'readSync',(fd,buf,offset,n,at)=>handles.get(fd).content.copy(buf,offset,at,at+n));
+  function add(name,initial){
+    const fd=42+files.size,state={content:Buffer.from(initial),inode:BigInt(fd)};
+    files.set(name,fd);
+    handles.set(fd,state);
+    return {
+      add,
+      append(text){state.content=Buffer.concat([state.content,Buffer.from(text)]);},
+      rotate(){state.inode+=100n;},
+      truncate(){state.content=Buffer.from('new log\n');}
+    };
+  }
+  return add(name,initial);
 }
 
 const burstHeader='[Package Manager] Connected to IPC stream "Upm-4"\n';
@@ -7313,7 +7323,7 @@ const waitSpec={kind:'script',mask:1,test:true,watch:{project:'[ForcedWait]'},ar
 test('script wait survives stderr truncation, log gap and a later cleanup exception without changing the verdict',async t=>{
   const {db,api,runtime}=fixture(t),spec=waitSpec;
   const id=db.create({...spec,token,version:null});
-  editorLog(t,'Editor.log','preexisting\n');
+  editorLog(t,'Editor.log',burstHeader+domainLog(path.resolve('single-project-fixture'))+'preexisting\n');
   const proc=createRuntime({primary:process.cwd()});
   runtime.execute=async(_,ticket,proof,child,budget)=>{
     db.recordStartup(id,{phase:'runtime',side:'project',exception:'NullReferenceException',offset:8,
@@ -7374,7 +7384,7 @@ test('script wait uses only a matching fresh failed stage: '+mode,async t=>{
 for(const [code,expected] of [[0,'succeeded'],[75,'review'],[1,'stale']])
 test('script wait never overrides '+expected,async t=>{
   const {db,api,runtime,create}=fixture(t),id=create('script');
-  const log=editorLog(t,'Editor.log','start\n');
+  const log=editorLog(t,'Editor.log',burstHeader+domainLog(path.resolve('single-project-fixture'))+'start\n');
   runtime.execute=async(_,ticket,proof,child,budget)=>{
     budget.onScriptError('two '+waitLine);
     log.append('exit\n');
@@ -7404,10 +7414,67 @@ test('script wait legacy display needs an announced case and a complete retained
   assert.equal(view().scriptWait,undefined);
 });
 
+for(const mode of ['cli wait','editor wait','clean','silent','rotation','partial','ambiguous','wrong pid',
+  'wrong project','wrong argument','long session','unproven','script error'])
+test('marker watch binds only the current Editor log: '+mode,async t=>{
+  const {api,db,runtime,root,create}=fixture(t),id=create('script');
+  const name=mode==='editor wait'?'Editor.log':'EditorCli.log';
+  const other=name==='Editor.log'?'EditorCli.log':'Editor.log';
+  const header=mode==='wrong pid'?burstHeader.replace('Upm-4','Upm-40'):burstHeader;
+  const launch='COMMAND LINE ARGUMENTS:\r\nUnity.exe\r\n-projectpath\r\n'+root+'\r\n-logFile\r\n'+
+    path.join(root,'Logs',mode==='wrong argument'?other:name)+'\r\nSuccessfully changed project path to: '+root+'\r\n';
+  const initial=(['long session','wrong argument'].includes(mode)?launch:'')+header+
+    (['long session','unproven'].includes(mode)?'old\n':domainLog(mode==='wrong project'?root+'2':root))+
+    '[ForcedWait] prior run\n'+(mode==='partial'?'[Forced':'');
+  const active=editorLog(t,name,initial);
+  const old=active.add(other,(mode==='ambiguous'?burstHeader:burstHeader.replace('Upm-4','Upm-8'))+domainLog(root));
+  runtime.execute=async(_,ticket,proof,child,budget)=>{
+    if(mode==='rotation')active.rotate();
+    if(mode==='clean')active.append('normal\n');
+    else if(mode==='partial')active.append('Wait] previous line\n');
+    else if(mode!=='silent')active.append(waitLine+'\n');
+    old.append(mode==='clean'||mode==='partial'?waitLine+'\n':'unrelated\n');
+    if(mode==='script error')budget.onScriptError('two '+waitLine);
+    return {code:mode==='script error'?1:0};
+  };
+  await api.work(db,id,token,waitSpec,runtime);
+  const view=api.info(db,db.read(id)),[proof]=view.evidence;
+  const unbound=['ambiguous','wrong pid','wrong project','wrong argument','unproven'].includes(mode);
+  const clear=['clean','partial'].includes(mode);
+  assert.equal(proof.file,unbound?null:name);
+  assert.equal(proof.state,clear?'clear':unbound||['silent','rotation'].includes(mode)?'incomplete':'observed');
+  assert.equal(view.state,clear?'succeeded':'failed',view.reason);
+  assert.equal(view.scriptExitCode,mode==='script error'?1:0);
+  if(proof.state==='observed'){
+    assert.equal(proof.matches,1);
+    assert.equal(proof.offset,Buffer.byteLength(initial));
+  }
+  if(mode==='script error')assert.equal(view.scriptWait.key,'two');
+  if(mode==='long session')assert.equal(view.burst[0].state,'unavailable');
+});
+
+for(const wait of [true,false])test('early release seals the CLI log watch at handoff: '+wait,async t=>{
+  const {db,runtime,id,projects,release,run}=pairedTail(t,{right:'[ForcedWait]'});
+  const log=editorLog(t,'EditorCli.log',burstHeader.replace('Upm-4','Upm-5')+domainLog(projects.right));
+  runtime.execute=async(_spec,_id,_proof,child)=>{
+    child(process.pid);
+    log.append(wait?waitLine+'\n':'done\n');
+    await release();
+    log.append(waitLine+'\n');
+    return {code:0};
+  };
+  await run();
+  const {evidence}=db.testReport(id);
+  assert.equal(evidence.length,1);
+  assert.equal(evidence[0].file,'EditorCli.log');
+  assert.equal(evidence[0].matches,wait?1:0);
+  assert.equal(db.read(id).state,wait?'failed':'succeeded',db.read(id).reason);
+});
+
 for(const sample of ['four','clean','rotate','truncate','absent'])test('script exit and fresh Editor log evidence remain distinct: '+sample,async t=>{
   const {db,api,runtime,create}=fixture(t);
   const id=create('script');
-  const log=editorLog(t,'Editor.log','[ForcedWait] before this ticket\n');
+  const log=editorLog(t,'Editor.log',burstHeader+domainLog(path.resolve('single-project-fixture'))+'[ForcedWait] before this ticket\n');
   runtime.execute=async()=>{
     const lines=sample==='four'?'x'.repeat(65530)+'\n'+'[ForcedWait] wait\r\n'.repeat(4):'stack text [ForcedWait] ignored\n';
     if(sample!=='absent')log.append(lines);

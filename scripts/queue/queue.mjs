@@ -28,7 +28,7 @@ import {inputTrace,inputChanges} from './test-inputs.mjs';
 import {caseEvidence,waitReportStage} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems} from './case-retry.mjs';
 import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
-import {burstPreflight,burstSince,burstMessage,testBoundary as checkBoundary} from './burst-evidence.mjs';
+import {editorPreflight,burstSince,burstMessage,testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
 import {compilerActivity,compilerActivityLabel} from './compile-budget.mjs';
@@ -1191,10 +1191,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             // A preceding ticket may have loaded broken Burst direct calls.
             // up_to_date cannot clear that failure. Do not arm a script on it.
             let first;
+            const bindings=new Map();
             for(const editor of before){
               const {side}=editor,root=roots[side];
               if(!root||!(masks[side]&job.mask))continue;
-              const result=burstPreflight(root,editor);
+              const {burst:result,binding:log}=editorPreflight(root,editor,spec.watch?.[side]);
+              if(log)bindings.set(side,log);
               db.recordBurst(id,result?.report??{side,stage:'before-test',state:'unavailable'});
               if(!result)continue;
               if(result.report.state==='observed')first??=result.report;
@@ -1209,7 +1211,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               budget.guard.burst=burst;
               if(plan)plan.burst=burst;
             }
-            logs=Object.entries(spec.watch??{}).map(([side,marker])=>startEvidence(roots[side],side,marker));
+            logs=Object.entries(spec.watch??{}).map(([side,marker])=>
+              startEvidence(roots[side],side,marker,bindings.get(side)?.name??null,bindings.get(side)));
             if(plan)plan.log=logs.find(log=>log.side===plan.side);
             // Use the actual final observation, never submission-time
             // assumptions about a listener. No additional CLI round trip.

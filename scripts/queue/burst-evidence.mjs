@@ -14,12 +14,35 @@ function bytes(fd,offset,size){
   return data.toString('latin1');
 }
 
-function latestDomain(root,side,pid,name){
+// Inspect only the startup argument block. Never open an arbitrary location
+// from a log line: the two project-local filenames are the entire allowlist.
+function logArguments(header,root,name){
+  const block=/^COMMAND LINE ARGUMENTS:\r?\n([\s\S]*?)^Successfully changed project path to:/m.exec(header);
+  if(!block)return {};
+  const args=Buffer.from(block[1],'latin1').toString('utf8').split(/\r?\n/);
+  let project=false,log=false;
+  for(const [i,key] of args.entries()){
+    if(!/^-(?:projectpath|logfile)$/i.test(key))continue;
+    const value=args[i+1]?.replace(/^"(.*)"$/,'$1');
+    if(!value||!path.isAbsolute(value))return {conflict:true};
+    if(key.toLowerCase()==='-projectpath'){
+      if(project||path.relative(root,value)!=='')return {conflict:true};
+      project=true;
+    }else{
+      if(log||path.relative(path.join(root,'Logs',name),value)!=='')return {conflict:true};
+      log=true;
+    }
+  }
+  return {explicit:project&&log};
+}
+
+function latestDomain(root,side,pid,name,matches){
   return withLog(root,name,(fd,end,identity)=>{
     const header=bytes(fd,0,Math.min(end,512*1024));
     const info=/^##utp:\{"type":"ProjectInfo",[^\r\n]{0,256}?"processId":(\d+),/m.exec(header);
     const upm=/^\[Package Manager\] Connected to IPC stream "Upm-(\d+)"/m.exec(header);
     if(!(info||upm)||info&&+info[1]!==pid||upm&&+upm[1]!==pid)return;
+    if(matches)matches.push({name,identity,offset:end,...boundary(fd,end),...logArguments(header,root,name)});
     const lower=Math.max(0,end-limit);
     for(let at=end;at>lower;){
       const start=Math.max(lower,at-chunk);
@@ -76,12 +99,12 @@ function inspect(root,start,stage,onStartup){
   return {side,file:name,stage,state:count?'observed':'clear',count,sites};
 }
 
-export function burstPreflight(root,{side,pid}){
-  if(!Number.isSafeInteger(pid)||pid<1)return;
-  const candidates=[];
+export function editorPreflight(root,{side,pid},marker){
+  if(!Number.isSafeInteger(pid)||pid<1)return {};
+  const candidates=[],matches=marker?[]:undefined;
   for(const name of ['Editor.log','EditorCli.log']){
     try{
-      const initial=latestDomain(root,side,pid,name);
+      const initial=latestDomain(root,side,pid,name,matches);
       if(!initial)continue;
       // Start the incremental read before the preflight ends. There is
       // no unobserved gap if a lazy compile logs another error now.
@@ -98,7 +121,14 @@ export function burstPreflight(root,{side,pid}){
       if(report)candidates.push({cursor,report});
     }catch{/* No trustworthy process/domain evidence for this file. */}
   }
-  if(candidates.length===1)return candidates[0];
+  const burst=candidates.length===1?candidates[0]:undefined;
+  // A watch needs an unambiguous process and project. A long session can
+  // outgrow the domain scan, but its explicit launch arguments still bind
+  // the log. Such a header alone never certifies a clean Burst domain.
+  const match=matches?.length===1?matches[0]:undefined;
+  const domain=match&&burst?.cursor.name===match.name&&burst.cursor.identity===match.identity;
+  const binding=match&&!match.conflict&&(domain||match.explicit)?match:undefined;
+  return {burst,binding};
 }
 
 export function burstSince(root,cursor,onStartup){

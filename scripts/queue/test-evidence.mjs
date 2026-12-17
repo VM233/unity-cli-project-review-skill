@@ -22,16 +22,24 @@ export function boundary(fd,offset){
   return {hash:createHash('sha256').update(buffer).digest('hex'),partial:n>0&&buffer[n-1]!==10};
 }
 
-export function startEvidence(root,side,marker,name='Editor.log'){
+export function startEvidence(root,side,marker,name='Editor.log',binding){
+  if(name===null)return {side,marker,name,missing:true,reason:'No unique log for the bound Editor and project.'};
   try{
-    return withLog(root,name,(fd,offset,identity)=>({side,marker,name,identity,offset,...boundary(fd,offset)}));
+    return withLog(root,name,(fd,offset,identity)=>{
+      // Burst can replay a partial line. A marker watch must instead start
+      // at the exact byte boundary just before dispatch, on that same file.
+      if(binding&&(binding.name!==name||binding.identity!==identity||offset<binding.offset||
+         boundary(fd,binding.offset).hash!==binding.hash))
+        return {side,marker,name,missing:true,reason:'Editor log changed during preflight.'};
+      return {side,marker,name,identity,offset,...boundary(fd,offset)};
+    });
   }catch{return {side,marker,name,missing:true};}
 }
 
 export function readLogDelta(root,start,onLine,limit=64*1024*1024,headBytes=192){
   const {side,marker,identity,offset,partial,hash}=start;
   const incomplete=reason=>({side,marker,state:'incomplete',reason});
-  if(start.missing)return incomplete('Editor log was unavailable at the start.');
+  if(start.missing)return incomplete(start.reason??'Editor log was unavailable at the start.');
   try{
     return withLog(root,start.name??'Editor.log',(fd,end,key)=>{
       if(key!==identity||end<offset||boundary(fd,offset).hash!==hash)
@@ -75,7 +83,7 @@ export function finishEvidence(root,start){
   const result=readLogDelta(root,start,message=>{
     if(message.startsWith(marker)&&(!message[marker.length]||/\s/.test(message[marker.length])))matches++;
   });
-  return {...result,file:start.name??'Editor.log',...(result.state==='clear'?{state:matches?'observed':'clear',matches}:{})};
+  return {...result,file:start.name===undefined?'Editor.log':start.name,...(result.state==='clear'?{state:matches?'observed':'clear',matches}:{})};
 }
 
 // Same grammar as the case rollup. An unstructured script needs an entire
@@ -122,7 +130,7 @@ export function scriptWaitMonitor({test,watch,args,casePlan}){
 // same ticket. A clipped tail cannot prove that this was the first failure.
 function retainedWait(db,id,evidence){
   const watches=evidence.filter(e=>e.marker==='[ForcedWait]');
-  if(watches.length!==1||watches[0].file)return;
+  if(watches.length!==1||Object.hasOwn(watches[0],'file'))return;
   const {output,errors}=db.result(id);
   const tail=(text='',limit)=>text.length<limit?text:text.slice((text.indexOf('\n')+1)||text.length);
   const args=tail(output??'',65536).split(/\r?\n/).filter(l=>l.startsWith('Start ')).map(l=>l.slice(6));
@@ -140,7 +148,7 @@ export function scriptWaitDiagnostic(db,row,entry,report,diagnostic){
   const label=source==='stderr-tail'?'Retained':'First';
   const gap=report.evidence.find(e=>e.side===side&&e.marker==='[ForcedWait]'&&e.state==='incomplete');
   const other=gap?.reason?diagnostic.reason?.replace(side+' '+gap.marker+' '+gap.reason,
-    side+' '+(gap.file??'Editor.log')+' check incomplete. '+gap.reason):diagnostic.reason;
+    side+' '+(gap.file===null?'log':gap.file??'Editor.log')+' check incomplete. '+gap.reason):diagnostic.reason;
   diagnostic.scriptWait=wait;
   diagnostic.reason=label+' script [ForcedWait] '+side+' '+key+(stage?' / '+stage:'')+' '+site+
     ' waited for '+operation+', elapsedMs='+elapsedMs+', request='+request+', detail='+detail+
