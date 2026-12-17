@@ -4826,7 +4826,7 @@ test('anonymous test progress reaches a real waiter and holds snapshot without d
   const output=[],warnings=[];
   t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
   t.mock.method(console,'error',(...s)=>warnings.push(s.join(' ')));
-  const expected={stage:'armed',completed:2,total:3,lastProgressAt:first};
+  const expected={stage:'reporting-cases',completed:2,total:3,lastProgressAt:first};
   const count=changes();
   db.db.exec('PRAGMA query_only=ON');
   t.mock.method(db,'testEntry',()=>assert.fail('Do not load a private entry into the waiter.'));
@@ -4867,7 +4867,12 @@ test('test progress counts only settled cases and never guesses the selection: '
   assert.equal(view().lastProgressAt,time);
   report(mode==='mismatch'?'privateC':'privateB');
   const total=['hint','manifest'].includes(mode)?2:null;
-  assert.deepEqual(view(),{stage:'armed',completed:2,total,lastProgressAt:now});
+  assert.deepEqual(view(),{stage:total?'cases-reported':'reporting-cases',completed:2,total,lastProgressAt:now});
+  const prior=view();
+  db.native(id,token,true);
+  assert.deepEqual(view(),{...prior,nativePending:true});
+  db.native(id,token,false);
+  assert.deepEqual(view(),prior);
   assert.throws(()=>boundary({total:3,completed:2}),/fixed positive|Only reportCase/);
   assert.equal(db.testEntry(id).privateValue,'not public');
   db.recordTest(id,1);
@@ -4894,8 +4899,8 @@ test('waiting shows new settled test progress in place, not private labels or a 
   });
   assert.equal(await api.main(['wait',waiting,'4'],db),130);
   assert.equal(progress.length,2);
-  assert.match(progress[0],/armed cases=52\/\? last-progress=/);
-  assert.match(progress[1],/armed cases=53\/\? last-progress=/);
+  assert.match(progress[0],/reporting-cases cases=52\/\? last-progress=/);
+  assert.match(progress[1],/reporting-cases cases=53\/\? last-progress=/);
   assert.doesNotMatch(progress.join(' '),/hidden|\.mjs|passed|PrivateSuite/);
   assert.equal(out.pop().state,'cancelled');
   assert.equal(db.read(id).state,'running');
@@ -4935,7 +4940,7 @@ test('explicit test boundary counters cannot renew, override evidence or fabrica
   assert.equal(changes(),count);
   assert.throws(()=>boundary({total:4,completed:1}),/nondecreasing/);
   assert.throws(()=>boundary({total:5,completed:3}),/fixed positive/);
-  assert.deepEqual(view(),{stage:'armed',completed:2,total:4,lastProgressAt:first});
+  assert.deepEqual(view(),{stage:'reporting-cases',completed:2,total:4,lastProgressAt:first});
   boundary({total:4,completed:4});
   assert.equal(view().lastProgressAt,now);
   assert.equal(db.sql('SELECT count(*) AS n FROM test_cases').get().n,0);
@@ -6119,6 +6124,85 @@ test('case exit rejects missing and unexpected reports even with a zero exit or 
   }
 });
 
+test('case load distinguishes script exit, restoration and the next overlapping grant under pressure',async t=>{
+  const {api,db,log,run,suite,runtime}=retryFixture(t);
+  const clock=Date.now();
+  let now=clock,free=5100,next,other,finished=false;
+  t.mock.method(Date,'now',()=>now);
+  t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>free*MiB);
+  t.mock.method(process,'availableMemory',()=>6000*MiB);
+  const inspect=runtime.inspectEditors;
+  runtime.inspectEditors=async(...args)=>{
+    if(finished){now=clock+4500;free=2410;}
+    return inspect(...args);
+  };
+  const row=await run(suite,publish=>{
+    now+=1000;
+    free=4200;
+    publish('alpha',true);
+    other=db.create({kind:'compile',mask:2,who:'independent',token,version:null});
+    next=db.create({kind:'migration',mask:3,who:'private-writer',token,version:null});
+    now+=1000;
+    free=2215;
+    publish('beta',true);
+    now+=500;
+    free=2300;
+    finished=true;
+    return {code:0};
+  });
+  assert.equal(row.state,'succeeded',row.reason);
+  const read=async()=>{
+    await api.main(['cases',row.id,'--load','alpha'],db);
+    return log.at(-1).load.memory;
+  };
+  const before=await read();
+  assert.equal(before.armed.availableMiB,5100);
+  assert.equal(before.caseSamples,2);
+  assert.equal(before.lowSamples,1);
+  assert.equal(before.minimumCaseMiB,2215);
+  assert.deepEqual(before.lastCase,{at:clock+2000,availableMiB:2215});
+  assert.deepEqual(before.scriptExit,{at:clock+2500,availableMiB:2300});
+  assert.deepEqual(before.released,{at:clock+4500,availableMiB:2410});
+  assert.equal(before.nextAdmission,undefined);
+  now+=1000;
+  assert.ok(db.register(other,token)&&db.claim(other,token)&&db.start(other,token,null));
+  assert.equal((await read()).nextAdmission,undefined);
+  now+=31000;
+  free=2452;
+  db.complete(other,'succeeded',{code:0});
+  assert.ok(db.register(next,token)&&db.claim(next,token)&&db.seal(next,token));
+  assert.ok(db.beginListener(next,token,{side:'right',pid:5,scene:'Assets/Test.unity'}));
+  db.db.exec('PRAGMA query_only=ON');
+  const view=await read();
+  assert.deepEqual(view.nextAdmission,{seq:db.read(next).seq,kind:'migration',editors:'both',
+    submittedBeforeRelease:true,gapMs:32000,at:now,availableMiB:2452});
+  assert.doesNotMatch(JSON.stringify(view),/private-writer|independent|Test\.unity|alpha|beta/);
+});
+
+test('case memory leaves missing counters and unknown exit times absent on interrupted or older tickets',async t=>{
+  const {api,db,log,run,suite}=retryFixture(t);
+  t.mock.method(process,'availableMemory',()=>{throw Error('counter offline');});
+  const row=await run(suite,publish=>{
+    publish('alpha',true);
+    return {interrupted:true,code:null};
+  });
+  assert.equal(row.state,'review');
+  const read=async()=>{
+    await api.main(['cases',row.id,'--load'],db);
+    return log.at(-1).load.memory;
+  };
+  const first=await read();
+  assert.equal(first.caseSamples,0);
+  assert.equal(first.minimumCaseMiB,null);
+  assert.equal(first.armed.availableMiB,null);
+  assert.equal(first.scriptExit,null);
+  assert.equal(first.released,null);
+  db.db.exec('DROP TABLE queue_memory; PRAGMA query_only=ON');
+  const old=await read();
+  assert.equal(old.caseSamples,0);
+  assert.equal(old.released,undefined);
+});
+
 test('case load separates submission, first report and restoration without double-counting independent reservations',async t=>{
   const {db,api,log,fail}=retryFixture(t);
   const added=[];
@@ -6257,6 +6341,7 @@ test('case load tolerates unavailable resource counters and prunes samples with 
   assert.equal(log.at(-1).load.observations[0].sample.availableMiB,null);
   db.sql('DELETE FROM jobs WHERE id=?').run(row.id);
   assert.equal(db.sql('SELECT COUNT(*) AS n FROM test_case_samples').get().n,0);
+  assert.equal(db.sql('SELECT COUNT(*) AS n FROM queue_memory').get().n,0);
 });
 
 for(const mode of ['same','new sources','new assemblies','new pid','lost proof','unexpected','missing','prior pruned'])

@@ -222,7 +222,8 @@ node $q --project $p progress $edit.id editing 3 7
 node $q --project $p progress $edit.id reviewing
 ```
 
-- 测试行看 `testProgress`。运行票的 `status <id>` 也有此字段，直接等待它的票看 `blockingTest` 和 `blockedBySeq`。`wait <本人票 id>` 在进度变化时向标准错误流提示，例如 `#42 armed cases=12/20 last-progress=…`。只显示汇总，不展开用例名、单项判定、路径、参数或文件登记。双端测试提前归还一端后，只有仍被该票阻塞的等待者继续看到它的进度。
+- 测试行看 `testProgress`。运行票的 `status <id>` 也有此字段，直接等待它的票看 `blockingTest` 和 `blockedBySeq`。`wait <本人票 id>` 在进度变化时向标准错误流提示，例如 `#42 reporting-cases cases=12/20 last-progress=…`。只显示汇总，不展开用例名、单项判定、路径、参数或文件登记。双端测试提前归还一端后，只有仍被该票阻塞的等待者继续看到它的进度。
+- `testProgress.stage` 区分已允许派工但尚无分项进度的 `armed`、已有分项进度的 `reporting-cases`、声明数量已报齐的 `cases-reported` 和已读到脚本退出码的 `script-exited`。原生任务仍待确认时另有 `nativePending=true`。进度不改变 `testStage` 的派工记录。报齐不代表通过、恢复完成或已交还 Editor。
 - `completed` 统计已收到的分项终态，含成功和失败。`total` 取本次完整选择或脚本明确提供的总数。缺少总数、出现清单外用例或完成数超出声明时显示 `null`，等待提示用 `?`。没有分项登记和进度报告时完成数也未知。`lastProgressAt` 是最近一次收到新进度的 UTC 毫秒时间戳，无记录时为 `null`。日志更新、反复检查边界或查询状态都不刷新它。
 - `stage=armed` 表示已登记派工，`script-exited` 表示脚本已退出，队列仍在核验或恢复。完成数达到总数不能证明验证通过或 Editor 已归还。长时间没有新回执也不能据此认定脚本挂起。进度不改变顺位、超时、失败判定或交接条件。
 - `since` 与 `heldMs` 只计当前可写阶段。`event` 表示最近一次取得写权的原因，包括初次取得、检查点完成、最终编译后待修和监听恢复后重新取得写权。迁移回到 `held` 时重新计算这段时长并清除旧报告。检查点和失败重试不重置原迁移期限。
@@ -523,6 +524,8 @@ const prior = editorQueue.startupNotices()
 
 - `load.timing` 区分提交到开始、开始到归还、首项上报前和末项上报后的用时。`beforeStart` 按其他票实际开工区间裁剪，重叠毫秒只算一次。它包含独立端上的票，不能据此判定谁挡住了本票。`uncoveredMs` 也可能包含前置准备、核验和已经淘汰的历史。`longestGaps` 列出全轮最长的 5 个相邻上报间隔，可能包含换场和清理。
 - `load.after` 沿用后继票的输入绑定，区分允许跟进的端、实际采用新版的端与必须保持原版的端。前方写票只说明顺序，不能据此归因。
+- `load.memory` 比较本票准入 `admitted`、允许脚本启动 `armed`、末项上报 `lastCase`、脚本退出 `scriptExit` 和实际归还 `released` 时的可用内存。还可查看全轮分项边界的样本数、低于编译并发阈值的次数、最低可用量和脚本进程最高驻留量。选择展示部分用例不会缩小这份汇总。
+- `load.memory.nextAdmission` 只取归还后与最终持有端有交集的下一次已记录 Editor 准入。看 `gapMs`、`submittedBeforeRelease` 和 `availableMiB` 了解接手间隔和内存余量。另一端已提前交接时不会算进来。间隔内可能已有后续任务在等待或检查，不能当作空闲时长。读数变化无法单独证明某个进程释放了多少内存。回收状态另查 `memory status`。
 - `load.observations` 按上报顺序列出时间与当时的样本。`sample.active` 包含仍在排队的其他票。`retainedInterval` 用本地尚存历史核对从上一条上报到本条之间的其他占票与前置准备，首项从本票开始算。区间可能包含初始化或收尾，旧记录淘汰后无法还原全部活动。
 - 每次上报随同结果记录可用内存、脚本进程驻留量、最近几秒的离线启动预算和其他未结束票的状态。同一脚本进程相邻上报还列出时间和 CPU 增量。样本随逐项结果淘汰，无额外轮询。缺失或旧票未采集时保留空值。预算不能说明进程仍在运行，脚本开销不含 Unity、子进程和 GPU。用例内的负载峰值及队列外活动需另行核实。这些记录不改变调度、复验条件和测量有效性。
 

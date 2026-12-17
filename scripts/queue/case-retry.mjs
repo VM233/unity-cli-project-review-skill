@@ -1,6 +1,7 @@
 // An owner can ask for a smaller, separate run. Never convert evidence
 // from a different load (or an interrupted suite) into a passing result.
 import {caseResults} from './test-notices.mjs';
+import {MiB,minimumFree} from './compile-budget.mjs';
 import {validSource} from './repeated-exceptions.mjs';
 
 export const failedCasesReason=count=>'Failed cases: '+count+'. See caseResults.';
@@ -228,6 +229,31 @@ function ticketTiming(row,cases,retained,scopeName){
     longestGaps:longestGaps.sort((a,b)=>b.ms-a.ms).slice(0,5)};
 }
 
+// Report actual sample points only. The next retained Editor grant can
+// be an earlier waiter, and a released peer may already be doing other work.
+function caseMemory(db,id,cases,scopeName){
+  const mib=bytes=>bytes==null?null:Math.floor(bytes/MiB);
+  const point=s=>s?{at:s.observed,availableMiB:mib(s.available)}:null;
+  const sampled=cases.filter(c=>c.available!=null),rss=cases.flatMap(c=>c.rss==null?[]:[c.rss]);
+  const result={caseSamples:sampled.length,belowMiB:minimumFree/MiB,
+    lowSamples:sampled.filter(c=>c.available<minimumFree).length,
+    minimumCaseMiB:sampled.length?mib(Math.min(...sampled.map(c=>c.available))):null,
+    peakRunnerRssMiB:rss.length?mib(Math.max(...rss)):null,lastCase:point(cases.at(-1))};
+  if(!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='queue_memory'").get())return result;
+  const points=new Map(db.sql('SELECT rowid,* FROM queue_memory WHERE id=?').all(id).map(p=>[p.phase,p]));
+  for(const phase of ['admitted','armed','scriptExit','released'])result[phase]=point(points.get(phase));
+  const end=points.get('released');
+  if(end){
+    const next=db.sql(`SELECT j.seq,j.kind,j.created,m.mask,m.observed,m.available
+      FROM queue_memory m JOIN jobs j USING(id)
+      WHERE m.rowid>? AND m.phase='admitted' AND (m.mask&?)<>0 ORDER BY m.rowid LIMIT 1`).get(end.rowid,end.mask);
+    if(next)result.nextAdmission={...point(next),seq:next.seq,kind:next.kind,editors:scopeName(next.mask),
+      submittedBeforeRelease:next.created<end.observed,
+      gapMs:next.observed>=end.observed?next.observed-end.observed:null};
+  }
+  return result;
+}
+
 // Only on an explicit owner read. The gap between two reports can include
 // setup and cleanup. A ticket's reservation is not proof of CPU usage.
 export function caseLoad(db,id,binding,keys,scopeName,verificationInfo,partial){
@@ -267,9 +293,10 @@ export function caseLoad(db,id,binding,keys,scopeName,verificationInfo,partial){
         sincePrevious:sameRunner?{elapsedMs:Math.round(c.at-prior.at),
           runnerCpuMs:c.cpu!=null&&prior.cpu!=null&&c.cpu>=prior.cpu?(c.cpu-prior.cpu)/1000:null}:null}:null});
   }
-  return {after:verificationInfo(db.verification(id)),timing,observations,
+  return {after:verificationInfo(db.verification(id)),timing,observations,memory:caseMemory(db,id,cases,scopeName),
     afterLastReport:finished!=null?{ticketFinished:finished,retainedInterval:interval(cases.at(-1),finished)}:undefined,
-    note:'Samples are taken at report boundaries only. Retained intervals use local ticket history. '+
+    note:'Available memory is sampled at case reports and queue transitions. Changes do not measure memory released by Unity. '+
+      'Retained intervals use local ticket history. '+
       'Other reservations can be independent. Gaps include setup or teardown. Neither measures CPU or proves blocking.'};
 }
 

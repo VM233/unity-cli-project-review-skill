@@ -283,6 +283,10 @@ export function createStore(directory,allMask,roots={}){
           id TEXT NOT NULL,name TEXT NOT NULL,evidence TEXT NOT NULL,PRIMARY KEY(id,name),
           FOREIGN KEY(id,name) REFERENCES test_cases(id,name) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS queue_memory(
+          id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,phase TEXT NOT NULL,
+          mask INTEGER NOT NULL,observed INTEGER NOT NULL,available INTEGER,PRIMARY KEY(id,phase)
+        );
         CREATE TABLE IF NOT EXISTS test_case_samples(
           id TEXT NOT NULL,name TEXT NOT NULL,runner TEXT,at REAL,cpu INTEGER,rss INTEGER,available INTEGER,
           offline INTEGER,peers TEXT NOT NULL,PRIMARY KEY(id,name),
@@ -1009,6 +1013,7 @@ export function createStore(directory,allMask,roots={}){
       const grant=this.sql(`UPDATE jobs SET state=CASE WHEN kind IN ('edit','migration') THEN 'held' ELSE 'running' END,
         started=?,reason='',version=? WHERE id=? AND proof=? AND pid=? AND state='checking' RETURNING state`)
         .get(at,version,id,digest(token),process.pid);
+      if(grant)this.sampleMemory(id,'admitted',at);
       if(grant?.state==='held')this.startEditHold(id,at);
       return !!grant;
     }
@@ -1057,6 +1062,7 @@ export function createStore(directory,allMask,roots={}){
           AND requested IS NULL AND EXISTS(SELECT 1 FROM refresh_windows WHERE id=jobs.id)`)
           .run(Date.now(),id,digest(token),process.pid).changes;
         if(!changed)return false;
+        this.sampleMemory(id,'admitted');
         this.sql('INSERT INTO listener_handoffs VALUES(?,?,?,?,?)').run(id,host.side,host.pid,host.scene,'stopping');
         if(peer)this.sql('INSERT INTO listener_peers VALUES(?,?,?,?)').run(id,peer.side,peer.pid,peer.scene);
         return true;
@@ -1227,6 +1233,14 @@ export function createStore(directory,allMask,roots={}){
       const rows=this.sql('SELECT site FROM startup_evidence WHERE id=? ORDER BY side').all(id);
       if(rows.length)return rows.map(r=>JSON.parse(r.site));
     }
+    // One local counter per actual transition, in the same units as case
+    // samples. No helper process, polling, sleep or pressure relief here.
+    sampleMemory(id,phase,at=Date.now()){
+      let free;
+      try{free=availableBytes();}catch{/* Missing memory counters do not affect admission. */}
+      this.sql('INSERT OR IGNORE INTO queue_memory SELECT id,?,mask,?,? FROM jobs WHERE id=?')
+        .run(phase,at,Number.isSafeInteger(free)&&free>=0?free:null,id);
+    }
     armTest(id,token,plan,entry){
       if(!this.db.isTransaction)return this.transaction(()=>this.armTest(id,token,plan,entry));
       const result=this.sql(`INSERT INTO test_reports(id,plan)
@@ -1234,6 +1248,7 @@ export function createStore(directory,allMask,roots={}){
         .run(plan?JSON.stringify(plan):null,id,digest(token),process.pid);
       if(!result.changes)throw Error('Lost test before dispatch.');
       if(entry)this.sql('INSERT INTO test_entries VALUES(?,?)').run(id,JSON.stringify(entry));
+      if(entry?.casePlan)this.sampleMemory(id,'armed');
     }
     testReport(id,internal=false){
       const row=this.sql('SELECT script_code,evidence,plan,released FROM test_reports WHERE id=?').get(id);
@@ -1246,6 +1261,7 @@ export function createStore(directory,allMask,roots={}){
     recordTest(id,code,evidence){
       this.sql('UPDATE test_reports SET script_code=?,evidence=COALESCE(?,evidence) WHERE id=?')
         .run(code,evidence?JSON.stringify(evidence):null,id);
+      if(code!=null&&evidence===undefined)this.sampleMemory(id,'scriptExit');
     }
     reserveRelease(id,token,side){
       return this.transaction(()=>{
@@ -1481,6 +1497,8 @@ export function createStore(directory,allMask,roots={}){
         advanceAdmissions(this,current,state,end);
         this.sql(`UPDATE jobs SET state=?,reason=?,code=?,finished=?,output=?,errors=? WHERE id=?`)
           .run(state,reason.slice(0,1200),code,end,(output??'').slice(-65536),(errors??'').slice(-32768),id);
+        if(end&&current.state==='running'&&current.kind==='script'&&
+           this.sql("SELECT 1 FROM queue_memory WHERE id=? AND phase='scriptExit'").get(id))this.sampleMemory(id,'released',end);
         if(current.state==='review')endReviewWait(this,id);
         if(state==='review')this.sql('INSERT OR REPLACE INTO review_events(id,entered) VALUES(?,?)').run(id,Date.now());
         if(current.kind==='edit'||current.kind==='compile')this.closeInvitations(id);

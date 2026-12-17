@@ -119,7 +119,7 @@ export function testProgressSnapshot(db){
   const progress=new Map();
   if(db.sql(`SELECT count(*) AS n FROM sqlite_schema WHERE type='table'
     AND name IN ('test_entries','test_reports','test_cases')`).get().n!==3)return progress;
-  const rows=db.sql(`SELECT j.id,r.script_code IS NOT NULL AS exited,
+  const rows=db.sql(`SELECT j.id,r.script_code IS NOT NULL AS exited,j.requested='native' AS native,
       json_type(e.context,'$.casePlan')='object' AS reports,
       json_array_length(e.context,'$.casePlan.keys') AS expected,
       json_extract(e.context,'$.caseProgress.total') AS declared,
@@ -136,12 +136,16 @@ export function testProgressSnapshot(db){
     // from arguments, previous runs, Play transitions or log activity.
     const reported=row.reports||row.completed;
     const completed=reported?row.completed:row.settled;
-    const total=row.expected==null?row.declared:row.matched===row.completed?row.expected:null;
+    const target=row.expected==null?row.declared:row.matched===row.completed?row.expected:null;
     const at=reported?row.observed:row.at;
     const known=Number.isSafeInteger(completed)&&completed>=0;
+    const total=Number.isSafeInteger(target)&&target>0&&(!known||completed<=target)?target:null;
+    // A total is only a display hint. Reaching it never implies that the
+    // runner has exited, that restoration succeeded, or that the test passed.
+    const stage=row.exited?'script-exited':!known||!completed?'armed':
+      total===completed?'cases-reported':'reporting-cases';
     progress.set(row.id,{
-      stage:row.exited?'script-exited':'armed',completed:known?completed:null,
-      total:Number.isSafeInteger(total)&&total>0&&(!known||completed<=total)?total:null,
+      stage,completed:known?completed:null,total,...(row.native?{nativePending:true}:{}),
       lastProgressAt:known&&completed>0&&Number.isSafeInteger(at)&&at>0&&at<=8640000000000000?at:null
     });
   }
