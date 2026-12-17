@@ -795,12 +795,15 @@ node $q --project $p resume-migration $ticket --verified
 | `statusElapsedMs` | 历次官方状态查询的累计耗时，含当前查询。CLI 通信和等待引擎应答均计入 |
 | `editorReadMs`、`refreshReadMs`、`compilerStatusMs` | 首次复核期间读取 Editor 状态、读取手动刷新计数、只读复核编译回执的各自累计耗时，含当前请求。复核回执不会再次发起编译 |
 | `retryElapsedMs` | 矛盾回执和稳定性复核两类重试间隔的累计时间，含当前间隔 |
+| `recovery` | 将 `postCliElapsedMs` 分成四段累计。看实际在途的查询 `probeMs`、因重载迹象暂缓查询的 `deferredMs`、重试间隔 `retryMs` 和其余交接时间 `otherMs`。查询包含等待引擎应答的时间 |
+| `reloadSamples` | 在本轮编译需要新域时，沿用内存采样定时器，在查询中及切换时只读观察日志增量。按顺序记下本轮首次观察到域重载开始、Pipeline 停止、服务重启、域计时和强制刷新汇总的 `beginAt`、`stoppedAt`、`serverAt`、`domainAt`、`refreshAt`。时间戳反映观察时刻。缺少原进程、日志不完整、跨日志、重复重载或单份增量超过 512 KiB 时不推算刷新后的耗时 |
+| `recovery.afterRefreshProbeMs` | 已观察到完整的强制刷新汇总后，四类查询仍在途的累计时间下界。含当时那次查询的剩余部分，`reloadSamples.refreshStep` 标出观察时所在的查询。等待摘要显示 `probe-after-refresh>=`。已计在 `probeMs` 内，不能据此判定 Editor 空闲或全部可以省去 |
 | `statusBreakdown` | 首次确认前已返回的官方状态调用按结果分组。看 `shellStarts`、`shellReuses` 及 `results` 中各组的次数 `calls`、总毫秒 `totalMs` 和最长一次 `maxMs` |
 | `editorStateResults` | `vm_auto_editor_state` 的实际应答分组，按 `idle`、`busy`、`cli_deadline` 等记录次数、总毫秒和最长一次。对端复查单列在 `peerCheck.editorStateResults`。调用耗时已计入 `spentMs`，空闲应答仍须核对场景、Play、暂停与域计数 |
 | `afterReloadStatus` | 观察到同一日志中 Pipeline 停止、重启和域重载结束后才开始的查询，单列 `STATUS_ALL_UNREACHABLE` 与 `STATUS_PIPELINE_LOAD_PENDING`。观察时刻为 `reloadProgress.reloadedAt`。耗时已计入 `statusBreakdown`，不可重复相加。缺少完整证据时不作推断，日志标记不能证明 Editor 已就绪 |
 | `shellRenewal` | 同一查询进程跨域重载仍不可达时，`retiredAt`、`trigger` 和 `triggerMs` 记录何时关闭它、触发原因和当次耗时。下一次例行查询返回后才有 `outcome` 和 `ms`，等待输出显示为 `next-shell`。均已计入状态查询总时长 |
 | `postCliMemory` | 编译命令退出和首次复核期间每次状态查询返回时，记录系统与进程两者可用内存的较小值。看退出时的 `exitMiB`、已采样最低值 `minimumMiB`、最近一次 `latestMiB` 和样本数 `samples`。仅用于诊断，未扣离线预留，不能用派工前余量推断重载时的峰值 |
-| `physicalMemory` | 本端本轮编译及复核期间的系统可用物理内存。最低值、时刻和队列步骤看 `minimumMiB`、`minimumAt`、`minimumStep`，各步骤最低值看 `stepMinimumMiB`，双端追加复核用 `peer.` 前缀。等待摘要显示 `physical-min` |
+| `physicalMemory` | 本端本轮编译及复核期间的系统可用物理内存。最低值、时刻和队列步骤看 `minimumMiB`、`minimumAt`、`minimumStep`，各步骤最低值看 `stepMinimumMiB`，双端追加复核用 `peer.` 前缀。`byPhase` 按 `compile`、`deferred`、`probe`、`peer` 和 `other` 分列样本数、低于门槛的次数和最低值。等待摘要显示 `physical-min` |
 | `refreshChecks` | 刷新计数查询按结果分组。看 `results` 的次数和耗时。计数未确认后重新查实例与空闲状态的累计时间分别为 `recheckStatusMs`、`recheckEditorMs` |
 | `reusedReloadCheck` | 为 true 时，先完成的一端已在核实矛盾回执时完成首次稳定检查。等待命令显示 `reload-check=reused`，双端交还前仍须共同复核 |
 | `peerCheck` | 首次确认后，为双端共同复核额外发起的查询。记录最近触发端 `trigger`、轮数 `rounds`、实际状态查询次数 `probes`、各步耗时和独立的 `statusBreakdown` |
@@ -808,7 +811,7 @@ node $q --project $p resume-migration $ticket --verified
 | `finalizingWaitMs` | HTTP 服务启动后，官方查询明确暂不可达、域重载仍在收尾时暂缓下一次查询的毫秒数 |
 | `stepElapsedMs` | 当前单步用时，切换步骤时重计 |
 
-迁移票的 `compilers[].totals` 按端累计以上前四项和计入的轮数 `passes`，含当前轮与已记录的失败轮。每次真正派发的命令只计一次。旧版本已覆盖的轮次无法恢复。状态查询与重试是命令退出后耗时的一部分。两端可能并行，累计值不能相加当作整票墙钟时间。
+迁移票的 `compilers[].totals` 按端累计编译、首次复核、状态查询、重试间隔及计入的轮数 `passes`，含当前轮与已记录的失败轮。每次真正派发的命令只计一次。旧版本已覆盖的轮次无法恢复。状态查询与重试是命令退出后耗时的一部分。两端可能并行，累计值不能相加当作整票墙钟时间。
 
 - 每次迁移检查点和最终编译都通过官方刷新确认各端当前输入。`timing.cliStatus` 保留 Unity 返回的状态，长回执截短时也保留该字段。同票修复一端后重复 `finish <id> compile` 时，仍由 Unity 检查两端。只有本轮成功的 `up_to_date` 才表示该端沿用已有编译产物，无需新域重载。上一轮通过、磁盘摘要相同或仅一端有源码改动都不能代替本轮检查。
 - 官方 `status` 明确报告 `compiling` 或 `reloading` 时不继续发送 Editor 查询。`exitToEditorStateMs` 记录编译命令结束到首次请求 `vm_auto_editor_state` 的时间，`editorStateQueries` 记录请求次数。`wait` 的 `status-requests` 和 `editor-requests` 显示各自累计发起次数，同一步骤重复出现时可用它们区分重试和仍在等同一次应答。`completed` 成功回执可能先于域重载。已取得手动刷新基线时，还要确认新域和恰好一次新编译。
@@ -820,7 +823,7 @@ node $q --project $p resume-migration $ticket --verified
 - 同一份可信的本轮增量日志出现 `Reloading assemblies after forced synchronous recompile.`，且原 PID 仍在时，`reload_announced` 表示 Unity 已宣布强制重载。每秒复查，最多暂缓 20 秒，避免查询即将退出的旧域。`announcedWaitMs` 单独计时。停服后改用下述阶段。普通输出、重复宣告均不续期，重载结束、服务重启、证据有歧义或无进展到期时恢复官方查询。所有暂缓都计入原有复核窗口。
 - 本轮唯一日志依次出现域重载开始和 `Pipeline Server stopped`，且能确认原 PID 仍在时，队列每秒检查日志和进程，暂缓状态查询。`step` 显示 `pipeline_stopped`，`reloadProgress` 记录最近阶段、观察时间、暂缓期限与恢复查询的原因。停服、插件刷新、模式初始化、类型初始化依次为 `stopped`、`plugins`、`modes`、`types`。停服时只有新阶段才能从观察时起再暂缓最多 20 秒。没有进展就恢复查询。重复行、普通输出与单独的失联提示均不能续期。停服与重启后收尾共用首次观察停服起的 80 秒观察窗口，计入原复核期限。
 - HTTP 服务启动或 Pipeline 描述文件写入后立即查一次官方状态。服务可能在 InitializeOnLoad 阶段启动，随后 Unity 仍在唤醒对象。只有本轮同一日志已明确出现停服与重启、原 PID 仍在、域重载尚未完成，且重启后的官方状态只返回 `STATUS_ALL_UNREACHABLE` 或 `STATUS_PIPELINE_LOAD_PENDING` 时，才进入 `domain_finalizing`。每次这样的应答最多暂缓下一次查询 20 秒。期间逐秒复查，见到域重置完成、域重载剖析或强制重载刷新结束就恢复查询。仅有错误文本、混合错误或其他故障均不据此延后查询。
-- 官方状态、空闲状态或刷新计数读取期间若出现重载迹象，队列丢弃跨域的读数，重新核对项目、原 PID、空闲状态和新域计数。`reloadProgress.discardedReads` 记录丢弃次数，`before` 与 `lastBarrier` 标出最近受阻的步骤和原因。编译只派发一次。
+- 官方状态、空闲状态或刷新计数读取期间若出现重载迹象，队列丢弃跨域的读数，重新核对项目、原 PID、空闲状态和新域计数。`reloadProgress.discardedReads` 记录丢弃次数，`before` 与 `lastBarrier` 标出最近受阻的步骤和原因。`discardedProbeMs` 只累计被直接作废的查询时长，属于 `recovery.probeMs` 的一部分，可能与引擎重载重叠。编译只派发一次。
 - 原 PID 无法确认、日志轮转或重载区间不明确时，立即恢复官方查询。每份日志仅读本轮新增的最多 512 KiB，超限时直接查 CLI。日志及进程存在性均不能证明服务就绪、批准派工或归还 Editor。
 - 看 `timing.step`、`stepElapsedMs` 和 `lastUnmet` 定位当前操作、持续毫秒数与上次未满足的条件。重载期间的 `STATUS_ALL_UNREACHABLE`、`EDITOR_NOT_RUNNING` 可暂时出现。保留原票，只重查状态。矛盾回执复核间隔 2 秒，稳定性复查间隔 5 秒，均从上次查询开始计算，前一次返回后才重查。矛盾回执和整票稳定性复查默认各有 3 分钟重试窗口，正在执行的 CLI 另有超时。
 - 迁移编译成功并需要确认新域时，若本端仍报 `STATUS_NOT_READY` 或 `STATUS_PIPELINE_LOAD_PENDING`，且原 PID 在、同一份本轮日志在整票复核的最后一分钟可确证重载阶段推进，可从原截止时刻起多给一次最多 60 秒的只读复查。`timing.reloadProgress` 的 `extensionStage`、`extensionAt`、`extensionUntil` 记录依据和期限。重复行、普通输出或单纯失联均不延长。继续按原节奏查询，仍需原身份、空闲状态和域计数通过。在途命令按自己的超时收尾。若仍未确认，保留 `review`，按[继续处理原票](#继续处理原票)核验。

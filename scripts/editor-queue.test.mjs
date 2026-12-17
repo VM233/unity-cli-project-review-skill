@@ -9,7 +9,7 @@ import {setImmediate as flush} from 'node:timers/promises';
 import {standalone,bind,createEditorQueue} from './editor-queue.mjs';
 import {createRuntime,serialReason} from './queue/runtime.mjs';
 import {reserveRecovery,failedListenerMessage} from './queue/listener-recovery.mjs';
-import {timingView,compilerDurations} from './queue/compiler-timing.mjs';
+import {compilerTiming,timingView,compilerDurations} from './queue/compiler-timing.mjs';
 import {testPreparation,preparationProgress} from './queue/test-preparation.mjs';
 import {MiB,minimumFree,recoveredFree,recentReloadPressure} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
@@ -1918,6 +1918,99 @@ function memoryClock(t,start=10000){
     for(const tick of timers)tick();
   }};
 }
+
+test('measure in-flight recovery across the new server without waking the scheduler or extending a hold',t=>{
+  const log=editorLog(t,'EditorCli.log','prior\n'),{timers,now,tick}=memoryClock(t);
+  let sends=0,timing;
+  const trace=compilerTiming('example','project',(_pid,record)=>{sends++;timing=record.timing;},now,()=>true);
+  trace.started(22);
+  tick(6400);
+  trace.exited();
+  trace.expectDomain();
+  trace.verdict('succeeded');
+  const stop=trace.watchMemory();
+  log.append('Begin MonoManager ReloadAssembly\nPipeline Server stopped\n');
+  assert.equal(trace.pipelineStopped(),'pipeline_stopped');
+  trace.inspect('pipeline_stopped');
+  tick(1050);
+  log.append('Start HTTP server: port:7801\nPipeline: Descriptor written to file\n');
+  assert.equal(trace.pipelineStopped(),false);
+  trace.inspect('status');
+  tick(1850);
+  trace.statusResult('reachable',2000,true,false,false);
+  assert.equal(trace.pipelineStopped('vm_auto_editor_state'),false);
+  trace.inspect('vm_auto_editor_state');
+  const before=sends;
+  log.append('Domain Reload Profiling: 49122ms\n');
+  tick(950);
+  log.append('Asset Pipeline Refresh (id=1): Total: 50.809 seconds - Initiated by ForceDomainReload\n');
+  tick(2580);
+  tick(5600,26000);
+  assert.equal(sends,before);
+  assert.equal(trace.observedReload(),false);
+  assert.equal(trace.pipelineStopped('editor_verification'),false);
+  trace.editorResult('cli_deadline',30000);
+  trace.inspect('observed',{pending:true});
+  trace.inspect('retry_timer');
+  tick(6800,500);
+  trace.inspect('status');
+  tick(6000);
+  trace.statusResult('reachable',2000,false,false,false);
+  trace.inspect('vm_auto_editor_state');
+  tick(6200);
+  trace.editorResult('idle',2000);
+  trace.inspect('vm_pt_queue_refresh_state');
+  tick(5800);
+  trace.inspect('observed',{stable:true,paused:false});
+  stop();
+  assert.equal(timers.size,0);
+  const view=timingView(timing,false);
+  assert.equal(view.postCliElapsedMs,40500);
+  assert.deepEqual(view.recovery,{probeMs:38000,deferredMs:2000,retryMs:500,otherMs:0,afterRefreshProbeMs:32000});
+  const seen=view.reloadSamples;
+  assert.deepEqual([seen.stoppedAt,seen.serverAt,seen.domainAt,seen.refreshAt],[14000,14000,18000,20000]);
+  assert.equal(seen.refreshStep,'vm_auto_editor_state');
+  assert.equal(view.physicalMemory.byPhase.deferred.minimumMiB,1050);
+  assert.equal(view.physicalMemory.byPhase.probe.minimumMiB,950);
+  assert.ok(view.physicalMemory.byPhase.probe.lowSamples>=3);
+  assert.equal(view.physicalMemory.byPhase.compile.lowSamples,0);
+  assert.match(compilerDurations(view),/probe-after-refresh>=32\.0s/);
+  assert.match(compilerDurations({recovery:{afterRefreshProbeMs:32099}}),/probe-after-refresh>=32\.0s/);
+  assert.deepEqual(timingView(timing,false,999999),view);
+});
+
+for(const mode of ['no confirmed compile','other log','rotated','repeated','lost PID','partial','partial second reload','no restart','over limit'])
+test('never infer probe time after reload from '+mode,t=>{
+  const log=editorLog(t,'Editor.log','old\n'),other=log.add('EditorCli.log','old\n');
+  const {now,tick}=memoryClock(t);
+  let timing,alive=true;
+  const trace=compilerTiming('example','project',(_pid,row)=>timing=row.timing,now,()=>alive);
+  trace.started(42);
+  trace.exited();
+  if(mode!=='no confirmed compile')trace.expectDomain();
+  trace.verdict('succeeded');
+  const stop=trace.watchMemory();
+  trace.inspect('status');
+  const lines='Begin MonoManager ReloadAssembly\nPipeline Server stopped\n'+
+    (mode==='no restart'?'':'Start HTTP server: port:7801\n')+
+    'Domain Reload Profiling: 1200ms\nAsset Pipeline Refresh Total: 1.999 seconds - ForceDomainReload\n';
+  log.append(mode==='partial'?lines.trimEnd():lines);
+  tick(1200);
+  if(mode==='lost PID')alive=false;
+  if(mode==='other log')other.append(lines);
+  if(mode==='rotated')log.rotate();
+  if(mode==='repeated')log.append(lines);
+  if(mode==='partial second reload')log.append('Begin MonoManager ReloadAssembly');
+  if(mode==='over limit')log.append('x'.repeat(512*1024)+'\n');
+  tick(4700);
+  trace.inspect('observed',{stable:true,paused:false});
+  stop();
+  const view=timingView(timing,false);
+  assert.equal(view.reloadSamples?.refreshAt,undefined);
+  assert.equal(view.recovery.afterRefreshProbeMs,undefined);
+  assert.equal(view.recovery.probeMs,4000);
+  assert.equal(trace.observedReload(),false);
+});
 
 test('physical memory samples cover long compile, stopped Pipeline, status and reads without extra SQL or commands',async t=>{
   const {api,db,create,runtime}=fixture(t),id=create('compile');
@@ -4673,6 +4766,12 @@ for(const mode of ['status','idle','counter','confirm idle','confirm counter','r
     assert.equal(probes,confirm?3:2);
     assert.equal(reads,mode==='replace'?1:mode.endsWith('counter')?3:2);
     assert.equal(timing.reloadProgress.discardedReads,1);
+    if(mode==='status'){
+      assert.equal(timing.reloadProgress.discardedProbeMs,4000);
+      assert.equal(timing.recovery.probeMs,4000);
+      assert.equal(timing.recovery.otherMs,0);
+      assert.match(compilerDurations(timing),/discarded-probe=4\.0s/);
+    }
     assert.equal(timing.reloadProgress.before,mode==='status'?'vm_auto_editor_state':
       mode==='confirm counter'?'recompile_status':mode==='counter'?'editor_acceptance':'editor_verification');
     assert.equal(db.claim(next,token),mode!=='replace');
