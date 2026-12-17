@@ -1,8 +1,7 @@
 // Observations only. Neither an Editor log nor a timer can authorize release.
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {startEvidence,readLogDelta} from './test-evidence.mjs';
-import os from 'node:os';
-import {availableBytes,MiB,minimumFree} from './compile-budget.mjs';
+import {availableBytes,MiB,physicalSamples} from './compile-budget.mjs';
 
 export const clockMs=()=>Math.round(performance.timeOrigin+performance.now());
 
@@ -778,66 +777,6 @@ function workerSampler(timing){
   };
 }
 
-// Diagnostics only. Observe physical free memory without subtracting reservations
-// or changing the launch budget. A tick never issues a command or writes SQLite.
-// Split observations at recovery, read failures, idle gaps and delayed timers.
-function physicalSamples(timing,now){
-  const intervalMs=2000,belowMiB=minimumFree/MiB,worker=workerSampler(timing);
-  const data=timing.physicalMemory={intervalMs,belowMiB,samples:0,lowSamples:0,stepMinimumMiB:{},lowWindows:[]};
-  let window;
-  function sample(step,at){
-    if(!step)return;
-    worker(step,at);
-    let free;
-    try{free=Math.floor(os.freemem()/MiB);}catch{/* diagnostic unavailable */}
-    if(!Number.isSafeInteger(free)||free<0||!Number.isFinite(at)){
-      data.missed=(data.missed??0)+1;
-      window=undefined;
-      return;
-    }
-    if(data.samples&&at===data.latestAt&&step===data.latestStep&&free===data.latestMiB)return;
-    if(!data.samples||free<data.minimumMiB){
-      data.minimumMiB=free;
-      data.minimumAt=at;
-      data.minimumStep=step;
-    }
-    const minima=data.stepMinimumMiB;
-    minima[step]=Math.min(minima[step]??free,free);
-    data.latestAt=at;
-    data.latestStep=step;
-    data.latestMiB=free;
-    data.samples++;
-    const phase=step==='recompile'?'compile':step.startsWith('peer.')?'peer':
-      probeSteps.includes(step)?'probe':deferredSteps.includes(step)?'deferred':'other';
-    const group=(data.byPhase??={})[phase]??={samples:0,lowSamples:0,minimumMiB:free};
-    group.samples++;
-    group.minimumMiB=Math.min(group.minimumMiB,free);
-    if(free<belowMiB)group.lowSamples++;
-    if(free>=belowMiB){window=undefined;return;}
-    data.lowSamples++;
-    if(!window||at<window.lastAt||at-window.lastAt>intervalMs*1.5){
-      if(data.lowWindows.length===8){
-        data.lowWindows.splice(4,1);
-        data.omittedWindows=(data.omittedWindows??0)+1;
-      }
-      window={firstAt:at,lastAt:at,minimumMiB:free,minimumAt:at,minimumStep:step};
-      data.lowWindows.push(window);
-    }
-    window.lastAt=at;
-    if(free<window.minimumMiB)Object.assign(window,{minimumMiB:free,minimumAt:at,minimumStep:step});
-  }
-  function watch(current,observe){
-    const timer=setInterval(()=>{
-      const step=current(),at=now();
-      sample(step,at);
-      observe?.(step,at);
-    },intervalMs);
-    timer.unref?.();
-    return ()=>clearInterval(timer);
-  }
-  return {sample,watch};
-}
-
 // One instance per actual recompile, including independent migration passes.
 // Keep the active child separate from historical process IDs and probe times.
 export function compilerTiming(root,side,child,now,originalAlive,admission){
@@ -845,7 +784,8 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
   const start=now();
   const timing={cliStartedAt:start,step:'recompile',stepSince:start,spentMs:{}};
   if(admission)timing.admission=admission;
-  const physical=physicalSamples(timing,now);
+  const physical=physicalSamples(timing,now,step=>step==='recompile'?'compile':step.startsWith('peer.')?'peer':
+    probeSteps.includes(step)?'probe':deferredSteps.includes(step)?'deferred':'other',workerSampler(timing));
   let sampleProgress,discardedProbe=false;
   const watchMemory=()=>physical.watch(()=>timing.step,(step,at)=>sampleProgress?.(step,at));
   let phase='compiling',reason='',afterMiss=false,stopMemory;

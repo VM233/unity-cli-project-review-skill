@@ -752,7 +752,11 @@ const result = await nativeJob(async settled => {
 
 对有唯一日志且已核实进程和加载域的测试，持票人可在 `status <id>` 的 `editorWaits` 核对各端等待。队列复用归还该端时的 Burst 增量读取，按日志顺序统计符合完整格式的 `[ForcedWait]` 行。每端保留 `count`、`maxElapsedMs` 和前八条 `samples` 的位置、等待点、操作、耗时、请求、细节、资源和线程。跨越准入边界的半行、缺少换行的尾行、轮转或不完整读回均不能提供样本。未返回该字段不能证明没有等待。按行计数，不能把多个线程的时长相加，也不能由等待开始时的身份推断整个区间的归属。此项只作诊断，`watch` 和脚本判定独立保留。
 
-持票人查看已结束或待复核测试的 `testMemory`，可对照准入、脚本派发前、脚本退出和整票归还时的 `admitted`、`armed`、`scriptExit`、`released`。各时点的 `availableMiB` 取系统与进程可用内存的较小值。旧票或未完成的阶段可能缺少读数。这些时点不能说明发生等待时的余量或某个进程实际释放的内存。
+持票人查看已结束或待复核测试的 `testMemory`，可对照准入、脚本派发前、脚本退出和整票归还时的 `admitted`、`armed`、`scriptExit`、`released`。各时点的 `availableMiB` 取系统与进程可用内存的较小值。旧票或未完成的阶段可能缺少读数。
+
+有测试执行时，`list` 的测试行和 `status <票 id>` 的运行票或直接等待票用 `testPhysicalMemory` 显示查询当时的系统可用物理内存 `freeMiB`。低于 `belowMiB`（当前 4096 MiB）时 `low=true`，`wait` 在原有进度提示中标出低余量。读数变化不会触发 `--until-progress`，也不会停止测试、回收在用进程或改变验收阈值。
+
+持票人用 `testMemory.physicalMemory`，有分项的测试也可用 `cases <本人票 id> --load` 的 `load.memory.physicalMemory`。看派发前的 `startMiB`、最低值与时刻 `minimumMiB`、`minimumAt`，再对照 `byPhase.script` 和 `byPhase.restoring`。队列在脚本执行和恢复复核期间约每 2 秒采样，阶段边界另采样。沿用编译的 `lowWindows` 分段规则，最多保留 8 段，缺读会断开。汇总在终态或转入复核时随票保存，进程中断可能缺失。采样会漏掉间隔内的低谷。低余量可与等待时间对照，不能据此推断特定进程的占用、换页或卡顿原因。
 
 未登记分项计划的失败脚本若没有其他摘要，队列也会检查本票保留的错误输出。单独的 `Error: [ForcedWait] …` 完整行需紧接调用栈才补显为 `scriptWait`，来源标为 `stderr-tail`。这条记录不能证明是首个等待，也不推测所在端或分项。
 

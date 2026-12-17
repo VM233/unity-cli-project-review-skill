@@ -1,7 +1,7 @@
 // Registered case rules and explicit local runner reviews identify
 // contact points, never causality, ownership or permission to edit.
 import {createHash} from 'node:crypto';
-import {availableBytes} from './compile-budget.mjs';
+import {availableBytes,physicalSamples} from './compile-budget.mjs';
 import {saveCasePolls} from './case-polls.mjs';
 import {validSource,exceptionReader,sourceHint} from './repeated-exceptions.mjs';
 
@@ -146,9 +146,47 @@ export function exceptions(db,id){
   return rows.length?rows.map(r=>JSON.parse(r.summary)):undefined;
 }
 
+// Tests with an exception reader already need a one-second heartbeat.
+// Share it until script return, then sample only memory during restoration.
+// No per-tick persistence, no CLI calls and no extra timer for case suites.
+export function watchTest(db,id,logs,masks,sourceNames){
+  const errors=watchExceptions(db,id,logs,masks,sourceNames);
+  const timing={},physical=physicalSamples(timing,Date.now,step=>step);
+  const data=timing.physicalMemory;
+  let step='script',ticks=0;
+  physical.sample(step,Date.now());
+  if(data.samples)data.startMiB=data.latestMiB;
+  const timer=setInterval(()=>{
+    if(!errors||++ticks%2===0)physical.sample(step,Date.now());
+    if(step==='script')errors?.observe();
+  },errors?data.intervalMs/2:data.intervalMs);
+  timer.unref?.();
+  function stop(){
+    if(!step)return;
+    clearInterval(timer);
+    physical.sample(step,Date.now());
+    step=undefined;
+  }
+  return {
+    returned(result){
+      if(result?.code==null||result.interrupted)stop();
+      else{
+        const at=Date.now();
+        physical.sample(step,at);
+        step='restoring';
+        physical.sample(step,at);
+      }
+      errors?.returned();
+    },
+    memory(){stop();return data;},
+    finish:()=>errors?.finish(),
+    stop
+  };
+}
+
 // The worker remains the owner of the complete scan, including cases whose
 // child exits zero or misses the next safe boundary. Timers never dispatch CLI.
-export function watchExceptions(db,id,logs,masks,sourceNames){
+function watchExceptions(db,id,logs,masks,sourceNames){
   if(!logs.length)return;
   let returnedAt;
   const readers=logs.map(({root,cursor})=>{
@@ -185,10 +223,8 @@ export function watchExceptions(db,id,logs,masks,sourceNames){
     }
   }
   function observe(){try{sample(false);}catch{/* Final read remains authoritative. */}}
-  const timer=setInterval(observe,1000);
-  timer.unref();
   // Expose failures on short runs even if restoration later needs review.
-  return {stop:()=>{returnedAt=Date.now();clearInterval(timer);observe();},finish:()=>sample(true)};
+  return {observe,returned:()=>{returnedAt=Date.now();observe();},finish:()=>sample(true)};
 }
 
 // A digest identifies an exact stack, including older receipts. Expose

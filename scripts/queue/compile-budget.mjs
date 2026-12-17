@@ -7,6 +7,76 @@ export const memoryReason='Less than 4 GiB available. Recheck for 5 GiB across t
 export const reloadReason='Low memory during domain reload.';
 export const availableBytes=()=>Math.min(os.freemem(),process.availableMemory());
 
+function physicalMiB(){
+  try{
+    const free=os.freemem();
+    if(Number.isSafeInteger(free)&&free>=0)return Math.floor(free/MiB);
+  }catch{/* Optional diagnostics. */}
+}
+
+export function testPhysicalReading(){
+  const freeMiB=physicalMiB(),belowMiB=minimumFree/MiB;
+  if(freeMiB!==undefined)return {freeMiB,belowMiB,low:freeMiB<belowMiB};
+}
+
+// Diagnostics only. Observe physical free memory without subtracting reservations
+// or changing the launch budget. A tick never issues a command or writes SQLite.
+// Split observations at recovery, read failures, idle gaps and delayed timers.
+export function physicalSamples(timing,now,phaseOf,worker){
+  const intervalMs=2000,belowMiB=minimumFree/MiB;
+  const data=timing.physicalMemory={intervalMs,belowMiB,samples:0,lowSamples:0,stepMinimumMiB:{},lowWindows:[]};
+  let window;
+  function sample(step,at){
+    if(!step)return;
+    worker?.(step,at);
+    const free=physicalMiB();
+    if(!Number.isSafeInteger(free)||free<0||!Number.isFinite(at)){
+      data.missed=(data.missed??0)+1;
+      window=undefined;
+      return;
+    }
+    if(data.samples&&at===data.latestAt&&step===data.latestStep&&free===data.latestMiB)return;
+    if(!data.samples||free<data.minimumMiB){
+      data.minimumMiB=free;
+      data.minimumAt=at;
+      data.minimumStep=step;
+    }
+    const minima=data.stepMinimumMiB;
+    minima[step]=Math.min(minima[step]??free,free);
+    data.latestAt=at;
+    data.latestStep=step;
+    data.latestMiB=free;
+    data.samples++;
+    const phase=phaseOf(step);
+    const group=(data.byPhase??={})[phase]??={samples:0,lowSamples:0,minimumMiB:free};
+    group.samples++;
+    group.minimumMiB=Math.min(group.minimumMiB,free);
+    if(free<belowMiB)group.lowSamples++;
+    if(free>=belowMiB){window=undefined;return;}
+    data.lowSamples++;
+    if(!window||at<window.lastAt||at-window.lastAt>intervalMs*1.5){
+      if(data.lowWindows.length===8){
+        data.lowWindows.splice(4,1);
+        data.omittedWindows=(data.omittedWindows??0)+1;
+      }
+      window={firstAt:at,lastAt:at,minimumMiB:free,minimumAt:at,minimumStep:step};
+      data.lowWindows.push(window);
+    }
+    window.lastAt=at;
+    if(free<window.minimumMiB)Object.assign(window,{minimumMiB:free,minimumAt:at,minimumStep:step});
+  }
+  function watch(current,observe){
+    const timer=setInterval(()=>{
+      const step=current(),at=now();
+      sample(step,at);
+      observe?.(step,at);
+    },intervalMs);
+    timer.unref?.();
+    return ()=>clearInterval(timer);
+  }
+  return {sample,watch};
+}
+
 const pressureLabel='Paired reload pressure';
 const lifetime=4*60*60*1000;
 export const reserveMiB=(recoveredFree-minimumFree)/MiB;
@@ -87,11 +157,7 @@ export function compilerActivity(seq,compilers){
         phase==='waiting'&&(reason?.includes(memoryReason)||reason?.includes(pressureLabel))?{waitingFor:'memory-or-peer'}:{})});
   }
   if(!steps.length)return;
-  let freePhysicalMiB;
-  try{
-    const free=os.freemem();
-    if(Number.isFinite(free)&&free>=0)freePhysicalMiB=Math.floor(free/MiB);
-  }catch{/* Displaying a step does not require a memory reading. */}
+  const freePhysicalMiB=physicalMiB();
   const recovery=steps.some(step=>step.waitingFor)&&compilers.find(c=>c.timing?.admission)?.timing.admission.recoveryFloorMiB;
   return {seq,steps,freePhysicalMiB,...(Number.isSafeInteger(recovery)?{recoveryFloorMiB:recovery}:{})};
 }

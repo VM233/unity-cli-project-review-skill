@@ -271,21 +271,22 @@ function ticketTiming(row,cases,retained,scopeName){
 // be an earlier waiter, and a released peer may already be doing other work.
 const toMiB=bytes=>bytes==null?null:Math.floor(bytes/MiB);
 const point=s=>s?{at:s.observed,availableMiB:toMiB(s.available)}:null;
-function caseMemory(db,id,cases,scopeName){
+function caseMemory(db,id,cases,scopeName,entry){
   const sampled=cases.filter(c=>c.available!=null),rss=cases.flatMap(c=>c.rss==null?[]:[c.rss]);
   const result={caseSamples:sampled.length,belowMiB:minimumFree/MiB,
     lowSamples:sampled.filter(c=>c.available<minimumFree).length,
     minimumCaseMiB:sampled.length?toMiB(Math.min(...sampled.map(c=>c.available))):null,
     peakRunnerRssMiB:rss.length?toMiB(Math.max(...rss)):null,lastCase:point(cases.at(-1))};
-  return {...result,...testMemory(db,id,scopeName)};
+  return {...result,...testMemory(db,id,scopeName,entry)};
 }
 
-export function testMemory(db,id,scopeName){
+export function testMemory(db,id,scopeName,entry){
   if(!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='queue_memory'").get())return;
   const result={};
   const points=new Map(db.sql('SELECT rowid,* FROM queue_memory WHERE id=?').all(id).map(p=>[p.phase,p]));
   if(!points.size)return;
   for(const phase of ['admitted','armed','scriptExit','released'])result[phase]=point(points.get(phase));
+  if(entry?.physicalMemory)result.physicalMemory=entry.physicalMemory;
   if(!scopeName)return result;
   const end=points.get('released');
   if(end){
@@ -340,9 +341,9 @@ export function caseLoad(db,id,binding,keys,scopeName,verificationInfo,partial){
         sincePrevious:sameRunner?{elapsedMs:Math.round(c.at-prior.at),
           runnerCpuMs:c.cpu!=null&&prior.cpu!=null&&c.cpu>=prior.cpu?(c.cpu-prior.cpu)/1000:null}:null}:null});
   }
-  return {after:verificationInfo(db.verification(id)),timing,observations,memory:caseMemory(db,id,cases,scopeName),
+  return {after:verificationInfo(db.verification(id)),timing,observations,memory:caseMemory(db,id,cases,scopeName,entry),
     afterLastReport:finished!=null?{ticketFinished:finished,retainedInterval:interval(cases.at(-1),finished)}:undefined,
-    note:'Available memory is sampled at case reports and queue transitions. Changes do not measure memory released by Unity. '+
+    note:'Available memory is sampled at case reports and queue transitions. Physical samples cover script and restoration when available. Neither identifies a process or proves a stall. '+
       'Retained intervals use local ticket history. '+
       'Other reservations can be independent. Gaps include setup or teardown. Neither measures CPU or proves blocking.'};
 }

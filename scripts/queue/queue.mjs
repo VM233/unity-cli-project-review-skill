@@ -30,12 +30,12 @@ import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './r
 import {inputTrace,inputChanges,beforeTestChanges} from './test-inputs.mjs';
 import {caseEvidence,waitReportStage,caseWaitSource,caseWaitReport} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems,caseDetails,testMemory} from './case-retry.mjs';
-import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,requestedListener,caseListener,warnRisks,loadId} from './test-notices.mjs';
+import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchTest,playRisks,requestedPlay,requestedListener,caseListener,warnRisks,loadId} from './test-notices.mjs';
 import {editorPreflight,burstSince,burstMessage,afterCompileBurst,noticeTestBurst,repeatedBurst,burstNotices,
   testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
-import {compilerActivity,compilerActivityLabel,recentReloadPressure} from './compile-budget.mjs';
+import {compilerActivity,compilerActivityLabel,recentReloadPressure,testPhysicalReading} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure} from './test-preparation.mjs';
 import {nativeView,requestNativeCancel} from './native-operation.mjs';
@@ -560,6 +560,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       blockingHold:blocking?.state==='held'?heldView(db,blocking.id):undefined,
       testProgress:row.state==='running'?progress.get(row.id):undefined,
       blockingTest:blocking?.state==='running'?progress.get(blocking.id):undefined,
+      testPhysicalMemory:progress?.has(row.id)||progress?.has(blocking?.id)?testPhysicalReading():undefined,
       sourceWindow:details&&blocking?db.sourceWindow(row,blocking):undefined,
       after,afterPatch,afterSection:details&&row.kind==='patch'&&row.owner===owner?sectionPatchView(db,row.id):undefined,
       preparation:preparationView(db,row),
@@ -591,7 +592,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       errorPreview:details?errorPreview(row,compilers,row.requested==='final'&&row.mask===3&&!exclusiveListener):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
       burst:burst?.map(({waits,...result})=>result),editorWaits:editorWaits?.length?editorWaits:undefined,
-      testMemory:entry&&(terminal(row.state)||row.state==='review')?testMemory(db,row.id):undefined,
+      testMemory:entry&&(terminal(row.state)||row.state==='review')?testMemory(db,row.id,undefined,entry):undefined,
       restoration:entry?.restoration,
       initialEditors:entry?.initialEditors,startupNotices:confirmedStartups(entry?.startupNotices)??prior,
       loaded:window?.loaded??null,pendingSources:window?.pending===1?true:row.finished?false:null,
@@ -1609,11 +1610,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(entry.startupNotices)budget.guard.startupNotices=entry.startupNotices;
             db.armTest(id,token,plan,{...entry,binding,casePlan:spec.casePlan,retry,entrySha256:baseline.entry});
           }
-          monitor=watchExceptions(db,id,burst,masks,shared?.sourceNames);
           const waits=scriptWaitMonitor(spec),scriptStart=Date.now();
           if(waits)budget.onScriptError=waits.write;
-          try{outcome=await runtime.execute(spec,id,token,child,budget);}
-          finally{monitor?.stop();}
+          if(spec.test)monitor=watchTest(db,id,burst,masks,shared?.sourceNames);
+          let executed;
+          try{executed=await runtime.execute(spec,id,token,child,budget);}
+          finally{monitor?.returned(executed);}
+          outcome=executed;
           if(outcome.interrupted||outcome.code==null)throw Error('Test process interrupted. Inspect its original receipts.');
           if(spec.test){
             const scriptEnd=Date.now();
@@ -1648,6 +1651,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       // Keep ownership until the same Editor instances finish importing and
       // the runner's own Play / profiling cleanup has actually taken effect.
       const restored=await awaitStable('Restoring',spec.test);
+      if(monitor)outcome.testPhysicalMemory=monitor.memory();
       if(spec.kind==='open'&&outcome.code===0){
         for(const s of restored){
           if(s.playing)db.rememberListener(id,token,s);
@@ -1729,8 +1733,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       recordBurst(row.mask);
       db.complete(id,row.started?'review':'failed',{...outcome,output:redact(outcome?.output),errors:redact(outcome?.errors),
-        code:1,reason:messages(error)},[row.state]);
-    }
+        testPhysicalMemory:monitor?.memory(),code:1,reason:messages(error)},[row.state]);
+    }finally{monitor?.stop();}
   }
 
   async function prepareOutside(db,id,spec,allowed){
@@ -2089,6 +2093,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(progress!==last||now>=nextTiming&&activity){
         const times=summary.compilers.filter(c=>c.timing).map(c=>c.side+' '+compilerDurations(c.timing));
         if(activity?.freePhysicalMiB!=null)times.push('physical-free='+activity.freePhysicalMiB+'MiB');
+        else if(summary.testPhysicalMemory?.low)times.push('low physical memory '+summary.testPhysicalMemory.freeMiB+'MiB');
         const reminder=sectionReminder(summary.sectionRequests);
         if(reminder)times.push(reminder);
         console.error('Editor queue',id,progress.trim(),...times);
@@ -2141,8 +2146,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const read=db=>{
         const rows=db.list().filter(row=>row.finished==null);
         const progress=rows.some(row=>row.state==='running')?testProgressSnapshot(db):new Map();
+        const physical=progress.size?testPhysicalReading():undefined;
         return rows.map(({id,seq,kind,state,mask,owner:who,sectionRequests,fileOverlaps})=>({
           id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,testProgress:progress.get(id),
+          testPhysicalMemory:progress.has(id)?physical:undefined,
           entryGuard:['queued','waiting'].includes(state)?db.entryGuard(id):undefined
         }));
       };

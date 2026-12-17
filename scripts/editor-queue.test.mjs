@@ -8014,6 +8014,85 @@ test('case exit rejects missing and unexpected reports even with a zero exit or 
   }
 });
 
+test('a waiting owner sees current physical pressure without advancing a case or reading its private receipt',async t=>{
+  const {api,db,id,changes}=progressFixture(t);
+  db.sql('UPDATE jobs SET owner=? WHERE id=?').run('another-owner',id);
+  const waiting=db.create({kind:'migration',mask:1,token,version:null});
+  db.register(waiting,token);
+  const count=changes(),log=[];
+  t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
+  t.mock.method(db,'testEntry',()=>assert.fail('No private entry in an anonymous observation.'));
+  const memory=memoryClock(t);
+  db.db.exec('PRAGMA query_only=ON');
+  const snapshot=()=>api.info(db,db.read(waiting));
+  const original=snapshot().blockingTest;
+  for(const free of [652,1108,4096,0,null]){
+    memory.tick(free);
+    const expected=free==null?undefined:{freeMiB:free,belowMiB:4096,low:free<4096};
+    const view=snapshot();
+    assert.deepEqual(view.blockingTest,original);
+    assert.deepEqual(view.testPhysicalMemory,expected);
+    await api.main(['list'],db);
+    const rows=log.at(-1);
+    assert.deepEqual(rows.find(x=>x.id===id).testPhysicalMemory,expected);
+    assert.equal(rows.find(x=>x.id===waiting).testPhysicalMemory,undefined);
+  }
+  assert.equal(changes(),count);
+  assert.equal(memory.timers.size,0);
+});
+
+for(const mode of ['pass','failed','interrupted','throw','unavailable'])
+test('physical pressure between reports is observational and retires with the test: '+mode,async t=>{
+  const {api,db,runtime,run,suite,log}=retryFixture(t);
+  const samples=memoryClock(t,Date.now());
+  t.mock.method(Date,'now',samples.now);
+  const unavailable=mode==='unavailable';
+  if(unavailable)samples.tick(null);
+  const changes=()=>db.sql('SELECT total_changes() AS n').get().n;
+  const inspect=runtime.inspectEditors;
+  let exited=false;
+  runtime.inspectEditors=async(...args)=>{
+    if(exited&&!unavailable){
+      samples.tick(1108);
+      samples.tick(4600);
+    }
+    return inspect(...args);
+  };
+  const row=await run(suite,()=>{
+    const before=changes();
+    samples.tick(unavailable?null:652);
+    samples.tick(unavailable?null:5210);
+    assert.equal(changes(),before);
+    if(mode==='throw')throw Error('Script transport failed.');
+    if(mode==='interrupted')return {interrupted:true,code:null};
+    exited=true;
+    return {code:mode==='failed'?1:0};
+  });
+  assert.equal(samples.timers.size,0);
+  assert.equal(row.state,!exited?'review':mode==='failed'?'failed':'succeeded',row.reason);
+  const info=api.info(db,row);
+  const memory=info.testMemory.physicalMemory;
+  assert.equal(info.testPhysicalMemory,undefined);
+  if(unavailable){
+    assert.equal(memory.samples,0);
+    assert.ok(memory.missed>0);
+    assert.equal(memory.minimumMiB,undefined);
+    assert.equal(memory.startMiB,undefined);
+    return;
+  }
+  assert.equal(memory.startMiB,6100);
+  assert.equal(memory.minimumMiB,652);
+  assert.equal(memory.minimumStep,'script');
+  assert.equal(memory.byPhase.script.lowSamples,1);
+  assert.equal(memory.byPhase.restoring?.minimumMiB,exited?1108:undefined);
+  assert.equal(memory.lowWindows.length,exited?2:1);
+  assert.equal(info.testMemory.scriptExit===null,!exited);
+  if(mode==='failed'){
+    await api.main(['cases',row.id,'--load'],db);
+    assert.deepEqual(log.at(-1).load.memory.physicalMemory,memory);
+  }
+});
+
 test('case load distinguishes script exit, restoration and the next overlapping grant under pressure',async t=>{
   const {api,db,log,run,suite,runtime}=retryFixture(t);
   const clock=Date.now();
@@ -9353,9 +9432,12 @@ test('repeated project exceptions keep the first stack and cannot be counted as 
     'UnityEngine.Debug:LogException(Exception)\r\n\r\n';
   const log=editorLog(t,'EditorCli.log',burstHeader+domainLog(root)+(mode==='before'?stack.repeat(9):''));
   const expected=!['before','wrong-root','scattered'].includes(mode);
+  let free=6100;
+  t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>free*MiB);
   let timer;
   t.mock.method(globalThis,'setInterval',(fn,ms)=>{
     assert.equal(ms,1000);
+    assert.equal(timer,undefined,'Use one timer for memory and exception monitoring.');
     timer=fn;
     return {unref(){}};
   });
@@ -9369,7 +9451,9 @@ test('repeated project exceptions keep the first stack and cannot be counted as 
     assert.equal(api.info(db,db.read(id)).repeatedExceptions,undefined);
     if(mode!=='before')log.append((mode==='scattered'?stack.replace('private','different'):stack).slice(22));
     if(mode==='native')db.native(id,token,true);
+    free=721;
     timer();
+    free=6200;
     if(expected){
       const [notice]=testNotices(db,['project'],'neighbor');
       assert.equal(notice.count,3);
@@ -9390,6 +9474,7 @@ test('repeated project exceptions keep the first stack and cannot be counted as 
   await api.work(db,id,token,{kind:'script',mask:1,test:true},runtime);
   const row=db.read(id),info=api.info(db,row);
   assert.equal(timer,null);
+  assert.equal(info.testMemory.physicalMemory.minimumMiB,721);
   assert.equal(row.state,mode==='native'?'review':mode==='stale'?'stale':expected?'failed':'succeeded',row.reason);
   assert.equal(info.scriptExitCode,0);
   if(!expected)return;

@@ -1912,7 +1912,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       }
       return {stage:row.stage,issues};
     }
-    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,firstScriptWait,reviewOwner,reviewCheck}={},from=['running','finishing']){
+    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,firstScriptWait,testPhysicalMemory,reviewOwner,reviewCheck}={},from=['running','finishing']){
       if(!terminal(state)&&state!=='review')throw Error('Invalid outcome.');
       const commit=()=>{
         const current=this.read(id);
@@ -1922,6 +1922,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(current.requested==='preparing')this.sql(
           'UPDATE test_preparations SET ended=?,phase=? WHERE id=? AND ended IS NULL').run(Date.now(),state,id);
         this.recordChanges(current,protectedReport);
+        if(testPhysicalMemory)this.sql("UPDATE test_entries SET context=json_set(context,'$.physicalMemory',json(?)) WHERE id=?")
+          .run(JSON.stringify(testPhysicalMemory),id);
         if(state==='failed'&&firstScriptWait)this.sql("UPDATE test_entries SET context=json_set(context,'$.firstScriptWait',json(?)) WHERE id=?")
           .run(JSON.stringify(firstScriptWait),id);
         if(state==='stale'&&inputChanges){
