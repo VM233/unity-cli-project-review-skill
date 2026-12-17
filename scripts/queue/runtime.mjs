@@ -128,6 +128,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         ...(afterPatch?{afterPatch}:{}),...(afterFinish?{afterFinish}:{}),...(queueExact?{queueExact}:{}),...(requireAll?{requireAll}:{})};
     }
     if(['compile','edit','migration','probe','write','patch'].includes(kind)){
+      if(kind==='patch'&&argv.includes('--after-section')){
+        const [role,flag,id,lines,selection]=argv;
+        if(argv.length!==5||!Object.hasOwn(roots,role)||flag!=='--after-section'||lines!=='--lines'||
+           !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)||!selection)
+          throw Error('Use submit patch <one role> --after-section <reviewed id> --lines <working selection>.');
+        return {kind,mask:masks[role],afterSection:{id,role,selection}};
+      }
       const isolated=['edit','compile'].includes(kind)&&argv.includes('--isolated');
       if(isolated){
         argv=[...argv];

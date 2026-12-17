@@ -7,6 +7,7 @@ import {fileCommand,retainedClaims} from './queue/file-claims.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {closedSections,fileOverlaps,releasedSections,checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
+import {planSectionPatch,sectionPatchView,pollSectionPatch,checkSectionPatch} from './queue/section-patch.mjs';
 import {publicationCommand} from './queue/publication.mjs';
 
 const side='project',roots={project:'local'},file='Assets/Surface/Example.shader';
@@ -1295,6 +1296,141 @@ async function separateFixture(t,anchored){
   const entry=to=>({path:file,kind:'M',from:source.base,to,mode:source.mode,fromMode:source.mode});
   return {...f,id,receipt,repo,remainder,combined,publish,entry};
 }
+
+async function parkedFixture(t){
+  const f=await separateFixture(t,true);
+  const {db,id,ask,publish,repo,source,remainder,combined,entry,read}=f;
+  const token='owner proof';
+  const flags=['--separate',id,'--reviewed-shared'];
+  Object.assign(source,{original:remainder,base:blob(remainder),commit:'2'.repeat(40)});
+  repo.head=source.commit;
+  const spec={kind:'patch',mask:1,afterSection:{id,role:side,selection:'13-14'}};
+  const original=source.bytes.toString();
+  const text=original.replace('unrelated uncommitted','camera start').replace('base 12','camera end');
+  const patch={version:'a'.repeat(64),files:[{side,relative:file,text,base:createHash('sha256').update(source.bytes).digest('hex')}]};
+  const preview=(who=existing,policy=spec,input=patch)=>planSectionPatch(db,roots,who,policy,input,read);
+  const sectionPlan=await preview();
+  const create=()=>db.create({...spec,who:existing,token,version:patch.version,sectionPlan});
+  const ticket=create();
+  assert.equal(db.register(ticket,token),true);
+  const poll=()=>pollSectionPatch(db,ticket,token);
+  const verify=async()=>{
+    const {id:lock}=await publish(mover,'begin',side);
+    repo.staged=[entry(blob(combined))];
+    const {review}=await publish(mover,'check',lock,...flags);
+    assert.ok(review);
+    assert.equal(poll(),false);
+    repo.head='3'.repeat(40);
+    repo.committed=repo.staged;
+    repo.staged=[];
+    assert.equal((await publish(mover,'verify',lock,review,'--reviewed-shared')).verified,undefined);
+    assert.equal(sectionPatchView(db,ticket).commitId,null);
+    assert.equal((await publish(mover,'verify',lock,review,...flags)).verified,true);
+    assert.equal(poll(),false);
+    assert.match(db.read(ticket).reason,/reservation/);
+    Object.assign(source,{original:combined,base:blob(combined),commit:repo.head});
+    return lock;
+  };
+  const finish=async()=>{
+    const lock=await verify();
+    await publish(mover,'release',lock);
+    assert.equal(poll(),false);
+    assert.match(db.read(ticket).reason,/close/);
+    await ask(mover,'close',id);
+  };
+  const check=()=>checkSectionPatch(db,roots,ticket,existing,spec,patch,read);
+  return {...f,original,patch,spec,ticket,token,poll,create,preview,verify,finish,check};
+}
+
+test('parked owner patch yields to tests until the exact requester verify, release and closure',async t=>{
+  const {db,id,source,ticket,token,create,poll,finish,check,patch,files,original}=await parkedFixture(t);
+  assert.equal(db.read(ticket).state,'waiting');
+  assert.equal(db.claim(ticket,token),false);
+  assert.throws(create,/already queued/);
+  assert.equal(poll(),false);
+  assert.equal(db.blocker(db.read(ticket)),null);
+  const dependent=db.create({kind:'script',mask:1,build:1,test:true,token,who:existing,afterPatch:ticket,version:null});
+  const unrelated=db.create({kind:'compile',mask:1,token,who:mover,version:null});
+  db.register(dependent,token);db.register(unrelated,token);
+  assert.equal(db.claim(dependent,token),false);
+  assert.equal(db.claim(unrelated,token),true);
+  assert.equal(db.start(unrelated,token,null),true);
+  assert.equal(db.pendingPatch(db.read(unrelated)),false);
+  await files(mover,'share');
+  await finish();
+  assert.equal(poll(),false);
+  assert.match(db.read(ticket).reason,/registration/);
+  await files(mover,'release');
+  assert.equal(poll(),true);
+  assert.equal(db.claim(ticket,token),false);
+  assert.equal(db.claim(dependent,token),false);
+  assert.equal(source.bytes.toString(),original);
+  assert.doesNotMatch(db.sql('SELECT plan FROM section_patches WHERE id=?').get(ticket).plan,/camera start|base 12/);
+  const view=sectionPatchView(db,ticket);
+  assert.equal(view.section,id);
+  assert.equal(view.commitId,source.commit);
+  assert.equal(view.to,source.base);
+  db.complete(unrelated,'succeeded',{code:0});
+  assert.equal(db.claim(ticket,token),true);
+  const confirm=await check();
+  assert.equal(db.transaction(()=>{confirm();return db.start(ticket,token,patch.version);}),true);
+  assert.equal(db.claim(dependent,token),false);
+});
+
+test('follow-up must be by the original owner, disjoint and limited to exact combined working rows',async t=>{
+  const {preview,spec,patch,original}=await parkedFixture(t);
+  await assert.rejects(preview(mover),/original owner/);
+  await assert.rejects(preview(existing,spec,{...patch,files:patch.files.concat(patch.files)}),/one file/);
+  const modify=(selection,text)=>preview(existing,{...spec,afterSection:{...spec.afterSection,selection}},
+    {...patch,files:[{...patch.files[0],text}]});
+  await assert.rejects(modify('7',original.replace('added one','more')),/overlap/);
+  await assert.rejects(modify('10',original.replace('base 8','more')),/overlap/);
+  await assert.rejects(modify('13',patch.files[0].text));
+  await assert.rejects(modify('13-14',patch.files[0].text.replace('base 30','outside').replace('base 3\r\n','foreign\r\n')),/outside/);
+  assert.ok((await modify('13,after:13+1',original.replace('unrelated uncommitted','one\r\ntwo'))).rows);
+});
+
+for(const failure of ['closed','owner','recovery','cancel','index','mode','metadata','worktree','tip','unrelated','race'])
+test('post-section patch keeps the original proofs and rechecks before dispatch: '+failure,async t=>{
+  const {db,ask,id,source,ticket,poll,finish,files,verify,check}=await parkedFixture(t);
+  if(failure==='closed'){
+    await ask(mover,'close',id);
+    assert.throws(poll,/without a matching/);
+  }else if(failure==='owner'){
+    await files(existing,'release');await files(existing,'claim');
+    assert.throws(poll,/registration/);
+  }else if(failure==='recovery'){
+    const lock=await verify();
+    db.sql('DELETE FROM git_publications WHERE id=?').run(lock);
+    assert.throws(poll,/release normally/);
+  }else if(failure==='cancel'){
+    db.cancel(ticket,existing);
+    assert.equal(db.read(ticket).state,'cancelled');
+    assert.equal(poll(),false);
+  }else{
+    await finish();
+    assert.equal(poll(),true);
+    if(failure==='index')source.refresh=async kind=>{assert.equal(kind,'independent');throw Error('dirty index');};
+    if(failure==='mode')source.mode='100755';
+    if(failure==='metadata')source.meta='b';
+    if(failure==='worktree')source.bytes=Buffer.concat([source.bytes,Buffer.from('changed')]);
+    if(failure==='tip'||failure==='unrelated'){
+      source.commit='4'.repeat(40);
+      source.contains=async revision=>{
+        assert.equal(db.db.isTransaction,false);
+        assert.equal(revision,'3'.repeat(40));
+        if(failure==='tip')throw Error('different history');
+      };
+    }
+    if(failure==='race'){
+      const confirm=await check();
+      await files('third','share');
+      assert.throws(confirm,/registration/);
+    }else if(failure==='unrelated')(await check())();
+    else await assert.rejects(check());
+  }
+  assert.equal(db.read(ticket).started,null);
+});
 
 test('parallel whole-file contacts see a verified section and owner-first preview without inheriting approvals',async t=>{
   const {db,id,files}=await separateFixture(t,false);

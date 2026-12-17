@@ -7,6 +7,7 @@ import {nativeOperation} from './native-operation.mjs';
 import {casePolls} from './case-polls.mjs';
 import {availableBytes,MiB,offlineGrant} from './compile-budget.mjs';
 import {timingView,passTotals} from './compiler-timing.mjs';
+import {parkSectionPatch} from './section-patch.mjs';
 import {recordPublication,sectionOwnersMatch} from './file-claims.mjs';
 import {toolKey} from './tool-activity.mjs';
 import {compilerSites,recordNotice} from './compile-notices.mjs';
@@ -73,6 +74,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       const {DatabaseSync}=process.getBuiltinModule('node:sqlite');
       this.db=new DatabaseSync(file,{timeout:5000,readOnly});
       this.queries=new Map();
+      this.hasSectionPatches=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='section_patches'").get();
       this.hasPatchLinks=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='patch_dependencies'").get();
       this.hasListenerChoices=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_choices'").get();
       this.hasNativeOperations=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_operations'").get();
@@ -180,6 +182,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS compiler_notices(
           side TEXT PRIMARY KEY,id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
           observed INTEGER NOT NULL,report TEXT
+        );
+        CREATE TABLE IF NOT EXISTS section_patches(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,section TEXT NOT NULL,plan TEXT NOT NULL,
+          reservation TEXT,commitId TEXT,released INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS patch_receipts(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,binding TEXT NOT NULL,guard TEXT NOT NULL
@@ -451,7 +457,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
           // Never move a patch ahead of an older waiter or across a test.
           // For an exclusive edit the patch must predate the write grant.
           if(row.seq<host.seq||row.kind!=='patch'||row.mask!==host.mask||row.state!=='queued'||!row.pid||
-             host.kind==='edit'&&row.created>=host.started)break;
+             host.kind==='edit'&&row.created>=host.started||
+             this.sql('SELECT 1 FROM section_patches WHERE id=?').get(row.id))break;
           this.sql("INSERT INTO patch_batches(id,parent,stage) VALUES(?,?,'offered')").run(row.id,id);
           invited.push(row.id);
         }
@@ -705,7 +712,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         AND id IN (SELECT id FROM verification_links WHERE parent=? AND versions IS NULL)`).run(hash,parent);
       if(paired)return {side:host.side,assemblies:hash};
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,requireAll,trackPreparation=false,preparingFor,prepare,offer,exclusiveListener=false,listener,replaceEdit}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,requireAll,trackPreparation=false,preparingFor,prepare,offer,exclusiveListener=false,listener,replaceEdit}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -798,6 +805,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
         this.sql(`INSERT INTO jobs(id,owner,kind,mask,proof,state,created,version)
           VALUES(?,?,?,?,?,?,?,?)`)
           .run(id,who,kind,mask,digest(token),kind==='write'?'held':'queued',now,version);
+        if(sectionPlan||afterSection){
+          if(kind!=='patch'||!sectionPlan||sectionPlan.section!==afterSection?.id||sectionPlan.owner!==who||
+             sectionPlan.version!==version||sectionPlan.side!==afterSection.role||sectionPlan.selection!==afterSection.selection||
+             preparingFor||afterPatch)throw Error('Section follow-up must be its own bound patch.');
+          parkSectionPatch(this,id,sectionPlan);
+        }
         if(patch){
           this.sql('INSERT INTO patch_dependencies VALUES(?,?,?,?,?)').run(id,patch.id,patch.seq,patch.mask,patch.version);
           if(patch.state==='succeeded'&&!this.patchDependency(id).confirmed)
@@ -986,7 +999,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
         'UPDATE worker_reloads SET nonce=NULL WHERE id=? AND nonce=?').run(id,digest(nonce)).changes);
     }
     register(id,token){
-      return this.sql("UPDATE jobs SET pid=? WHERE id=? AND proof=? AND state='queued' AND pid IS NULL")
+      return this.sql("UPDATE jobs SET pid=? WHERE id=? AND proof=? AND pid IS NULL AND "+
+        "(state='queued' OR (kind='patch' AND state='waiting' AND requested='section'))")
         .run(process.pid,id,digest(token)).changes===1;
     }
     owns(id,token,required){
@@ -998,7 +1012,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         WHERE t.id=? AND g.expires>unixepoch('subsec')*1000`).get(id);
     }
     blocker(row){
-      if(row.kind==='write'||row.requested==='preparing'||row.requested==='entry-review'||row.requested==='input-review')return null;
+      if(row.kind==='write'||['section','preparing','entry-review','input-review'].includes(row.requested))return null;
       if((row.state==='checking'&&this.window(row.id))||(row.kind==='migration'&&row.state==='finishing'))return this.writer(row.mask);
       if(!['queued','waiting'].includes(row.state))return null;
       return this.#pendingBlocker(row);
@@ -1173,7 +1187,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // when an older parked ticket wakes up. Never preempt that owner.
       return this.transaction(()=>{
         const row=this.read(id);
-        if(!['queued','waiting'].includes(row.state)||row.requested==='preparing'||row.requested==='entry-review'||row.requested==='input-review')return false;
+        if(!['queued','waiting'].includes(row.state)||['section','preparing','entry-review','input-review'].includes(row.requested))return false;
         const blocking=this.blocker(row);
         if(offer&&['edit','migration'].includes(row.kind)&&this.ownsWorker(id,token))
           trackReviewWait(this,row,blocking);

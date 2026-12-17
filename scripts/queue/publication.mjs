@@ -2,6 +2,7 @@
 // submits an Editor job nor runs a mutating Git command.
 import {createHash,randomUUID} from 'node:crypto';
 import {patchConflicts,sharedNotices,hasReviewFiles,retainedClaims} from './file-claims.mjs';
+import {recordSecondCommit} from './section-patch.mjs';
 import {publicationSections,publicationBindings,sectionList,separateSection} from './file-sections.mjs';
 import {oid,readPublication} from './publication-git.mjs';
 
@@ -264,7 +265,10 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
       if(args[3])throw Error('No matching handoff. Check the reservation and index again.');
       if(!db.sql('DELETE FROM git_publications WHERE id=? AND owner=? AND base IS ?')
         .run(id,row.owner,row.base).changes)throw Error('Git reservation changed during recovery.');
-    }else if(!remove(id,row.owner))throw Error('Git reservation changed.');
+    }else db.transaction(()=>{
+      if(!remove(id,row.owner))throw Error('Git reservation changed.');
+      db.sql('UPDATE section_patches SET released=1 WHERE reservation=? AND commitId IS NOT NULL').run(id);
+    });
     const receipt={released:id,owner:row.owner};
     if(action==='release'){
       // Git inspection is advisory and must never keep another publisher
@@ -293,5 +297,6 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
     catch{/* Missing proof must leave the original refusal intact. */}
     if(!db.sql('SELECT 1 FROM git_publications WHERE id=? AND owner=?').get(id,who))throw Error('Lost Git reservation.');
   }
+  recordSecondCommit(db,lock,result);
   return {...result,...report,...publicationOrder(db,who,lock)};
 }

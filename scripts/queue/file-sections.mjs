@@ -143,8 +143,15 @@ async function observe(root,relative,lockedCommit){
     // need rereading after a potentially slow historical comparison.
     return {commit:tip,base,mode,binding,...workingFile()};
   }
-  return {commit:tip,base,mode,original,binding,history,refresh,...workingFile()};
+  async function contains(revision){
+    if(!oid(revision))throw Error('Missing verified second commit.');
+    if(revision!==tip)try{await git('merge-base','--is-ancestor',revision,tip);}
+    catch{throw Error('Cannot prove the verified second commit is still in the checkout history.');}
+  }
+  return {commit:tip,base,mode,original,binding,history,refresh,contains,...workingFile()};
 }
+
+export {observe as observeSection,rows as sectionRows,blob as sectionBlob};
 
 export async function inspectLines(roots,[side,file,selection,...extra],read=observe,priorMapping){
   const existing=extra.length===1&&extra[0]==='--existing';

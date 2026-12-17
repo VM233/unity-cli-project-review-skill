@@ -15,6 +15,7 @@ import {MiB,minimumFree,recoveredFree,recentReloadPressure} from './queue/compil
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
 import {fileCommand,patchConflicts} from './queue/file-claims.mjs';
 import {warnToolPlans,guardEntry,releaseEntry} from './queue/tool-activity.mjs';
+import {planSectionPatch} from './queue/section-patch.mjs';
 import {sectionCommand} from './queue/file-sections.mjs';
 import {compilerNotices} from './queue/compile-notices.mjs';
 import {testNotices,casePlan} from './queue/test-notices.mjs';
@@ -8783,6 +8784,58 @@ function patchFixture(t,listener=false,options={}){
   const plan=(input=edits,mask=3)=>preparePatch(projects,{left:1,right:2},mask,Buffer.from(JSON.stringify(input)));
   return {...ctx,files,staged,original,edits,plan};
 }
+
+for(const mode of ['published','drift','cancelled'])
+test('an after-section worker makes no Editor calls while parked and checks the combined source before writing: '+mode,async t=>{
+  const {api,db,projects,runtime,plan,files}=patchFixture(t);
+  const file='Assets/A.cs',target=path.join(projects.left,file),requester='peer';
+  const blob=b=>createHash('sha1').update('blob '+b.length+'\0').update(b).digest('hex');
+  const rows=Array.from({length:400},(_,i)=>'// line '+(i+1));
+  const encode=()=>Buffer.from(rows.join('\n')+'\n');
+  const original=encode();
+  rows[370]='// camera start';
+  const first=encode();
+  const snapshot={bytes:first,original,base:blob(original),commit:'1'.repeat(40),mode:'100644',
+    history:async()=>original,meta:'abc',binding:'b'.repeat(64)};
+  const read=runtime.readSection=async()=>{assert.equal(db.db.isTransaction,false);return snapshot;};
+  await fileCommand(db,projects,api.owner,['claim','left',file]);
+  const ask=(who,...args)=>sectionCommand(db,projects,who,args,{read});
+  const {id}=await ask(requester,'propose','left',file,'295,327,390','--tag','peer');
+  await ask(api.owner,'accept',id);
+  for(const line of [295,327,390])rows[line-1]+=' peer';
+  const combined=encode();
+  snapshot.bytes=combined;
+  await ask(requester,'review',id);
+  Object.assign(snapshot,{original:first,base:blob(first),commit:'2'.repeat(40)});
+  files.set(target,combined.toString());
+  const args=['left','--after-section',id,'--lines','371-372'];
+  assert.throws(()=>api.dispatchSpec('patch',['both',...args.slice(1)]),/one role/);
+  const spec=api.dispatchSpec('patch',args);
+  const edits=[{path:file,find:'// camera start\n// line 372\n',replace:'// revised\n// new timing\n'}];
+  const patch=plan(edits,1);
+  const sectionPlan=await planSectionPatch(db,projects,api.owner,spec,patch,read);
+  const ticket=db.create({...spec,sectionPlan,token,version:patch.version});
+  let calls=0;
+  runtime.inspectEditors=async()=>{calls++;return [{...ready,side:'left'}];};
+  runtime.refreshState=async()=>[{...state,side:'left'}];
+  runtime.pause=async()=>{
+    assert.equal(calls,0);assert.equal(files.get(target),combined.toString());
+    assert.equal(api.info(db,db.read(ticket)).afterSection.section,id);
+    if(mode==='cancelled'){db.cancel(ticket);return;}
+    // The real publish verify / release transitions are exercised with
+    // simulated Git entries in file-sections.test.mjs.
+    db.sql("UPDATE section_patches SET commitId=?,released=1,reservation='used' WHERE id=?").run('3'.repeat(40),ticket);
+    await ask(requester,'close',id);
+    Object.assign(snapshot,{original:combined,base:blob(combined),commit:'3'.repeat(40)});
+    if(mode==='drift')snapshot.meta='changed';
+  };
+  await api.work(db,ticket,token,{...spec,bytes:Buffer.from(JSON.stringify(edits))},runtime);
+  const row=db.read(ticket);
+  assert.equal(row.state,mode==='published'?'succeeded':mode==='drift'?'stale':'cancelled',row.reason);
+  assert.equal(calls,mode==='cancelled'?0:1);
+  assert.equal(files.get(target),mode==='published'?patch.files[0].text:combined.toString());
+  assert.equal(!!row.started,mode==='published');
+});
 
 function patchPair(t,paired=false,options={}){
   const ctx=patchFixture(t,false,options),{db,api,edits,plan,runtime}=ctx;

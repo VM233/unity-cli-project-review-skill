@@ -13,6 +13,7 @@ import {handoff} from './handoff.mjs';
 import {resolveReview} from './review-resolution.mjs';
 import {reviewView,reviews,watchMine,watchFiles,watchesFiles,acknowledge,pendingSections,fileWaits,finishFailure,sectionReminder} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
+import {sectionPatch,sectionPatchView,planSectionPatch,pollSectionPatch,checkSectionPatch} from './section-patch.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,retainedClaims} from './file-claims.mjs';
 import {toolActivity,warnToolActivity,warnToolPlans,guardEntry,releaseEntry} from './tool-activity.mjs';
@@ -476,7 +477,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       testProgress:row.state==='running'?progress.get(row.id):undefined,
       blockingTest:blocking?.state==='running'?progress.get(blocking.id):undefined,
       sourceWindow:details&&blocking?db.sourceWindow(row,blocking):undefined,
-      after,afterPatch,preparation:preparationView(db,row),
+      after,afterPatch,afterSection:details&&row.kind==='patch'&&row.owner===owner?sectionPatchView(db,row.id):undefined,
+      preparation:preparationView(db,row),
       preparationForSeq:['queued','waiting','checking'].includes(row.state)?db.preparationOrder(row.id):undefined,
       exclusiveListener,
       inputReview:row.owner===owner&&(row.requested==='input-review'||ownTest&&link?.allowed&&terminal(row.state))?
@@ -635,18 +637,30 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       updateLimit();
       const interactive=['edit','migration'].includes(spec.kind)&&!spec.offer;
-      function publishSource(invitation){
-        let plan;
+      const deferred=job.kind==='patch'&&sectionPatch(db,id);
+      if(!!spec.afterSection!==!!deferred)throw Error('Patch dependency changed. No dispatch.');
+      let parked=job.requested==='section';
+      async function publishSource(invitation){
+        let plan,confirm,admitted;
         try{
           plan=preparePatch(roots,masks,job.mask,spec.bytes);
           if(plan.version!==job.version)throw Error('Source changed since submission.');
+          if(deferred){
+            if(invitation)throw Error('Dependent patches require independent admission.');
+            confirm=await checkSectionPatch(db,roots,id,job.owner,spec,plan,runtime.readSection);
+            if(Date.now()>=limit)throw Error('Patch expired before publication.');
+            if(outdated())throw Error('Queue tools changed during final section check.');
+            admitted=db.transaction(()=>{confirm();return db.start(id,token,plan.version);});
+          }
         }catch(error){
           if(invitation&&db.patchInvitation(id)?.parent!==invitation.parent)return false;
           db.complete(id,'stale',{reason:messages(error)+' Patch not applied.'},[invitation?'queued':'checking']);
           return true;
         }
-        if(Date.now()>=limit)throw Error('Patch expired before publication.');
-        const admitted=invitation?db.joinPatch(id,token,invitation.parent,plan.version):db.start(id,token,plan.version);
+        if(!deferred){
+          if(Date.now()>=limit)throw Error('Patch expired before publication.');
+          admitted=invitation?db.joinPatch(id,token,invitation.parent,plan.version):db.start(id,token,plan.version);
+        }
         if(!admitted)return false;
         const result=publishPatch(plan);
         const publication=publicationGuard(roots,masks,job.mask,plan.files);
@@ -702,7 +716,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           // A queued or parked patch has not published yet. Decline without
           // a write transaction. claim() independently checks the dependency.
           const waitingPatch=spec.afterPatch&&db.patchPending(id);
-          if(!pending&&!waitingPatch&&db.claim(id,token,spec.offer)){
+          if(parked){
+            try{parked=!pollSectionPatch(db,id,token);}
+            catch(error){
+              db.complete(id,'stale',{reason:messages(error)+' Patch not applied.'},['waiting']);
+              return false;
+            }
+          }
+          if(!pending&&!waitingPatch&&!parked&&db.claim(id,token,spec.offer)){
             if(!watchEntry||!waited||entryReady(db.read(id)))break;
           }
           const row=db.read(id);
@@ -714,7 +735,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(interactive)throw Error('Editor reserved. Use holds to inspect writers or --wait for an offer. No edit was granted.');
           if(Date.now()>=limit)updateLimit();
           if(Date.now()>=limit)throw Error('Queue wait expired before dispatch.');
-          if(spec.kind==='patch'&&await tryInvitation())return false;
+          if(spec.kind==='patch'&&!deferred&&await tryInvitation())return false;
           db.reap();
           await runtime.pause(500);
         }
@@ -859,7 +880,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           await runtime.refreshState(job.mask);
           const update=outdated();
           if(update)return await reload(update);
-          publishSource();
+          await publishSource();
           return;
         }
         const blockedInputs=spec.test&&prepareTest&&await preparation.check(spec,true);
@@ -1713,8 +1734,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(conflicts.length)console.error('Other file declarations. Check files before committing.',
         JSON.stringify(conflicts.slice(0,8)),conflicts.length,'total');
     }
+    const sectionPlan=spec.afterSection?await planSectionPatch(db,roots,owner,spec,patch):undefined;
     const version=patch?.version??(spec.test?input:spec.kind==='compile'?entryRevision(spec):revision(spec));
-    const id=follower??db.create({...spec,token,version,trackPreparation,preparingFor});
+    const id=follower??db.create({...spec,token,version,trackPreparation,preparingFor,sectionPlan});
     await launchWorker(db,id,token,payload,bytes,finishWith);
     if(follower){
       if(!previewed)pending=await preparation.preview(spec);
@@ -1749,7 +1771,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(db.ownsWorker(id,token))db.complete(id,'review',{...db.result(id),reason:'Recovery worker did not start.'},['running']);
         throw error;
       }
-      db.complete(id,'failed',{reason:messages(error)},['queued']);
+      db.complete(id,'failed',{reason:messages(error)},['queued','waiting']);
       if(finishWith!==undefined)
         throw Error('Finish '+finishWith+' already requested. Verification worker '+id+' could not start. Check both tickets. '+messages(error));
       throw error;
@@ -2009,6 +2031,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'finish <migration id> compile --until-repair | repair-root <id> <candidate> <role> Assets/<private directory> (only for needs-root on this pass)\n'+
         'repair <migration id> <open pass> [--recompile] (private C# JSON on stdin, opt in on each failed side for one final retry)\n'+
         'plan patch [scope] (read-only local listener history, no patch body or Editor probe)\n'+
+        'run|submit patch <role> --after-section <reviewed id> --lines <selection> (one file, original owner after the first separate commit)\n'+
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
         'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] [--until-errors] | finish <id> [compile [--until-request] [--until-errors] [--until-repair]] | refresh [scope] | manual [scope] | list | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] | cancel <id> | cancel-native <own running test id> <current operation id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
@@ -2024,7 +2047,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(spec.kind==='patch'){
         const query=db=>patchHints(db,spec.mask);
         const listeners=store?query(store):Queue.snapshot(query);
-        print({kind:'patch',editors:scopeName(spec.mask),requiresEditMode:true,patchListeners:listeners??[]});
+        print({kind:'patch',editors:scopeName(spec.mask),afterSection:spec.afterSection,requiresEditMode:true,patchListeners:listeners??[]});
         return 0;
       }
       if(!spec.test)throw Error('Use plan [verify <scope>] script <Tools file> [args...] or a registered test.');
