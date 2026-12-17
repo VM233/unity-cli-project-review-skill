@@ -6196,6 +6196,75 @@ test('test progress counts only settled cases and never guesses the selection: '
   assert.deepEqual(holdSnapshot(db,String),[]);
 });
 
+test('wait --until-progress returns anonymous case changes without touching either ticket',async t=>{
+  const {api,db,id,report,boundary}=progressFixture(t);
+  const waiting=db.create({kind:'compile',mask:1,token,version:null});
+  db.register(waiting,token);
+  report('hidden-first');
+  const out=[],errors=[];
+  let advance;
+  t.mock.method(console,'log',text=>out.push(JSON.parse(text)));
+  t.mock.method(console,'error',(...args)=>{
+    const line=args.join(' ');
+    errors.push(line);
+    if(!advance||!line.includes('cases='))return;
+    const step=advance;
+    advance=null;
+    step();
+  });
+  const wait=async(step,subject=waiting)=>{
+    const before=db.read(waiting);
+    advance=step;
+    assert.equal(await api.main(['wait',subject,'4','--until-progress','--until-request'],db),3);
+    const ticket=out.pop();
+    assert.equal(ticket.waitReason,'test-progress');
+    assert.equal(db.read(id).state,'running');
+    assert.deepEqual(db.read(waiting),before);
+    if(subject===waiting)assert.doesNotMatch(JSON.stringify(ticket),/hidden|PrivateSuite|not public|\.mjs/);
+    return ticket;
+  };
+  // A late declaration alone matters, even before the next case settles.
+  const total=await wait(()=>boundary({total:4}));
+  assert.deepEqual(total.previousTestProgress,{seq:1,stage:'reporting-cases',completed:1,total:null});
+  assert.equal(total.blockingTest.total,4);
+  const next=await wait(()=>report('hidden-second',false));
+  assert.equal(next.previousTestProgress.completed,1);
+  assert.equal(next.blockingTest.completed,2);
+  assert.equal(next.blockingTest.stage,'reporting-cases');
+  const exit=await wait(()=>db.recordTest(id,1),id);
+  assert.equal(exit.testProgress.stage,'script-exited');
+  assert.equal(exit.previousTestProgress.completed,2);
+  assert.equal(exit.testProgress.completed,2);
+  assert.equal(await api.main(['wait',waiting,'0','--until-progress'],db),3);
+  assert.equal(out.pop().waitReason,undefined);
+  await assert.rejects(api.main(['wait',waiting,'0','--until-progress','--until-progress'],db),/Use wait/);
+  db.complete(id,'failed',{code:1});
+  assert.equal(await api.main(['wait',id,'0','--until-progress'],db),1);
+  assert.equal(out.pop().state,'failed');
+  assert.doesNotMatch(errors.join(' '),/hidden|PrivateSuite|not public/);
+});
+
+test('wait --until-progress ignores timestamp-only updates and ends on loss of a direct blocker',async t=>{
+  const {api,db,id,report}=progressFixture(t);
+  const waiting=db.create({kind:'compile',mask:1,token,version:null});
+  db.register(waiting,token);
+  report('hidden');
+  let ticks=0;
+  const output=[];
+  t.mock.method(console,'log',text=>output.push(JSON.parse(text)));
+  t.mock.method(console,'error',(...args)=>{
+    if(!args.join(' ').includes('cases='))return;
+    if(++ticks===1)db.sql('UPDATE test_cases SET observed=observed+1 WHERE id=?').run(id);
+    else db.complete(id,'failed',{code:1});
+  });
+  assert.equal(await api.main(['wait',waiting,'4','--until-progress'],db),3);
+  assert.equal(ticks,2);
+  assert.equal(output[0].waitReason,'test-progress');
+  assert.equal(output[0].previousTestProgress.seq,1);
+  assert.equal(output[0].blockingTest,undefined);
+  assert.equal(db.read(waiting).state,'queued');
+});
+
 test('waiting shows new settled test progress in place, not private labels or a fabricated total',async t=>{
   const {api,db,id,report}=progressFixture(t);
   const waiting=db.create({kind:'compile',mask:1,token,version:null});

@@ -299,6 +299,7 @@ node $q --project $p progress $edit.id reviewing
 ```
 
 - 测试行看 `testProgress`。运行票的 `status <id>` 也有此字段，直接等待它的票看 `blockingTest` 和 `blockedBySeq`。`wait <本人票 id>` 在进度变化时向标准错误流提示，例如 `#42 reporting-cases cases=12/20 last-progress=…`。只显示汇总，不展开用例名、单项判定、路径、参数或文件登记。双端测试提前归还一端后，只有仍被该票阻塞的等待者继续看到它的进度。
+- 只等下一次进度变化时用 `wait <本人票 id> 120 --until-progress`。从本次首次读数开始，本人测试或直接阻塞本票的测试出现、换票、离开，或其阶段、完成数、总数变化时，命令以返回码 3 和 `waitReason=test-progress` 返回。对照 `previousTestProgress` 和当前 `testProgress` 或 `blockingTest`，当前字段消失只说明本票不再观察到那项测试。单纯心跳、时间戳和重复查询不触发。仍按原票继续等待，终态、复核和超时沿用原规则。可同时加 `--until-request` 接收本人待办。
 - `testProgress.native` 和 `blockingTest.native` 显示持久任务的匿名状态、开始时间 `started`、最近读数 `observed` 和最近变化 `progressed`，时间为 Unix 毫秒。状态、阶段文本或进度值变化会立即更新。相同读数每五秒至多记一次。持续可读且没有变化时，先查原任务的执行条件。仅凭等待时长不能认定任务卡死。详见[原生任务的限时等待与取消](#原生任务的限时等待与取消)。
 - `script-exited` 后，`testProgress.restoration` 和 `blockingTest.restoration` 按端显示恢复检查的 `step`、起始时间 `since` 和探测次数 `attempts`。原先在 Edit 的一端需重新回到 Edit，原有监听仍须确认空闲。仍在 Play 时不推定进入者或代为停止。脚本退出码为零也要等原实例复核。原监听明确报告所有会话都在关闭时，若最后一次等待正好跨过恢复截止时间，队列最多补一次边界复核。仅在原实例、原场景、无未保存更改、双端最新有效观察重叠且监听已空闲时才可通过。原脚本的失败仍保留，未确认则进入 `review`。
 - 原持票人用 `status <id>` 查看 `restoration`。每端 `spentMs` 分开累计已结束的 `status` 实例查询、`vm_auto_editor_state` 状态读取、`inspectHost` 监听核验、`retry` 重试间隔和 `waiting` 等待同轮其他读数。当前阶段看 `since`，上一次未满足的条件看 `lastUnmet` 和 `lastUnmetStep`。检查结束后的 `elapsedMs` 是本轮检查墙钟，两端同时工作，不能相加。各项包含引擎应答时间。此处的 `confirmed` 只代表恢复检查结果，另须核对刷新计数、日志证据、输入版本和票的最终状态。旧票缺少这些分段时无法从总时长还原。

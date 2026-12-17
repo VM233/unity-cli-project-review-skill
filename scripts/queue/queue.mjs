@@ -414,14 +414,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
   // Put the inbox and the correct continuation before a potentially large
   // compiler result. Only read active registrations when returning to a caller.
-  function printTicket(db,ticket,{untilRepair,untilErrors,throughReview}={}){
+  function printTicket(db,ticket,{untilRepair,untilErrors,throughReview,untilProgress}={}){
     if(!ticket.mine)return print(ticket);
     const {id,state,sectionRequests,waitReason}=ticket;
     let fileWatch,sectionWait;
     if(!terminal(state)&&!['ready','review'].includes(state)&&!ticket.entryReview&&!ticket.inputReview?.confirm&&
        (sectionRequests?.length||watchesFiles(db,owner,roles,Date.now()))){
       if(state==='held')fileWatch=['files','watch'];
-      else sectionWait=['wait',id,'--until-request',...(untilRepair?['--until-repair']:[]),
+      else sectionWait=['wait',id,'--until-request',...(untilProgress?['--until-progress']:[]),...(untilRepair?['--until-repair']:[]),
         ...(untilErrors&&!ticket.errorPreview&&!ticket.after?.errorPreview?['--until-errors']:[]),
         ...(throughReview?['--through-review']:[])];
     }
@@ -1872,11 +1872,21 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     return info(db,db.read(id));
   }
 
-  async function wait(db,id,seconds,{raw=false,throughReview=false,untilRequest=false,untilRepair=false,untilErrors=false}={}){
+  // Compare only the anonymous progress already read by wait. A runner pulse,
+  // another native poll or a new timestamp does not settle another case.
+  function testMilestone(summary){
+    const current=summary.testProgress??summary.blockingTest;
+    if(!current)return null;
+    const {stage,completed,total}=current;
+    return {seq:summary.testProgress?summary.seq:summary.blockedBySeq,stage,completed,total};
+  }
+
+  async function wait(db,id,seconds,options={}){
+    const {raw,throughReview,untilRequest,untilRepair,untilErrors,untilProgress}=options;
     if(!Number.isInteger(seconds)||seconds<0||seconds>86400)throw Error('Wait seconds must be in 0..86400.');
     const until=Date.now()+seconds*1000;
     const reported=new Set(),reminders=new Map();
-    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap;
+    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap,initialProgress;
     for(;;){
       if(polls++%10===0)db.reap();
       const row=db.mine(id),done=terminal(row.state)||['review','held','ready'].includes(row.state);
@@ -1949,17 +1959,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const repairs=summary.repairs??summary.after?.repairs;
       const repairReason=untilRepair&&repairWaitReason(repairs);
       if(repairReason){
-        printTicket(db,{...summary,waitReason:repairReason},{untilRepair,throughReview});
+        printTicket(db,{...summary,waitReason:repairReason},{...options,untilErrors:false});
         return 3;
       }
       const preview=summary.errorPreview??summary.after?.errorPreview;
       if(untilErrors&&preview){
-        printTicket(db,{...summary,waitReason:'compiler-errors'},{untilRepair,throughReview});
+        printTicket(db,{...summary,waitReason:'compiler-errors'},{...options,untilErrors:false});
         return 3;
       }
       if(untilRequest&&(summary.sectionRequests?.length||newOverlap)){
         const waitReason=summary.sectionRequests?.length?'section-request':'file-overlap';
-        printTicket(db,{...summary,waitReason},{untilRepair,untilErrors,throughReview});
+        printTicket(db,{...summary,waitReason},options);
         return 3;
       }
       const review=summary.blockingReview;
@@ -1967,8 +1977,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(throughReview&&review&&update!==reviewNotice)
         console.error('Waiting through review. Do not preempt the holder.',JSON.stringify(review));
       reviewNotice=update;
+      if(untilProgress&&(throughReview||summary.blockingState!=='review')){
+        const current=testMilestone(summary);
+        if(initialProgress===undefined)initialProgress=current;
+        else if(current?.seq!==initialProgress?.seq||current?.stage!==initialProgress?.stage||
+                current?.completed!==initialProgress?.completed||current?.total!==initialProgress?.total){
+          printTicket(db,{...summary,waitReason:'test-progress',previousTestProgress:initialProgress},options);
+          return 3;
+        }
+      }
       if(Date.now()>=until||!throughReview&&summary.blockingState==='review'){
-        printTicket(db,summary,{untilRepair,untilErrors,throughReview});
+        printTicket(db,summary,options);
         return 3; // the ticket remains valid, including when the waiting conversation closes
       }
       for(const c of summary.compilers){
@@ -2121,7 +2140,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'run|submit patch <role> --after-section <reviewed id> --lines <selection> (one file, original owner after the first separate commit)\n'+
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
-        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] [--until-errors] | finish <id> [compile [--until-request] [--until-errors] [--until-repair]] | refresh [scope] | manual [scope] | list | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] | cancel <id> | cancel-native <own running test id> <current operation id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
+        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] [--until-errors] | finish <id> [compile [--until-request] [--until-errors] [--until-repair]] | refresh [scope] | manual [scope] | list | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] [--until-progress] | cancel <id> | cancel-native <own running test id> <current operation id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
       return 0;
     }
     if(action==='memory'&&(!id||id==='status')&&!args.length){
@@ -2675,9 +2694,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         case 'wait':{
           const seconds=args.length&&!args[0].startsWith('--')?Number(args.shift()):waitSeconds;
-          if(new Set(args).size!==args.length||args.some(a=>!['--through-review','--until-request','--until-repair','--until-errors'].includes(a)))
-            throw Error('Use wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair].');
-          return await wait(db,id,seconds,{throughReview:args.includes('--through-review'),
+          if(new Set(args).size!==args.length||args.some(a=>!['--through-review','--until-request','--until-repair','--until-errors','--until-progress'].includes(a)))
+            throw Error('Use wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] [--until-progress].');
+          return await wait(db,id,seconds,{throughReview:args.includes('--through-review'),untilProgress:args.includes('--until-progress'),
             untilRequest:args.includes('--until-request'),untilRepair:args.includes('--until-repair'),untilErrors:args.includes('--until-errors')});
         }
         case 'cancel-native':
