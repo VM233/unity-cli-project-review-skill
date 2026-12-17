@@ -1,5 +1,6 @@
 // Editor admission and readback through the official CLI. Projects supply optional actions.
 import fs from 'node:fs';
+import {createHash} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import {assemblyRevision,entryRevision,inputRevision} from './test-inputs.mjs';
@@ -379,7 +380,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     if(failed)throw failed.reason;
   }
 
-  async function inspect(root,step,session,expectedPid,returnToEdit=false){
+  async function inspect(root,step,session,expectedPid,returnToEdit=false,restorationTicket){
     const polling=session??statusSession();
     const connection=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
     let instance,readingAt,hostRead=false;
@@ -427,9 +428,14 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         // The project can distinguish an explicit startup failure from
         // ordinary warmup in this same read. Neither can authorize a stop.
         const failed=()=>{state.failedHost=true;};
-        const activity=phase=>{
+        const activity=(phase,soleDetached)=>{
           if(!['closing','active'].includes(phase)||state.hostActivity)throw Error('Invalid listener activity.');
           state.hostActivity=phase;
+          // Optional project proof of one detached session. Never retain
+          // the raw identifier or use this observation as permission to stop.
+          if(restorationTicket&&state.paused===false&&state.dirty===false&&phase==='closing'&&typeof soleDetached==='string'&&
+             soleDetached.length<=256&&soleDetached.trim()===soleDetached&&soleDetached)
+            state.closingProof=createHash('sha256').update(JSON.stringify([restorationTicket,state.side,soleDetached])).digest('hex');
         };
         state.idleHost=(await readState(root,'inspectHost',()=>inspectHost(connection,state.side,failed,activity)))===true;
         if([state.idleHost,state.failedHost,state.hostActivity].filter(Boolean).length>1)
@@ -451,10 +457,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(!session)polling.close();
     }
   }
-  const inspectEditors=(mask,observe,{session,before,restoring=false}={})=>Promise.all(selected(mask).map(async root=>{
+  const inspectEditors=(mask,observe,{session,before,restoring=false,restorationTicket}={})=>Promise.all(selected(mask).map(async root=>{
     const side=nameOf(root),pid=boundPid(before,root);
     const returnToEdit=restoring&&validPid(pid)&&before.find(s=>s.side===side)?.playing===false;
-    const editor=await inspect(root,step=>observe?.(side,step),session,pid,returnToEdit);
+    const editor=await inspect(root,step=>observe?.(side,step),session,pid,returnToEdit,restorationTicket);
     observe?.(side,'observed',editor);
     return editor;
   }));

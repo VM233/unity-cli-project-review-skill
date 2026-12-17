@@ -598,7 +598,7 @@ const prior = editorQueue.startupNotices()
 
 - `initial` 按所占角色给出 `pid`、`scene`、`stable`、`playing`、`paused`、`dirty` 和 `idleHost`。PowerShell 可从 `$env:UNITY_QUEUE_TEST_INPUTS | ConvertFrom-Json` 读取 `initialEditors` 和可选的 `startupNotices`。本人详细票面保留初始快照。提前归还成功后，脚本重新读取时只会看到保留端，禁止拿旧快照继续操作已归还端。
 - 快照只供制定计划。启动或恢复前实时复核原实例、场景、保存状态和会话。复用原有空闲监听的脚本须保留该监听。从 Edit Mode 临时启动监听的脚本须在同票内收齐原生终态，再恢复原 Edit Mode。快照缺失、现场冲突或任务未终结时不能据此切换 Play。
-- 复用监听的双端 Node 测试可在对应 action 登记 `listenerHandoff: { side, command, classify }`。脚本须在直接调用 `queueEntry` 的进程内使用同一份 `unity-cli-client.mjs`。`command` 只登记无参、只读的项目状态命令。`classify(result)` 校验项目和 Play 状态，返回 `idle`、`closing`、`active`、`failed` 或未知。项目的 `inspectHost(connection,side,reportFailure,reportActivity)` 使用同一判定，仅空闲时返回 true。全部会话有身份且明确正在关闭时报告 `reportActivity?.('closing')`，有活动或启动中会话时报告 `reportActivity?.('active')`。故障、活动和空闲互斥。
+- 复用监听的双端 Node 测试可在对应 action 登记 `listenerHandoff: { side, command, classify }`。脚本须在直接调用 `queueEntry` 的进程内使用同一份 `unity-cli-client.mjs`。`command` 只登记无参、只读的项目状态命令。`classify(result)` 校验项目和 Play 状态，返回 `idle`、`closing`、`active`、`failed` 或未知。项目的 `inspectHost(connection,side,reportFailure,reportActivity)` 使用同一判定，仅空闲时返回 true。全部会话有身份且明确正在关闭时报告 `reportActivity?.('closing')`，有活动或启动中会话时报告 `reportActivity?.('active')`。仅当唯一的关闭中会话已经卸载世界、能够核实稳定的唯一标识时，才可用 `reportActivity?.('closing', identity)`。恢复核验只保存与票和角色绑定的摘要。故障、活动和空闲互斥。
 - 仅在接手原监听时，队列核对脚本首次普通无参查询，并在对端请求 Play 前再核对监听的原 PID、已保存场景和空闲状态。仅 `closing` 允许间隔一秒只读复查，每次交接检查最多在 30 秒内发起复查，已经发出的官方查询按自身超时结束。脚本读取真实回执，指定时限的查询、原生作业和其余状态读取保持原语义。无法核实时拒绝进场，禁止切换借用端的 Play。此检查不能阻止外部会话随后接入，仍须核对实际连接和退出结果。
 - 共享启动提示须有初始化调用证据。队列只读已核验的本票日志增量，每端取首条能在 48 行内沿连续托管栈定位到本项目 `Assets` 下 `Start` 或 `Awake` 的异常。仅当相邻的内层项目帧来自同一文件、同一类型的 `Init`、`Initialize`、`Initialise` 或 `Bootstrap` 系列方法，且栈中未发现命令调用，才进入 `startupEvidence`。本人可核对 `origin`、`via`、`entry` 和日志偏移。脚本非零退出且票为 `failed` 时，仍占用的相关端才会向后续测试提示。其他命名、断栈和日志不完整时可能没有提示。
 - 测试可以在 `Start` 中跑完整个场次。其余可定位的异常只在本票显示为 `runtimeEvidence`。若首帧是命令方法，队列从本人脚本的标准错误尾部核对唯一的失败回执。异常类型、返回的首行摘要、项目路径、命令方法、调用位置和入口均匹配时，`status <id>` 和 `wait <id>` 会显示 `phase=command`、命令名 `operation` 和调用者 `caller`。缺证据或有歧义时只报 `runtime`。原始结果和参数留在本人回执，不跨票传播。旧票没有初始化帧证据时不再转发，旧命令可按原有异常类型、首帧、入口与唯一回执补充显示，保留原记录。
@@ -884,9 +884,12 @@ const result = await nativeJob(async settled => {
 | 所占端全部关闭 | `node $q --project $p resolve $ticket --verified --closed` |
 | 仅核实客户端关闭 | `node $q --project $p resolve $ticket --verified --closed client` |
 | 仅核实服务端重开后已稳定 | `node $q --project $p resolve $ticket --verified --reopened server` |
+| 原客户端已回 Edit，原监听仍有唯一已卸载世界的会话在关闭 | `node $q --project $p resolve $ticket --verified --restored-edit client` |
 | 客户端原进程消失，先核验并归还未重启的原服务端 | `node $q --project $p resolve $ticket --verified --stable-peer server` |
 
 只接受进入测试时已登记项目绑定与原实例、脚本确已退出且没有待确认请求的测试复核票。`--closed` 和 `--reopened` 都要求所选端原 PID 已退出。关闭核验按项目绝对路径并行查询官方 `status`，逐端要求唯一的 `STATUS_NO_INSTANCES`、完整空列表、无告警。重开核验要求同一项目的新主实例、已保存的稳定 Edit 或已核实空闲的监听。提交时还会复核持票人、范围、回执和进程状态。
+
+当双端测试已退出，原空闲监听仍在等待唯一已卸载世界的会话完成关闭，持票人可查看 `review.recovery.ifRestoredEdit`。先核实原测试和清理回执，确认没有在途任务。仅在恢复时已记录单个关闭会话摘要且两端原 PID 在场的情况下提供 `--restored-edit`。两次只读检查须确认原实例、已保存的原场景、稳定 Edit 和同一关闭会话，中间复核双端手动刷新、导入与编译计数和程序集摘要。身份变化、多会话、仍有世界、缺少原证据或无法读回都会保留双端隔离。仅归还原来处于 Edit 的一端。服务端及依赖它的双端票继续等待。会话摘要只证明两次观察一致，不能证明会话归属，也不授权停止 Play。待监听确认空闲后再复核剩余端。
 
 只有原双端测试仍同时隔离两端，工作进程已退出，恰好一端原 PID 消失，且原始双端加载记录完整时才可用 `--stable-peer`。指定仍存活的端。队列只读核验该端原项目、原 PID、已保存的原场景、稳定状态和原模式。若原为监听，还须核实仍为空闲监听。手动刷新必须生效，导入与编译计数须与进场时相同。核验前后均检查原实例及状态，任一项不符时继续隔离。另端恢复后仍要另行核验，不能用幸存端的检查代替。
 

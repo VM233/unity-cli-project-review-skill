@@ -133,10 +133,13 @@ export function restorationProgress(db,id,sides,now){
     row.since=at;
   }
   return {
-    step(side,step,reason){
+    step(side,step,reason,closingProof){
       const row=editors.find(s=>s.side===side);
       if(!row||snapshot.finishedAt!=null)return;
       if(step==='status')row.attempts++;
+      // Only a completed read can identify a detached listener. A later
+      // ambiguous response must invalidate an earlier observation.
+      if(step==='retry'||step==='waiting')row.closingProof=closingProof;
       if(reason){
         row.lastUnmet=reason.slice(0,256);
         row.lastUnmetStep=row.step;

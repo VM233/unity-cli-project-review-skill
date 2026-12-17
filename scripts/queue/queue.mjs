@@ -1204,14 +1204,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
                 if(key==='vm_auto_editor_state'||key==='inspectHost')tracking?.step(role,key);
                 step(key);
               }
-            },{session,before,restoring:!!tracking});
+            },{session,before,restoring:!!tracking,restorationTicket:tracking?id:undefined});
             const editor=current.find(s=>s.side===role);
             if(!editor)throw Error('Missing Editor check for '+role);
             return editor;
           },
           issue:editor=>{
             const issue=obstacle(spec,[editor],before,!!tracking);
-            tracking?.step(editor.side,issue?'retry':'waiting',issue);
+            tracking?.step(editor.side,issue?'retry':'waiting',issue,editor.closingProof);
             return issue;
           },
           closingListener:tracking?editor=>editor.hostActivity==='closing'&&editor.stable&&editor.playing&&
@@ -2197,7 +2197,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'handoff plan|accept <ticket> <original thread UUID> <tag|--ticket-only> [<review> --verified] (in successor, after confirmed transfer)\n'+
         'resume-migration <review id> --verified (owner only, paused editing or a timed out read after terminal compiler replies)\n'+
         'source-only <pending edit id> <held migration id> --verified (exchange your edit for an independent source batch)\n'+
-        'resolve <id> --verified [--closed [role] | --reopened <role> | --stable-peer <role>] (restart options only for your exited test, no replay)\n'+
+        'resolve <id> --verified [--closed [role] | --reopened <role> | --stable-peer <role> | --restored-edit <role>] (partial recovery only for your exited test, no replay)\n'+
         'recover-listener <review id> [--peer <original PID> Assets/...unity] --verified (owner only, failed idle startup)\n'+
         'finish <migration id> compile --until-repair | repair-root <id> <candidate> <role> Assets/<private directory> (only for needs-root on this pass)\n'+
         'repair <migration id> <open pass> [--recompile] (private C# JSON on stdin, opt in on each failed side for one final retry)\n'+

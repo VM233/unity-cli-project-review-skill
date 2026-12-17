@@ -2842,7 +2842,7 @@ test('a busy main thread after a paired migration only retries reads of the orig
 
 // A real SQLite test receipt, no access to a live Editor. The first status
 // comes from the interrupted test. Only later calls belong to its owner.
-async function stoppedTest(t,{paired=true,code=0,host=false,verifiedLoad=false,inspectHost}={}){
+async function stoppedTest(t,{paired=true,code=0,host=false,verifiedLoad=false,inspectHost,detached}={}){
   const {api,db,create,runtime,projects}=fixture(t,paired,{inspectHost});
   if(verifiedLoad){
     runtime.assemblies=()=> 'd'.repeat(64);
@@ -2851,10 +2851,21 @@ async function stoppedTest(t,{paired=true,code=0,host=false,verifiedLoad=false,i
   const mask=paired?3:1,id=create('script');
   const sides=paired?['left','right']:['project'];
   let exited=false;
-  runtime.inspectEditors=async()=>{
-    if(exited)throw Error(disconnected);
-    return sides.map((side,i)=>({...ready,side,pid:71+i,scene:'Assets/Main.unity',dirty:false,
+  let now=1;
+  if(detached){
+    runtime.now=()=>now;
+    runtime.pause=async()=>{now=180001;};
+  }
+  runtime.inspectEditors=async(mask,observe,options)=>{
+    const editors=sides.map((side,i)=>({...ready,side,pid:71+i,scene:'Assets/Main.unity',dirty:false,
       playing:host&&i===1,idleHost:host&&i===1}));
+    if(!exited)return editors;
+    if(!detached)throw Error(disconnected);
+    assert.equal(options.restorationTicket,id);
+    if(mask===1)return [editors[0]];
+    observe('right','inspectHost');
+    return [{...editors[1],idleHost:false,hostActivity:'closing',
+      closingProof:createHash('sha256').update(JSON.stringify([id,'right',detached])).digest('hex')}];
   };
   runtime.execute=async()=>{exited=true;return {code,output:'original receipt',errors:'existing diagnostics'};};
   await api.work(db,id,token,{kind:'script',mask,test:true,build:0,allowHost:host},runtime);
@@ -2893,6 +2904,90 @@ async function stoppedTest(t,{paired=true,code=0,host=false,verifiedLoad=false,i
   };
   return {api,db,id,live,projects,calls,messages,respond,missing,queued,automation,
     resolve:(...args)=>api.main(['resolve',id,'--verified',...args],db)};
+}
+
+for(const mode of ['ready','lost proof','new session','other session','active','already idle','new scene','paused',
+    'dirty','changed PID','changed assemblies','client replay','new import','manual refresh lost','unresolved native',
+    'worker revived','not owner','new owner','pending write','released','missing request','wrong role','owner stopped']){
+  test('only a verified original Edit peer can leave a closing listener in review: '+mode,async t=>{
+    let reads=0,drained=false;
+    const identity='sole-detached-session';
+    const {db,id,api,respond,projects,queued,automation,live,resolve}=await stoppedTest(t,{
+      host:true,code:1,verifiedLoad:true,detached:identity,
+      inspectHost:async(c,side,_fail,activity)=>{
+        assert.equal(side,'right');
+        if(drained||mode==='already idle')return true;
+        const last=++reads===2;
+        if(last&&mode==='new owner')db.sql("UPDATE jobs SET owner='different' WHERE id=?").run(id);
+        if(last&&mode==='owner stopped')live.delete(72);
+        activity(last&&mode==='active'?'active':'closing',last&&mode==='lost proof'?undefined:
+          last&&mode==='new session'||mode==='other session'?'replacement':identity);
+        return false;
+      }});
+    live.add(71);live.add(72);
+    const left=queued(1,'peer'),right=queued(2,'held'),both=queued(3,'joint');
+    const hint=()=>api.info(db,db.read(id)).review.recovery;
+    assert.deepEqual(hint()?.ifRestoredEdit,['resolve',id,'--verified','--restored-edit','left']);
+    assert.ok(!JSON.stringify(api.info(db,db.read(id))).includes(identity));
+    if(mode==='worker revived')live.add(73);
+    if(mode==='not owner')db.sql("UPDATE jobs SET owner='other' WHERE id=?").run(id);
+    if(mode==='unresolved native')db.sql("INSERT INTO native_operations VALUES(?,'one','left',0,0,0,NULL,'running',1,NULL)").run(id);
+    if(mode==='pending write')db.sql('UPDATE refresh_windows SET pending=2 WHERE id=?').run(id);
+    if(mode==='released')db.sql("UPDATE test_reports SET released=1,plan='{\"side\":\"left\"}' WHERE id=?").run(id);
+    if(['worker revived','not owner','unresolved native','pending write','released'].includes(mode))assert.equal(hint(),undefined);
+    for(const [role,root] of Object.entries(projects)){
+      const pid=role==='left'?71:72;
+      respond[root]=()=>({envelope:{data:{instances:[{role:'main',projectPath:root,
+        pid:mode==='changed PID'&&role==='right'?88:pid,state:'ready'}]}}});
+    }
+    t.mock.method(api.services,'assemblies',mask=>{
+      assert.equal(mask,3);
+      return (mode==='changed assemblies'?'e':'d').repeat(64);
+    });
+    let editReads=0;
+    automation.mock.mockImplementation(async function(name){
+      assert.equal(db.db.isTransaction,false);
+      assert.equal(db.claim(left,token,true),false);
+      assert.equal(db.claim(right,token,true),false);
+      const root=this.projectPath,listener=root===projects.right;
+      if(name==='vm_pt_queue_refresh_state')return {result:{project:root,manual:mode!=='manual refresh lost',
+        imports:mode==='new import'&&listener?4:3,compilations:2,domains:5}};
+      assert.equal(name,'vm_auto_editor_state');
+      const last=!listener&&++editReads===2;
+      return {result:{projectPath:root,isPlaying:listener||last&&mode==='client replay',isPaused:last&&mode==='paused',
+        isIdle:true,isCompiling:false,isUpdating:false,isChangingPlayMode:false,sceneDirty:last&&mode==='dirty',
+        activeScenePath:last&&mode==='new scene'?'Assets/Other.unity':'Assets/Main.unity'}};
+    });
+    const request=mode==='missing request'?resolve('--restored-edit'):resolve('--restored-edit',mode==='wrong role'?'right':'left');
+    if(mode!=='ready'){
+      await assert.rejects(request);
+      assert.equal(db.read(id).mask,3);
+      assert.equal(db.read(id).state,'review');
+      assert.equal(db.claim(left,token,true),false);
+      return;
+    }
+    assert.equal(await request,0);
+    assert.equal(reads,2);
+    assert.equal(editReads,2);
+    assert.equal(db.read(id).state,'review');
+    assert.equal(db.read(id).mask,2);
+    assert.equal(hint(),undefined);
+    assert.equal(db.claim(right,token),false);
+    assert.equal(db.claim(both,token),false);
+    assert.equal(db.claim(left,token),true);
+    automation.mock.mockImplementation(async function(name){
+      assert.equal(this.projectPath,projects.right);
+      assert.equal(name,'vm_auto_editor_state');
+      return {result:{projectPath:projects.right,isPlaying:true,isPaused:false,isIdle:true,isCompiling:false,
+        isUpdating:false,isChangingPlayMode:false,sceneDirty:false,activeScenePath:'Assets/Main.unity'}};
+    });
+    await assert.rejects(resolve(),/closing/);
+    assert.equal(db.read(id).state,'review');
+    drained=true;
+    assert.equal(await resolve(),0);
+    assert.equal(db.read(id).state,'failed');
+    assert.equal(db.result(id).output,'original receipt');
+  });
 }
 
 for(const mode of ['idle','edit','scene','dirty','live world','wrong role','wrong PID','manual','imports','compiles',

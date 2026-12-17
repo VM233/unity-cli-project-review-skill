@@ -4,7 +4,7 @@ import {alive,owner} from './store.mjs';
 import {endReviewWait} from './hold-progress.mjs';
 import {resumeCandidate} from './listener-recovery.mjs';
 
-const usage='Use resolve <id> --verified [--closed [role] | --reopened <role> | --stable-peer <role>].';
+const usage='Use resolve <id> --verified [--closed [role] | --reopened <role> | --stable-peer <role> | --restored-edit <role>].';
 const validPid=pid=>Number.isInteger(pid)&&pid>0&&pid<=0x7fffffff;
 
 function stoppedEntry(db,row,binding){
@@ -32,12 +32,11 @@ function missingEditors(entry,sides){
   return gone;
 }
 
-// Keep the lost side isolated while its original peer is verified. Require
-// the original paired load, not a later stage after a partial release.
-function survivor(db,row,roles,entry,gone){
-  if(row.mask!==3||roles.length!==2||gone.length!==1||!/^[a-f0-9]{64}$/.test(entry.signature??'')||
+// Require the original paired load, not a later stage after a partial release.
+function pairedPeer(db,row,roles,entry,isolated){
+  if(row.mask!==3||roles.length!==2||isolated.length!==1||!/^[a-f0-9]{64}$/.test(entry.signature??'')||
      db.testReport(row.id).releasedAt!=null)return;
-  const window=db.window(row.id),side=roles.find(s=>!gone.includes(s));
+  const window=db.window(row.id),side=roles.find(s=>!isolated.includes(s));
   const original=entry.initialEditors[side];
   if(window?.pending!==0||!window.loaded||!original.scene?.startsWith('Assets/')||!original.scene.endsWith('.unity'))return;
   const [load,digest,...rest]=window.loaded.split('@');
@@ -49,6 +48,44 @@ function survivor(db,row,roles,entry,gone){
   return {side,original,expected:counters[roles.indexOf(side)],loaded:window.loaded};
 }
 
+// This releases only the Editor that entered and returned to Edit Mode.
+// The listener remains fenced even after verifying its detached session.
+function restoredEdit(db,row,roles,entry){
+  const snapshot=entry.restoration;
+  if(row.mask!==3||roles.length!==2||snapshot?.confirmed!==false||!snapshot.finishedAt||
+      snapshot.editors?.length!==2||!db.hasNativeOperations||
+      db.sql('SELECT 1 FROM native_operations WHERE id=?').get(row.id))return;
+  const listener=roles.find(s=>entry.initialEditors[s]?.idleHost===true);
+  if(!listener)return;
+  const host=entry.initialEditors[listener],peer=pairedPeer(db,row,roles,entry,[listener]);
+  const status=side=>snapshot.editors.find(e=>e.side===side);
+  const closingProof=status(listener)?.closingProof;
+  if(!peer||peer.original.playing!==false||peer.original.idleHost!==false||host.playing!==true||
+     !host.scene?.startsWith('Assets/')||!host.scene.endsWith('.unity')||!status(peer.side)?.attempts||
+     !/^[a-f0-9]{64}$/.test(closingProof??'')||status(listener).lastUnmetStep!=='inspectHost')return;
+  return {...peer,listener,host,closingProof};
+}
+
+async function confirmRestoredEdit(services,row,peer){
+  const {side,original,listener,host,closingProof,loaded}=peer;
+  const before=[{...original,side},{...host,side:listener}];
+  const check=async()=>{
+    const states=await services.inspectEditors(row.mask,undefined,{before,restoring:true,restorationTicket:row.id});
+    const match=(s,prior)=>s?.stable===true&&s.paused===false&&s.dirty===false&&
+      s.pid===prior.pid&&s.scene===prior.scene&&s.playing===prior.playing;
+    const edit=states.find(s=>s.side===side),held=states.find(s=>s.side===listener);
+    if(states.length!==2||!match(edit,original)||!match(held,host)||held.hostActivity!=='closing'||
+       held.closingProof!==closingProof||held.idleHost||held.failedHost)
+      throw Error('Recheck the original saved Edit Mode and single detached session. If both are idle, verify the whole ticket.');
+  };
+  await check();
+  const counters=await services.refreshState(row.mask,before);
+  if(counters.length!==2||counters.some(c=>c.manual!==true)||
+     services.loadedRevision(counters)+'@'+services.assemblies(row.mask)!==loaded)
+    throw Error('Unconfirmed original import, compilation or assembly identity. Keep both sides isolated.');
+  await check();
+}
+
 // Advisory only. A missing original PID cannot establish project closure,
 // a clean restart or the outcome of a native call. Recheck on resolve.
 export function restartAdvice(db,row,roles,mine){
@@ -56,8 +93,14 @@ export function restartAdvice(db,row,roles,mine){
   try{
     const {entry}=stoppedEntry(db,row,db.constructor.projectBinding);
     const gone=missingEditors(entry,roles.filter((_,i)=>row.mask&(1<<i)));
-    if(!gone.length)return;
-    const peer=mine&&survivor(db,row,roles,entry,gone);
+    if(!gone.length){
+      const peer=mine&&restoredEdit(db,row,roles,entry);
+      if(peer)return {ifRestoredEdit:['resolve',row.id,'--verified','--restored-edit',peer.side],
+        verifyFirst:'Check the original test, native and cleanup receipts. Only '+peer.side+
+          ' can be released. Keep '+peer.listener+' in review. Never stop a closing session.'};
+      return;
+    }
+    const peer=mine&&pairedPeer(db,row,roles,entry,gone);
     return {originalPidGone:gone,...(mine?{ifStablePeer:peer?['resolve',row.id,'--verified','--stable-peer',peer.side]:undefined,
       verifyFirst:'Check the original test, native and cleanup receipts. Recovery ends the test as failed.',
       options:gone.map(side=>({side,ifClosed:['resolve',row.id,'--verified','--closed',side],
@@ -65,11 +108,16 @@ export function restartAdvice(db,row,roles,mine){
   }catch{return;} // Old receipts and unknown liveness are not evidence.
 }
 
-function exitedTest(db,row,binding,sides,stablePeer){
+function exitedTest(db,row,binding,sides,mode,roles){
   if(row.owner!==owner)throw Error('Only the owner can resolve this test.');
   const {code,entry}=stoppedEntry(db,row,binding);
-  if(stablePeer){
-    const peer=survivor(db,row,stablePeer,entry,missingEditors(entry,stablePeer));
+  if(mode==='--restored-edit'){
+    const peer=!missingEditors(entry,roles).length&&restoredEdit(db,row,roles,entry);
+    if(!peer||peer.side!==sides[0])throw Error('Requires the original paired Edit Mode and verified detached listener record.');
+    return {peer,key:JSON.stringify([code,entry,peer.loaded])};
+  }
+  if(mode==='--stable-peer'){
+    const peer=pairedPeer(db,row,roles,entry,missingEditors(entry,roles));
     if(!peer||peer.side!==sides[0])throw Error('Requires the original stable peer of one lost Editor and a verified paired test entry.');
     return {peer,key:JSON.stringify([code,entry,peer.loaded])};
   }
@@ -80,7 +128,7 @@ function exitedTest(db,row,binding,sides,stablePeer){
 
 export async function resolveReview(db,id,args,{roles,masks,binding,services}){
   const [verified,mode,side]=args;
-  if(verified!=='--verified'||args.length>3||args.length>1&&!['--closed','--reopened','--stable-peer'].includes(mode)||
+  if(verified!=='--verified'||args.length>3||args.length>1&&!['--closed','--reopened','--stable-peer','--restored-edit'].includes(mode)||
      mode&&mode!=='--closed'&&side===undefined||side!==undefined&&!roles.includes(side)||
      process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)throw Error(usage);
   const row=mode?db.mine(id):db.read(id);
@@ -91,7 +139,7 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services}){
   const mask=side===undefined?row.mask:masks[side];
   const sides=roles.filter(name=>mask&masks[name]);
   if(!mask||!sides.length||(mask&row.mask)!==mask||mask>=(1<<roles.length))throw Error(usage);
-  const validate=current=>exitedTest(db,current,binding,sides,mode==='--stable-peer'?roles:null);
+  const validate=current=>exitedTest(db,current,binding,sides,mode,roles);
   const proof=mode&&validate(row);
   const stillCurrent=current=>current.state==='review'&&current.owner===row.owner&&
     current.mask===row.mask&&current.pid===row.pid&&current.started===row.started&&
@@ -102,6 +150,9 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services}){
   if(mode==='--closed'){
     await services.verifyClosed(mask);
     message='Verified closed Editors ('+sides.join(', ')+') after test exit.';
+  }else if(mode==='--restored-edit'){
+    await confirmRestoredEdit(services,row,proof.peer);
+    message='Verified original Edit Mode for '+side+'. '+proof.peer.listener+' listener remains in review.';
   }else if(mode==='--stable-peer'){
     const {original,expected}=proof.peer,before=[{...original,side}];
     const confirm=async()=>{
