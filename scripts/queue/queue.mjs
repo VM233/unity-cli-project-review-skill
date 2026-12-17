@@ -2204,6 +2204,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       if(action==='publish'){
         const result=await publicationCommand(db,roots,owner,id?[id,...args]:[]);
+        if(result.retry?.[0]==='publish'){
+          for(const c of result.conflicts)if(c.publish)
+            console.error(c.firstCommitted?'Owner-only change already committed at the reserved base.':'Owner-only first change matches.',
+              c.publish.join(' '));
+          console.error('Review the shared hunks and use retry for the complete argument list. No new files review needed.');
+        }
         printCoordination(db,result);
         return result.conflicts?.length?3:0;
       }

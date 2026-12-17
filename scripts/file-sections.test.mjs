@@ -1164,11 +1164,26 @@ for(const anchored of [true,false])test('separate publication checks both commit
     repo.staged=[entry(blob(destination))];
     await assert.rejects(check('--separate',id),/reviewed-shared/);
     await assert.rejects(check('--separate',id,...flags),/distinct/);
-    assert.ok((await check('--reviewed-shared')).conflicts.length);
+    for(const omitted of [[],['--reviewed-shared']]){
+      const refused=await check(...omitted);
+      const conflict=refused.conflicts.find(c=>c.section===id);
+      assert.equal(conflict.firstCommitted,!ownerOnly);
+      assert.equal(conflict.step,ownerOnly?'owner':'requester');
+      assert.equal(conflict.base,source.base);
+      assert.equal(conflict.expected,blob(destination));
+      assert.deepEqual(conflict.publish,flags);
+      assert.deepEqual(refused.retry,['publish','check',lock,...flags]);
+      assert.equal(refused.review,undefined);
+      assert.equal(refused.verified,undefined);
+      assert.equal(snapshot(),before);
+    }
     for(const change of [[],[entry(ownerOnly?blob(combined):receipt.expected)],
       [{...entry(blob(destination)),from:'d'.repeat(40)}],[{...entry(blob(destination)),mode:'100755'}],
       [entry(blob(destination)),{...entry('e'.repeat(40)),path:file+'.meta'}]]){
       repo.staged=change;
+      const plain=await check('--reviewed-shared');
+      assert.equal(plain.retry,undefined);
+      assert.ok(!plain.conflicts.some(c=>c.firstCommitted!==undefined||c.publish));
       const refused=await check(...flags);
       assert.ok(refused.conflicts.some(c=>c.reason==='separate-section-mismatch'));
       assert.equal(refused.review,undefined);
@@ -1185,6 +1200,12 @@ for(const anchored of [true,false])test('separate publication checks both commit
     source.bytes=Buffer.concat([bytes,Buffer.from('another edit\n')]);
     await assert.rejects(verify(),/since review/);
     source.bytes=bytes;
+    const missing=await publish(who,'verify',lock,review,'--reviewed-shared');
+    assert.deepEqual(missing.retry,['publish','verify',lock,review,...flags]);
+    assert.equal(missing.verified,undefined);
+    assert.equal(missing.review,undefined);
+    assert.ok(missing.conflicts.some(c=>c.reason==='review-mismatch'));
+    assert.equal((await publish(who,'verify',lock,'e'.repeat(64))).retry,undefined);
     assert.equal((await verify()).verified,true);
     repo.committed[0].to='d'.repeat(40);
     assert.ok((await verify()).conflicts.length);
@@ -1201,6 +1222,66 @@ for(const anchored of [true,false])test('separate publication checks both commit
   assert.equal((await ask(mover,'separate',id)).step,'complete');
   assert.equal(snapshot(),before);
   assert.equal(db.list().length,0);
+});
+
+test('missing separate flags preserve the module scope, existing flags and both requester targets',async t=>{
+  const {db,source,id,repo,remainder,combined,entry}=await separateFixture(t,false);
+  const sibling='Assets/Surface/Another.shader';
+  await fileCommand(db,roots,existing,['claim',side,sibling]);
+  const ask=(who,...argv)=>sectionCommand(db,roots,who,argv,{read:async()=>source});
+  const {id:other}=await ask(mover,'propose',side,sibling,'4,6','--tag','update','--existing');
+  await ask(existing,'accept',other);
+  await ask(mover,'review',other);
+  Object.assign(source,{commit:'2'.repeat(40),original:remainder,base:blob(remainder)});
+  const parent={...repo,pin:source.commit};
+  Object.assign(repo,{key:'module',nested:true,head:source.commit});
+  const publish=(...args)=>publicationCommand(db,roots,mover,args,async()=>structuredClone([parent,repo]),undefined,
+    async(root,path,locked)=>{
+      assert.equal(db.db.isTransaction,false);
+      assert.equal(locked,repo.head);
+      assert.ok([file,sibling].includes(path));
+      return source;
+    });
+  const {id:lock}=await publish('begin',side,'--module','Assets/Surface');
+  repo.staged=[file,sibling].map(path=>({...entry(blob(combined)),path:path.split('/').at(-1)}));
+  for(const supplied of [[],['--separate',other]]){
+    const refused=await publish('check',lock,'--core',side,...supplied,'--reviewed-shared');
+    const missing=supplied.length?[id]:[id,other];
+    assert.deepEqual(refused.retry,['publish','check',lock,'--core',side,...supplied,
+      ...missing.flatMap(s=>['--separate',s]),'--reviewed-shared']);
+    assert.ok(refused.conflicts.every(c=>c.firstCommitted&&c.expected===blob(combined)));
+    assert.equal(refused.review,undefined);
+    assert.ok((await publish(...refused.retry.slice(1))).review);
+  }
+});
+
+for(const change of ['index','owner','lock','history'])test('a changed '+change+' during omitted flag diagnosis cannot produce a retry',async t=>{
+  const {db,source,id,repo,remainder,combined,entry,publish,files}=await separateFixture(t,false);
+  Object.assign(source,{commit:'2'.repeat(40),original:remainder,base:blob(remainder)});
+  repo.head=source.commit;
+  const {id:lock}=await publish(mover,'begin',side);
+  repo.staged=[entry(blob(combined))];
+  const previous=source.history;
+  let read=false;
+  source.history=async()=>{
+    read=true;
+    assert.equal(db.db.isTransaction,false);
+    if(change==='index')repo.staged[0].to='7'.repeat(40);
+    if(change==='owner')await files('other','share');
+    if(change==='history')throw Error('no history');
+    if(change==='lock')db.sql('DELETE FROM git_publications WHERE id=?').run(lock);
+    return previous();
+  };
+  const check=publish(mover,'check',lock,'--reviewed-shared');
+  if(change==='lock')await assert.rejects(check,/Lost Git reservation/);
+  else{
+    const result=await check;
+    assert.ok(result.conflicts.some(c=>c.section===id));
+    assert.equal(result.retry,undefined);
+    assert.equal(result.review,undefined);
+    assert.ok(!result.conflicts.some(c=>c.firstCommitted!==undefined||c.publish));
+  }
+  assert.equal(read,true);
 });
 
 for(const cause of ['sidecar','binding','mode','history','other request','owner changed','wrong author','review bytes']){

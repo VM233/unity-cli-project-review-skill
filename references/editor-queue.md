@@ -158,6 +158,8 @@ node $q --project $p files recheck $requestId $anotherId
 
 1. `step=owner` 时原登记者先取得短发布权，只暂存排除已复核分段后的内容。核对 `first.from` 和 `first.to`。在原有发布参数末尾加 `--separate <分段 id> --reviewed-shared`，依次做 `publish check`、提交和带原摘要的 `publish verify`。可在最后一个共享确认参数前连续指定最多 8 个不同分段，每个文件一份。核清后推送，立即归还发布权，保留有效登记和分段。
 2. 发起人在暂存前用 `files recheck <分段 id>` 核对余差，或直接用 `files separate <分段 id>` 预览两笔。若当前 HEAD 中的文件恰好等于第一笔提交的目标，`recheck` 返回 `step=requester`、新基线的 `mapping`、`base` 和 `expected`。按 `next` 复核后两个对象与 `separate` 的 `second.from`、`second.to` 一致。原申请保留原基线和 `originalExpected` 所示的原目标，避免覆盖首笔证明。发起人另取发布权，只暂存已核对的余差，按 `publish` 给出的 `--separate <分段 id> --reviewed-shared` 独立检查、提交和复核。`step=complete` 只表示文件对象已对齐，仍需核实提交和远端后再关闭申请、归还登记。
+   - 漏写 `--separate` 时，`publish check` 和 `publish verify` 仍拒绝本次操作。若按已确认分段重建的两笔对象、暂存或提交内容以及其他发布参数全部吻合，`conflicts[]` 会标出 `step`、`firstCommitted`、本笔的 `base`、`expected` 和所需的 `publish` 参数。`firstCommitted=true` 表示本次发布锁的本地基线已包含原登记者的独立修改，远端状态仍需另查。此时核清余差即可，无需重复 `files review`。为 `false` 时当前核对的是原登记者的第一笔。
+   - 核对共享改动后，使用顶层 `retry` 给出的完整参数数组重新执行。它保留本次仓库范围、已有分段和消费者声明，合并遗漏的分段，只在末尾保留一个 `--reviewed-shared`。复核提交时还必须匹配原检查摘要。没有 `retry` 时，先按冲突逐项核对，不要盲目加参数。
 3. 两次检查都核对原工作区摘要、仓库、文件模式、导入信息、双方身份和实际差异，重建原分段并正向验证第二笔能精确还原全部内容。夹带对应的 `.meta`、其他分段、未复核改动、混合行尾或已更换登记身份都会阻止这条路径。重核时还会复查文件和元数据的暂存状态。即使行数和锚点都吻合，首笔对象或最终合并结果有任何字节差异也会被拦下。工具不推断每行的作者。若只改了其他文件导致 HEAD 前移，仍按发布锁的基线检查。
 
 ## 跨票编译错误

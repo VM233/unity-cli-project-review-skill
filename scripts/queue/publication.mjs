@@ -151,6 +151,49 @@ function assess(db,who,lock,repos,plan,expected,bindings,separate){
     ...(!conflicts.length?{review,verified:!!expected}:{})};
 }
 
+// Diagnose a missing alternate order only after the normal check failed.
+// Never return the trial digest. The operator still has to review the hunks
+// and explicitly repeat check and verify with the same ordered flags.
+async function suggestSeparate(db,roots,who,lock,args,expected,bindings,result,read,readSection){
+  const candidates=[];
+  for(const conflict of result.conflicts){
+    if(['review-shared-hunks','review-mismatch'].includes(conflict.reason))continue;
+    if(!['section-blob-mismatch','section-head-changed','pending-reviewed-split','pending-anchored-split']
+      .includes(conflict.reason))return;
+    const item=result.sections?.find(s=>s.id===conflict.section);
+    if(!item?.binding||item.state!=='reviewed'||item.route!=='split'||item.owners.length!==1||
+       !item.mine&&item.owners[0].owner!==who||item.path!==conflict.path||item.side!==conflict.side)return;
+    candidates.push({item,conflict});
+  }
+  const known=result.separate??[];
+  if(!candidates.length||known.length+candidates.length>8)return;
+  const flags=args.at(-1)==='--reviewed-shared'?args.slice(0,-1):[...args];
+  for(const {item} of candidates)flags.push('--separate',item.id);
+  flags.push('--reviewed-shared');
+  const plan=intent(lock,flags);
+  const proofs=[];
+  for(const {item} of candidates){
+    const proof=await separateSection(db,roots,who,item.id,lock,readSection);
+    if(!proof.publish)return;
+    proofs.push(proof);
+  }
+  // Historical reads can outlive an index or a registration. Compare the
+  // same reserved Git snapshot again and repeat all publication checks.
+  const repos=await read(roots,{...lock,adopt:plan.pin,checkObjects:true},!!expected);
+  if(fingerprint(repos)!==fingerprint(result.repos))return;
+  const trial=assess(db,who,lock,repos,plan,expected,bindings,[...known,...proofs]);
+  if(trial.conflicts.length)return;
+  for(const [i,{conflict}] of candidates.entries()){
+    const {step,first,second,publish}=proofs[i],firstCommitted=step==='requester';
+    const target=firstCommitted?second:first;
+    Object.assign(conflict,{step,firstCommitted,base:target.from,expected:target.to,publish,
+      advice:(firstCommitted?'The owner-only change is already at the reserved HEAD. The reviewed remainder matches. ':
+        'The owner-only first change matches the reviewed split. ')+
+        'Check the shared hunks and repeat with the indicated flags for both check and verify. No new section review needed.'});
+  }
+  result.retry=['publish',expected?'verify':'check',lock.id,...(expected?[expected]:[]),...flags];
+}
+
 const list=db=>db.sql('SELECT id,owner,started,mask,scope,submodule,base IS NOT NULL AS prepared FROM git_publications ORDER BY started').all();
 
 export async function publicationCommand(db,roots,who,[action='status',...args],read=readPublication,observe,readSection,runGit){
@@ -244,5 +287,11 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
   for(const section of plan.separate??[])
     separate.push(await separateSection(db,roots,who,section,lock,readSection));
   if(!db.sql('SELECT 1 FROM git_publications WHERE id=? AND owner=?').get(id,who))throw Error('Lost Git reservation.');
-  return {...assess(db,who,lock,repos,plan,expected,bindings,separate),...report,...publicationOrder(db,who,lock)};
+  const result=assess(db,who,lock,repos,plan,expected,bindings,separate);
+  if(result.conflicts.length&&result.sections){
+    try{await suggestSeparate(db,roots,who,lock,args,expected,bindings,result,read,readSection);}
+    catch{/* Missing proof must leave the original refusal intact. */}
+    if(!db.sql('SELECT 1 FROM git_publications WHERE id=? AND owner=?').get(id,who))throw Error('Lost Git reservation.');
+  }
+  return {...result,...report,...publicationOrder(db,who,lock)};
 }
