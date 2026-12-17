@@ -1039,8 +1039,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           ({side,pid,scene,playing,stable,paused,dirty,idleHost}));
         const changedTool=outdated();
         if(changedTool)return await reload(changedTool);
-        const issue=obstacle(spec,await runtime.inspectEditors(job.mask,undefined,{before}),before);
-        if(issue)throw Error('Editor changed while awaiting confirmation: '+issue);
+        // Taking a sealed listener offer leads directly to a read-only
+        // counter snapshot and a full, bound pair check. Keep that later
+        // check, so changes while reading the counters can still veto stop.
+        if(!(spec.kind==='migration'&&spec.mask===3&&spec.listener&&!spec.recovery&&
+             sealedConfirmation(confirmedOffer)&&confirmedOffer.some(s=>s.side===spec.listener.side&&s.idleHost))){
+          const issue=obstacle(spec,await runtime.inspectEditors(job.mask,undefined,{before}),before);
+          if(issue)throw Error('Editor changed while awaiting confirmation: '+issue);
+        }
       }
       if(confirmedOffer){
         const update=outdated();
@@ -1068,13 +1074,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const update=outdated();
         if(update)return await reload(update);
         if(spec.listener){
+          if(db.read(id).state!=='checking')return;
           // Re-read both identities, saved scenes and host occupancy after
           // taking the offer and verifying manual refresh, just before stop.
           const current=await runtime.inspectEditors(job.mask,undefined,{before});
           const changedTool=outdated();
           if(changedTool)return await reload(changedTool);
+          if(db.read(id).state!=='checking')return;
           const issue=obstacle(spec,current,before);
           if(issue)throw Error(issue);
+          if(confirmedOffer&&(!sealedConfirmation(confirmedOffer)||!sameEditors(confirmedOffer,current)))
+            throw Error('Listener offer no longer matches its sealed Editors. No dispatch.');
           const host=current.find(s=>s.side===spec.listener.side);
           if(host.playing){
             handoff=listenerHandoff({db,id,token,runtime,policy:spec.listener,original:current,

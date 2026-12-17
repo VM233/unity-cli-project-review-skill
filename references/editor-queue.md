@@ -522,7 +522,7 @@ foreach ($report in $result.protectedChanges) {
 - 接口迁移用 `begin both --migration --idle-listener <角色> <已保存场景路径>`。
 - 双端独占资源更新用 `begin both --exclusive --idle-listener <角色> <已保存场景路径>`。例如 `node $q begin both --exclusive --idle-listener server Assets/Scenes/server.unity`。这张票复用迁移的恢复流程，显示 `kind=migration`、`exclusiveListener=true`。持有期间两端都不允许普通写票并入。未指定监听的普通独占票仍会等待 Play 结束。
 
-1. 等待和 `ready` 期间保留原监听。60 秒内用 `take <id>` 领取。队列复查两端进程、场景、手动刷新、对端 Edit 状态和本端空闲证明。项目检查须确认监听就绪、没有世界、没有会话。若原本都在 Edit 则不切换 Play。只有返回 `held` 才能写入。
+1. 等待和 `ready` 期间保留原监听。60 秒内用 `take <id>` 领取。借用已确认空闲的监听时，若原票的双端预约仍完整，领取后先只读手动刷新计数，随后一次复查两端原进程、已保存场景、对端 Edit 状态和本端空闲证明。停止前最后单独确认监听就绪、没有世界、没有会话。相邻两票仍需分别恢复和领取。排队不能替代接手确认，也不能为前票出具恢复凭据。若原本都在 Edit 则不切换 Play。只有返回 `held` 才能写入。
 2. 接口迁移按上节执行 `checkpoint`，普通独占更新直接收尾。两种票都必须用 `finish <id> compile`。最终编译失败时在原票修复重试。成功后队列只恢复本票停止的监听，确认原实例、原场景和空闲就绪后才交还。禁止另一张票提前恢复。
 3. 若停止后、授予写入前发现对端进入 Play，先恢复原监听再拒绝迁移。人工操作和队列外程序仍可能在两次检查之间改变 Editor，尤其开始写入后不要手动进场。中断、实例变化或原生操作结果不明时保留 `review`，查 `listener.stage`、`nativePending` 和原始原生回执，禁止重发不明操作。私有轮询参数只保存在本地队列库的 `listener_receipts`，随票过期，禁止上传。
 

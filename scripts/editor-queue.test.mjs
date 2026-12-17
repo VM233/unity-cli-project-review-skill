@@ -1586,6 +1586,60 @@ for(const change of ['cancel','peerPlay','world','dirty','replaced','scene'])tes
   assert.deepEqual(calls,[]);
 });
 
+// Model two consecutive owners: the earlier ticket is already restored.
+// Only this offer's own read can establish that borrowing is still safe.
+for(const exclusive of [true,false])for(const change of ['none','peer Play','different PID','dirty','session','cancel','release','failed read'])
+test('listener take uses one fresh pair after the read-only counters: '+(exclusive?'exclusive ':'migration ')+change,async t=>{
+  const history=[];
+  const {db,id,run,left,right,calls,runtime,events,other}=listenerFixture(t,async()=>{
+    history.push('last host');
+    return true;
+  },undefined,exclusive);
+  const inspect=runtime.inspectEditors,refresh=runtime.refreshState;
+  const entered=Promise.withResolvers(),proceed=Promise.withResolvers();
+  runtime.inspectEditors=async(mask,step,options)=>{
+    if(events.length&&!calls.length){
+      assert.equal(mask,3);
+      assert.deepEqual(options.before.map(s=>s.pid),[4,5]);
+      history.push('pair');
+    }
+    return inspect(mask,step,options);
+  };
+  runtime.refreshState=async(...args)=>{
+    if(!calls.length){
+      history.push('snapshot');
+      entered.resolve();
+      await proceed.promise;
+      if(change==='failed read')throw Error('Missing counter');
+    }
+    return refresh(...args);
+  };
+  const work=run();
+  try{
+    await entered.promise;
+    assert.deepEqual(history,['snapshot']);
+    assert.equal(db.read(id).state,'checking');
+    assert.equal(db.claim(other,token),false);
+    assert.deepEqual(calls,[]);
+    if(change==='peer Play')left.playing=true;
+    if(change==='different PID')right.pid++;
+    if(change==='dirty')right.dirty=true;
+    if(change==='session')right.idleHost=false;
+    if(change==='cancel')db.cancel(id);
+    if(change==='release')db.unseal(id);
+  }finally{proceed.resolve();await work;}
+  const ok=change==='none';
+  const row=db.read(id);
+  assert.equal(row.state,ok?'succeeded':change==='cancel'?'cancelled':'failed',row.reason);
+  assert.deepEqual(history,ok?['snapshot','pair','last host']:['cancel','failed read'].includes(change)?['snapshot']:['snapshot','pair']);
+  assert.deepEqual(calls,ok?['stop','play']:[]);
+  assert.deepEqual(events,ok?['ready','held']:['ready']);
+  assert.equal(right.playing,true);
+  if(ok)assert.equal(db.listener(id).stage,'restored');
+  else assert.equal(db.listener(id),undefined);
+  assert.equal(db.claim(other,token),true);
+});
+
 test('a late external Play restores the listener before denying the write, with no wait for the peer',async t=>{
   const {db,id,run,left,right,calls,events,runtime}=listenerFixture(t);
   runtime.onTransition=async action=>{if(action==='stop')left.playing=true;};
