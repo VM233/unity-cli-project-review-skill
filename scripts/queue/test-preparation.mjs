@@ -58,6 +58,42 @@ export function preparationLabel(view){
     t?.blockedBySeq&&'behind #'+t.blockedBySeq].filter(Boolean).join(' ');
 }
 
+// Keep diagnostic paths out of public progress, previews and the product
+// allowlist. A malformed optional observation must never change admission.
+function privateIssues(items,issues){
+  let budget=64;
+  return issues.map((issue,n)=>{
+    const {baseline,inputs}=items[n];
+    if(issue.reason!=='inputs-changed')return issue;
+    if(baseline==='unavailable')return {...issue,baseline};
+    if(baseline!=='verified'||!Array.isArray(inputs))return issue;
+    const rows=[];
+    for(const input of inputs.slice(0,budget)){
+      const name=input?.path;
+      if(!['added','removed','changed'].includes(input?.change)||typeof name!=='string'||name.length>384||
+          /[\\:\x00-\x1f\x7f]/.test(name)||name.split('/').some(part=>!part||part.startsWith('.')||/[. ]$/.test(part)))continue;
+      rows.push({path:name,change:input.change});
+    }
+    budget-=rows.length;
+    return {...issue,baseline,inputs:rows,...(inputs.length>rows.length?{omitted:inputs.length-rows.length}:{})};
+  });
+}
+
+export function preparationFailure(db,id,blocked,error,redact){
+  const p=db.activePreparation(id);
+  const ticket=p?.ticket&&db.sql('SELECT seq,kind,state FROM jobs WHERE id=?').get(p.ticket);
+  const step=ticket?' Last step #'+ticket.seq+' ('+ticket.kind+') '+ticket.state+'.':'';
+  const next=ticket?.kind==='compile'&&ticket.state==='succeeded'?
+    ' Compilation succeeded. Check the subsequent build or publication error.':' Check the failed step and its errors.';
+  // execFile includes progress before the actual failure. Redact before
+  // slicing, including secrets that would straddle a truncation boundary.
+  const text=redact(error?.stderr||error?.message||error).trim();
+  const errors=text.length<=4096?text:text.slice(0,480)+'\n…\n'+text.slice(-3600);
+  return {reason:'Test preparation failed before dispatch.'+blocked.detail+step+next+
+    ' Review prerequisites and protected inputs before resubmitting.',errors,
+    prerequisites:{stage:'preparation',issues:blocked.privateIssues??blocked.issues}};
+}
+
 export function testPreparation(hook,projects,masks,actions){
   if(hook&&(!['check','prepare'].every(key=>typeof hook[key]==='function')))
     throw Error('prepareTest needs check and prepare functions.');
@@ -67,7 +103,7 @@ export function testPreparation(hook,projects,masks,actions){
   }
   // Only true admits a test. A project can identify stale products with
   // short public codes, never an arbitrary diagnostic or filesystem path.
-  async function check(spec){
+  async function check(spec,evidence=false){
     if(!hook||!spec.test)return;
     const ctx=context(spec),editors=[...ctx.editors];
     const result=await hook.check(ctx);
@@ -78,7 +114,7 @@ export function testPreparation(hook,projects,masks,actions){
       throw Error('prepareTest.check requires a boolean or a failed check with scoped product and reason codes.');
     const issues=result.issues.map(({side,product,reason})=>({side,product,reason}));
     const detail=issues.map(i=>i.side+'/'+i.product+' ('+i.reason+')').join(', ');
-    return {issues,detail:' '+(detail.length>900?detail.slice(0,900)+'…':detail)+'.'};
+    return {issues,...(evidence?{privateIssues:privateIssues(result.issues,issues)}:{}),detail:' '+(detail.length>900?detail.slice(0,900)+'…':detail)+'.'};
   }
   function scope(spec,link,issues){
     if(!link)return spec.mask;

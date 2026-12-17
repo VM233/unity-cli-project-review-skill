@@ -9899,6 +9899,51 @@ test('tracked verification prepares only eligible newer inputs, '+scenario,async
   if(scenario==='late receipt')assert.equal(summary.prerequisites.issues[0].reason,'receipt-invalid');
 });
 
+test('a preparation failure after compile retains the cause, scoped input changes and live contacts only for the owner',async t=>{
+  const name='Assets/Private/Shader.shader';
+  const issue={side:'left',product:'Renderer',reason:'inputs-changed'};
+  const extra={baseline:'verified',inputs:[{path:name,change:'changed',private:'secret'},
+    {path:'../Local',change:'removed'},{path:'D:/Local',change:'changed'}]};
+  const hook={
+    check:()=>({ready:false,issues:[{...issue,...extra}]}),
+    async prepare({report,env}){
+      assert.deepEqual(JSON.parse(env.UNITY_QUEUE_PREPARATION_INPUTS),[issue]);
+      report('building','Renderer');
+      const sub=db.create({kind:'compile',mask:1,token,version:null,preparingFor:id});
+      db.register(sub,token);
+      assert.ok(db.claim(sub,token)&&db.start(sub,token,null));
+      db.complete(sub,'succeeded',{code:0});
+      throw Object.assign(Error('command failed'),{stderr:'compiling\n'.repeat(800)+
+        '{"jobAccessToken":"private-value"}\nexport could not start'});
+    }
+  };
+  const {api,db,runtime,parent,first,versions,spec,entries,manifest}=guardedFollow(t,false,{prepareTest:hook});
+  const id=follow(db,{...spec,trackPreparation:true,guard:manifest(entries)});
+  db.complete(parent,'succeeded',{code:0,compiled:versions});
+  db.complete(first,'cancelled',{},['queued']);
+  versions.left=stamp('a','c');
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id),view=()=>api.info(db,row),errors=db.result(id).errors;
+  assert.equal(row.state,'failed',row.reason);
+  assert.equal(row.started,null);
+  assert.match(row.reason,/left\/Renderer.*compile.*succeeded.*publication/);
+  assert.ok(errors.length<=4096);
+  assert.match(errors,/export could not start$/);
+  assert.doesNotMatch(errors,/private-value/);
+  assert.deepEqual(view().preparation.issues,[issue]);
+  assert.equal(view().prerequisites.stage,'preparation');
+  const changes=()=>view().prerequisites.issues[0];
+  assert.equal(changes().omitted,2);
+  assert.deepEqual(changes().inputs,[{path:name,change:'changed',claims:[]}]);
+  db.sql("INSERT INTO file_claims(side,name,path,owner,tag,expires) VALUES('left',?,?,'author','render',?)")
+    .run(name.toLowerCase(),name,Date.now()+60000);
+  assert.equal(changes().inputs[0].claims[0].owner,'author');
+  for(const other of [api.info(db,row,false),api.info(db,{...row,owner:'someone'})]){
+    assert.equal(other.prerequisites,undefined);
+    assert.doesNotMatch(JSON.stringify(other),/Shader\.shader|export could not start|secret/);
+  }
+});
+
 test('an ordinary test parks without a seal for a long offline build and resumes in original FIFO order',async t=>{
   const start=Promise.withResolvers(),finish=Promise.withResolvers();
   let dirty=true,now=Date.now(),prepares=0,executed=0,other,later;
@@ -10202,6 +10247,47 @@ function preparationOrderFixture(t,older=false){
   const sub=opts=>add({preparingFor:id,...opts});
   return {...f,first,id,add,sub,seq:db.read(id).seq};
 }
+
+test('preparation order keeps export and publication ahead of a later queued edit by the same owner',t=>{
+  const {db,id,add,sub,seq,root}=preparationOrderFixture(t);
+  const peer=add({kind:'migration',mask:3,who:'another'});
+  const compile=sub();
+  assert.ok(db.claim(compile,token)&&db.start(compile,token,null));
+  const later=add({kind:'migration',mask:3,offer:true});
+  db.complete(compile,'succeeded',{code:0});
+  const exportStep={kind:'automation',file:path.join(root,'Tools','Export.mjs')};
+  assert.throws(()=>add(exportStep),/existing edit/);
+  assert.throws(()=>sub({mask:2,kind:'edit',offer:true}),/existing edit/);
+  const action=sub(exportStep);
+  assert.equal(db.preparationOrder(action),seq);
+  assert.throws(()=>sub(exportStep),/existing edit/);
+  assert.equal(db.preparation(id).ticket,action);
+  assert.equal(db.claim(peer,token),false);
+  assert.ok(db.claim(action,token)&&db.start(action,token,null));
+  db.complete(action,'succeeded',{code:0});
+  assert.throws(()=>sub(exportStep),/existing edit/);
+  assert.equal(db.preparation(id).ticket,action);
+  assert.ok(preparationProgress(db,id,'publishing','Renderer'));
+  const publish=sub({kind:'edit',offer:true});
+  assert.equal(db.preparationOrder(publish),seq);
+  assert.equal(db.claim(later,token),false);
+  assert.ok(db.claim(publish,token)&&db.sealAfterInspection(publish,token)&&db.start(publish,token,null));
+  db.complete(publish,'succeeded',{code:0},['held']);
+  assert.ok(db.endPreparation(id,token));
+  assert.ok(db.claim(id,token));
+  assert.equal(db.read(later).state,'queued');
+});
+
+test('preparation order never displaces a same-owner edit under inspection or already held',t=>{
+  const {db,id,add,sub}=preparationOrderFixture(t);
+  const later=add({kind:'migration',mask:3});
+  assert.ok(db.claim(later,token));
+  assert.throws(()=>sub(),/existing edit/);
+  assert.ok(db.seal(later,token)&&db.start(later,token,null));
+  assert.throws(()=>sub(),/existing edit/);
+  assert.equal(db.preparation(id).ticket,null);
+  assert.equal(db.read(later).state,'held');
+});
 
 test('preparation order gives the active product its test turn without reserving the peer or changing job numbers',t=>{
   const {api,db,id,seq,add,sub,root}=preparationOrderFixture(t);

@@ -706,7 +706,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           if(parent.kind==='migration')this.#beginMigrationPass(finishWith,'final',who);
           else this.finishEdit(finishWith,true,who);
         }
-        const active=this.sql('SELECT id,seq,owner,mask,kind,state,requested FROM jobs WHERE finished IS NULL ORDER BY seq').all();
+        const active=this.sql('SELECT id,seq,owner,mask,kind,state,requested,started FROM jobs WHERE finished IS NULL ORDER BY seq').all();
         const edits=active.filter(job=>job.owner===who&&['edit','migration','write'].includes(job.kind)&&(job.mask&mask));
         if((latest||guard)&&(!latest||!followFinish||!guard?.files?.length||!guard.mask||!test||!build||
            edits.length!==1||edits[0].id!==latest||(guard.mask&mask&build&edits[0].mask)!==guard.mask))
@@ -718,9 +718,18 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(expectedFinish&&(!followFinish||edits.length!==1||edits[0].id!==expectedFinish||!this.finalizing(edits[0])))
           throw Error('Original finish changed while checking prerequisites. No test queued. Check the finish result before submitting a new test.');
         if(followFinish&&!edits.length)return;
+        let earlierTest;
         if(preparingFor){
           const p=this.activePreparation(preparingFor,who);
           if(!p||test||(p.mask&mask)!==mask)throw Error('No active preparation in this scope.');
+          // A later unoffered edit can arrive between two builder steps.
+          // It is not a finish dependency. Require a fresh, scoped turn
+          // before committing the child, with no previous child in flight.
+          if(edits.length&&!active.some(j=>j.id===p.ticket)){
+            const order=this.read(preparingFor).seq;
+            if(edits.every(j=>j.seq>order&&j.state==='queued'&&j.kind!=='write'&&
+                j.started===null&&j.requested===null&&!this.window(j.id)))earlierTest=order;
+          }
           // A parked test may need an independent publisher even at capacity.
           // Extra capacity alone never changes dispatch order.
           if(active.length>=maxActive&&active.some(j=>j.id===p.ticket))
@@ -728,7 +737,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         }
         if(active.length>=maxActive+(preparingFor?active.filter(j=>j.requested==='preparing').length:0))
           throw Error('Queue is full. Inspect status before submitting again.');
-        const parent=edits[0];
+        const parent=earlierTest?undefined:edits[0];
         if(parent){
           if(!followFinish||edits.length!==1||test!==true||!build||!this.finalizing(parent))
             throw Error('Finish your existing edit batch before starting another job.');
@@ -766,7 +775,11 @@ export function createStore(directory,allMask,roots={},presentJobs){
           this.sql('INSERT INTO test_play_requests VALUES(?,?)').run(id,playMask);
         }
         if(trackPreparation&&test)this.sql('INSERT INTO test_preparations(id) VALUES(?)').run(id);
-        if(preparingFor)this.#linkPreparation(preparingFor,id,mask,kind,tool&&!build&&!allowHost&&kind!=='open',offer,prepare);
+        if(preparingFor){
+          this.#linkPreparation(preparingFor,id,mask,kind,tool&&!build&&!allowHost&&kind!=='open',offer,prepare);
+          if(earlierTest&&this.preparationOrder(id)!==earlierTest)
+            throw Error('Finish your existing edit batch before starting another job. No eligible preparation turn.');
+        }
         if(parent){
           const overlap=parent.mask&mask;
           this.sql('INSERT INTO verification_links(id,parent,seq,mask) VALUES(?,?,?,?)')
@@ -1608,7 +1621,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
     }
     prerequisiteReport(id){
       const row=this.sql('SELECT stage,issues FROM test_prerequisites WHERE id=?').get(id);
-      if(row)return {stage:row.stage,issues:JSON.parse(row.issues)};
+      if(!row)return;
+      const issues=JSON.parse(row.issues),now=Date.now();
+      // Changes are a snapshot. Contacts must reflect live registrations,
+      // including shared claims and releases made since the failure.
+      for(const issue of issues)for(const input of issue.inputs??[]){
+        input.claims=this.sql('SELECT owner,tag,seq,expires FROM file_claims '+
+          'WHERE side=? AND name=? AND expires>? ORDER BY owner')
+          .all(issue.side,input.path.replace(/\.meta$/i,'').toLowerCase(),now);
+      }
+      return {stage:row.stage,issues};
     }
     complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,firstScriptWait,reviewOwner,reviewCheck}={},from=['running','finishing']){
       if(!terminal(state)&&state!=='review')throw Error('Invalid outcome.');
@@ -1626,7 +1648,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           .run(JSON.stringify(inputChanges),id);
         if(state==='stale'&&entryChange)this.sql('INSERT INTO test_entry_changes VALUES(?,?,?)')
           .run(id,entryChange.path,entryChange.observed);
-        if(state==='stale'&&prerequisites)this.sql('INSERT INTO test_prerequisites VALUES(?,?,?)')
+        if((state==='stale'||state==='failed')&&prerequisites)this.sql('INSERT INTO test_prerequisites VALUES(?,?,?)')
           .run(id,prerequisites.stage,JSON.stringify(prerequisites.issues));
         if(current.kind==='patch'){
           if(state==='succeeded'&&published)recordPublication(this,current,published);

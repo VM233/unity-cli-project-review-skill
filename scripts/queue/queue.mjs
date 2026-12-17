@@ -33,7 +33,7 @@ import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStart
   testDiagnostics,warnStartups} from './test-context.mjs';
 import {compilerActivity,compilerActivityLabel,recentReloadPressure} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
-import {testPreparation,preparationView,preparationProgress,preparationLabel} from './test-preparation.mjs';
+import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure} from './test-preparation.mjs';
 import {readManifest,captureManifest,manifestIssue,publicationGuard} from './verification-inputs.mjs';
 import {listenerHandoff,outsidePlay,idlePlay,patchListeners,warnPatchListeners} from './listener.mjs';
 import {reserveRecovery,attachRecovery,reserveResume,verifyStoppedEditors,rememberEditors,parkForTransfer} from './listener-recovery.mjs';
@@ -409,7 +409,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       entryReview:row.owner===owner&&row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(row.id):undefined,
       entryChange:ownTest&&row.state==='stale'?db.entryChange(row.id):undefined,
       inputChanges:ownTest&&row.state==='stale'?entry?.inputChanges:undefined,
-      prerequisites:details&&row.state==='stale'&&row.owner===owner?db.prerequisiteReport(row.id):undefined,
+      prerequisites:details&&row.owner===owner&&['stale','failed'].includes(row.state)?db.prerequisiteReport(row.id):undefined,
       protectedChanges:details&&row.owner===owner&&(link?.allowed||afterPatch)&&['stale','review'].includes(row.state)?
         db.protectedChanges(row.id):undefined,
       fileNotice:details&&row.owner===owner&&['ready','held'].includes(row.state)?
@@ -783,10 +783,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           publishSource();
           return;
         }
-        const blockedInputs=spec.test&&prepareTest&&await preparation.check(spec);
+        const blockedInputs=spec.test&&prepareTest&&await preparation.check(spec,true);
         const afterPreparation=blockedInputs&&outdated();
         if(afterPreparation)return await reload(afterPreparation);
-        const prerequisites=blockedInputs?{stage:'admission',issues:blockedInputs.issues}:undefined;
+        const prerequisites=blockedInputs?{stage:'admission',issues:blockedInputs.privateIssues??blockedInputs.issues}:undefined;
         // Derive linked compile stamps from this scan. With dirty products
         // there is no joint version yet. Check the exact roles independently.
         const admission=link&&!blockedInputs?{perRoot:new Map(roles.filter(role=>link.mask&masks[role])
@@ -881,11 +881,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               ' could start. No further automatic preparation. Test not started.',
               prerequisites:{stage:'preparation',issues:drift.issues}},['waiting']);
           }else{
-            const p=db.activePreparation(id);
-            const action=p?.ticket&&db.sql('SELECT seq,state FROM jobs WHERE id=?').get(p.ticket);
-            const detail=action?' Last preparation ticket #'+action.seq+' is '+action.state+'.':'';
-            db.complete(id,'failed',{reason:'Test preparation failed before dispatch.'+detail+' Check the preparation ticket and errors.',
-              errors:messages(error)},['waiting']);
+            db.complete(id,'failed',preparationFailure(db,id,blockedInputs,error,redact),['waiting']);
           }
           return;
         }
@@ -1269,7 +1265,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             }
             budget.guard={version,assemblies};
           }
-          const prerequisitesChanged=spec.test&&prepareTest&&await preparation.check(spec);
+          const prerequisitesChanged=spec.test&&prepareTest&&await preparation.check(spec,true);
           const shared=spec.test?{sourceNames:new Map(),trace:inputTrace(),perRoot}:undefined;
           // Verify the script used in the full stamp, even if a separate
           // entry read straddled a save and temporarily saw approved bytes.
@@ -1280,7 +1276,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             const reason=conflict||(prerequisitesChanged?'Test prerequisites changed during compilation':
               'Inputs changed during compilation');
             db.complete(id,'stale',{code:1,reason:reason+'.'+(prerequisitesChanged?.detail??'')+' Test not started.',protectedReport,
-              prerequisites:prerequisitesChanged&&{stage:'before-test',issues:prerequisitesChanged.issues}});
+              prerequisites:prerequisitesChanged&&{stage:'before-test',issues:prerequisitesChanged.privateIssues??prerequisitesChanged.issues}});
             return;
           }
           if(plan){
