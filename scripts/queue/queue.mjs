@@ -20,7 +20,7 @@ import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notic
 import {errorReceipt} from './compiler-errors.mjs';
 import {callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,inspectLines,linePreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
-import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,testProgressSnapshot,testProgressMessage} from './hold-progress.mjs';
+import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,restorationProgress,testProgressSnapshot,testProgressMessage} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
 import {startEvidence,finishEvidence,scriptWaitMonitor,scriptWaitDiagnostic} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
@@ -502,6 +502,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       errorPreview:details?errorPreview(row,compilers,row.requested==='final'&&row.mask===3&&!exclusiveListener):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
       burst:details&&row.owner===owner?db.burst(row.id):undefined,
+      restoration:entry?.restoration,
       initialEditors:entry?.initialEditors,startupNotices:confirmedStartups(entry?.startupNotices)??prior,
       loaded:window?.loaded??null,pendingSources:window?.pending===1?true:row.finished?false:null,
       workerReload:db.reloadInfo(row.id),
@@ -1073,19 +1074,27 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(!handoff&&!spec.recovery&&!db.start(id,token,version,adopted))return; // cancellation won the final race
       const child=(pid,progress)=>db.child(id,pid,progress);
       const now=runtime.now??clockMs;
-      function checkEditors(phase){
+      function checkEditors(phase,tracking){
         return editorChecks({
           sides:roles.filter(role=>masks[role]&job.mask),now,sleep:runtime.pause,interval:checkInterval,
           openStatus:observer=>services.statusSession(observer,now),
           read:async(role,step,session)=>{
+            tracking?.step(role,'status');
             const current=await runtime.inspectEditors(masks[role],(name,key,state)=>{
-              if(name===role&&!state)step(key);
-            },{session,before});
+              if(name===role&&!state){
+                if(key==='vm_auto_editor_state'||key==='inspectHost')tracking?.step(role,key);
+                step(key);
+              }
+            },{session,before,restoring:!!tracking});
             const editor=current.find(s=>s.side===role);
             if(!editor)throw Error('Missing Editor check for '+role);
             return editor;
           },
-          issue:editor=>obstacle(spec,[editor],before),
+          issue:editor=>{
+            const issue=obstacle(spec,[editor],before,!!tracking);
+            tracking?.step(editor.side,issue?'retry':'waiting',issue);
+            return issue;
+          },
           verified:repairInputs?editor=>offerRepair(db,id,token,roots,spec.repairRoots,repairInputs,editor):undefined,
           note:issue=>db.note(id,issue?phase+issue:'')
         });
@@ -1114,9 +1123,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       async function awaitStable(phase,restoreTest=false,useSnapshot){
         // A transient discovery gap after Play must not repeatedly query
         // the already verified peer, or authorize a new Editor instance.
-        if(restoreTest)checks??=checkEditors(phase+': ');
+        let tracking;
+        if(restoreTest&&!checks){
+          if(db.testReport(id).scriptExitCode!=null)
+            tracking=restorationProgress(db,id,roles.filter(role=>masks[role]&job.mask),now);
+          checks=checkEditors(phase+': ',tracking);
+        }
         if(checks){
-          const states=await checks.finish(useSnapshot);
+          let states;
+          try{states=await checks.finish(useSnapshot);}
+          finally{tracking?.finish(!!states);}
           checks=undefined;
           db.note(id,'');
           return states;
@@ -1139,7 +1155,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
         }
       }
-      async function testCounters(confirmed){
+      async function testCounters(confirmed,restoring=false){
         let recovering=false;
         const states=await services.counterSnapshot(async()=>{
           if(recovering||!confirmed?.size)return runtime.refreshState(job.mask,before);
@@ -1152,7 +1168,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           });
         },{
           now,sleep:runtime.pause,note:reason=>{recovering=true;db.note(id,reason);},
-          recheck:async()=>obstacle(spec,await runtime.inspectEditors(job.mask,undefined,{before}),before)
+          recheck:async()=>obstacle(spec,await runtime.inspectEditors(job.mask,undefined,{before,restoring}),before,restoring)
         });
         if(recovering)db.note(id,'');
         return states;
@@ -1527,7 +1543,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const sites=db.startupSites(id)?.filter(s=>masks[s.side]&job.mask);
         if(sites?.length)outcome.reason=[...sites.map(failureMessage),outcome.reason].filter(Boolean).join(' ');
       }
-      const observed=loaded&&loadedRevision(await testCounters());
+      const observed=loaded&&loadedRevision(await testCounters(undefined,true));
       // When compilation failed, the final read is still a pre-test comparison.
       const restoredInputs=baseline||admissionTrace?{trace:inputTrace()}:undefined;
       const after=runtime.revision(spec,restoredInputs);

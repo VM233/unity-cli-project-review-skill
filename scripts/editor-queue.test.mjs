@@ -8392,6 +8392,89 @@ for(const sample of ['four','clean','rotate','truncate','absent'])test('script e
   if(sample==='four')assert.equal(report.evidence[0].matches,4);
 });
 
+for(const mode of ['Play exit','listener busy','status outage','host timeout','identity changed','deadline'])
+test('post-script restoration uses the original roles and reports bound read costs: '+mode,async t=>{
+  const hosts=[],pause=Promise.withResolvers(),resume=Promise.withResolvers();
+  let time=1000,started=false,again=false,tests=0,refreshes=0;
+  const {api,db,runtime,projects,create}=fixture(t,true,{inspectHost:async(_,role)=>{
+    hosts.push(role);
+    time+=7;
+    if(role==='right'&&!again&&mode==='host timeout')throw new UnityCliError('cli_deadline','timeout');
+    return role==='right'&&(again||mode!=='listener busy'&&mode!=='deadline');
+  }});
+  const id=create('script'),other=create('compile','other');
+  db.register(other,token);
+  const left={...ready,side:'left',dirty:false,scene:'Assets/Play.unity'};
+  const right={...left,side:'right',pid:5,playing:true,idleHost:true,scene:'Assets/Listener.unity'};
+  const spec={kind:'script',test:true,allowHost:true,mask:3,build:0};
+  assert.match(api.services.obstacle(spec,[{...left,playing:true}]),/outside this queue/);
+  runtime.inspectEditors=async(...args)=>started?api.services.inspectEditors(...args):[left,right];
+  runtime.now=()=>time;
+  runtime.execute=async()=>{started=true;tests++;return {code:0};};
+  runtime.refreshState=async()=>{refreshes++;return [{...state,side:'left'},{...state,side:'right'}];};
+  runtime.pause=async ms=>{
+    pause.resolve();
+    await resume.promise;
+    time+=mode==='deadline'?181000:ms;
+    again=true;
+  };
+  t.mock.method(UnityCliClient.prototype,'request',async function(){
+    const projectPath=this.projectPath,b=projectPath===projects.right;
+    time+=20;
+    if(b&&mode==='status outage'&&!again){
+      const code='STATUS_ALL_UNREACHABLE';
+      throw new UnityCliError('cli_command_failed',code,{response:{envelope:{errors:[{code}]}}});
+    }
+    return {envelope:{data:{instances:[{projectPath,role:'main',state:'ready',
+      pid:b?right.pid:mode==='identity changed'&&again?66:left.pid}]}}};
+  });
+  t.mock.method(UnityCliClient.prototype,'automation',async function(name){
+    assert.equal(name,'vm_auto_editor_state');
+    const b=this.projectPath===projects.right;
+    time+=12;
+    return {result:{projectPath:this.projectPath,isPlaying:b||!again&&['Play exit','identity changed'].includes(mode),
+      isPaused:false,isIdle:true,sceneDirty:false,isCompiling:false,isUpdating:false,isChangingPlayMode:false,
+      activeScenePath:b?right.scene:left.scene}};
+  });
+  const ticket=api.work(db,id,token,spec,runtime);
+  try{
+    await Promise.race([pause.promise,ticket]);
+    await flush();
+    const row=db.read(id),view=api.info(db,row),blocked=api.info(db,db.read(other)).blockingTest;
+    assert.equal(row.state,'running',row.reason);
+    assert.equal(view.scriptExitCode,0);
+    assert.equal(view.blockingSource,undefined);
+    assert.doesNotMatch(row.reason,/outside this queue/);
+    const slow=['Play exit','identity changed'].includes(mode)?'left':'right';
+    const expected=slow==='left'?/return to Edit Mode/:mode==='status outage'?/STATUS_ALL_UNREACHABLE/:
+      mode==='host timeout'?/inspectHost.*cli_deadline/:/original listener not yet confirmed idle/;
+    assert.match(row.reason,expected);
+    assert.equal(view.testProgress.stage,'script-exited');
+    assert.deepEqual(blocked.restoration,view.testProgress.restoration);
+    assert.doesNotMatch(JSON.stringify(blocked),/lastUnmet|\.unity|PID|path|\.cs/);
+    assert.equal(blocked.restoration.editors.find(s=>s.side===slow).step,'retry');
+    assert.equal(db.claim(other,token),false);
+    assert.equal(refreshes,1);
+    assert.ok(!hosts.includes('left'));
+  }finally{resume.resolve();await ticket;}
+  const final=api.info(db,db.read(id)),ok=!['identity changed','deadline'].includes(mode);
+  assert.equal(tests,1);
+  assert.equal(final.state,ok?'succeeded':'review',final.reason);
+  assert.equal(final.restoration.confirmed,ok);
+  assert.equal(final.restoration.elapsedMs,time-1000);
+  assert.equal(refreshes,ok?2:1);
+  assert.ok(!hosts.includes('left'));
+  for(const editor of final.restoration.editors){
+    assert.equal(Object.values(editor.spentMs).reduce((a,b)=>a+b,0),final.restoration.elapsedMs);
+    assert.ok(editor.spentMs.status>0);
+    if(editor.lastUnmet)assert.equal(editor.lastUnmetStep,mode==='status outage'?'status':
+      editor.side==='left'?'vm_auto_editor_state':'inspectHost');
+  }
+  if(!ok)assert.equal(db.claim(other,token),false);
+  if(mode==='identity changed')assert.match(final.reason,/instance changed/);
+  if(mode==='deadline')assert.match(final.reason,/original listener not yet confirmed idle/);
+});
+
 test('the final restoration still seals its own Editor but not a writer on the other side',async t=>{
   const {db,api,runtime}=fixture(t,true);
   const id=db.create({kind:'script',token,mask:1,version:null});

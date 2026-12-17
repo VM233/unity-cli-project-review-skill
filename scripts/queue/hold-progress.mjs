@@ -114,6 +114,54 @@ export function heldView(db,id,now=Date.now(),legacy=false){
     report:reported==null?null:{stage,reportedAt:reported,ageMs:Math.max(0,now-reported),done,total}};
 }
 
+// Time existing restoration reads only. Each role owns one active step.
+// Waiting for a peer is distinct from sleeping before another local retry.
+// Keep one bounded snapshot on the entry, never a stream of poll events.
+export function restorationProgress(db,id,sides,now){
+  const startedAt=now();
+  const editors=sides.map(side=>({side,attempts:0,step:'waiting',since:startedAt,spentMs:{}}));
+  const snapshot={startedAt,editors};
+  const update=db.sql(`UPDATE test_entries SET context=json_set(context,'$.restoration',json(?))
+    WHERE id=? AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND state='running' AND pid=?)`);
+  function save(){
+    update.run(JSON.stringify(snapshot),id,id,process.pid);
+  }
+  function change(row,step,at){
+    const {spentMs,since}=row;
+    spentMs[row.step]=(spentMs[row.step]??0)+Math.max(0,at-since);
+    row.step=step;
+    row.since=at;
+  }
+  return {
+    step(side,step,reason){
+      const row=editors.find(s=>s.side===side);
+      if(!row||snapshot.finishedAt!=null)return;
+      if(step==='status')row.attempts++;
+      if(reason){
+        row.lastUnmet=reason.slice(0,256);
+        row.lastUnmetStep=row.step;
+      }
+      change(row,step,now());
+      save();
+    },
+    finish(confirmed){
+      const at=now();
+      snapshot.finishedAt=at;
+      snapshot.elapsedMs=Math.max(0,at-startedAt);
+      snapshot.confirmed=confirmed;
+      for(const row of editors)change(row,confirmed?'confirmed':'unconfirmed',at);
+      save();
+    }
+  };
+}
+
+function publicRestoration(json){
+  if(!json)return;
+  const {startedAt,finishedAt,confirmed,editors}=JSON.parse(json);
+  return {startedAt,finishedAt,confirmed,editors:editors.map(({side,attempts,step,since})=>
+    ({side,attempts,step,since}))};
+}
+
 // Only return counters from armed, still-running tests. Do not fetch a runner's
 // payload, diagnostics, case names or contacts into a waiter's response. Read
 // the full active set once per status listing, including independent Editors.
@@ -127,6 +175,7 @@ export function testProgressSnapshot(db){
       json_extract(e.context,'$.caseProgress.total') AS declared,
       json_extract(e.context,'$.caseProgress.completed') AS settled,
       json_extract(e.context,'$.caseProgress.at') AS at,
+      json_extract(e.context,'$.restoration') AS restoration,
       (SELECT count(*) FROM json_each(e.context,'$.casePlan.keys') k
         JOIN test_cases c ON c.id=j.id AND c.name=k.value) AS matched,
       count(t.name) AS completed,max(t.observed) AS observed
@@ -148,7 +197,8 @@ export function testProgressSnapshot(db){
       total===completed?'cases-reported':'reporting-cases';
     const native=row.native&&nativeView(db,row.id);
     progress.set(row.id,{
-      stage,completed:known?completed:null,total,...(row.native?{nativePending:true}:{}),...(native?{native}:{}),
+      stage,...(row.exited&&row.restoration?{restoration:publicRestoration(row.restoration)}:{}),
+      completed:known?completed:null,total,...(row.native?{nativePending:true}:{}),...(native?{native}:{}),
       lastProgressAt:known&&completed>0&&Number.isSafeInteger(at)&&at>0&&at<=8640000000000000?at:null
     });
   }
@@ -157,11 +207,12 @@ export function testProgressSnapshot(db){
 
 export function testProgressMessage(seq,progress){
   if(!progress)return '';
-  const {completed,total,lastProgressAt,stage,native}=progress;
+  const {completed,total,lastProgressAt,stage,native,restoration}=progress;
   const job=native&&['native='+native.status,'last-step='+new Date(native.progressed).toISOString(),
     native.cancellation&&'cancel='+native.cancellation,native.deadline&&'until='+new Date(native.deadline).toISOString()].filter(Boolean).join(' ');
   return ['#'+seq,stage,completed==null?'case progress unknown':'cases='+completed+'/'+(total??'?'),
-    lastProgressAt?'last-progress='+new Date(lastProgressAt).toISOString():'',job].filter(Boolean).join(' ');
+    lastProgressAt?'last-progress='+new Date(lastProgressAt).toISOString():'',job,
+    restoration?.editors.map(s=>s.side+'='+s.step+'#'+s.attempts).join(' ')].filter(Boolean).join(' ');
 }
 
 // Read the actual scheduler decision, including eligible single-side work

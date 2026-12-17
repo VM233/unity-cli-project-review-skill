@@ -372,10 +372,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     if(failed)throw failed.reason;
   }
 
-  async function inspect(root,step,session,expectedPid){
+  async function inspect(root,step,session,expectedPid,returnToEdit=false){
     const polling=session??statusSession();
     const connection=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
-    let instance,readingAt;
+    let instance,readingAt,hostRead=false;
     function editorResult(outcome){
       if(readingAt==null)return;
       polling.editorResult(outcome,Math.max(0,polling.now()-readingAt));
@@ -411,7 +411,12 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         const afterState=barrier(state.playing&&inspectHost?'inspectHost':'editor_verification');
         if(afterState)return afterState;
       }
-      if(state.playing&&state.stable&&inspectHost){
+      // During test restoration a role which entered in Edit must exit
+      // Play even if a host would be idle. Do not send an unnecessary
+      // project command to the domain that is trying to shut down.
+      if(state.playing&&state.stable&&inspectHost&&!returnToEdit){
+        hostRead=true;
+        step?.('inspectHost');
         // The project can distinguish an explicit startup failure from
         // ordinary warmup in this same read. Neither can authorize a stop.
         const failed=()=>{state.failedHost=true;};
@@ -422,7 +427,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     }catch(error){
       // A one-shot read can lose readiness after status confirmed the PID.
       if(instance)error=boundReadError(error,instance.pid);
-      const code=pendingCode(error),pendingStep=readingAt!=null?'vm_auto_editor_state':undefined;
+      const code=pendingCode(error),pendingStep=hostRead?'inspectHost':readingAt!=null?'vm_auto_editor_state':undefined;
       const busy=readDetail(error)??(pendingStep&&code?pendingStep+' temporarily unavailable ('+code+')':undefined);
       editorResult(code??'error');
       if(statusCode(error)==='STATUS_NO_INSTANCES')return {side:nameOf(root),closed:true};
@@ -434,18 +439,19 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(!session)polling.close();
     }
   }
-  const inspectEditors=(mask,observe,{session,before}={})=>Promise.all(selected(mask).map(async root=>{
-    const side=nameOf(root);
-    const editor=await inspect(root,step=>observe?.(side,step),session,boundPid(before,root));
+  const inspectEditors=(mask,observe,{session,before,restoring=false}={})=>Promise.all(selected(mask).map(async root=>{
+    const side=nameOf(root),pid=boundPid(before,root);
+    const returnToEdit=restoring&&validPid(pid)&&before.find(s=>s.side===side)?.playing===false;
+    const editor=await inspect(root,step=>observe?.(side,step),session,pid,returnToEdit);
     observe?.(side,'observed',editor);
     return editor;
   }));
 
-  function obstacle(spec,states,before){
+  function obstacle(spec,states,before,restoring=false){
     if(spec.listener)return listenerIssue(spec.listener,states,before);
     if(spec.guardPeer&&!before)return listenerIssue({side:spec.guardPeer},states,null,true);
     const pending=states.find(s=>s.pending);
-    if(pending)return pending.side+' '+(pending.busy??'Unity CLI temporarily unreachable');
+    if(pending)return pending.side+' '+editorWait(pending);
     if(spec.kind==='probe')return '';
     for(const s of states){
       const old=before?.find(item=>item.side===s.side);
@@ -457,9 +463,15 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(s.closed&&['open','edit'].includes(spec.kind)&&!before)continue;
       if(s.closed&&spec.kind==='edit'&&old?.closed)continue;
       if(s.closed)throw Error(s.side+' Editor closed. Open the project first.');
-      if(!s.stable||s.paused!==false)return s.side+' busy, paused or changing Play Mode';
+      if(!s.stable||s.paused!==false)return s.side+' busy, paused or changing Play Mode'+
+        (restoring&&s.busy?' ('+s.busy+')':'');
       if(old&&!old.closed&&old.pid!==s.pid)throw Error(s.side+' Editor instance changed');
       if(s.playing){
+        if(restoring&&spec.test&&validPid(old?.pid)&&old.pid===s.pid){
+          if(old.playing===false)return s.side+' still in Play after script exit. Waiting for the original Editor to return to Edit Mode.';
+          if(old.playing&&old.idleHost===true&&s.idleHost!==true)return s.side+
+            (s.failedHost?' original listener reported failure after script exit.':' original listener not yet confirmed idle after script exit.');
+        }
         const sharedHost=s.idleHost&&spec.allowHost&&!(spec.build&masks[s.side])&&
           (spec.kind==='open'||!old||old.playing);
         if(!sharedHost&&s.idleHost===true){

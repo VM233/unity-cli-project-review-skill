@@ -286,6 +286,8 @@ node $q --project $p progress $edit.id reviewing
 
 - 测试行看 `testProgress`。运行票的 `status <id>` 也有此字段，直接等待它的票看 `blockingTest` 和 `blockedBySeq`。`wait <本人票 id>` 在进度变化时向标准错误流提示，例如 `#42 reporting-cases cases=12/20 last-progress=…`。只显示汇总，不展开用例名、单项判定、路径、参数或文件登记。双端测试提前归还一端后，只有仍被该票阻塞的等待者继续看到它的进度。
 - `testProgress.native` 和 `blockingTest.native` 显示持久任务的匿名状态、开始时间 `started`、最近读数 `observed` 和最近变化 `progressed`，时间为 Unix 毫秒。状态、阶段文本或进度值变化会立即更新。相同读数每五秒至多记一次。持续可读且没有变化时，先查原任务的执行条件。仅凭等待时长不能认定任务卡死。详见[原生任务的限时等待与取消](#原生任务的限时等待与取消)。
+- `script-exited` 后，`testProgress.restoration` 和 `blockingTest.restoration` 按端显示恢复检查的 `step`、起始时间 `since` 和探测次数 `attempts`。原先在 Edit 的一端需重新回到 Edit，原有监听仍须确认空闲。仍在 Play 时不推定进入者或代为停止。脚本退出码为零也要等原实例复核。
+- 原持票人用 `status <id>` 查看 `restoration`。每端 `spentMs` 分开累计已结束的 `status` 实例查询、`vm_auto_editor_state` 状态读取、`inspectHost` 监听核验、`retry` 重试间隔和 `waiting` 等待同轮其他读数。当前阶段看 `since`，上一次未满足的条件看 `lastUnmet` 和 `lastUnmetStep`。检查结束后的 `elapsedMs` 是本轮检查墙钟，两端同时工作，不能相加。各项包含引擎应答时间。此处的 `confirmed` 只代表恢复检查结果，另须核对刷新计数、日志证据、输入版本和票的最终状态。旧票缺少这些分段时无法从总时长还原。
 - `testProgress.stage` 区分已允许派工但尚无分项进度的 `armed`、已有分项进度的 `reporting-cases`、声明数量已报齐的 `cases-reported` 和已读到脚本退出码的 `script-exited`。原生任务仍待确认时另有 `nativePending=true`。进度不改变 `testStage` 的派工记录。报齐不代表通过、恢复完成或已交还 Editor。
 - `completed` 统计已收到的分项终态，含成功和失败。`total` 取本次完整选择或脚本明确提供的总数。缺少总数、出现清单外用例或完成数超出声明时显示 `null`，等待提示用 `?`。没有分项登记和进度报告时完成数也未知。`lastProgressAt` 是最近一次收到新进度的 UTC 毫秒时间戳，无记录时为 `null`。日志更新、反复检查边界或查询状态都不刷新它。
 - `stage=armed` 表示已登记派工，`script-exited` 表示脚本已退出，队列仍在核验或恢复。完成数达到总数不能证明验证通过或 Editor 已归还。长时间没有新回执也不能据此认定脚本挂起。进度不改变顺位、超时、失败判定或交接条件。
