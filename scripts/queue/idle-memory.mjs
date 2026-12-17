@@ -17,7 +17,7 @@ const mib=bytes=>Math.floor(bytes/MiB);
 const pressure=bytes=>Number.isFinite(bytes)&&bytes>0&&bytes<minimumFree;
 const helper=fileURLToPath(new URL('./idle-memory.ps1',import.meta.url));
 
-function powerShell(){
+export function powerShell(){
   if(process.platform!=='win32')throw Error('Idle memory release requires Windows.');
   const programs=process.env.ProgramFiles;
   for(const dir of [path.join(programs,'PowerShell','7'),...process.env.PATH.split(';')]){

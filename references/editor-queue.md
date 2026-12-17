@@ -784,6 +784,21 @@ node $q --project $p resume-migration $ticket --verified
 
 `source=cli` 取自编译回复，`envelope` 来自外层失败。若 CLI 只返回部分条目，队列只在对应项目的 `Temp/pipeline_recompile_status.json` 本轮已更新、读前后稳定、明确失败、总数一致，且 CLI 已返回的每条原文均与前缀逐条一致时才补齐，标记 `source=pipeline`。该文件会被下次编译覆盖。若仍缺项，趁换轮前核对本轮状态文件及对应端 `Logs/Editor.log` 同一次编译段。多段可能重复，不能把跨轮日志合并为本轮回执。错误位置只帮助定位，不能替代写票、提前修复许可或后续程序集的真实编译。
 
+#### 预查失败程序集的下游调用
+
+迁移票的某一端已有本轮官方编译失败时，原持票人可按 `errorPreview.failures[].downstreamCommand` 或 `errors <id> <role>` 返回的 `downstreamCommand` 操作。对侧正在复核时也可用。以下两个命令都只读本地文件，不另取票、不发 Unity 命令、不写入编译结果。
+
+```powershell
+node $q --project $p downstream $ticket $role
+node $q --project $p downstream $ticket $role --roslyn
+```
+
+第一条按本轮所有已收录的 `Assets/*.cs` 错误位置匹配当前 Bee Editor 响应文件。只接受唯一匹配的依赖图，按输出路径追到直接和间接引用它的项目程序集。`origin` 标记失败源所在程序集，`rebound` 列出将用内存引用替换的依赖。无下游或低内存时先用这份清单排查。旧轮错误仍可用 `errors <id> <role> --pass N` 查阅，不能用于预查。
+
+第二条显式启用 Windows 上 PowerShell 7 自带的 Roslyn，按图传递内存中的编译引用。用它检查当前磁盘上的修复候选，尤其是上游阻止 Bee 编到下一层时。只给出程序集、相对路径、行、列和错误码，最多 256 个可定位项，未显示数量见 `omitted`。不运行分析器、源生成器或 Unity 后处理，不输出 DLL。响应文件可能尚未纳入新文件，也可能缺少生成代码。结果仅作线索，零错误也不能判定通过。官方首次编译、最终编译、双端稳定复核和测试照常执行，未改端沿用官方 `up_to_date` 判断。
+
+只在扣除队列近期离线预留后至少有 5 GiB 可用内存时启动。每个 Windows 会话最多运行一个分析进程，关闭并行编译，托管堆上限 1 GiB，超时 60 秒。每 500 毫秒检查可用内存，低于 4 GiB 时停止本次诊断。跳过原因见 `skipped`，不占位、不自动重试。轮次、依赖图、输入文件身份或时间戳变化时丢弃结果。只在原有写票或修复许可范围内改源码。
+
 ### 各端耗时
 
 当前轮次看 `compilers[].timing`。正在等待的命令在状态变化时输出分端耗时。长步骤没有变化时，约每 15 秒更新一次。

@@ -337,7 +337,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(pid||phase!=='failed'||set?.stage!==row.requested||set.side!==side||!set.available)continue;
       const sites=compilerSites(roots[side],diagnostics);
       failures.push({side,editorCheck,pass:set.pass,reported:set.reported,available:set.available,
-        locationsComplete:set.complete,previewLimited:sites.length<set.available||!set.complete,command:set.command,sites});
+        locationsComplete:set.complete,previewLimited:sites.length<set.available||!set.complete,command:set.command,sites,
+        downstreamCommand:'downstream '+row.id+' '+side});
     }
     if(failures.length)return {id:row.id,seq:row.seq,stage:row.requested,readOnly:true,failures,
       resume:['wait',row.id,...(canRepair?['--until-repair']:[])]};
@@ -1828,6 +1829,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'memory status | enable | disable (local group only, idle Windows worker working sets)\n'+
         'holds (read-only, writers, anonymous test progress and direct waiters) | progress <held id> preparing|editing|reviewing [done total] (owner only, no extension)\n'+
         'errors <id> [<role> [--pass N] [--offset N] [--limit 1..512]] (read-only, owner only)\n'+
+        'downstream <own migration id> <role> [--roslyn] (current official failure, offline advice only)\n'+
         'notices --tests [scope] (case failures and repeated Editor exceptions) | stack <own ticket id> <role>\n'+
         'notices [scope] (read-only C# failures) | files written <held id> <scope> [--independent] <Assets/file.cs...|->\n'+
         'files [check|claim|share|release <scope> [--tag <task>] <file...|->] (advisory, 24h, use - for JSON paths)\n'+
@@ -1930,10 +1932,23 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       print(plan);
       return 0;
     }
+    if(action==='downstream'){
+      const [side,option]=args;
+      if(!id||!Object.hasOwn(roots,side)||args.length>2||option!=null&&option!=='--roslyn'||
+         process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+        throw Error('Use downstream <own migration id> <role> [--roslyn] outside a worker.');
+      // Never hold a database snapshot open during graph discovery or analysis.
+      const {advisorySource,downstream}=await import('./downstream.mjs');
+      const read=db=>advisorySource(db,id,side);
+      print(await downstream(roots[side],id,side,!!option,()=>store?read(store):Queue.snapshot(read)));
+      return 0;
+    }
     if(action==='errors'){
       const read=db=>errorReceipt(db,id,args);
       const result=store?read(store):Queue.snapshot(read);
       if(Array.isArray(result))throw Error('No recorded queue history.');
+      if(result.current&&['held','finishing'].includes(result.state)&&['checkpoint','final'].includes(result.stage))
+        result.downstreamCommand='downstream '+id+' '+result.side;
       print(result);
       return 0;
     }

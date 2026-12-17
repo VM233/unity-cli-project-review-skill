@@ -9130,7 +9130,12 @@ for(const stage of ['checkpoint','final','followed']){
       assert.equal(failure.command,'errors '+id+' left --pass 1');
       assert.doesNotMatch(JSON.stringify(view.errorPreview),/original details|candidate|recompileCommand/);
       assert.equal(await api.main(failure.command.split(' '),db),0);
-      assert.equal(logs.pop().items.length,8);
+      const page=logs.pop();
+      assert.equal(page.items.length,8);
+      assert.equal(failure.downstreamCommand,'downstream '+id+' left');
+      assert.equal(page.downstreamCommand,failure.downstreamCommand);
+      await assert.rejects(api.main(['downstream',id,'left','--write'],db),/Use downstream/);
+      await assert.rejects(api.main(['downstream',id,'right'],db),/No retained/);
       assert.equal(db.claim(other,token),false);
       assert.deepEqual(calls,['stop']);
       const inspectTicket=(row,details)=>{const o=api.info(db,row,details);return child?o.after:o;};
