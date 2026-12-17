@@ -58,7 +58,7 @@ export function passTotals(previous,current){
 
 export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
   assemblyWaitMs,announcedWaitMs,pipelineWaitMs,finalizingWaitMs,statusBreakdown,afterReloadStatus,shellRenewal,postCliMemory,
-  probes,editorStateQueries,
+  probes,editorStateQueries,editorStateResults,
   reusedReloadCheck,peerCheck,admission,incremental,physicalMemory,engine,editorReadMs,refreshReadMs,compilerStatusMs}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
   return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
@@ -83,6 +83,7 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     postCliMemory?'after-cli-min='+postCliMemory.minimumMiB+'MiB':'',
     physicalMemory?.samples?'physical-min='+physicalMemory.minimumMiB+'MiB@'+physicalMemory.minimumStep:'',
     editorReadMs?'editor-read='+seconds(editorReadMs):'',
+    editorStateResults?.cli_deadline?'editor-read-timeouts='+editorStateResults.cli_deadline.calls:'',
     refreshReadMs?'refresh-read='+seconds(refreshReadMs):'',
     compilerStatusMs?'compiler-status='+seconds(compilerStatusMs):'',
     engine?.tundraMs!=null?'tundra='+seconds(engine.tundraMs):'',
@@ -93,6 +94,7 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     engine?.refresh?.importOutOfDateAssetsMs!=null?'import-stage='+seconds(engine.refresh.importOutOfDateAssetsMs):'',
     reusedReloadCheck?'reload-check=reused':'',
     peerCheck?'peer-check='+seconds(peerCheck.elapsedMs)+' probes='+peerCheck.probes:'',
+    peerCheck?.overlapAfterStateTimeout?'peer-overlap=editor-read-timeout':'',
     assemblyWaitMs!=null?'assembly-updated='+seconds(assemblyWaitMs):'',
     announcedWaitMs!=null?'reload-announced='+seconds(announcedWaitMs):'',
     pipelineWaitMs!=null?'pipeline-stopped='+seconds(pipelineWaitMs):'',
@@ -142,7 +144,7 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
       return record('confirmed_reload',confirmedEditor);
     }
     const earlyDeadline=now()+180000;
-    let missing,paused=false,joint=!!confirmedEditor||observer.upToDate===true,lastPending;
+    let missing,paused=false,joint=!!confirmedEditor||observer.upToDate===true,lastPending,afterStateTimeout=false;
     const limit=()=>deadline==null?earlyDeadline:observer.reloadDeadline?.(deadline,lastPending)??deadline;
     while(!stopping&&!failure){
       const at=now();
@@ -169,19 +171,19 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
       initial.pause?.resolve();
       record?.('status');
       const began=++order;
-      function refreshPeers(){
+      function refreshPeers(afterTimeout=false){
         for(const [peer,observation] of ready){
           if(observation.end>began)continue;
           ready.delete(peer);
-          start(peer,observation.recheck?.(side));
+          start(peer,observation.recheck?.(side,afterTimeout));
         }
       }
-      if(joint){
-        // The compiler reported no reload, or we just confirmed the new
-        // domain. Start the peer once, before the potentially slow status
-        // lookup. Neither result can replace a live, paired identity read.
-        joint=false;
-        refreshPeers();
+      if(joint||afterStateTimeout){
+        // A known domain, an incremental verdict or a first idle-read
+        // timeout permits overlapping two fresh checks, never adoption
+        // of a previous answer. Consume the opportunity before either read.
+        refreshPeers(afterStateTimeout);
+        joint=afterStateTimeout=false;
       }
       let checkingState=false;
       const state=await read(side,step=>{
@@ -225,8 +227,12 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
         if(blocked.delete(side))note([...blocked.values()].join(', '));
         return;
       }
-      // A reachable endpoint can still report compiling, updating or
-      // changing Play Mode. Do not wake the peer on every busy reply.
+      // A peer which finished during a lost idle read cannot supply the
+      // final observation. Overlap its required recheck with the first
+      // recovery status. A status outage, busy reply or repeated timeout
+      // must not wake that peer on every attempt.
+      afterStateTimeout=!!domain&&checkingState&&!missing&&ready.size>0&&
+        state.pendingStep==='vm_auto_editor_state'&&state.pendingCode==='cli_deadline';
       if(checkingState)missing??='state';
       blocked.set(side,reason);
       note([...blocked.values()].join(', '));
@@ -731,8 +737,9 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
   // A later read of this already verified Editor is not part of its first
   // recovery time. Keep it visible without repeating domain verification
   // or charging the inactive gap to either check.
-  function recheck(trigger){
+  function recheck(trigger,afterTimeout){
     const peer=timing.peerCheck??={rounds:0,probes:0,spentMs:{}};
+    if(afterTimeout)peer.overlapAfterStateTimeout=true;
     peer.rounds++;
     peer.trigger=trigger;
     peer.startedAt=now();
@@ -754,6 +761,7 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
       send();
     }
     return {record,recheck,watchMemory:()=>physical.watch(()=>peer.step&&'peer.'+peer.step),
+      editorResult:(outcome,ms)=>sampleDuration(peer.editorStateResults??={},outcome,ms),
       statusResult(outcome,ms,fresh,rechecking){
         statusSample(peer,outcome,ms,fresh);
         if(outcome==='error'||outcome==='STATUS_NO_INSTANCES'&&!rechecking){
@@ -770,6 +778,7 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
     recheck,watchMemory,pipelineStopped:reload.poll,reloadDeadline:reload.reloadDeadline,
     expectDomain:()=>reload.expectDomain(timing.cliExitedAt),
     observedReload:()=>timing.reloadProgress?.reloadedAt!=null,
+    editorResult:(outcome,ms)=>sampleDuration(timing.editorStateResults??={},outcome,ms),
     statusResult(outcome,ms,fresh,rechecking,unavailable,renew){
       sampleMemory();
       if(renew)timing.shellRenewal={retiredAt:now(),trigger:outcome,triggerMs:ms};

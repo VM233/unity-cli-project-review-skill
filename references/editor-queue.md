@@ -756,6 +756,12 @@ node $q --project $p resume-migration $ticket --verified
 
 ### 读取各轮编译错误位置
 
+要在另一端仍在编译或重载时先整理补丁，可在原票上执行 `checkpoint <id> --until-errors` 或 `finish <id> compile --until-errors`。已经提交过该轮编译时，只用 `wait <id> --until-errors`。用 `--submit-verify` 预排测试的对话也可对验证票执行 `wait <验证票 id> --until-errors`，或直接按 `after.errorWait` 续等。
+
+- 本轮任一端的编译进程已退出，回执明确失败且有可定位的错误时，本次等待返回 3 和 `waitReason=compiler-errors`。无需等该端通过空闲复核。迁移票看 `errorPreview`，仍在排队的本人验证票看 `after.errorPreview`。普通等待验证票时也按端、按轮提示一次。历史失败不会触发新一轮的提醒。原票若已经归还或回到 `held`，按实际结果处理。
+- `failures` 按端列出当前轮次、`editorCheck` 和预览中的最多 32 个不同的 Assets 源码位置。`previewLimited=true` 表示预览未覆盖全部位置。执行 `command` 中带轮次的 `errors` 命令分页核对，按下文的 `complete` 判断是否齐全。
+- `readOnly=true` 只供在可导入目录外整理补丁。`pass` 是编译轮次。不要把它当作修复令牌。按 `resume` 继续等待原迁移票，重复使用 `--until-errors` 会再次返回当前错误。检查点必须等 `held`。双端最终编译时可用 [`--until-repair` 查看本端许可](#双端最终编译期间提前修复失败端)，有 `needs-root` 时先自行核实私有范围。只有 `open` 许可中的 `pass` 和 `paths` 才能交给 `repair`。两种等待选项同时使用时，已有的修复许可或候选先返回。
+
 迁移票的 `checkpoint`、`finish` 和 `wait` 在返回整票结果时，按失败端在 `compilers[].diagnostics.locations.items` 给出前 128 条 C# 错误的 `path`、`line`、`column`、`code`，缺列号时为 `null`。位置从完整回复提取，保留原序和重复项，不受 32 行消息预览或整票 `output` 截断影响。任一端先返回时，原对话就能按 `locations.command` 读取。查询只读本地队列，不联系 Editor，也不改变持票状态。
 
 | 在队列入口后追加 | 读到的内容 |
@@ -780,6 +786,7 @@ node $q --project $p resume-migration $ticket --verified
 | `editorReadMs`、`refreshReadMs`、`compilerStatusMs` | 首次复核期间读取 Editor 状态、读取手动刷新计数、只读复核编译回执的各自累计耗时，含当前请求。复核回执不会再次发起编译 |
 | `retryElapsedMs` | 矛盾回执和稳定性复核两类重试间隔的累计时间，含当前间隔 |
 | `statusBreakdown` | 首次确认前已返回的官方状态调用按结果分组。看 `shellStarts`、`shellReuses` 及 `results` 中各组的次数 `calls`、总毫秒 `totalMs` 和最长一次 `maxMs` |
+| `editorStateResults` | `vm_auto_editor_state` 的实际应答分组，按 `idle`、`busy`、`cli_deadline` 等记录次数、总毫秒和最长一次。对端复查单列在 `peerCheck.editorStateResults`。调用耗时已计入 `spentMs`，空闲应答仍须核对场景、Play、暂停与域计数 |
 | `afterReloadStatus` | 观察到同一日志中 Pipeline 停止、重启和域重载结束后才开始的查询，单列 `STATUS_ALL_UNREACHABLE` 与 `STATUS_PIPELINE_LOAD_PENDING`。观察时刻为 `reloadProgress.reloadedAt`。耗时已计入 `statusBreakdown`，不可重复相加。缺少完整证据时不作推断，日志标记不能证明 Editor 已就绪 |
 | `shellRenewal` | 同一查询进程跨域重载仍不可达时，`retiredAt`、`trigger` 和 `triggerMs` 记录何时关闭它、触发原因和当次耗时。下一次例行查询返回后才有 `outcome` 和 `ms`，等待输出显示为 `next-shell`。均已计入状态查询总时长 |
 | `postCliMemory` | 编译命令退出和首次复核期间每次状态查询返回时，记录系统与进程两者可用内存的较小值。看退出时的 `exitMiB`、已采样最低值 `minimumMiB`、最近一次 `latestMiB` 和样本数 `samples`。仅用于诊断，未扣离线预留，不能用派工前余量推断重载时的峰值 |
@@ -812,6 +819,7 @@ node $q --project $p resume-migration $ticket --verified
 - 借用空闲监听的迁移在双端最终编译和稳定检查通过后，再核对原监听的 PID、场景和保存状态。恢复前后遇到 `STATUS_NOT_READY` 时只重查状态，每次核验沿用 3 分钟窗口，查询间隔 1 秒。恢复后确认原实例已在 Play 且监听空闲，才归还并绑定后继验证。不会因短暂未就绪重发编译或 Play 切换。恢复不能确认时保留 `review`。
 - `EDITOR_NO_REPLY` 表示官方 CLI 明确报告 Editor 在应答前或命令完成前关闭连接。仅凭错误中的提示无法判断原因或命令是否执行。队列只对读取 Editor 状态、读取手动刷新计数和登记为只读的 `inspectHost` 做限时复查。编译前和测试首尾单独读取计数遇到暂时断连时，按 5 秒间隔、3 分钟窗口复核原实例和状态后再读。重载期间沿用已有窗口。普通 `COMMAND_FAILED` 不适用。编译、测试脚本、Play 切换及原生任务均不自动重发。持续失联、实例变化或操作结果无法确认时，正在执行的票保留 `review`。
 - 无论并行还是低内存串行，每端一有明确编译结果就开始只读检查。该检查和另一端的编译可以同时进行。每端最多一个在途检查。提前检查持续 3 分钟仍未确认且对端尚未返回时，`awaiting_joint_check` 单独记录等对端的时间。整票复核仍保留完整窗口。若本端状态不可达、自动化未应答、编辑器仍忙或域计数不符，已就绪的对端不随每轮重试重复查询。本端恢复后复核需要更新的对端。实际轮询间隔计入 `spentMs.retry_timer`。
+- 双端编译复核新域时，官方 `status` 已找到原实例，第一次 `vm_auto_editor_state` 仍可能超时。若对端已有待更新的复核结果，下次重查本端 `status` 时可同时启动一次对端的身份与空闲检查，记录为对端 `peerCheck.overlapAfterStateTimeout=true`。仅 `status` 失联、忙碌应答或连续超时不会反复触发这项并行检查。每端仍至多一笔在途查询。若重试再失败，先前没有与成功检查重叠的读数仍要重查。复查期间以当前 `repairs` 为准，过期许可不能写入。
 - 双端票的一端收到零错误但 `compilationFailed=true` 的回执，须先核实原项目和 PID、空闲且未暂停的 Edit Mode、新域、恰好一次编译及干净的 `recompile_status`。若对端还在等待首次检查，此次核验可计为本端首次确认，省去紧接着重复的 `status` 和 `vm_auto_editor_state`。对端就绪时必须重新读取本端实例和状态。若对端已完成首次检查，确认了新域或本轮明确成功且无矛盾的 `up_to_date` 可直接触发两端并行查询，无需等一端的 `status` 返回才检查另一端。这里只并行只读检查，编译仍受内存准入约束。两端都须重新核实原实例和稳定状态，最终通过的检查区间必须重叠，归还前仍核验输入与监听。单端票保留原有收尾检查。
 - 刷新计数的 `confirmed` 表示观察到新域和恰好一次编译，`previous_domain` 表示仍在旧域，`unexpected_count` 表示出现意外的编译次数。未应答与超时按实际错误分组。计数读取失败后，原空闲状态不能用于交还。双端检查时，首次计数丢失后重新确认原实例和空闲状态，再让已就绪对端的最终复查与本端下一次计数读取重叠。持续失败时不逐轮唤醒对端。重查耗时已计入 `spentMs`，含引擎响应和 CLI 通信，不能全归入工具开销。
 - 开测前可复用本票最后一次联合复核中，编译端确认新域并核实手动刷新的计数。仅限同一实例、稳定且未暂停的 Edit 状态，读数距采用不超过一次探测间隔。其他端单独读取。复查替换旧读数，应答丢失后重新核实原实例并读取所有所占端。退出时始终重新读取。进程身份、Editor 空闲状态和新域计数仍分别核验。

@@ -3887,6 +3887,105 @@ for(const mode of ['success','pid changed'])test('unreachable status probes do n
   assert.equal(db.compilers(id)[0].timing.exitToVerifiedMs,0);
 });
 
+// Keep the first state read in flight while the other compiler fails
+// and verifies. Neither a reachable status nor a timeout is an idle reply.
+for(const mode of ['overlap','pending first','peer first','replacement','more timeouts','status only','busy','extra compilation']){
+  test('paired state deadline recovery: '+mode,async t=>{
+    const {api,db,create,runtime,projects}=fixture(t,true);
+    const id=create('compile'),next=create('compile','other');
+    db.register(next,token);
+    const lost=Promise.withResolvers(),retry=Promise.withResolvers(),peer=Promise.withResolvers();
+    const probes=[0,0],states=[0,0],counts=[0,0],issued=[];
+    const pending=mode==='pending first';
+    let now=1000;
+    const normal=runtime.inspectEditors;
+    runtime.now=()=>now;
+    runtime.pause=async ms=>{now+=ms;await flush();};
+    runtime.inspectEditors=(mask,step,options)=>step?api.services.inspectEditors(mask,step,options):normal(mask);
+    runtime.execute=(spec,id,token,child,budget)=>api.services.compile(3,child,{...budget,
+      resources:{...enough,free:1},manual:()=>true,readRefresh:async mask=>{
+        const side=mask===1?'left':'right';
+        return [counts[mask-1]++?{...state,side,compilations:mode==='extra compilation'?4:3,domains:2}:{...state,side}];
+      },
+      launch(_,args){
+        const slow=args.includes(projects.left);
+        issued.push(slow?'left':'right');
+        return fakeProcess(slow?11:12,slow?{...good,data:{...good.data,status:'completed'}}:
+          {command:'recompile',success:false,data:{failed:true,errors:['Assets/App/A.cs(1,2): error CS1061'],summary:{errors:1}}});
+      }
+    });
+    t.mock.method(UnityCliClient.prototype,'request',async function(){
+      const i=Number(this.projectPath===projects.right),n=++probes[i];
+      if(!i&&n===1&&mode==='status only'){await lost.promise;throw new UnityCliError('cli_deadline','status timeout');}
+      if(!i&&pending&&n===1){
+        now+=7210;
+        const code='STATUS_PIPELINE_LOAD_PENDING';
+        throw new UnityCliError('cli_command_failed',code,{response:{envelope:{errors:[{code}]}}});
+      }
+      if(!i&&n===(pending?3:2))await retry.promise;
+      if(i&&n===2)await peer.promise;
+      const pid=i&&n===2&&mode==='replacement'?99:4+i;
+      return {envelope:{data:{instances:[{projectPath:this.projectPath,role:'main',state:'ready',pid}]}}};
+    });
+    t.mock.method(UnityCliClient.prototype,'automation',async function(name){
+      assert.equal(name,'vm_auto_editor_state');
+      const i=Number(this.projectPath===projects.right),n=++states[i];
+      if(!i&&n===1&&mode!=='status only')await lost.promise;
+      if(!i&&mode!=='status only'&&mode!=='busy'&&n<=(mode==='more timeouts'?4:1)){
+        if(n>1){assert.equal(probes[1],2);now+=30000;await flush();}
+        throw new UnityCliError('cli_deadline','lost state');
+      }
+      const busy=!i&&n===1&&mode==='busy';
+      return {result:{projectPath:this.projectPath,isPlaying:false,isPaused:false,isIdle:!busy,isCompiling:false,
+        isUpdating:busy,isChangingPlayMode:false}};
+    });
+    const work=api.work(db,id,token,{kind:'compile',mask:3},runtime);
+    const coalesce=!['busy','status only'].includes(mode);
+    try{
+      await flush();
+      assert.deepEqual(issued,['left','right']);
+      assert.equal(db.compilers(id)[1].editorCheck,'verified');
+      now+=30000;
+      lost.resolve();
+      await flush();
+      assert.deepEqual(probes,[pending?3:2,coalesce?2:1]); // recovery status still blocked
+      assert.equal(db.claim(next,token),false);
+      if(coalesce){
+        const [a,b]=db.compilers(id);
+        assert.equal(b.editorCheck,'rechecking');
+        assert.equal(b.timing.peerCheck.overlapAfterStateTimeout,true);
+        assert.equal(a.timing.editorStateResults.cli_deadline.totalMs,30000);
+        assert.match(a.timing.lastUnmet,/vm_auto_editor_state.*cli_deadline/);
+        if(pending)assert.equal(a.timing.statusBreakdown.results.STATUS_PIPELINE_LOAD_PENDING.totalMs,7210);
+        assert.match(compilerDurations(a.timing),/editor-read-timeouts=1/);
+        assert.match(compilerDurations(b.timing),/peer-overlap=editor-read-timeout/);
+      }
+      if(mode==='peer first'||mode==='more timeouts')peer.resolve();
+      else retry.resolve();
+      await flush();
+      assert.equal(db.claim(next,token),false);
+    }finally{
+      lost.resolve();retry.resolve();peer.resolve();await work;
+    }
+    const review=mode==='replacement'||mode==='extra compilation';
+    assert.equal(db.read(id).state,review?'review':'failed',db.read(id).reason);
+    assert.equal(db.claim(next,token),!review);
+    assert.equal(issued.length,2);
+    const [a,b]=db.compilers(id);
+    if(mode==='status only'){
+      assert.equal(a.timing.statusBreakdown.results.cli_deadline.calls,1);
+      assert.equal(a.timing.editorStateResults.cli_deadline,undefined);
+    }else if(mode==='busy')assert.equal(a.timing.editorStateResults.busy.calls,1);
+    else assert.equal(a.timing.editorStateResults.cli_deadline.calls,mode==='more timeouts'?4:1);
+    assert.equal(probes[1],mode==='more timeouts'?3:2);
+    if(!review){
+      assert.equal(a.timing.editorStateResults.idle.calls,1);
+      assert.equal(b.timing.peerCheck.editorStateResults.idle.calls,probes[1]-1);
+      assert.deepEqual(counts,[2,1]);
+    }
+  });
+}
+
 // Retry a failed paired finish under memory pressure. Hold the last status
 // query before it can report reachability. An official up_to_date verdict
 // can begin the peer read now, but can never release either Editor itself.
@@ -8874,6 +8973,92 @@ test('direct writers report exact C# files only during their own hold, including
   await assert.rejects(fileCommand(db,projects,api.owner,['written',racing,'right',source]),/held ticket/);
   assert.equal(db.sql('SELECT COUNT(*) AS n FROM source_receipts WHERE side=?').get('right').n,0);
 });
+
+for(const stage of ['checkpoint','final','followed']){
+  test('read-only migration diagnostics before either Editor verifies: '+stage,async t=>{
+    const {api,db,projects,id,runtime,run,calls,other}=patchFixture(t,true);
+    const first=Promise.withResolvers(),second=Promise.withResolvers(),logs=[];
+    const inspect=runtime.inspectEditors,pause=runtime.pause;
+    t.mock.method(console,'log',s=>logs.push(JSON.parse(s)));
+    t.mock.method(console,'error',()=>{});
+    const pending=()=>db.read(id).state==='finishing';
+    let rounds=0,waiter,child;
+    runtime.pause=async ms=>{
+      if(db.read(id).state!=='held')return pause(ms);
+      if(++rounds>1){
+        assert.equal(api.info(db,db.read(id)).errorPreview,undefined);
+        db.requestMigration(id,'final');
+        return;
+      }
+      if(stage==='followed'){
+        db.requestMigration(id,'final');
+        child=follow(db);
+        const after=api.info(db,db.read(child)).after;
+        assert.deepEqual(after.errorWait,['wait',child,'--until-errors']);
+        waiter=api.main(after.errorWait,db);
+      }else waiter=api.main([...(stage==='final'?['finish',id,'compile']:['checkpoint',id]),'--until-errors','--until-request'],db);
+      assert.equal(pending(),true);
+    };
+    runtime.inspectEditors=async(mask,step,options)=>{
+      if(step&&rounds===1)await (mask===1?first:second).promise;
+      return inspect(mask,step,options);
+    };
+    runtime.compile=(mask,report,budget)=>api.services.compile(mask,report,{...budget,manual:()=>false,
+      resources:{...enough,free:1},launch(_,args){
+        const failed=rounds===1&&args.includes(projects.left);
+        const errors=Array.from({length:8},(_,i)=>'Assets/Scripts/F'+i%3+'.cs('+(42+i)+',7): error CS1061: original details');
+        return fakeProcess(22,failed?{command:'recompile',success:false,data:{status:'completed',failed:true,
+          compiling:false,summary:{errors:8,warnings:0},errors}}:good);
+      }});
+    const work=run();
+    try{
+      await flush();
+      assert.equal(pending(),true);
+      assert.equal(await waiter,3);
+      const ticket=logs.pop(),view=child?ticket.after:ticket;
+      assert.equal(ticket.waitReason,'compiler-errors');
+      assert.equal(view.repairs,undefined);
+      assert.equal(view.errorPreview.readOnly,true);
+      assert.deepEqual(view.errorPreview.resume,stage==='checkpoint'?['wait',id]:['wait',id,'--until-repair']);
+      assert.equal(view.errorPreview.id,id);
+      assert.equal(view.errorPreview.stage,stage==='checkpoint'?'checkpoint':'final');
+      assert.equal(view.errorPreview.failures.length,1);
+      const [failure]=view.errorPreview.failures;
+      assert.equal(failure.editorCheck,'pending');
+      assert.equal(failure.sites.length,8);
+      assert.equal(failure.previewLimited,false);
+      assert.equal(new Set(failure.sites.map(s=>s.path)).size,3);
+      assert.equal(failure.command,'errors '+id+' left --pass 1');
+      assert.doesNotMatch(JSON.stringify(view.errorPreview),/original details|candidate|recompileCommand/);
+      assert.equal(await api.main(failure.command.split(' '),db),0);
+      assert.equal(logs.pop().items.length,8);
+      assert.equal(db.claim(other,token),false);
+      assert.deepEqual(calls,['stop']);
+      const inspectTicket=(row,details)=>{const o=api.info(db,row,details);return child?o.after:o;};
+      assert.equal(inspectTicket(db.read(child??id),false).errorPreview,undefined);
+      assert.equal(inspectTicket({...db.read(child??id),owner:'someone else'}).errorPreview,undefined);
+      assert.equal(await api.main(['wait',child??id,'0','--until-repair'],db),3);
+      assert.equal(logs.pop().waitReason,undefined);
+      assert.equal(db.sql('SELECT COUNT(*) AS n FROM migration_repairs WHERE id=?').get(id).n,0);
+      first.resolve();
+      await flush();
+      assert.equal(db.claim(other,token),false);
+      const verified=inspectTicket(db.read(child??id));
+      assert.equal(verified.errorPreview.failures[0].editorCheck,'verified');
+      if(stage==='checkpoint')assert.equal(verified.repairs,undefined);
+      else{
+        assert.equal(verified.repairs[0].state,'needs-root');
+        assert.equal(await api.main(['wait',child??id,'0','--until-repair'],db),3);
+        assert.equal(logs.pop().waitReason,'repair-root');
+      }
+    }finally{
+      first.resolve();second.resolve();await work;
+    }
+    assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+    assert.equal(api.info(db,db.read(id)).errorPreview,undefined);
+    if(child)assert.equal(db.read(child).state,'stale');
+  });
+}
 
 test('private repair roots are explicit per role and compatible with an idle listener',t=>{
   const {api}=fixture(t,true,{inspectHost:async()=>true});

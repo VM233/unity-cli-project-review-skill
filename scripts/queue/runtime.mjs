@@ -310,7 +310,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   // A single polling loop owns one official NDJSON shell per Editor. Only
   // status runs there. Each request still discovers and validates the main
   // instance. Dynamic commands keep their separate one-shot envelopes.
-  function statusSession({statusResult,pipelineStopped,observedReload}={},now=clockMs){
+  function statusSession({statusResult,pipelineStopped,observedReload,editorResult}={},now=clockMs){
     let client,root,unreachableBeforeReload=false;
     function close(){client?.close();client=undefined;}
     async function read(project,expectedPid){
@@ -354,7 +354,9 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         statusResult?.(outcome,now()-started,fresh,rechecking,unavailable,renew);
       }
     }
-    return {read,close,pipelineStopped};
+    // Keep main-thread state reads separate from instance discovery. A
+    // reachable status is not an idle reply, even on the same PID.
+    return {read,close,pipelineStopped,now,editorResult};
   }
 
   // Only a fresh, complete negative *status* for each exact project can
@@ -384,7 +386,12 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   async function inspect(root,step,session,expectedPid){
     const polling=session??statusSession();
     const connection=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
-    let instance;
+    let instance,readingAt;
+    function editorResult(outcome){
+      if(readingAt==null)return;
+      polling.editorResult(outcome,Math.max(0,polling.now()-readingAt));
+      readingAt=undefined;
+    }
     function barrier(next){
       const hold=polling.pipelineStopped?.(next);
       if(hold)return {side:nameOf(root),pid:instance.pid,stable:false,pending:true,
@@ -400,6 +407,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       const afterStatus=barrier('vm_auto_editor_state');
       if(afterStatus)return afterStatus;
       step?.('vm_auto_editor_state');
+      if(polling.editorResult)readingAt=polling.now();
       const {result:s}=await readState(root,'vm_auto_editor_state',()=>
         connection.automation('vm_auto_editor_state',{}, {timeoutMs:30000}));
       if(!s?.projectPath||path.relative(root,s.projectPath)||typeof s.isPlaying!=='boolean')
@@ -407,6 +415,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       const state={side:nameOf(root),pid:instance.pid,playing:s.isPlaying,paused:s.isPaused,
         stable:s.isIdle===true&&s.isCompiling===false&&s.isUpdating===false&&s.isChangingPlayMode===false,
         scene:s.activeScenePath,dirty:s.sceneDirty};
+      editorResult(state.stable?'idle':'busy');
       if(!state.stable)state.busy=['isCompiling','isUpdating','isChangingPlayMode'].filter(key=>s[key]===true).join(', ')||
         (s.isIdle===false?'isIdle=false':'Idle state incomplete');
       if(state.stable){
@@ -424,9 +433,12 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     }catch(error){
       // A one-shot read can lose readiness after status confirmed the PID.
       if(instance)error=boundReadError(error,instance.pid);
+      const code=pendingCode(error),pendingStep=readingAt!=null?'vm_auto_editor_state':undefined;
+      const busy=readDetail(error)??(pendingStep&&code?pendingStep+' temporarily unavailable ('+code+')':undefined);
+      editorResult(code??'error');
       if(statusCode(error)==='STATUS_NO_INSTANCES')return {side:nameOf(root),closed:true};
-      if(pendingEditor(error))return {side:nameOf(root),stable:false,pending:true,pendingCode:pendingCode(error),
-        busy:readDetail(error)};
+      if(code)return {side:nameOf(root),stable:false,pending:true,pendingCode:code,busy,
+        ...(pendingStep?{pendingStep}:{})};
       throw error;
     }finally{
       connection.close();
@@ -925,7 +937,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         return observed;
       }:undefined;
       const pause=onCompiled?.(side,{record:trace.inspect,domain,statusResult:trace.statusResult,recheck:trace.recheck,watchMemory:trace.watchMemory,
-        observedReload:trace.observedReload,
+        observedReload:trace.observedReload,editorResult:trace.editorResult,
         upToDate:passed&&validPid(expectedPid)&&data.status==='up_to_date'&&data.compilationFailed!==true,
         confirmedEditor:passed&&validPid(expectedPid)&&confirmedEditor?.pid===expectedPid&&
           confirmedEditor.side===side&&confirmedEditor.playing===false?confirmedEditor:undefined,
