@@ -10649,6 +10649,103 @@ test('protected verification with an earlier migration: '+mode,async t=>{
   if(['overwritten','deleted','metadata','during build','during test'].includes(mode))assert.match(row.reason,/Source54\.cs/);
 });
 
+for(const mode of ['confirm','busy','changed again','after compile','mixed','metadata','removed','expired','cancel'])
+test('protected source opt-in review holds no Editor and keeps the original successor: '+mode,async t=>{
+  const {api,db,entries,files,target,parent,first,versions,runtime,spec,enqueue,projects}=guardedFollow(t);
+  const second=path.join(projects.left,entries[0].path);
+  entries.at(-1).reviewChanges=true;
+  if(mode!=='mixed')entries[0].reviewChanges=true;
+  const id=enqueue(),seq=db.read(id).seq;
+  db.complete(parent,'succeeded',{code:0,compiled:versions});
+  db.register(first,token);db.claim(first,token);db.start(first,token,null);
+  db.requestMigration(first,'final','other');
+  versions.left=stamp('b','c');
+  files.set(second,'// presentation\nclass B {}');
+  files.set(target,'// diagnostics\nclass C {}');
+  if(mode==='metadata')files.set(target+'.meta','guid: replacement');
+  if(mode==='removed')files.delete(target);
+  db.complete(first,'succeeded',{code:0,compiled:versions});
+  const original=db.verification(id,true),stop=['mixed','metadata','removed'].includes(mode);
+  let pauses=0,compiles=0,tests=0,later;
+  const now=Date.now;
+  t.mock.method(console,'log',()=>{});
+  runtime.pause=async()=>{
+    if(++pauses>2)assert.fail('Review did not terminate.');
+    if(later){
+      assert.equal(db.read(later).state,'running');
+      assert.equal(db.read(id).state,'queued');
+      assert.equal(compiles,0);
+      db.complete(later,'succeeded',{code:0});
+      return;
+    }
+    const row=db.read(id),review=api.info(db,row).inputReview;
+    assert.equal(row.state,'waiting');
+    assert.equal(row.started,null);
+    assert.equal(row.requested,'input-review');
+    assert.ok(!db.window(id));
+    assert.equal(db.claim(id,token),false);
+    assert.equal(review.files.length,2);
+    assert.ok(review.files.every(f=>f.from!==f.to&&f.ranges.length>0));
+    assert.doesNotMatch(JSON.stringify(review),/class B|class C/);
+    assert.equal(api.info(db,{...row,owner:'other'}).inputReview,undefined);
+    assert.deepEqual(db.verification(id,true),original);
+    const confirm=review.confirm;
+    if(mode==='expired'){
+      t.mock.method(Date,'now',()=>review.deadline+1);
+      await assert.rejects(api.main(confirm,db),/No matching/);
+      return;
+    }
+    if(mode==='cancel'){
+      db.cancel(id);
+      await assert.rejects(api.main(confirm,db),/No matching/);
+      return;
+    }
+    if(mode==='busy'){
+      later=db.create({kind:'compile',who:'other',token,mask:1,version:null});
+      db.register(later,token);
+      assert.ok(db.claim(later,token));
+      db.start(later,token,null);
+    }
+    await assert.rejects(api.main(confirm.slice(0,-1),db),/verified/);
+    await assert.rejects(api.main(['review-inputs',id,'7'.repeat(64),'--verified'],db),/No matching/);
+    const current=files.get(target);
+    files.set(target,'// further change');
+    await assert.rejects(api.main(confirm,db),/changed again/);
+    assert.deepEqual(db.verification(id,true),original);
+    files.set(target,current);
+    await api.main(confirm,db);
+    assert.equal(db.read(id).state,'queued');
+    assert.equal(db.read(id).seq,seq);
+    assert.equal(db.verification(id,true).guard.files.at(-1).hash,review.files.at(-1).to);
+    assert.deepEqual(db.verification(id).versions,original.versions);
+    await assert.rejects(api.main(confirm,db),/No matching/);
+    if(mode==='changed again')files.set(target,'class MovedAgain {}');
+  };
+  runtime.compile=async mask=>{
+    assert.equal(mask,1);compiles++;
+    if(mode==='after compile')files.set(target,'class Later {}');
+    return {code:0};
+  };
+  runtime.execute=async()=>{tests++;return {code:0};};
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id),success=['confirm','busy'].includes(mode);
+  assert.equal(row.state,success?'succeeded':mode==='cancel'?'cancelled':'stale',row.reason);
+  assert.equal(pauses,stop?0:mode==='busy'?2:1);
+  assert.equal(tests,Number(success));
+  assert.equal(compiles,Number(success||mode==='after compile'));
+  if(mode==='expired')assert.match(row.reason,/review expired/);
+  if(success)assert.ok(api.info(db,row).inputReview.confirmed<=now());
+});
+
+test('input approvals require existing C# on a compiled role and never broaden hash-only or absence protection',t=>{
+  const {entries,manifest}=guardedFollow(t,true);
+  const input={...entries[0],reviewChanges:true};
+  for(const item of [{...input,reviewChanges:1},{...input,side:'right'},{...input,path:'Assets/A.shader'},
+    {...input,hashOnly:true},{...entries.at(-1),reviewChanges:true}])
+    assert.throws(()=>manifest([item]),/reviewChanges/);
+  assert.ok(manifest([input]).files[0].rows.length);
+});
+
 test('line review reports separated insertions, replacements and removals without admitting an unrelated same-file edit',async t=>{
   const {api,db,entries,files,target,parent,first,versions,runtime,spec,enqueue}=guardedFollow(t);
   const source=entries.at(-1);

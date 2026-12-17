@@ -237,6 +237,11 @@ export function createStore(directory,allMask,roots={},presentJobs){
           id TEXT PRIMARY KEY REFERENCES listener_handoffs(id) ON DELETE CASCADE,
           binding TEXT NOT NULL,version TEXT NOT NULL,assemblies TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS verification_input_reviews(
+          id TEXT PRIMARY KEY REFERENCES verification_links(id) ON DELETE CASCADE,
+          binding TEXT NOT NULL,fingerprint TEXT NOT NULL,files TEXT NOT NULL,
+          observed INTEGER NOT NULL,deadline INTEGER NOT NULL,confirmed INTEGER
+        );
         CREATE TABLE IF NOT EXISTS verification_changes(
           id TEXT NOT NULL REFERENCES verification_links(id) ON DELETE CASCADE,
           stage TEXT NOT NULL,observed INTEGER NOT NULL,items TEXT NOT NULL,compilers TEXT NOT NULL,
@@ -958,7 +963,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       return !!row&&row.owner===owner&&row.state==='running'&&(row.mask&required)===required&&alive(row.pid);
     }
     blocker(row){
-      if(row.kind==='write'||row.requested==='preparing'||row.requested==='entry-review')return null;
+      if(row.kind==='write'||row.requested==='preparing'||row.requested==='entry-review'||row.requested==='input-review')return null;
       if((row.state==='checking'&&this.window(row.id))||(row.kind==='migration'&&row.state==='finishing'))return this.writer(row.mask);
       if(!['queued','waiting'].includes(row.state))return null;
       return this.#pendingBlocker(row);
@@ -973,7 +978,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         ${this.hasTurns?turnJoin:''}
         ${this.hasPatchLinks?'LEFT JOIN patch_dependencies d ON d.id=j.id':''}
         ${this.hasListenerChoices?'LEFT JOIN listener_choices l ON l.id=j.id':''}
-        WHERE j.finished IS NULL AND j.requested IS NOT 'entry-review' ORDER BY j.seq`).all();
+        WHERE j.finished IS NULL AND j.requested IS NOT 'entry-review' AND j.requested IS NOT 'input-review' ORDER BY j.seq`).all();
       const occupied=active.filter(p=>p.id!==row.id&&p.kind!=='write'&&!['queued','waiting'].includes(p.state));
       const busy=mask=>occupied.find(p=>p.mask&mask);
       const writing=mask=>active.find(p=>p.kind==='write'&&(p.mask&mask));
@@ -1130,7 +1135,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // when an older parked ticket wakes up. Never preempt that owner.
       return this.transaction(()=>{
         const row=this.read(id);
-        if(!['queued','waiting'].includes(row.state)||row.requested==='preparing'||row.requested==='entry-review')return false;
+        if(!['queued','waiting'].includes(row.state)||row.requested==='preparing'||row.requested==='entry-review'||row.requested==='input-review')return false;
         const blocking=this.blocker(row);
         if(offer&&['edit','migration'].includes(row.kind)&&this.ownsWorker(id,token))
           trackReviewWait(this,row,blocking);
@@ -1565,6 +1570,52 @@ export function createStore(directory,allMask,roots={},presentJobs){
         AND id NOT IN (SELECT migration FROM listener_choices UNION SELECT v.parent FROM verification_links v
           JOIN listener_choices l USING(id))`)
         .run(history);
+    }
+    // No Editor work has started. Drop the tentative seal and let other
+    // tickets pass. A ticket can request exactly one bounded review.
+    pauseInputs(id,token,guard,proposal,limit){
+      return this.transaction(()=>{
+        const row=this.mine(id),now=Date.now(),deadline=Math.min(limit,now+300000);
+        if(!this.ownsWorker(id,token)||row.state!=='checking'||row.requested!==null||row.started!==null||
+          row.child!==null||this.window(id)?.loaded!=null||now>=deadline||
+          this.sql('SELECT 1 FROM verification_input_reviews WHERE id=?').get(id))return false;
+        const ready=this.sql(`SELECT 1 FROM verification_links v JOIN verification_policies p USING(id)
+          WHERE v.id=? AND v.versions IS NOT NULL AND p.guard=? AND p.allowed=? AND p.adopted IS NULL`)
+          .get(id,JSON.stringify(guard),guard.mask);
+        if(!ready)return false;
+        this.sql('INSERT INTO verification_input_reviews VALUES(?,?,?,?,?,?,NULL)')
+          .run(id,Queue.projectBinding,proposal.digest,JSON.stringify(proposal.files),now,deadline);
+        this.unseal(id);
+        this.sql("UPDATE jobs SET state='waiting',requested='input-review',reason=? WHERE id=?")
+          .run('Protected C# inputs changed. Waiting for the owner to inspect inputReview before dispatch.',id);
+        return deadline;
+      });
+    }
+    inputReview(id){
+      if(!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_input_reviews'").get())return;
+      const review=this.sql(`SELECT r.fingerprint AS digest,r.files,r.observed,r.deadline,r.confirmed
+        FROM verification_input_reviews r JOIN jobs j USING(id)
+        WHERE j.id=? AND j.owner=? AND r.binding=?`).get(id,owner,Queue.projectBinding);
+      if(!review)return;
+      review.files=JSON.parse(review.files);
+      const row=this.mine(id);
+      if(!review.confirmed&&Date.now()<review.deadline&&row.requested==='input-review'&&row.state==='waiting'&&
+         row.started===null&&row.child===null&&alive(row.pid))
+        review.confirm=['review-inputs',id,review.digest,'--verified'];
+      return review;
+    }
+    confirmInputs(id,pid,guard,proposal){
+      // All file reads finished outside this transaction. Recheck the entire
+      // guard and the worker. The worker repeats normal admission afterwards.
+      this.transaction(()=>{
+        const row=this.mine(id),review=this.inputReview(id);
+        if(!review?.confirm||review.digest!==proposal.digest||row.pid!==pid||this.window(id)||
+           !this.sql('UPDATE verification_policies SET guard=? WHERE id=? AND guard=? AND allowed=? AND adopted IS NULL')
+             .run(JSON.stringify(proposal.next),id,JSON.stringify(guard),guard.mask).changes)
+          throw Error('Input review changed or expired. Inspect status again.');
+        this.sql('UPDATE verification_input_reviews SET confirmed=? WHERE id=?').run(Date.now(),id);
+        this.sql("UPDATE jobs SET state='queued',requested=NULL,reason='' WHERE id=?").run(id);
+      });
     }
     // An unresolved child must remain queued for its parent's settlement,
     // including when that parent still runs the previous worker. The marker

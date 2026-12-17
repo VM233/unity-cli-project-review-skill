@@ -35,7 +35,7 @@ import {compilerActivity,compilerActivityLabel,recentReloadPressure} from './com
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure} from './test-preparation.mjs';
 import {nativeView,requestNativeCancel} from './native-operation.mjs';
-import {readManifest,captureManifest,manifestIssue,publicationGuard} from './verification-inputs.mjs';
+import {readManifest,captureManifest,manifestIssue,inputProposal,publicationGuard} from './verification-inputs.mjs';
 import {listenerHandoff,outsidePlay,idlePlay,patchListeners,warnPatchListeners} from './listener.mjs';
 import {reserveRecovery,attachRecovery,reserveResume,verifyStoppedEditors,rememberEditors,parkForTransfer} from './listener-recovery.mjs';
 
@@ -80,6 +80,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return entryRevision({file});
     }catch{/* A save or rename in progress is not approval to run new bytes. */}
     return null;
+  }
+  function reviewInputs(db,id,args){
+    if(!id||args.length!==2||args[1]!=='--verified'||!/^[a-f0-9]{64}$/.test(args[0])||
+       process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+      throw Error('Use review-inputs <own ticket> <observed digest> --verified only after inspecting every changed source.');
+    const row=db.mine(id),review=db.inputReview(id);
+    if(!review?.confirm||review.digest!==args[0])throw Error('No matching pending input review. Inspect status again.');
+    const {guard}=db.verification(id,true);
+    const {proposal}=checkProtected(row.mask,guard,'admission',id);
+    if(!proposal||proposal.digest!==review.digest)
+      throw Error('Protected files or metadata changed again. No consent recorded. Restore the inspected version or cancel and resubmit.');
+    db.confirmInputs(id,row.pid,guard,proposal);
   }
   function reviewEntry(db,id,args){
     if(!id||args.length!==3||args[2]!=='--verified'||!args.slice(0,2).every(s=>/^[a-f0-9]{64}$/.test(s))||
@@ -128,10 +140,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const redact=value=>String(value??'').replace(/("(?:jobAccessToken|job_access_token|buildJobAccessToken|cleanupToken|cleanup_token)"\s*:\s*")[^"]*/gi,'$1[redacted]');
   const messages=error=>redact(error?.message??error).slice(0,1200);
 
-  function checkProtected(mask,guard,stage){
-    const changes=[];
-    const conflict=manifestIssue(roots,masks,mask,guard,changes);
-    return {conflict,protectedReport:conflict?{changes,stage,observed:Date.now()}:undefined};
+  function checkProtected(mask,guard,stage,ticket){
+    const changes=[],updates=ticket?new Map():undefined;
+    const conflict=manifestIssue(roots,masks,mask,guard,changes,updates);
+    const proposal=ticket&&conflict?inputProposal(ticket,guard,changes,updates):undefined;
+    return {conflict,proposal,protectedReport:conflict?{changes,stage,observed:Date.now()}:undefined};
   }
 
   function independentTest(spec){
@@ -307,7 +320,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(!ticket.mine)return print(ticket);
     const {id,state,sectionRequests,waitReason}=ticket;
     let fileWatch,sectionWait;
-    if(!terminal(state)&&!['ready','review'].includes(state)&&!ticket.entryReview&&
+    if(!terminal(state)&&!['ready','review'].includes(state)&&!ticket.entryReview&&!ticket.inputReview?.confirm&&
        (sectionRequests?.length||watchesFiles(db,owner,roles,Date.now()))){
       if(state==='held')fileWatch=['files','watch'];
       else sectionWait=['wait',id,'--until-request',...(untilRepair?['--until-repair']:[]),
@@ -420,6 +433,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       after,afterPatch,preparation:preparationView(db,row),
       preparationForSeq:['queued','waiting','checking'].includes(row.state)?db.preparationOrder(row.id):undefined,
       exclusiveListener,
+      inputReview:row.owner===owner&&(row.requested==='input-review'||ownTest&&link?.allowed&&terminal(row.state))?
+        db.inputReview(row.id):undefined,
       entryReview:row.owner===owner&&row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(row.id):undefined,
       entryChange:ownTest&&row.state==='stale'?db.entryChange(row.id):undefined,
       inputChanges:ownTest&&row.state==='stale'?entry?.inputChanges:undefined,
@@ -825,8 +840,30 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         adopted=0;
         if(protection){
-          const {conflict,protectedReport}=checkProtected(job.mask,protection,'admission');
+          const {conflict,protectedReport,proposal}=checkProtected(job.mask,protection,'admission',spec.latest?id:undefined);
           if(conflict){
+            // An owner can approve one exact set of edits before dispatch.
+            // Let other work run while waiting. Reacquire and repeat all
+            // checks, including script, listener, products and loaded inputs.
+            if(proposal&&!spec.retryCases&&link?.allowed&&(link.allowed&spec.build)===link.allowed){
+              updateLimit();
+              const until=db.pauseInputs(id,token,protection,proposal,limit);
+              if(until){
+                for(;;){
+                  const row=db.read(id);
+                  if(row.state==='queued'&&row.requested===null)break;
+                  if(row.state!=='waiting'||row.requested!=='input-review')return;
+                  if(Date.now()>=until){
+                    db.complete(id,'stale',{reason:conflict+'. Input review expired. Test not started.',
+                      protectedReport,prerequisites},['waiting']);
+                    return;
+                  }
+                  await runtime.pause(500);
+                }
+                waited=true;
+                continue;
+              }
+            }
             db.complete(id,'stale',{reason:blockedInputs?'Test prerequisites changed before admission.'+blockedInputs.detail+' '+conflict+'. Test not started.':
               conflict+'. Test not started.',protectedReport,prerequisites},['checking']);
             return;
@@ -1460,7 +1497,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(terminal(row.state)||row.state==='review')return;
       // A dependency can disappear halfway through a read-only check.
       // Recheck the imported graph before publishing that obsolete failure.
-      const update=!replacing&&!row.started&&row.requested!=='entry-review'&&notStarted.includes(row.state)&&outdated();
+      const update=!replacing&&!row.started&&row.requested!=='entry-review'&&row.requested!=='input-review'&&notStarted.includes(row.state)&&outdated();
       if(update){
         try{await reload(update);return;}
         catch(reloadError){
@@ -1705,8 +1742,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         console.error('Only for independent existing source edits. Verify file ownership before exchanging this edit.',
           summary.sourceWindow.command);
       }
-      if(summary.entryReview){
-        const notice={...summary,waitReason:'entry-review'};
+      if(summary.entryReview||summary.inputReview?.confirm&&!done){
+        const notice={...summary,waitReason:summary.entryReview?'entry-review':'input-review'};
         if(raw)console.error(JSON.stringify(notice));else print(notice);
         return 3;
       }
@@ -1846,6 +1883,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       console.log('Scopes: '+Object.keys(masks).join(', ')+' (default '+defaultScope+')\n'+
         'run|submit compile [scope] [--isolated] | probe [scope] | [verify <scope>] script <Tools file> [args...] '+Object.keys(actions).filter(k=>k!=='script').join(' ')+'\n'+
         'During your final compile or listener restoration, queue distinct tests separately. Each keeps its own position and checks.\n'+
+        'review-inputs <own ticket> <observed digest> --verified (only for reviewChanges C# files, inspect inputReview first)\n'+
         'review-entry <own ticket> <queued SHA256> <observed SHA256> --verified (inspect status first, keep position, then wait)\n'+
         'link-cases <own failed ticket> <role> <Assets/file.cs> <current owner> <cases...> --verified | link-cases <id> --remove <cases...> --verified\n'+
         'cases <own ticket id> [--load [reported keys...]] | run|submit verify <scope> --retry-cases <own failed id> script <file> [setup...] <retryKeys...> (same load only)\n'+
@@ -2062,10 +2100,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const row=db.mine(ticket);
           const sectionRequests=requestsForMe(db);
           const entryReview=row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(ticket):undefined;
-          const waitReason=entryReview?'entry-review':row.state==='ready'?'ready':
+          const inputReview=row.requested==='input-review'&&!terminal(row.state)?db.inputReview(ticket):undefined;
+          const waitReason=entryReview?'entry-review':inputReview?'input-review':row.state==='ready'?'ready':
             sectionRequests&&!terminal(row.state)&&row.state!=='review'?'section-request':undefined;
           const failure=row.state==='stale'&&finishFailure(db,row,roles,owner,db.verification(ticket));
-          return {id:ticket,seq:row.seq,state:row.state,entryReview,review:reviewView(db,row,roles,owner),
+          return {id:ticket,seq:row.seq,state:row.state,entryReview,inputReview,review:reviewView(db,row,roles,owner),
             after:failure?{listenerFailure:failure}:undefined,
             expiresAt:row.state==='ready'?Number(row.requested):undefined,sectionRequests,waitReason};
         };
@@ -2243,6 +2282,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
            process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
           throw Error('Use accept-listener <own queued verification id> <migration seq|latest> outside an Editor job.');
         db.acceptListener(id,value==='latest'?value:Number(value));
+        print(info(db,db.mine(id)));
+        return 0;
+      }
+      if(action==='review-inputs'){
+        reviewInputs(db,id,args);
         print(info(db,db.mine(id)));
         return 0;
       }

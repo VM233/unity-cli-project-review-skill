@@ -131,13 +131,14 @@ export function captureManifest(roots,masks,scope,build,items,stamp){
   const files=[],seen=new Set(),versions={},budget={bytes:0,rows:0};
   let mask=0;
   for(const item of items){
-    const {side,path:relative,sha256,absent=false,reviewLines=false,hashOnly=false}=item??{};
+    const {side,path:relative,sha256,absent=false,reviewLines=false,hashOnly=false,reviewChanges=false}=item??{};
     if(typeof side!=='string'||!Object.hasOwn(roots,side)||!(scope&masks[side])||typeof absent!=='boolean'||
        typeof reviewLines!=='boolean'||typeof hashOnly!=='boolean'||reviewLines&&(absent||hashOnly)||
+       typeof reviewChanges!=='boolean'||reviewChanges&&(absent||hashOnly||!/(?:\.cs)$/i.test(relative)||!(build&masks[side]))||
        hashOnly&&!absent&&sha256===undefined||
-       Object.keys(item).some(k=>!['side','path','sha256','absent','reviewLines','hashOnly'].includes(k))||
+       Object.keys(item).some(k=>!['side','path','sha256','absent','reviewLines','hashOnly','reviewChanges'].includes(k))||
        sha256!==undefined&&(absent||typeof sha256!=='string'||!/^[0-9a-f]{64}$/i.test(sha256)))
-      throw Error('Expected side and path in the finishing scope. A hashOnly item needs sha256 or absent and cannot use reviewLines.');
+      throw Error('Expected side and path in the finishing scope. A hashOnly item needs sha256 or absent and cannot use reviewLines. reviewChanges requires an existing .cs file on a side to compile.');
     checkPath(relative,hashOnly);
     const key=side+'\0'+relative.toLowerCase();
     if(seen.has(key))throw Error('Duplicate protected path '+relative);
@@ -150,7 +151,8 @@ export function captureManifest(roots,masks,scope,build,items,stamp){
     const entry={side,path:relative,hash};
     if(hashOnly)entry.hashOnly=true;
     else entry.meta=digest(readInput(roots[side],relative+'.meta',budget));
-    if(reviewLines)entry.rows=lineHashes(bytes,budget);
+    if(reviewLines||reviewChanges)entry.rows=lineHashes(bytes,budget);
+    if(reviewChanges)entry.reviewChanges=true;
     files.push(entry);
     if(!hashOnly)mask|=masks[side];
   }
@@ -180,7 +182,7 @@ export function publicationGuard(roots,masks,scope,published){
 
 // One bounded pass. Even when the source changed or could not be read,
 // its metadata and all other protected inputs still need their own verdict.
-export function manifestIssue(roots,masks,scope,guard,changes=[]){
+export function manifestIssue(roots,masks,scope,guard,changes=[],updates){
   if(!guard)return '';
   const budget={bytes:0,rows:0,cells:4*1024*1024};
   for(const [index,{side,path:relative,hash,meta,rows,hashOnly=false}] of guard.files.entries()){
@@ -199,7 +201,11 @@ export function manifestIssue(roots,masks,scope,guard,changes=[]){
       const item={index,side,metadata,change};
       if(!metadata&&rows){
         try{
-          item.lines=change==='unverified'?{mode:'unavailable'}:lineChanges(rows,lineHashes(bytes,budget),budget);
+          const after=change==='unverified'?null:lineHashes(bytes,budget);
+          item.lines=after?lineChanges(rows,after,budget):{mode:'unavailable'};
+          if(updates&&guard.files[index].reviewChanges&&change==='modified'&&item.lines.mode==='ranges'&&
+              (guard.mask&masks[side])&&/\.cs$/i.test(relative)&&!hashOnly)
+            updates.set(index,{...guard.files[index],hash:digest(bytes),rows:after});
         }catch{item.lines={mode:'unavailable'};}
       }
       changes.push(item);
@@ -211,4 +217,21 @@ export function manifestIssue(roots,masks,scope,guard,changes=[]){
     metadata?'Protected metadata changed':'Protected input changed';
   return label+': '+side+'/'+guard.files[index].path+(metadata?'.meta':'')+
     (changes.length>1?' (+'+(changes.length-1)+' more, see protectedChanges)':'');
+}
+
+// A single modified source outside the opted-in set, any metadata drift,
+// an uncertain comparison or an exact side vetoes the whole proposal.
+// Derive the replacement and its review evidence from the very same reads.
+export function inputProposal(id,guard,changes,updates){
+  if(!updates?.size||updates.size!==changes.length||changes.length>32)return;
+  const next={...guard,files:guard.files.slice()},files=[];
+  for(const {index,metadata,change,lines} of changes){
+    const old=guard.files[index],fresh=updates.get(index);
+    if(metadata||change!=='modified'||!old.reviewChanges||!fresh||lines?.mode!=='ranges')return;
+    next.files[index]=fresh;
+    files.push({side:old.side,path:old.path,from:old.hash,to:fresh.hash,ranges:lines.ranges});
+  }
+  const serialized=JSON.stringify(next);
+  if(Buffer.byteLength(serialized)>inventoryBytes||Buffer.byteLength(JSON.stringify(files))>32768)return;
+  return {files,next,digest:digest(JSON.stringify([id,guard,files]))};
 }
