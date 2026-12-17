@@ -198,10 +198,13 @@ export function checkPlayInputs(text){
 }
 
 // Never block the owner's stop/cleanup on the version that is being discarded.
-export function checkPlayRequest(source,text){
+export function isPlayRequest(source){
   const json=source.arguments_json??fs.readFileSync(source.arguments_file,'utf8');
   const {action}=JSON.parse(json.replace(/^\uFEFF/,''));
-  if(String(action??'play').trim().toLowerCase()==='play'){
+  return String(action??'play').trim().toLowerCase()==='play';
+}
+export function checkPlayRequest(source,text){
+  if(isPlayRequest(source)){
     testBoundary(text);
     checkPlayInputs(text);
   }

@@ -140,7 +140,7 @@ export async function waitForNextProbe(start,interval,deadline,sleep,now){
 // wait for these read-only calls. A confirmed new domain or a successful
 // up_to_date response can start both final reads at once.
 // The final observation intervals must still overlap.
-export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatus,verified}){
+export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatus,verified,closingListener}){
   const waiting=new Map(sides.map(side=>[side,undefined]));
   const active=new Set(),ready=new Map(),blocked=new Map();
   let failure,stopping=false,deadline,order=0;
@@ -170,16 +170,20 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
       return record('confirmed_reload',confirmedEditor);
     }
     const earlyDeadline=now()+180000;
+    let draining=false;
     let missing,paused=false,joint=!!confirmedEditor||observer.upToDate===true,lastPending,afterStateTimeout=false;
     const limit=()=>deadline==null?earlyDeadline:observer.reloadDeadline?.(deadline,lastPending)??deadline;
     while(!stopping&&!failure){
       const at=now();
       const until=limit();
-      // A short failed probe can leave the retry timer exactly at the
-      // joint deadline. Drain in-flight reads, never launch another retry.
+      // The final sleep can cover the end of a proven listener drain.
+      // Permit one boundary observation only, never another retry window.
       if(deadline!=null&&at>=until&&blocked.has(side)){
-        record?.('verification_timeout');
-        throw Error(blocked.get(side));
+        if(!draining||at-until>interval){
+          record?.('verification_timeout');
+          throw Error(blocked.get(side));
+        }
+        draining=false;
       }
       const hold=at<until&&observer.pipelineStopped?.();
       if(hold){
@@ -265,6 +269,7 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
       // An early read must not spend the other compiler's recovery window.
       // Pause on exhaustion and resume at the original joint check.
       lastPending=state.pendingCode;
+      draining=closingListener?.(state)===true;
       const end=limit();
       if(now()>=end){
         if(deadline!=null){

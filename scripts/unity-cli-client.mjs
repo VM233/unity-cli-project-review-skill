@@ -9,6 +9,15 @@ const maximumPendingRequests = 8;
 // Scope dispatch evidence to one operation, including nested asynchronous
 // calls. A poll refers to an earlier submission even if this poll is invalid.
 const dispatchObserver = new AsyncLocalStorage();
+
+// Installed only by a registered test entry in its own Node process. Nested
+// CLI calls in the worker and unrelated clients have no borrowed authority.
+let listenerBinding;
+export function bindTestListener(ticket,guard) {
+  if (guard && ticket) listenerBinding = { ticket,guard };
+}
+const testListener = () => listenerBinding && listenerBinding.ticket === process.env.UNITY_QUEUE_TICKET ?
+  listenerBinding.guard : undefined;
 export function observeUnityDispatch(mark, action, operation) {
   return dispatchObserver.run({mark, operation}, action);
 }
@@ -256,9 +265,13 @@ export class UnityCliClient {
   }
 
   async automation(command, args = {}, options) {
-    return this.#automation(command, {
-      arguments_json: JSON.stringify({ ...args, expectedProjectPath: this.projectPath })
-    }, options, args?.runAsJob === true);
+    const source = { arguments_json: JSON.stringify({ ...args, expectedProjectPath: this.projectPath }) };
+    // A native operation and an explicit caller deadline retain their original
+    // single-call semantics. Guard only the script's ordinary initial read.
+    const check = !dispatchObserver.getStore() && options?.timeoutMs === undefined &&
+      testListener()?.take(this.projectPath,command,args);
+    if (check) return check(() => this.#automation(command,source,options));
+    return this.#automation(command,source,options,args?.runAsJob === true);
   }
 
   async contract(name, options) {
@@ -276,7 +289,14 @@ export class UnityCliClient {
 
   async #automation(command, source, options, requested = false) {
     if (command === 'vm_auto_editor_play_mode' && process.env.UNITY_QUEUE_TEST_INPUTS) {
-      const {checkPlayRequest} = await import('./queue/test-inputs.mjs');
+      const {checkPlayRequest,isPlayRequest} = await import('./queue/test-inputs.mjs');
+      const guard = testListener();
+      if (guard) {
+        // Read-only discovery is not dispatch evidence for a Play request.
+        // Finish waiting before the normal last input and exception checks.
+        try { await dispatchObserver.run(undefined,() => guard.beforePlay(this.projectPath,isPlayRequest(source))); }
+        catch (error) { throw new UnityCliError('listener_preflight',error.message); }
+      }
       try { checkPlayRequest(source, process.env.UNITY_QUEUE_TEST_INPUTS); }
       catch (error) {
         const code = ['burst_compile_error', 'repeated_editor_exception'].includes(error.code) ? error.code : 'stale_test_inputs';

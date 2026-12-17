@@ -8,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {createStore,owner,terminal,digest,alive,listenerWriter} from './store.mjs';
 import {createRuntime} from './runtime.mjs';
+import {bindTestListener} from '../unity-cli-client.mjs';
+import {borrowedListener} from './borrowed-listener.mjs';
 import {idleMemory} from './idle-memory.mjs';
 import {handoff} from './handoff.mjs';
 import {resolveReview} from './review-resolution.mjs';
@@ -1116,6 +1118,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             tracking?.step(editor.side,issue?'retry':'waiting',issue);
             return issue;
           },
+          closingListener:tracking?editor=>editor.hostActivity==='closing'&&editor.stable&&editor.playing&&
+            editor.paused===false&&editor.dirty===false&&before.some(old=>old.side===editor.side&&old.idleHost&&
+              old.pid===editor.pid&&old.scene&&old.scene===editor.scene):undefined,
           verified:repairInputs?editor=>offerRepair(db,id,token,roots,spec.repairRoots,repairInputs,editor):undefined,
           note:issue=>db.note(id,issue?phase+issue:'')
         });
@@ -1959,8 +1964,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(process.env.UNITY_QUEUE_TICKET){
         const spec=dispatchSpec(kind,args);
         owned(db,spec.mask);
-        if(spec.test&&!spec.casePlan)
-          retained=startRunnerHeartbeat(db,process.env.UNITY_QUEUE_TICKET,process.env.UNITY_QUEUE_PROOF);
+        const {UNITY_QUEUE_TICKET:id,UNITY_QUEUE_PROOF:token,UNITY_QUEUE_TEST_INPUTS:guard}=process.env;
+        const rule=actions[kind]?.listenerHandoff;
+        const listener=rule&&guard&&borrowedListener(rule,{spec,roots,masks,entry:JSON.parse(guard),
+          inspectEditors,pause,note:message=>{
+            if(message)console.error(message);
+            // Only the direct script's dedicated diagnostic connection can
+            // publish a wait reason. It must never be required for correctness.
+            try{if(retained&&db.db.isOpen&&db.owns(id,token,spec.mask))db.note(id,message);}
+            catch{/* A busy diagnostics database drops this notice. */}
+          }});
+        bindTestListener(id,listener);
+        if(spec.test&&!spec.casePlan)retained=startRunnerHeartbeat(db,id,token);
         return;
       }
       const id=await enqueue(db,kind,args);

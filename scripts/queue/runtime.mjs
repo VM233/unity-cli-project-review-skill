@@ -427,8 +427,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         // The project can distinguish an explicit startup failure from
         // ordinary warmup in this same read. Neither can authorize a stop.
         const failed=()=>{state.failedHost=true;};
-        state.idleHost=(await readState(root,'inspectHost',()=>inspectHost(connection,state.side,failed)))===true;
-        if(state.failedHost&&state.idleHost)throw Error('Conflicting listener observations.');
+        const activity=phase=>{
+          if(!['closing','active'].includes(phase)||state.hostActivity)throw Error('Invalid listener activity.');
+          state.hostActivity=phase;
+        };
+        state.idleHost=(await readState(root,'inspectHost',()=>inspectHost(connection,state.side,failed,activity)))===true;
+        if([state.idleHost,state.failedHost,state.hostActivity].filter(Boolean).length>1)
+          throw Error('Conflicting listener observations.');
       }
       return state;
     }catch(error){
@@ -474,11 +479,19 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         (restoring&&s.busy?' ('+s.busy+')':'');
       if(old&&!old.closed&&old.pid!==s.pid)throw Error(s.side+' Editor instance changed');
       if(s.playing){
+        if(spec.test&&old?.playing&&old.idleHost&&validPid(old.pid)&&old.pid===s.pid){
+          if(old.scene&&old.scene!==s.scene)throw Error(s.side+' listener scene changed.');
+          if(old.dirty===false&&s.dirty!==false)return s.side+' listener scene is no longer confirmed saved.';
+          if(s.failedHost)return s.side+' original listener reported failure'+(restoring?' after script exit.':'.');
+          if(s.hostActivity==='closing')return s.side+' original listener sessions are closing. Waiting for verified idle.';
+          if(s.hostActivity==='active')return s.side+' original listener has an active or starting session. Waiting for verified idle.';
+        }
         if(restoring&&spec.test&&validPid(old?.pid)&&old.pid===s.pid){
           if(old.playing===false)return s.side+' still in Play after script exit. Waiting for the original Editor to return to Edit Mode.';
-          if(old.playing&&old.idleHost===true&&s.idleHost!==true)return s.side+
-            (s.failedHost?' original listener reported failure after script exit.':' original listener not yet confirmed idle after script exit.');
+          if(old.playing&&old.idleHost===true&&s.idleHost!==true)
+            return s.side+' original listener not yet confirmed idle after script exit.';
         }
+        if(s.hostActivity)return s.side+' listener '+(s.hostActivity==='closing'?'sessions are closing.':'has an active or starting session.');
         const sharedHost=s.idleHost&&spec.allowHost&&!(spec.build&masks[s.side])&&
           (spec.kind==='open'||!old||old.playing);
         if(!sharedHost&&s.idleHost===true){

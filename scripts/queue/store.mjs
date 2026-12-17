@@ -1920,7 +1920,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         return result;
       }catch(error){
         const rejectedLocally=!dispatched&&error instanceof UnityCliError&&
-          ['invalid_deadline','invalid_argv','invalid_native_arguments','client_request_limit','stale_test_inputs','outside_test_scope','burst_compile_error','repeated_editor_exception'].includes(error.code);
+          ['invalid_deadline','invalid_argv','invalid_native_arguments','client_request_limit','listener_preflight','stale_test_inputs','outside_test_scope','burst_compile_error','repeated_editor_exception'].includes(error.code);
         if(rejectedLocally&&error.code==='stale_test_inputs')
           db.sql('UPDATE refresh_windows SET pending=2 WHERE id=?').run(id);
         if(!operation.unresolved()&&(rejectedLocally||error.code==='automation_failed'))settled();

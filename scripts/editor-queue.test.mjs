@@ -24,7 +24,8 @@ import {repairSource,finishRepairs} from './queue/migration-repair.mjs';
 import {readManifest,captureManifest,manifestIssue} from './queue/verification-inputs.mjs';
 import {assemblyRevision,checkPlayRequest,inputRevision,inputTrace,inputChanges,beforeTestChanges} from './queue/test-inputs.mjs';
 import {EventEmitter} from 'node:events';
-import {createUnityCliClient,UnityCliClient,UnityCliError} from './unity-cli-client.mjs';
+import {createUnityCliClient,UnityCliClient,UnityCliError,bindTestListener} from './unity-cli-client.mjs';
+import {borrowedListener} from './queue/borrowed-listener.mjs';
 
 const token='test',ready={side:'project',stable:true,playing:false,paused:false,pid:4};
 const stamp=(meta='a',source='b')=>meta.repeat(64)+'.'+source.repeat(64);
@@ -8553,6 +8554,217 @@ for(const sample of ['four','clean','rotate','truncate','absent'])test('script e
   assert.equal(db.read(id).state,sample==='clean'?'succeeded':'failed',db.read(id).reason);
   assert.equal(report.evidence[0].state,sample==='clean'?'clear':sample==='four'?'observed':'incomplete');
   if(sample==='four')assert.equal(report.evidence[0].matches,4);
+});
+
+test('registered borrowed listener check is installed in the census child without changing the capture script',async t=>{
+  const rule={side:'right',command:'vm_pt_host_state',classify:r=>r?.phase};
+  const actions={census:{file:'Capture.mjs',test:true,play:'left',verify:true,allowHost:()=>true,listenerHandoff:rule}};
+  const {api,db,root,create,projects}=fixture(t,true,{actions,directory:process.cwd()});
+  const file=path.join(root,'Tools/Capture.mjs'),real=fs.realpathSync;
+  t.mock.method(fs,'realpathSync',(name,...args)=>name===file?file:real(name,...args));
+  const id=create('census');
+  assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,'revision'));
+  const initialEditors={right:{pid:5,scene:'Assets/Host.unity',stable:true,paused:false,dirty:false,playing:true,idleHost:true}};
+  db.armTest(id,token,null,{initialEditors});
+  db.child(id,process.pid);
+  t.mock.method(process.getBuiltinModule('node:sqlite'),'DatabaseSync',function(){return db.db;});
+  const previous={UNITY_QUEUE_TICKET:process.env.UNITY_QUEUE_TICKET,UNITY_QUEUE_PROOF:process.env.UNITY_QUEUE_PROOF,
+    UNITY_QUEUE_TEST_INPUTS:process.env.UNITY_QUEUE_TEST_INPUTS};
+  const server=api.services.listenerClient('right');
+  let reads=0;
+  t.mock.method(server,'command',async(_,args)=>{
+    assert.equal(args.command,rule.command);
+    reads++;
+    return {ok:true,result:{phase:'active'}};
+  });
+  t.mock.method(globalThis,'setInterval',()=>({unref(){}}));
+  try{
+    process.env.UNITY_QUEUE_TICKET=id;
+    process.env.UNITY_QUEUE_PROOF=token;
+    process.env.UNITY_QUEUE_TEST_INPUTS=JSON.stringify({file,roots:Object.values(projects),initialEditors,mask:3});
+    await api.queueEntry('census',[]);
+    assert.equal((await server.automation(rule.command,{}, {timeoutMs:15000})).result.phase,'active');
+    await assert.rejects(server.automation(rule.command),/active or starting session/);
+    // A later status query still exposes the real occupied host to its caller.
+    assert.equal((await server.automation(rule.command)).result.phase,'active');
+    await assert.rejects(api.nativeJob(()=>server.automation('vm_auto_editor_play_mode',{action:'stop'}),db,id,token),
+      {code:'listener_preflight'});
+    assert.equal(db.read(id).requested,null);
+    assert.equal(reads,3);
+  }finally{
+    server.close();
+    for(const [key,value] of Object.entries(previous)){
+      if(value===undefined)delete process.env[key];
+      else process.env[key]=value;
+    }
+  }
+});
+
+function borrowedFixture(t,changes={}){
+  const {db,id,api}=progressFixture(t,{boundaries:true,paired:true});
+  const root=path.resolve('host-fixture'),peer=path.resolve('peer-fixture');
+  const spec={test:true,mask:3,allowHost:true,file:'Capture.mjs'};
+  const old={pid:5,scene:'Assets/Host.unity',stable:true,paused:false,dirty:false,playing:true,idleHost:true};
+  const states=[],notes=[],checks=[];
+  let at=0;
+  const entry={initialEditors:{right:old},file:spec.file};
+  const context={spec,roots:{left:peer,right:root},masks:{left:1,right:2},entry,now:()=>at,
+    note:value=>notes.push(value),pause:async ms=>{at+=ms;},
+    inspectEditors:async(mask,_,{before})=>{
+      assert.equal(mask,2);
+      assert.deepEqual(before,[{...old,side:'right'}]);
+      checks.push(at);
+      return [{...old,side:'right',...states.shift()}];
+    },...changes};
+  const rule={side:'right',command:'vm_pt_host_state',classify:result=>result?.phase};
+  const guard=borrowedListener(rule,context);
+  return {api,db,id,guard,spec,entry,context,rule,states,notes,checks,peer,root};
+}
+
+test('borrowed listener checks only the first registered empty read and returns a fresh idle observation',async t=>{
+  const {guard,checks,root,peer,states,notes,rule,context}=borrowedFixture(t);
+  const closing={idleHost:false,hostActivity:'closing'};
+  states.push(closing,{});
+  assert.equal(borrowedListener(undefined,context),undefined);
+  assert.equal(borrowedListener(rule,{...context,entry:{...context.entry,file:'Other.mjs'}}),undefined);
+  assert.equal(borrowedListener(rule,{...context,entry:{file:context.entry.file,initialEditors:{right:{playing:false}}}}),undefined);
+  assert.equal(guard.take(peer,rule.command,{}),undefined);
+  assert.equal(guard.take(root,rule.command,{action:'not-a-read'}),undefined);
+  assert.equal(guard.take(root,'vm_auto_editor_state',{}),undefined);
+  const read=guard.take(root,rule.command,{});
+  const initial={result:{phase:'closing'}},fresh={result:{phase:'idle'}},replies=[initial,fresh];
+  const response=await read(()=>replies.shift());
+  assert.equal(response,fresh);
+  assert.equal(initial.result.phase,'closing');
+  assert.equal(guard.take(root,rule.command,{}),undefined);
+  assert.deepEqual(checks,[1000,2000]);
+  assert.equal(replies.length,0);
+  assert.match(notes[0],/closing/);
+  assert.equal(notes.at(-1),'');
+  await guard.beforePlay(peer,true);
+  assert.deepEqual(checks,[1000,2000,2000]);
+  await guard.beforePlay(peer,false);
+  await assert.rejects(guard.beforePlay(root,true),/borrowed/);
+  await assert.rejects(guard.beforePlay(root,false),/borrowed/);
+  assert.equal(checks.length,3);
+});
+
+for(const mode of ['busy','failed','unconfirmed','reopened','busy during close','PID','scene','paused','dirty','stopped','unreachable','closing timeout'])
+test('borrowed listener does not grant Play or follow an unproven handoff: '+mode,async t=>{
+  const {guard,checks,root,states,rule}=borrowedFixture(t);
+  const closing={idleHost:false,hostActivity:'closing'};
+  const changed={PID:{pid:99},scene:{scene:'Other'},paused:{paused:true},dirty:{dirty:true},stopped:{playing:false},
+    unreachable:{stable:false,pending:true},'busy during close':{idleHost:false,hostActivity:'active'}};
+  if(mode==='closing timeout')for(let i=0;i<32;i++)states.push(closing);
+  else if(changed[mode])states.push(changed[mode]);
+  const phase=mode==='busy'?'active':['failed','unconfirmed'].includes(mode)?mode:'closing';
+  let reads=0;
+  await assert.rejects(guard.take(root,rule.command,{})(
+    ()=>({result:{phase:++reads===1?phase:'active'}})),/Play not requested/);
+  assert.equal(reads,mode==='reopened'?2:1);
+  if(phase!=='closing')assert.deepEqual(checks,[]);
+  if(mode==='closing timeout')assert.equal(checks.at(-1),29000);
+});
+
+for(const mode of ['idle','busy','stopped','version','lost read','lost Play','late rejection'])
+test('borrowed listener preflight preserves native dispatch attribution and final input checks: '+mode,async t=>{
+  const {api,db,id,guard,peer,root,states,rule,checks}=borrowedFixture(t);
+  const env={UNITY_QUEUE_TICKET:process.env.UNITY_QUEUE_TICKET,UNITY_QUEUE_TEST_INPUTS:process.env.UNITY_QUEUE_TEST_INPUTS};
+  t.after(()=>{for(const [key,value] of Object.entries(env)){
+    if(value==null)delete process.env[key];
+    else process.env[key]=value;
+  }});
+  process.env.UNITY_QUEUE_TICKET=id;
+  const roots=[peer,root];
+  t.mock.method(fs,'lstatSync',()=>({isSymbolicLink:()=>false,isFile:()=>true,size:1}));
+  t.mock.method(fs,'opendirSync',()=>({readSync:()=>null,closeSync(){}}));
+  t.mock.method(fs,'readdirSync',()=>['Example.dll']);
+  t.mock.method(fs,'openSync',()=>33);
+  t.mock.method(fs,'readSync',(_fd,target)=>Buffer.from('x').copy(target));
+  t.mock.method(fs,'fstatSync',()=>({size:1}));
+  t.mock.method(fs,'closeSync',()=>{});
+  process.env.UNITY_QUEUE_TEST_INPUTS=JSON.stringify({roots,mask:3,
+    version:mode==='version'?stamp():inputRevision(roots,{test:true}),assemblies:assemblyRevision(roots)});
+  const calls=[];
+  const options={commandMode:'oneshot',executablePath:'offline',spawnProcess:(_,args)=>{
+    const command=args[args.indexOf('--command')+1];
+    calls.push(command);
+    if(command!==rule.command&&mode==='lost Play')throw new UnityCliError('cli_deadline','lost Play reply');
+    const child=Object.assign(new EventEmitter(),{stdout:new EventEmitter(),stderr:new EventEmitter()});
+    queueMicrotask(()=>{
+      const result=command===rule.command?{phase:'idle'}:{isPlaying:true};
+      child.stdout.emit('data',Buffer.from(JSON.stringify({ok:true,result})));
+      child.emit('close',0);
+    });
+    return child;
+  }};
+  const client=createUnityCliClient({...options,projectPath:peer});
+  const server=createUnityCliClient({...options,projectPath:root});
+  const probe=createUnityCliClient({commandMode:'oneshot',projectPath:peer,executablePath:'offline',
+    spawnProcess:()=>{throw new Error('read disconnected');}});
+  t.after(()=>{client.close();server.close();probe.close();});
+  if(mode==='busy')states.push({idleHost:false,hostActivity:'active'});
+  if(mode==='stopped')states.push({playing:false});
+  // Mark a real CLI read attempt within preflight. Its lost response must
+  // never be counted as a Play dispatch or leave the native gate occupied.
+  const wrapped=mode==='lost read'?{...guard,beforePlay:async()=>probe.request(['status'])}:guard;
+  bindTestListener(id,wrapped);
+  assert.equal((await server.automation(rule.command,{})).result.phase,'idle');
+  const start=()=>api.nativeJob(async()=>{
+    if(mode==='late rejection'){
+      await client.automation('vm_auto_editor_play_mode',{action:'play'});
+      throw new UnityCliError('listener_preflight','after dispatch');
+    }
+    return client.automation('vm_auto_editor_play_mode',{action:'play'});
+  },db,id,token);
+  if(mode==='idle')await start();
+  else await assert.rejects(start(),{code:mode==='version'?'stale_test_inputs':mode==='lost Play'?'cli_deadline':'listener_preflight'});
+  assert.equal(checks.length,mode==='lost read'?0:1);
+  const sent=['idle','lost Play','late rejection'].includes(mode);
+  assert.equal(calls.filter(name=>name==='vm_auto_editor_play_mode').length,sent?1:0);
+  assert.equal(db.read(id).requested,['lost Play','late rejection'].includes(mode)?'native':null);
+});
+
+for(const mode of ['drained','still closing','active','unknown','replacement','dirty','failed','late wake'])
+test('listener drain at the restore deadline needs a fresh matching pair before releasing the failed script: '+mode,async t=>{
+  const {db,api,runtime,create}=fixture(t,true,{actions:{census:{test:true,file:'Capture.mjs'}}});
+  const id=create('census'),other=create('compile','other');
+  db.register(other,token);
+  const left={...ready,side:'left',dirty:false,scene:'Assets/Play.unity'};
+  const right={...left,side:'right',pid:5,playing:true,idleHost:true,scene:'Assets/Listener.unity'};
+  const spec={kind:'census',test:true,allowHost:true,mask:3,build:0};
+  let time=0,ran=0,checks=0,peerChecks=0;
+  runtime.now=()=>time;
+  runtime.refreshState=async()=>[{...state,side:'left'},{...state,side:'right'}];
+  runtime.execute=async()=>{ran++;return {code:1,errors:'Listener was in use at handoff.'};};
+  runtime.inspectEditors=async mask=>{
+    if(!ran)return [left,right];
+    if(mask===1){peerChecks++;return [left];}
+    assert.equal(mask,2);
+    checks++;
+    if(checks>1){
+      if(mode==='replacement')return [{...right,pid:7}];
+      if(mode==='dirty')return [{...right,dirty:true}];
+      if(mode==='drained')return [right];
+    }
+    return [{...right,idleHost:false,failedHost:mode==='failed',
+      hostActivity:mode==='active'?'active':['failed','unknown'].includes(mode)?undefined:'closing'}];
+  };
+  runtime.pause=async()=>{
+    assert.equal(db.claim(other,token),false);
+    assert.equal(db.read(id).state,'running');
+    if(!['failed','unknown','active'].includes(mode))assert.match(db.read(id).reason,/sessions are closing/);
+    time=mode==='late wake'?190000:180000;
+  };
+  await api.work(db,id,token,spec,runtime);
+  const view=api.info(db,db.read(id));
+  assert.equal(ran,1);
+  assert.equal(view.scriptExitCode,1);
+  assert.equal(checks,['active','failed','unknown','late wake'].includes(mode)?1:2);
+  assert.equal(view.state,mode==='drained'?'failed':'review',view.reason);
+  assert.equal(view.restoration.confirmed,mode==='drained');
+  assert.equal(db.claim(other,token),mode==='drained');
+  if(mode==='drained')assert.ok(peerChecks>=2);
 });
 
 for(const mode of ['Play exit','listener busy','status outage','host timeout','identity changed','deadline'])
