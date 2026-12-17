@@ -92,22 +92,23 @@ export function sectionOwnersMatch(db,item,now){
 
 // A reviewed section identifies particular lines of this exact worktree
 // version. Reporting it confers neither a file claim nor publication rights.
+class DeclarationConflict extends Error {}
 function reportSection(db,job,side,file,hash,at){
   const row=db.sql('SELECT id,body FROM file_sections WHERE side=? AND name=? AND requester=? AND expires>?')
     .get(side,key(file),job.owner,at);
   if(!row)return;
   const item=JSON.parse(row.body);
   if(item.route!=='split')return;
+  if(item.state==='accepted'&&!sectionContacts(db,side,key(file),job.owner,at).length)
+    throw new DeclarationConflict('Original owner released '+file+'. Use files recheck '+row.id+' before reporting.');
   if(item.state!=='reviewed')
-    throw Error('Complete approvals and files review '+row.id+' before reporting this section of '+file+'.');
+    throw new DeclarationConflict('Complete approvals and files review '+row.id+' before reporting this section of '+file+'.');
   if(!item.binding||!item.approval?.lines||!item.expected||item.path!==file||item.version!==hash||
      !item.owners.length||!item.owners.every(o=>item.accepted.includes(o.owner))||!sectionOwnersMatch(db,item,at))
-    throw Error('Section or owners changed for '+file+'. Check files recheck '+row.id+' before reporting.');
+    throw new DeclarationConflict('Section or owners changed for '+file+'. Check files recheck '+row.id+' before reporting.');
   const ranges=item.mapping.flatMap(m=>item.anchored?
     (m.insert?[[m.after+1,m.after+m.insert]]:[]):[[m.line,m.line]]);
-  db.sql('INSERT OR REPLACE INTO section_receipts(section,id,hash,ranges) VALUES(?,?,?,?)')
-    .run(row.id,job.id,hash,JSON.stringify(ranges));
-  return {side,path:file,section:row.id,selection:item.selection,expires:item.expires};
+  return {ranges,receipt:{side,path:file,section:row.id,selection:item.selection,expires:item.expires}};
 }
 
 function receipt(db,job,side,relative,hash,basis){
@@ -126,9 +127,50 @@ export function recordPublication(db,job,files){
   }
 }
 
+// An advisory sample after a real release. Never keep a claim, a transaction
+// or an Editor waiting for Git. Old workers and unreadable repos may leave
+// no sample. Adoption always makes a fresh observation of both objects.
+async function noteReleased(db,roots,who,changed,observe,now){
+  if(!changed.length)return;
+  const names=new Set(changed.map(t=>slot(t.side,t.path))),at=now();
+  const targets=[];
+  for(const {id,body,side,name} of db.sql(`SELECT id,body,side,name FROM file_sections
+    WHERE expires>? AND requester<>? AND json_extract(body,'$.state')='accepted'`).all(at,who)){
+    if(!names.has(slot(side,name)))continue;
+    const item=JSON.parse(body);
+    if(item.route!=='split'||item.owners.length!==1||item.owners[0].owner!==who||
+       !item.accepted.includes(who)||directPath(item.path)||sectionContacts(db,side,name,item.requester,at).length)continue;
+    targets.push({id,side,path:item.path,body});
+  }
+  if(!targets.length)return;
+  const samples=await observe(roots,targets,repository);
+  for(const target of targets){
+    const snapshot=samples.get(target),file=snapshot?.entries?.[0];
+    if(!file||!snapshot.head)continue;
+    db.sql(`INSERT OR REPLACE INTO section_releases(section,observed,head,blob,staged)
+      SELECT id,?,?,?,? FROM file_sections WHERE id=? AND body=? AND expires>?`)
+      .run(at,snapshot.head,file.blob,file.staged,target.id,target.body,now());
+  }
+}
+
+// Called only after the independent claim has been confirmed and the old
+// request is still live. Retain any existing first observation or share.
+export function claimReleased(db,item,at,baseline){
+  const {side,path:file,requester:who,tag}=item;
+  const [prior]=current(db,side,file,at);
+  if(prior){
+    if(prior.owner!==who||prior.path!==file)throw Error('File owner changed during adoption.');
+    return prior.expires;
+  }
+  db.sql('DELETE FROM file_claims WHERE side=? AND name=? AND owner=? AND expires<=?').run(side,key(file),who,at);
+  put(db,who,side,file,at,tag);
+  db.sql('INSERT INTO claim_baselines VALUES(?,?,?,?,?)').run(side,key(file),who,at,JSON.stringify(baseline));
+  return at+lifetime;
+}
+
 // A direct write can only be self-reported, even if its bytes match. No
 // file reads inside the transaction. A finish or checkpoint wins the race.
-function written(db,roots,who,id,sides,paths,now){
+function written(db,roots,who,id,sides,paths,now,independent){
   function held(){
     const row=db.mine(id,who);
     if(row.state!=='held'||!['write','edit','migration'].includes(row.kind)||
@@ -137,22 +179,45 @@ function written(db,roots,who,id,sides,paths,now){
     return {...row,since:db.sql('SELECT since FROM edit_holds WHERE id=?').get(id)?.since};
   }
   const job=held(),budget={remaining:16*1024*1024};
-  const sampled=sides.flatMap(side=>paths.map(path=>({side,path,hash:sourceDigest(roots[side],path,budget)})));
+  const sampled=paths.map(path=>sides.map(side=>({side,path,hash:sourceDigest(roots[side],path,budget)})));
   return db.transaction(()=>{
     if(held().since!==job.since)throw Error('The original edit interval ended. Recheck the files.');
-    const at=now(),changed=[],sections=[];
-    for(const {side,path,hash} of sampled){
-      const part=reportSection(db,job,side,path,hash,at);
-      if(part){sections.push(part);continue;}
-      const owners=current(db,side,path,at);
-      if(owners.length&&!owners.some(o=>o.owner===who))
-        throw Error('Check file declarations before reporting '+path+'. Complete files review for an approved split or use files share only for agreed whole-file collaboration.');
-      receipt(db,job,side,path,hash,'self-reported');
-      put(db,who,side,path,at);
-      changed.push({side,path});
+    const at=now(),changed=[],sections=[],conflicts=[];
+    for(const group of sampled){
+      // Check both copies of a logical path before recording either. Only
+      // declaration conflicts can be separated. A broken read, lost ticket
+      // or storage error still fails the whole operation.
+      const rejected=[];
+      for(const file of group){
+        const {side,path,hash}=file;
+        try{
+          file.part=reportSection(db,job,side,path,hash,at);
+          if(file.part)continue;
+          const owners=current(db,side,path,at);
+          if(owners.length&&!owners.some(o=>o.owner===who))
+            throw new DeclarationConflict('Check file declarations before reporting '+path+
+              '. Complete files review for an approved split or use files share only for agreed whole-file collaboration.');
+        }catch(error){
+          if(!(error instanceof DeclarationConflict))throw error;
+          if(!independent)throw Error(error.message+' For unrelated paths use files written <id> <scope> --independent <sources...>.');
+          rejected.push({side,path,reason:error.message,skippedSides:sides});
+        }
+      }
+      if(rejected.length){conflicts.push(...rejected);continue;}
+      for(const {side,path,hash,part} of group){
+        if(part){
+          db.sql('INSERT OR REPLACE INTO section_receipts(section,id,hash,ranges) VALUES(?,?,?,?)')
+            .run(part.receipt.section,job.id,hash,JSON.stringify(part.ranges));
+          sections.push(part.receipt);
+        }else{
+          receipt(db,job,side,path,hash,'self-reported');
+          put(db,who,side,path,at);
+          changed.push({side,path});
+        }
+      }
     }
     return {owner:who,action:'written',seq:job.seq,changed,...(sections.length?{writtenSections:sections}:{}),
-      ...(changed.length?{expires:at+lifetime}:{})};
+      ...(independent?{conflicts}:{}),...(changed.length?{expires:at+lifetime}:{})};
   });
 }
 
@@ -378,6 +443,8 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
   }
   const ticket=action==='written'?scope:undefined;
   if(action==='written')scope=args.shift();
+  const independent=action==='written'&&args[0]==='--independent';
+  if(independent)args.shift();
   const sides=scope==='both'&&Object.keys(roots).length===2?Object.keys(roots):
     scope&&Object.hasOwn(roots,scope)?[scope]:[];
   if(!sides.length||!['check','claim','share','release','written'].includes(action))
@@ -405,14 +472,17 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
       throw Error('Manage file declarations from the owning conversation.');
     if(action==='written'){
       if(supplied.some(p=>!/^Assets\/.+\.cs$/i.test(p)))throw Error('Report only written Assets C# sources.');
-      return written(db,roots,who,ticket,sides,paths,now);
+      return written(db,roots,who,ticket,sides,paths,now,independent);
     }
     // Read before the transaction. A slow Git reader cannot hold an Editor,
     // a publication lock or a claim on behalf of this request.
     if(action==='release'){
       const report=notices();
       const result=register(db,who,action,sides,paths,tag,now());
-      return {...result,...await report};
+      const hint=noteReleased(db,roots,who,result.changed,observe,now)
+        .catch(()=>({sectionObservation:'unavailable'}));
+      const [notes,warning]=await Promise.all([report,hint]);
+      return {...result,...notes,...warning};
     }
     const observed=now();
     const [samples,snapshots]=await Promise.all([sampleChanges(roots,targets,run,observe),

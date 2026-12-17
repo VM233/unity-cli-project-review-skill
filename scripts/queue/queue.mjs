@@ -18,7 +18,7 @@ import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor} fr
 import {toolActivity,warnToolActivity,warnToolPlans} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
-import {checkPendingFiles,incomingSections,inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
+import {checkPendingFiles,incomingSections,inspectLines,linePreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,testProgressSnapshot,testProgressMessage} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
@@ -251,6 +251,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   function requestsForMe(db,mask=masks[defaultScope]){
     return pendingSections(db,owner,roles.filter(role=>masks[role]&mask));
   }
+  function releasedForMe(db,targets){
+    const released=releasedSections(db,owner,roles,Date.now(),targets);
+    if(released){
+      const changed=released.filter(r=>r.atRelease?.fileChanged).length;
+      console.error('No other active owner on '+released.length+' accepted section(s).'+
+        (changed?' Git file changed at release on '+changed+'.':'')+
+        ' Before writing inspect files recheck '+released.map(s=>s.id).join(' ')+'. Check releasedSections.');
+    }
+    return released;
+  }
   // Put the inbox and the correct continuation before a potentially large
   // compiler result. Only read active registrations when returning to a caller.
   function printTicket(db,ticket,{untilRepair,throughReview}={}){
@@ -263,7 +273,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       else sectionWait=['wait',id,'--until-request',...(untilRepair?['--until-repair']:[]),
         ...(throughReview?['--through-review']:[])];
     }
-    print({id,state,waitReason,fileWatch,sectionWait,sectionRequests,...ticket});
+    const releasedSections=!terminal(state)?releasedForMe(db):undefined;
+    print({id,state,waitReason,fileWatch,sectionWait,sectionRequests,releasedSections,...ticket});
     if(sectionRequests?.length&&waitReason!=='section-request')console.error(sectionReminder(sectionRequests));
   }
   // Do not hold a database snapshot across terminal I/O or append private
@@ -1752,14 +1763,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'holds (read-only, writers, anonymous test progress and direct waiters) | progress <held id> preparing|editing|reviewing [done total] (owner only, no extension)\n'+
         'errors <id> [<role> [--pass N] [--offset N] [--limit 1..512]] (read-only, owner only)\n'+
         'notices --tests [scope] (case failures and repeated Editor exceptions) | stack <own ticket id> <role>\n'+
-        'notices [scope] (read-only C# failures) | files written <held id> <scope> <Assets/file.cs...|->\n'+
+        'notices [scope] (read-only C# failures) | files written <held id> <scope> [--independent] <Assets/file.cs...|->\n'+
         'files [check|claim|share|release <scope> [--tag <task>] <file...|->] (advisory, 24h, use - for JSON paths)\n'+
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
         'files pending | files watch [seconds] (read-only incoming section requests, even with no active ticket)\n'+
         'files impact <role> <Tools/file...> (read-only script dependencies before saving, no Git or Editor calls)\n'+
         'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
         'files claim <role> --tag <task> --lines <selection> <file> [--existing] (request a split only, awaits owners)\n'+
-        'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|separate|close <section id> | files recheck <section ids...>\n'+
+        'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|separate|close <section id> | files recheck <section ids...> | files adopt <accepted id> <preview hash> --verified\n'+
         'Select replacements 12,20-22 or anchored whole-line edits after:12+2,after:90-3 (insert 2, delete 3).\n'+
         'begin both --migration [--idle-listener <role> Assets/...unity] [--repair-root <role> Assets/<private sources>] [--wait]\n'+
         'handoff park <held migration> --verified (owner only, after settled pass)\n'+
@@ -2004,7 +2015,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       if(action==='files'){
         // This is independent of job ownership, including reap and recovery.
-        if(['propose','accept','review','separate','close','recheck'].includes(id)||id==='claim'&&args[3]==='--lines'){
+        if(['propose','accept','review','separate','close','recheck','adopt'].includes(id)||id==='claim'&&args[3]==='--lines'){
           const result=await sectionCommand(db,roots,owner,[id,...args]);
           print(result);
           return result.conflicts?.length?3:0;
@@ -2019,7 +2030,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(['claim','share','written'].includes(id)&&result.changed?.length)result.fileWatch=['files','watch'];
         const sections=sectionList(db,owner,Date.now(),result.files);
         if(id==='check')checkPendingFiles(roots,sections);
-        if(sections.length)result.sections=sections;
+        if(sections.length){
+          result.sections=sections;
+          result.releasedSections=releasedForMe(db,result.files??result.changed);
+        }
         result.activeContacts=fileWaits(db,roles,owner,result);
         const affected=result.files??result.changed;
         const relevant=notices(db)?.filter(n=>n.mine||affected?.some(f=>f.side===n.side&&
@@ -2125,7 +2139,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
           if(!args.length){
             const batch=await beginWrite(db,describe('write',id?[id]:[]).mask);
-            print(batch);
+            printTicket(db,batch);
             return batch.state==='held'?0:3;
           }
           const ticket=await enqueue(db,args[0]==='--migration'?'migration':'edit',[id,...args.slice(1)]);
@@ -2215,6 +2229,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           // our own ticket. Never put personal requests on another owner's row.
           const target=rows.find(r=>r.mine&&!terminal(r.state))??rows.findLast(r=>r.mine);
           if(requests&&target)target.sectionRequests=requests;
+          const released=releasedForMe(db);
+          if(target&&released)target.releasedSections=released;
           if(inbox&&target)target.testNotices=inbox;
           const reported=new Set();
           for(const item of rows)if(item.mine&&!terminal(item.state)){

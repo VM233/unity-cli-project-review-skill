@@ -6,7 +6,7 @@ import {lineChanges} from './queue/verification-inputs.mjs';
 import {fileCommand} from './queue/file-claims.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import {checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
+import {releasedSections,checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
 import {publicationCommand} from './queue/publication.mjs';
 
 const side='project',roots={project:'local'},file='Assets/Surface/Example.shader';
@@ -752,6 +752,104 @@ test('a repeated boundary cannot simulate an existing insertion or deletion in a
   Object.assign(source,{original,bytes:original,base:blob(original)});
   for(const step of ['after:0-1','after:0+1'])
     await assert.rejects(inspectLines(roots,[side,file,step,'--existing'],read),/Ambiguous/);
+});
+
+async function releasedFixture(t,{anchor=false,applied=false,late=false}={}){
+  const f=anchor?await anchorFixture(t,late):await fixture(t);
+  const {source,ask,db}=f,initial=anchor?f.initial:work,updated=anchor?f.updated:edited;
+  const original=source.original;
+  Object.assign(source,{binding:'a'.repeat(64),commit:'1'.repeat(40),history:async()=>original});
+  if(late)source.bytes=updated;
+  const {id}=anchor?await f.start():await ask(mover,...args,...(late?['--existing']:[]));
+  await ask(existing,'accept',id);
+  const committed=Buffer.from(initial.toString().replaceAll('\r\n','\n'));
+  Object.assign(source,{commit:'2'.repeat(40),base:blob(committed),original:committed,bytes:applied||late?updated:initial});
+  const observe=async(_roots,targets)=>{
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(db.sql('SELECT count(*) AS n FROM file_claims WHERE owner=?').get(existing).n,0);
+    return new Map(targets.map(target=>[target,{head:source.commit,entries:[{blob:source.base,staged:source.base}]}]));
+  };
+  const release=await fileCommand(db,roots,existing,['release',side,file],{now:()=>f.now,observe});
+  assert.equal(release.sectionObservation,undefined);
+  return {...f,id,initial,updated,committed};
+}
+
+for(const anchor of [false,true])for(const state of ['before','after','existing'])
+test('released split previews and independently registers only its exact remainder: '+state+' anchor='+anchor,async t=>{
+  const {ask,db,source,id,list}=await releasedFixture(t,{anchor,applied:state==='after',late:state==='existing'});
+  const changes=()=>db.sql('SELECT total_changes() AS n').get().n,before=changes();
+  const [hint]=releasedSections(db,mover,[side]);
+  assert.equal(hint.atRelease.fileChanged,true);
+  assert.equal(hint.atRelease.blob,source.base);
+  assert.equal(hint.atRelease.indexChanged,false);
+  assert.equal(releasedSections(db,existing,[side]),undefined);
+  assert.equal(releasedSections(db,mover,['other']),undefined);
+  assert.equal(releasedSections(db,mover,[side],Date.now(),[{side,path:'Assets/Other.cs'}]),undefined);
+  assert.equal(list(mover)[0].state,'recheck-owners');
+  await assert.rejects(ask(mover,'review',id),/files recheck/);
+  const preview=await ask(mover,...hint.inspect.slice(1));
+  assert.deepEqual(preview.conflicts,[]);
+  const [part]=preview.checked;
+  assert.equal(part.base,source.base);
+  assert.equal(part.expected,blob(Buffer.from(source.bytes.toString().replaceAll('\r\n','\n'))));
+  assert.equal(part.applied,state!=='before');
+  assert.equal(changes(),before);
+  await assert.rejects(ask(existing,...part.adopt.slice(1)),/Requires your live/);
+  await assert.rejects(ask(mover,...part.adopt.slice(1,-1)),/--verified/);
+  const result=await ask(mover,...part.adopt.slice(1));
+  assert.equal(result.state,'claimed');
+  assert.equal(result.owner,mover);
+  assert.deepEqual(list(mover),[]);
+  assert.equal(db.sql('SELECT count(*) AS n FROM section_releases').get().n,0);
+  const [claim]=db.sql('SELECT owner,tag FROM file_claims').all();
+  assert.equal(claim.owner,mover);
+  assert.equal(claim.tag,anchor?'anchored':'move-includes');
+  assert.equal(JSON.parse(db.sql('SELECT baseline FROM claim_baselines').get().baseline).git,
+    state==='before'?'clean':'changed');
+  await assert.rejects(ask(mover,...part.adopt.slice(1)),/Requires your live/);
+});
+
+for(const problem of ['overlap','other lines','owner not committed','changed replacement','metadata','binding',
+  'mode','history','staged','extra section','new claim','closed','expired','index during recheck','changed tip'])
+test('released split refuses '+problem+' between preview and confirmation',async t=>{
+  const f=await releasedFixture(t,{applied:true}),{source,db,id,ask,files}=f;
+  const {checked:[{adopt}]}=await ask(mover,'recheck',id);
+  if(problem==='other lines')source.bytes=Buffer.from(source.bytes.toString().replace('stable','surprise'));
+  if(problem==='changed replacement')source.bytes=Buffer.from(source.bytes.toString().replace('new path','different'));
+  if(problem==='overlap'||problem==='owner not committed'){
+    source.original=problem==='overlap'?Buffer.from(source.original.toString().replace('old path','conflicting')):head;
+    source.base=blob(source.original);
+  }
+  if(problem==='metadata')source.meta='changed';
+  if(problem==='binding')source.binding='f'.repeat(64);
+  if(problem==='mode')source.mode='100755';
+  if(problem==='history')source.history=async()=>edited;
+  if(problem==='staged')source.refresh=async check=>{assert.equal(check,'independent');throw Error('Staged');};
+  if(problem==='extra section')db.sql("INSERT INTO file_sections SELECT 'other',side,name,'third',expires,body FROM file_sections").run();
+  if(problem==='new claim')await files('newcomer','claim');
+  if(problem==='closed')await ask(mover,'close',id);
+  if(problem==='expired')db.sql('UPDATE file_sections SET expires=1').run();
+  if(problem==='index during recheck')source.refresh=async()=>({...source,base:'1'.repeat(40)});
+  if(problem==='changed tip')source.commit='8'.repeat(40);
+  const before=db.sql('SELECT body FROM file_sections WHERE id=?').get(id);
+  await assert.rejects(ask(mover,...adopt.slice(1)));
+  assert.deepEqual(db.sql('SELECT body FROM file_sections WHERE id=?').get(id),before);
+  assert.equal(db.sql('SELECT count(*) AS n FROM file_claims WHERE owner=?').get(mover).n,0);
+});
+
+test('released split cannot retain a lock or outrun a new claimant while history is paused',async t=>{
+  const {ask,id,source,db,files}=await releasedFixture(t,{applied:true});
+  const {checked:[{adopt}]}=await ask(mover,'recheck',id);
+  const pause=Promise.withResolvers(),started=Promise.withResolvers();
+  source.history=async()=>{started.resolve();await pause.promise;return head;};
+  const command=ask(mover,...adopt.slice(1));
+  await started.promise;
+  assert.equal(db.db.isTransaction,false);
+  await files('other','claim');
+  assert.equal(releasedSections(db,mover,[side]),undefined);
+  pause.resolve();
+  await assert.rejects(command,/owner is still registered/);
+  assert.equal(db.sql('SELECT owner FROM file_claims').get().owner,'other');
 });
 
 async function separateFixture(t,anchored){

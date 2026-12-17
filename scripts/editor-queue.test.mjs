@@ -8783,6 +8783,65 @@ test('written reports only approved live C# lines without acquiring the shared f
   assert.equal(db.sql('SELECT count(*) AS n FROM file_claims WHERE owner=?').get(api.owner).n,0);
 });
 
+test('returned registration hints reach ready and take receipts without Git, never another owner',async t=>{
+  const {db,api,create}=fixture(t,true);
+  const id=create('migration'),who=api.owner,other=create('compile','peer');
+  db.register(id,token);db.claim(id,token);db.offer(id,token,Date.now()+60000);
+  const output=[],errors=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',(...args)=>errors.push(args.join(' ')));
+  const item={id:'accepted',side:'right',path:'Assets/Shared/F.cs',selection:'78,237,244',requester:who,
+    base:'a'.repeat(40),route:'split',state:'accepted',expires:Date.now()+60000};
+  db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(item.id,item.side,item.path.toLowerCase(),who,item.expires,JSON.stringify(item));
+  db.sql('INSERT INTO section_releases VALUES(?,?,?,?,?)').run(item.id,Date.now(),'1'.repeat(40),'b'.repeat(40),'b'.repeat(40));
+  assert.equal(await api.main(['wait',id,'0'],db),0);
+  const ready=output.pop();
+  assert.equal(ready.state,'ready');
+  assert.ok(ready.releasedSections[0].atRelease.fileChanged);
+  assert.match(errors.at(-1),/Git file changed at release.*files recheck accepted/);
+  assert.equal(await api.main(['status',other],db),0);
+  assert.equal(output.pop().releasedSections,undefined);
+  const taking=api.main(['take',id],db);
+  assert.equal(db.read(id).state,'checking');
+  assert.ok(db.start(id,token,null));
+  assert.equal(await taking,0);
+  const held=output.pop();
+  assert.equal(held.state,'held');
+  assert.deepEqual(held.releasedSections,ready.releasedSections);
+  db.sql('DELETE FROM section_releases WHERE section=?').run(item.id);
+  assert.equal(await api.main(['status',id],db),0);
+  assert.equal(output.pop().releasedSections[0].atRelease,null);
+});
+
+test('independent reporting keeps both copies together, preserves unrelated sources and refuses unsafe reads',async t=>{
+  const {db,api,projects,files}=patchFixture(t);
+  const id=db.create({kind:'write',mask:3,token,version:null}),file='Assets/A.cs',free='Assets/B.cs';
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  const item={id:'old',side:'right',path:file,requester:api.owner,state:'accepted',route:'split',
+    selection:'1',owners:[{owner:'prior'}],accepted:['prior'],expires:Date.now()+60000};
+  db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(item.id,item.side,file.toLowerCase(),item.requester,item.expires,JSON.stringify(item));
+  for(const root of Object.values(projects))files.set(path.join(root,free),'class Independent {}');
+  const cmd=['files','written',id,'both'];
+  const writes=()=>db.sql('SELECT side,path FROM source_receipts ORDER BY side').all().map(r=>[r.side,r.path]);
+  await assert.rejects(api.main([...cmd,free,file],db),/files recheck old.*--independent/);
+  assert.deepEqual(writes(),[]);
+  await assert.rejects(api.main([...cmd,'--independent',free,'Assets/Absent.cs'],db));
+  assert.deepEqual(writes(),[]);
+  const prior=db.read(id);
+  assert.equal(await api.main([...cmd,'--independent',file,free],db),3);
+  const receipt=output.pop();
+  assert.deepEqual(receipt.conflicts[0].skippedSides,['left','right']);
+  assert.match(receipt.conflicts[0].reason,/files recheck old/);
+  assert.deepEqual(writes(),[['left',free],['right',free]]);
+  assert.equal(receipt.changed.length,2);
+  assert.equal(db.sql("SELECT count(*) AS n FROM file_claims WHERE path=?").get(file).n,0);
+  assert.deepEqual(db.read(id),prior);
+  assert.equal(await api.main([...cmd,'--independent',free],db),0);
+  db.releaseWrite(id);
+  await assert.rejects(api.main([...cmd,'--independent',free],db),/held ticket/);
+});
+
 test('direct writers report exact C# files only during their own hold, including a finish during readback',async t=>{
   const {db,api,projects,files}=patchFixture(t);
   noticeReader(t,db,files);
