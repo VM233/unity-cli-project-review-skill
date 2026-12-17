@@ -117,6 +117,8 @@ node $q --project $p files check $role $file
 node $q --project $p files accept $requestId
 # 仅发起者在 split 获得全部确认、完成写入后执行
 node $q --project $p files review $requestId
+# 涉及 C# 旧方法时，在暂存提供方文件前复查调用方
+node $q --project $p files callers $requestId
 # 仍持有写票且确实写过该 C# 文件时，关联已复核分段
 node $q --project $p files written $edit.id $role $file
 # 复核后遇到续期或别处插行，原发起者在暂存前批量重核
@@ -136,6 +138,8 @@ node $q --project $p files recheck $requestId $anotherId
    - 新的 `pending` 分段若仅有其他行改动或原登记续期，发起人和原登记者均可用 `files recheck <请求 id>`。双端可在同一条命令列出两份请求编号。某一份失败时看 `conflicts[].side`、`path`、原 `selection` 和 `reason`，能定位到具体基线行时还会给出 `baseLine`。保留通过项，逐端处理冲突。从原 HEAD 行或锚点重新定位，核对 `checked[].previous`、`selection`、`mapping`。普通待写行须在两边唯一，已落盘的独立修改还须投影为相同 Git 对象。目标、行尾、锚点、文件对象、模式、导入信息或登记身份改变，重叠、已过期、已关闭或旧请求缺少依据时，按 `conflicts` 核对后重新提议。
    - 重核通过仍为 `pending`，保留原编号和截止时间。工作区或登记基线变化时会更新 `revision`，清除本申请原有的部分确认，数量见 `cleared`。所有原登记者须查看新范围，再执行 `files accept <请求 id>`。已经全部接受、尚未 `review` 的阶段仍按下步核验。
 3. 确认只表示协作约定。整文件共同负责时才用 `files share` 并列登记。分段独立负责时保留原申请，持相应写票后再写入。按登记内容逐行替换或增删完整行。保留其他字节、文件开头的编码标记、原行尾和导入信息。新增行沿用相邻的工作区换行，推算独立提交时沿用相邻 HEAD 行的换行。`--existing` 的双方确认后不再改文件。发起者在暂存前执行 `files review`，按 HEAD 和选定行计算独立提交应有的 Git 对象 `expected`，不写入 Git。首次复核前若其他人又修改了文件、基线或导入信息，先检查下列条件，无法证明独立时重新划分。
+   - 删除或替换 C# 行时，`files review` 在登记事务结束后返回 `consumerReview`。分段为 `accepted` 或 `reviewed` 时，也可按 `callerPreview` 只读复查。工具只看获批区段对应的 HEAD 行，在同一 Git 仓库内查找与文件同名类型的单行静态方法声明和单行 `类型.方法` 文本。子模块按自身的 HEAD 核对。别名、实例调用、多行写法和跨仓调用可能漏报，注释和重载可能误报。无匹配、`incomplete` 或 `worktreeChanged` 都不能证明待发版本编译通过。
+   - 比较申请基线 `sectionCommit` 和本次 `head`，再逐个看 `consumers` 的提交、暂存和工作区行号、Git 对象、登记者及关联分段。`sections[].staged` 只说明索引对象等于该分段预计提交的对象。若工作区已迁移而索引仍引用旧方法，先核对原行为和保留的他人改动。调用方能独立兼容旧版时先发调用方，互相依赖时将获准的调用方和提供方放进同一次提交。按实际发布组合编译，跨仓另核父仓消费者与指针。扫描不会替人暂存、授予发布权或放宽复核。
    - 分段已 `accepted`、尚未 `reviewed`，且已无其他有效登记者时，发起者在 `ready`、`held`、`status` 或 `files check` 回执看 `releasedSections`。有归还时的读数才会显示 `atRelease.fileChanged` 和 `indexChanged`。它们分别比较当时的 Git 文件对象与原申请、当时的索引对象与 HEAD。取票不等 Git，未取得读数时显示 `null`。可以在取票前运行 `files recheck <请求 id...>`。
    - 此时 `files recheck` 仅预览。每份申请须有一位已接受的原登记者，且没有别的活动分段。工具检查原 Git 对象、当前文件、文件模式、仓库和导入信息，要求去掉申请人的修改后精确还原当前 HEAD。支持尚未动笔、已按约定改完或用 `--existing` 登记的整行替换及锚点增删。核对 `checked` 中每项的 `base`、`selection`、`applied`、`expected` 与完整余差，确认剩余内容由本人负责后，逐端执行该项的 `adopt` 命令，即 `files adopt <请求 id> <预览摘要> --verified`。
    - 确认时重读并校验同一预览，成功后在一次事务内登记该文件并关闭本人原申请。已有本人的登记和首次观察会保留。存在交叉改动、其他登记者、暂存或未合并的目标文件、脏的 `.meta`、过期或预览后又发生变化时拒绝转换。保留原申请核对 `conflicts`，不要用关闭申请绕过检查。转换不授予写票或发布权，不改 Git 或工作文件。后续按整文件独立登记流程核对并仅提交本人改动。

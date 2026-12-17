@@ -18,7 +18,7 @@ import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,ret
 import {toolActivity,warnToolActivity,warnToolPlans} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
-import {checkPendingFiles,closedSections,fileOverlaps,incomingSections,inspectLines,linePreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
+import {callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,inspectLines,linePreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,testProgressSnapshot,testProgressMessage} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
@@ -99,6 +99,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         (scripts?' Optional before saving a script, use files impact <role> <Tools/file> to see pending and running tickets.':''));
     }
     warnToolActivity(value);
+    const callers=value?.consumerReview??(value?.advisory&&value);
+    if(callers?.consumers?.length)console.error('Check caller versions before staging this split. See consumers and compare HEAD, index and worktree.');
+    if(callers?.status==='incomplete')console.error(callers.reason);
     if(value?.sectionOptions?.length)console.error('Another owner has this file. See sectionOptions to preview or request independent lines. Approval is still required.');
     if(value?.changeReview?.length)console.error('Check changeReview for '+value.changeReview.length+
       ' file difference(s). A claim does not identify the author. Review before editing or staging.');
@@ -1875,7 +1878,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'files impact <role> <Tools/file...> (read-only script dependencies before saving, no Git or Editor calls)\n'+
         'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
         'files claim <role> --tag <task> --lines <selection> <file> [--existing] (request a split only, awaits owners)\n'+
-        'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|separate <section id> | files close <section id> [--reason "short reason"] | files closed [section id] | files recheck <section ids...> | files adopt <accepted id> <preview hash> --verified\n'+
+        'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|callers|separate <section id> | files close <section id> [--reason "short reason"] | files closed [section id] | files recheck <section ids...> | files adopt <accepted id> <preview hash> --verified\n'+
         'Select replacements 12,20-22 or anchored whole-line edits after:12+2,after:90-3 (insert 2, delete 3).\n'+
         'begin both --migration [--idle-listener <role> Assets/...unity] [--repair-root <role> Assets/<private sources>] [--wait]\n'+
         'handoff park <held migration> --verified (owner only, after settled pass)\n'+
@@ -1962,6 +1965,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         print(await (section?sectionCommand:fileCommand)(null,roots,owner,[id,...args]));
         return 0;
       }
+    }
+    if(action==='files'&&id==='callers'){
+      if(args.length!==1)throw Error('Use files callers <section id>.');
+      print(await callerPreview(store??Queue,roots,owner,args[0]));
+      return 0;
     }
     if(action==='files'&&id==='lines'){
       const plan=await inspectLines(roots,args);

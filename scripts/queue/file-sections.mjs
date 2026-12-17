@@ -12,6 +12,7 @@ import {lineChanges} from './verification-inputs.mjs';
 import {oid} from './publication-git.mjs';
 import {anchoredEdits,appliedSelection} from './section-anchors.mjs';
 import {sectionChecks} from './section-mapping.mjs';
+import {hasCallerCheck,scanCallers,selectedMethods} from './section-callers.mjs';
 
 const max=2*1024*1024;
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -246,6 +247,7 @@ function display(item,who){
     (who===requester||owners.some(o=>o.owner===who))?
     {mapping:'proposal',worktree:'unchecked',recheck:pendingProof?'files recheck '+item.id:undefined}:undefined;
   return {...summary,requester,owners,accepted,mine:requester===who,pendingSnapshot,
+    ...(hasCallerCheck(item)&&['accepted','reviewed'].includes(item.state)?{callerPreview:['files','callers',item.id]}:{}),
     awaitingMe:item.state==='pending'&&owners.some(c=>c.owner===who)&&!accepted.includes(who)};
 }
 
@@ -779,7 +781,55 @@ export async function separateSection(db,roots,who,id,lock,read=observe){
     ...(target?.owner===who?{publish:['--separate',id,'--reviewed-shared']}:{})};
 }
 
-export async function sectionCommand(db,roots,who,[action,...args],{read=observe,now=Date.now}={}){
+// Advisory only. Do not keep a database transaction open across Git work,
+// persist references on an agreement, or turn a committed review into a retry.
+export async function callerPreview(store,roots,who,id,{read=observe,scan=scanCallers,now=Date.now,review}={}){
+  function sample(fn){
+    return store?.snapshot?store.snapshot(fn):fn(store);
+  }
+  function lookup(db,at){
+    return db&&sectionList(db,who,at).find(s=>s.id===id);
+  }
+  const item=review??sample(db=>lookup(db,now()));
+  if(!item?.id||!hasCallerCheck(item)||!['accepted','reviewed'].includes(item.state))
+    throw Error('Use files callers <accepted or reviewed C# split id> for a deletion or replacement. Check files recheck if owners changed.');
+  const reference={id,side:item.side,path:item.path,sectionCommit:item.commit,base:item.base,expected:item.expected,
+    advisory:true};
+  let reason='Check the provider Git object, index and metadata with files recheck before staging.';
+  try{
+    const root=roots[item.side],snapshot=await read(root,item.path);
+    checkBase(item,snapshot);
+    const methods=selectedMethods(item,snapshot.original);
+    if(!methods.length)return {...reference,status:'no-selected-static-method',
+      advice:'No supported static method header in the selected HEAD lines. Check other consumers independently.'};
+    reason='Caller scan incomplete. Inspect Git references, staged or unmerged callers and local edits before publishing.';
+    const head=snapshot.commit,version=sha(snapshot.bytes);
+    const report=await scan(root,item,head,methods);
+    reason='Section, provider or HEAD changed. Recheck the section and repeat files callers before staging.';
+    const fresh=await (snapshot.refresh?snapshot.refresh(true):read(root,item.path));
+    checkBase(item,fresh);
+    if(fresh.commit!==head||sha(fresh.bytes)!==version)throw Error();
+    const result=sample(db=>{
+      const at=now(),current=lookup(db,at);
+      if(!current||current.state!==item.state||current.revision!==item.revision||
+        current.version!==item.version||current.expected!==item.expected||current.base!==item.base||
+        current.commit!==item.commit||stringify(current.mapping)!==stringify(item.mapping))throw Error();
+      const linked=report.consumers.length?sectionList(db,who,at,report.consumers.map(c=>({side:item.side,path:c.path}))):[];
+      for(const caller of report.consumers){
+        caller.registrations=contacts(db,item.side,key(caller.path),'',at).map(({owner,tag})=>({owner,tag}));
+        caller.sections=linked.filter(s=>s.id!==id&&key(s.path)===key(caller.path)).map(s=>({
+          id:s.id,state:s.state,requester:s.requester,base:s.base,expected:s.expected,
+          sameBase:!!s.base&&s.base===caller.headBlob,staged:!!s.expected&&s.expected===caller.indexBlob
+        }));
+      }
+      return {...reference,status:'observed',head,worktreeChanged:version!==item.version,...report};
+    });
+    if(result?.id===id)return result;
+  }catch{}
+  return {...reference,status:'incomplete',reason};
+}
+
+export async function sectionCommand(db,roots,who,[action,...args],{read=observe,now=Date.now,scan}={}){
   if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
     throw Error('Coordinate file sections outside Editor jobs.');
   if(action==='separate'){
@@ -868,9 +918,11 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
   const {side,path:file,selection}=original;
   if(directPath(file))return {id,...directEdit(roots,side,file),state:'not-required'};
   const applied=original.anchored&&action==='review'&&!original.existing;
+  let provider;
   const current=await inspectLines(roots,[side,file,applied?appliedSelection(original.mapping):selection,
     ...(applied||original.existing?['--existing']:[])],async(root,path)=>{
       const observed=await read(root,path);
+      provider=observed;
       checkBase(original,observed);
       if(action==='accept'){
         if(sha(observed.bytes)!==original.version)throw Error('Working file changed since proposal. '+
@@ -879,7 +931,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
       return observed;
     });
   const checkOthers=action==='accept'?await checkOtherSections(db,who,current,now,id):null;
-  return db.transaction(()=>{
+  const result=db.transaction(()=>{
     const item=lookup();
     if(item.requester!==original.requester||item.selection!==original.selection||item.version!==original.version||
        item.revision!==original.revision)
@@ -915,6 +967,11 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
     return display(item,who);
   });
+  if(action==='review'&&result.callerPreview){
+    const observed=provider.refresh?async()=>provider:read;
+    result.consumerReview=await callerPreview(db,roots,who,id,{read:observed,scan,now,review:result});
+  }
+  return result;
 }
 
 // Bind only a proposer's opt-in split to its exact projected Git object.
