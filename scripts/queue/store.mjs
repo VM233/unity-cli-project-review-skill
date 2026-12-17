@@ -4,6 +4,7 @@ import {mkdirSync,lstatSync} from 'node:fs';
 import path from 'node:path';
 import {observeUnityDispatch,UnityCliError} from '../unity-cli-client.mjs';
 import {nativeOperation} from './native-operation.mjs';
+import {casePolls} from './case-polls.mjs';
 import {availableBytes,MiB,offlineGrant} from './compile-budget.mjs';
 import {timingView,passTotals} from './compiler-timing.mjs';
 import {recordPublication} from './file-claims.mjs';
@@ -30,6 +31,7 @@ export function listenerWriter(link){
 }
 
 export function createStore(directory,allMask,roots={},presentJobs){
+  const polls=casePolls();
   const protectsPair=guard=>Object.keys(roots).every(side=>
     guard?.versions?.[side]&&guard.files.some(f=>f.side===side&&!f.hashOnly));
   function databasePath(readOnly=false){
@@ -338,6 +340,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS test_case_samples(
           id TEXT NOT NULL,name TEXT NOT NULL,runner TEXT,at REAL,cpu INTEGER,rss INTEGER,available INTEGER,
           offline INTEGER,peers TEXT NOT NULL,PRIMARY KEY(id,name),
+          FOREIGN KEY(id,name) REFERENCES test_cases(id,name) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS test_case_polls(
+          id TEXT NOT NULL,name TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(id,name),
           FOREIGN KEY(id,name) REFERENCES test_cases(id,name) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS test_case_contacts(
@@ -1777,7 +1783,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(pending)db.native(id,token,false);
         pending=false;
       };
-      const operation=nativeOperation(db,id,token,roots,settled);
+      const operation=nativeOperation(db,id,token,roots,settled,polls);
       settled.waitForJob=operation.waitForJob;
       let dispatched=false;
       try{
@@ -1800,5 +1806,5 @@ export function createStore(directory,allMask,roots={},presentJobs){
     try{return db.mine(process.env.UNITY_QUEUE_TICKET).requested==='native';}
     finally{db.close();}
   }
-  return {Queue,nativeJob,nativePending};
+  return {Queue,nativeJob,nativePending,polls};
 }

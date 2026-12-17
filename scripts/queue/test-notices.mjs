@@ -2,6 +2,7 @@
 // contact points, never causality, ownership or permission to edit.
 import {createHash} from 'node:crypto';
 import {availableBytes} from './compile-budget.mjs';
+import {saveCasePolls} from './case-polls.mjs';
 import {validSource,exceptionReader,sourceHint} from './repeated-exceptions.mjs';
 
 const label=name=>typeof name==='string'&&/^[A-Za-z0-9_][\w.-]{0,79}$/.test(name);
@@ -83,7 +84,7 @@ export function recordBoundary(db,id,token,{total,completed}){
   });
 }
 
-export function recordCase(db,id,token,key,passed,stage,total,evidence){
+export function recordCase(db,id,token,key,passed,stage,total,evidence,polls){
   if(!label(key)||typeof passed!=='boolean'||!id||!token)throw Error('Expected an owned case name and boolean verdict.');
   const sample=reportSample();
   db.transaction(()=>{
@@ -104,6 +105,7 @@ export function recordCase(db,id,token,key,passed,stage,total,evidence){
     // the optional report, including any handoff of a paired Editor.
     if(!passed&&evidence&&(row.mask&evidence.mask))
       db.sql('INSERT INTO test_case_stacks VALUES(?,?,?)').run(id,key,JSON.stringify(evidence.stack));
+    if(!passed)saveCasePolls(db,id,key,polls);
     // Invalid or conflicting optional hints never discard a real verdict.
     if(!plan.keys&&!entry.caseProgress&&Number.isSafeInteger(total)&&total>0&&total<=128)
       saveProgress(db,id,{total});

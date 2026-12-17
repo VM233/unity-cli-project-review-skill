@@ -61,7 +61,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const home=process.env.LOCALAPPDATA||os.homedir();
   const key=process.platform==='win32'?primary.toLowerCase():primary;
   const folder=directory??path.join(home,'VMUnityAutomation','EditorQueue',digest(key));
-  const {Queue,nativeJob:dispatchNative,nativePending}=createStore(folder,masks[defaultScope],roots,presentJobs);
+  const {Queue,nativeJob:dispatchNative,nativePending,polls}=createStore(folder,masks[defaultScope],roots,presentJobs);
   Queue.listenerRecoveryEnabled=typeof inspectFailedHost==='function';
   const {nativeJob,take:takeEvidence,clear:clearEvidence}=caseEvidence(dispatchNative,roots,masks);
   const services=createRuntime({roots,masks,names,primary,actions,defaultScope,inspectHost});
@@ -243,18 +243,23 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
   function testBoundary(input,store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF){
     clearEvidence();
-    if(!input||typeof input!=='object')return checkBoundary(input);
+    polls.begin();
+    if(!input||typeof input!=='object'){
+      const result=checkBoundary(input);
+      polls.begin(id);
+      return result;
+    }
     checkBoundary();
     if(!id||!token)throw Error('Test progress requires an active test ticket.');
     const db=store??new Queue();
-    try{recordBoundary(db,id,token,input);}
+    try{recordBoundary(db,id,token,input);polls.begin(id);}
     finally{if(!store)db.close();}
   }
   function reportCase(key,passed,{stage,total,side,firstException}={},store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF){
     const db=store??new Queue();
     try{
       const evidence=takeEvidence(db,id,token,key,passed,side,firstException);
-      recordCase(db,id,token,key,passed,stage,total,evidence);
+      recordCase(db,id,token,key,passed,stage,total,evidence,polls.take(id,passed));
     }
     finally{if(!store)db.close();}
   }

@@ -1,6 +1,7 @@
 // An owner can ask for a smaller, separate run. Never convert evidence
 // from a different load (or an interrupted suite) into a passing result.
 import {caseResults} from './test-notices.mjs';
+import {casePollDetails} from './case-polls.mjs';
 import {forcedWait} from './test-evidence.mjs';
 import {MiB,minimumFree} from './compile-budget.mjs';
 import {validSource} from './repeated-exceptions.mjs';
@@ -258,6 +259,7 @@ function caseMemory(db,id,cases,scopeName){
 export function caseLoad(db,id,binding,keys,scopeName,verificationInfo,partial){
   const row=db.mine(id),entry=db.testEntry(id);
   if(!entry?.casePlan||entry.binding!==binding)throw Error('Expected this project and the original test binding.');
+  const polls=casePollDetails(db,id,scopeName);
   const sampled=db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='test_case_samples'").get();
   const cases=db.sql('SELECT c.name,c.passed,c.observed'+(sampled?',s.runner,s.at,s.cpu,s.rss,s.available,s.offline,s.peers':'')+
     ' FROM test_cases c '+(sampled?'LEFT JOIN test_case_samples s USING(id,name) ':'')+'WHERE c.id=? ORDER BY c.rowid').all(id);
@@ -288,6 +290,7 @@ export function caseLoad(db,id,binding,keys,scopeName,verificationInfo,partial){
     const active=c.peers&&JSON.parse(c.peers).map(([seq,kind,mask,state,preparing])=>
       ({seq,kind,editors:scopeName(mask),state,...(preparing?{preparing:true}:{})}));
     observations.push({key:c.name,passed:!!c.passed,reportedAt:c.observed,retainedInterval:interval(prior,c.observed),
+      ...(polls.has(c.name)?{polling:polls.get(c.name)}:{}),
       sample:active?{availableMiB:mib(c.available),runnerRssMiB:mib(c.rss),recentOfflineGrantMiB:mib(c.offline),active,
         sincePrevious:sameRunner?{elapsedMs:Math.round(c.at-prior.at),
           runnerCpuMs:c.cpu!=null&&prior.cpu!=null&&c.cpu>=prior.cpu?(c.cpu-prior.cpu)/1000:null}:null}:null});

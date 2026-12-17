@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createEditorQueue} from './editor-queue.mjs';
+import {casePolls,saveCasePolls} from './queue/case-polls.mjs';
 import {createUnityCliClient,UnityCliError,nativeJobFailed} from './unity-cli-client.mjs';
 
 const token='test-proof',projectPath=path.resolve('test-project');
@@ -17,7 +18,7 @@ function fixture(t,{armed=true}={}){
   const api=createEditorQueue({projects:{left:projectPath}}),db=new api.Queue(':memory:');
   const id=db.create({kind:'script',mask:1,token,version:null});
   assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,'revision'));
-  if(armed)db.armTest(id,token,null,{casePlan:{entry:'Tools/Test.mjs',keys:['A','B'],cases:{A:[],B:[]}}});
+  if(armed)db.armTest(id,token,null,{binding:api.Queue.projectBinding,casePlan:{entry:'Tools/Test.mjs',keys:['A','B'],cases:{A:[],B:[]}}});
   const client=createUnityCliClient({projectPath,executablePath:'test',commandMode:'oneshot',spawnProcess:assert.fail});
   t.after(()=>{client.close();db.close();});
   const view=()=>api.info(db,db.read(id));
@@ -45,6 +46,74 @@ function fixture(t,{armed=true}={}){
     (await client.automation(command,{runAsJob})).polling;
   return {db,id,api,client,start,run,view,report,output,commands,reads,backend};
 }
+
+test('only failed case load exposes the existing scoped status calls, excluding arguments and other cases',async t=>{
+  const {api,db,id,client,backend,run,start,report,output,commands,reads}=fixture(t);
+  const boundary=()=>api.testBoundary(undefined,db,id,token);
+  const table=()=>db.sql('SELECT data FROM test_case_polls WHERE id=?').all(id);
+  backend.poll=()=>({status:'succeeded',result:42});
+  boundary();
+  await run(async()=>client.poll(await start()));
+  report('A',true);
+  assert.deepEqual(table(),[]);
+  boundary();
+  await run(async()=>client.poll(await start()));
+  boundary(); // Discard a preceding operation with no report.
+  const begin=Date.now();
+  await run(async()=>{
+    const p=await start();
+    for(let i=0;i<67;i++){
+      backend.poll=()=>({status:i===66?'succeeded':'running'});
+      await client.poll(p);
+    }
+  });
+  assert.equal(commands.length,3);
+  assert.equal(reads.length,69);
+  assert.deepEqual(table(),[]);
+  report('B',false);
+  assert.equal(table().length,1);
+  assert.doesNotMatch(table()[0].data,/private-value|original-job|vm_pt_verify|test-work|test-proof/);
+  assert.equal(await api.main(['cases',id,'--load','A','B'],db),0);
+  const [a,b]=output.at(-1).load.observations;
+  assert.equal(a.polling,undefined);
+  assert.equal(b.polling.count,67);
+  assert.equal(b.polling.omitted,3);
+  assert.equal(b.polling.calls.length,64);
+  assert.ok(b.polling.calls.every(c=>c.sentAt>=begin&&c.received&&c.elapsedMs>=0&&c.side==='left'));
+  assert.equal(reads.length,69);
+  assert.equal(commands.length,3);
+});
+
+test('a CLI disconnect stays uncertain and cannot be attributed to the next boundary',async t=>{
+  const {api,db,id,client,backend,run,start,view}=fixture(t);
+  api.testBoundary(undefined,db,id,token);
+  backend.poll=()=>{throw Error('disconnect');};
+  await assert.rejects(run(async()=>client.poll(await start())),/disconnect/);
+  assert.equal(view().nativePending,true);
+  assert.equal(db.sql('SELECT count(*) n FROM test_case_polls').get().n,0);
+});
+
+test('poll evidence has a per-ticket ceiling and never follows a previous interval into a new case',t=>{
+  const {db,id}=fixture(t),polls=casePolls();
+  polls.begin(id);
+  const delayed=polls.start(id,1);
+  polls.begin(id);
+  delayed(true);
+  assert.equal(polls.take(id,false),undefined);
+  polls.begin(id);
+  assert.equal(polls.start('other',1),undefined);
+  for(let n=0;n<64;n++)polls.start(id,1)(true);
+  const sample=polls.take(id,false);
+  for(let n=0;n<128;n++){
+    const key='failed'+n;
+    db.sql('INSERT INTO test_cases VALUES(?,?,?,?,?,?)').run(id,'Tools/Test.mjs',key,0,'[]',Date.now());
+    saveCasePolls(db,id,key,sample);
+  }
+  const {used,kept}=db.sql('SELECT sum(length(data)) used,count(*) kept FROM test_case_polls').get();
+  assert.ok(kept>0&&kept<128);
+  assert.ok(used<=65536&&used+JSON.stringify(sample).length>65536);
+  assert.equal(db.sql('SELECT count(*) n FROM test_cases').get().n,128);
+});
 
 for(const terminal of ['canceled','cancelled','failed','interrupted'])
 test('a confirmed '+terminal+' ends one original operation before an independent case',async t=>{

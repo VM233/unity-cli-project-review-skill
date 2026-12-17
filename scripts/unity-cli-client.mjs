@@ -279,7 +279,13 @@ export class UnityCliClient {
       throw new UnityCliError('invalid_polling_receipt', 'Keep the original published polling command and arguments.');
     const operation = context?.operation;
     operation?.beforePoll(this, polling);
-    const state = await this.command(polling.command, polling.arguments, options);
+    const measure = operation?.timePoll?.();
+    let state;
+    try {
+      state = await this.command(polling.command, polling.arguments, options);
+    } finally {
+      measure?.(state !== undefined);
+    }
     const pendingCleanup = await operation?.observed(this, polling, state);
     if (pendingCleanup) return pendingCleanup;
     // Existing queued scripts check the queue spelling. Preserve the wire

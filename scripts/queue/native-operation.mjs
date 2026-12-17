@@ -63,7 +63,7 @@ function requireRetirement(c,snapshot){
      result.CleanupToken!==c.cleanupToken||result.ResourcesReleased!==true||result.Failure!=null)reject();
 }
 
-export function nativeOperation(db,id,token,roots,settled){
+export function nativeOperation(db,id,token,roots,settled,polls){
   let current,last,limit,automatic=false,nextHeartbeat=0;
   const check=(client,poll)=>{
     const c=current;
@@ -192,5 +192,8 @@ export function nativeOperation(db,id,token,roots,settled){
     if(!current)bind(client,poll);
     return check(client,poll);
   }
-  return {admitted,beforePoll,observed,waitForJob,unresolved:()=>current&&!current.terminal};
+  function timePoll(){
+    if(current&&!current.terminal)return polls?.start(id,current.mask);
+  }
+  return {admitted,beforePoll,timePoll,observed,waitForJob,unresolved:()=>current&&!current.terminal};
 }
