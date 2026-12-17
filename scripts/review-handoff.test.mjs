@@ -419,6 +419,108 @@ test('only a confirmed offer gets bounded credit for a direct review blocker: '+
   assert.equal(row.started,null);
 });
 
+function sectionInbox(t,db){
+  const output=[],errors=[],expires=Date.now()+1200000;
+  t.mock.method(console,'log',msg=>output.push(JSON.parse(msg)));
+  t.mock.method(console,'error',(...parts)=>errors.push(parts.join(' ')));
+  for(const side of roles)
+    db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run(side,name,source,owner,'held',expires);
+  const ask=()=>{
+    for(const side of roles){
+      const item={id:'ask-'+side,side,path:source,requester:'worker',selection:'78,237,244',route:'split',
+        state:'pending',owners:[{owner,tag:'held',seq:null,expires}],accepted:[],expires,pendingSince:Date.now()};
+      db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(item.id,side,name,item.requester,expires,JSON.stringify(item));
+    }
+  };
+  return {output,errors,ask};
+}
+
+for(const stage of ['checkpoint','final','final and repair'])
+test('section wake during '+stage+' does not replay or release either compiler',async t=>{
+  const {db,api,id,next,advance}=fixture(t);
+  assert.ok(db.register(next,token));
+  const {output,ask}=sectionInbox(t,db);
+  const checkpoint=stage==='checkpoint',repair=stage==='final and repair';
+  const cmd=checkpoint?['checkpoint',id]:['finish',id,'compile'];
+  const flags=['--until-request',...(repair?['--until-repair']:[])];
+  const waiting=api.main([...cmd,...flags],db);
+  assert.equal(db.read(id).requested,checkpoint?'checkpoint':'final');
+  assert.equal(db.read(id).state,'finishing');
+  assert.equal(db.db.isTransaction,false);
+  for(const side of roles)db.child(id,process.pid,{side,phase:'compiling'});
+  assert.deepEqual(output,[]);
+  ask();
+  const before=db.list(),compilers=db.compilers(id);
+  assert.equal(await waiting,3);
+  const receipt=output.pop();
+  assert.equal(receipt.waitReason,'section-request');
+  assert.equal(receipt.state,'finishing');
+  assert.deepEqual(receipt.sectionWait,['wait',id,...flags]);
+  assert.deepEqual(receipt.sectionRequests.map(r=>r.side),roles);
+  assert.ok(receipt.sectionRequests.every(r=>r.selection==='78,237,244'));
+  assert.ok(sectionList(db,owner).every(r=>r.state==='pending'));
+  assert.deepEqual(db.list(),before);
+  assert.deepEqual(db.compilers(id),compilers);
+  assert.equal(db.read(next).state,'queued');
+  // Simulate an explicit decision outside the waiter. The original result wins.
+  db.sql("UPDATE file_sections SET body=json_set(body,'$.state','accepted')").run();
+  for(const side of roles)db.child(id,null,{side,phase:'failed'});
+  advance(220000);
+  db.resumeMigration(id,token,{code:1,reason:'fix',output:'original errors'});
+  assert.equal(await api.main(receipt.sectionWait,db),1);
+  const done=output.pop();
+  assert.equal(done.state,'held');
+  assert.equal(done.output,'original errors');
+  assert.equal(done.waitReason,undefined);
+  assert.equal(done.sectionRequests,undefined);
+  assert.deepEqual(done.fileWatch,['files','watch']);
+  assert.equal(done.sectionWait,undefined);
+});
+
+test('section wake covers the held gap, immediate finish and queued verification without exposing the inbox to a peer',async t=>{
+  const {db,api,id,next,advance}=fixture(t);
+  assert.ok(db.register(next,token));
+  const {output,errors,ask}=sectionInbox(t,db);
+  assert.equal(await api.main(['wait',id,'0'],db),1);
+  const held=output.pop();
+  assert.deepEqual(held.fileWatch,['files','watch']);
+  const watch=api.main([...held.fileWatch,'3'],db);
+  assert.equal(output.length,0);
+  ask();advance(220000);
+  assert.equal(await watch,3);
+  assert.equal(output.pop().sectionRequests.length,2);
+  assert.equal(db.read(id).state,'held');
+  assert.equal(await api.main(['finish',id,'compile','--until-repair','--until-request'],db),3);
+  assert.equal(output.pop().waitReason,'section-request');
+  assert.equal(db.read(id).requested,'final');
+  const child=db.create({kind:'script',mask:3,token,version:null,test:true,build:1,allowHost:true,followFinish:true});
+  assert.ok(db.register(child,token));
+  assert.equal(await api.main(['status',child],db),0);
+  const queued=output.pop();
+  assert.deepEqual(queued.sectionWait,['wait',child,'--until-request']);
+  assert.deepEqual(queued.sectionRequests.map(r=>r.pendingMs),[220000,220000]);
+  assert.match(errors.at(-1),/2 pending file requests.*oldest 220s.*files pending/);
+  assert.doesNotMatch(errors.at(-1),/Shared|worker|ask-one/);
+  assert.equal(await api.main(queued.sectionWait,db),3);
+  assert.equal(output.pop().state,'queued');
+  assert.equal(await api.main(['status',next],db),0);
+  const peer=output.pop();
+  assert.equal(peer.sectionRequests,undefined);
+  assert.equal(peer.sectionWait,undefined);
+  assert.equal(peer.fileWatch,undefined);
+});
+
+test('section wake rejects malformed options before a checkpoint or a final request',async t=>{
+  const {db,api,id}=fixture(t);
+  const before=db.read(id);
+  for(const cmd of [['checkpoint',id,'--until-repair'],['checkpoint',id,'--until-request','--until-request'],
+    ['finish',id,'--until-request'],['finish',id,'compile','--until-request','--until-request'],
+    ['finish',id,'compile','--until-request','--submit-verify','both']]){
+    await assert.rejects(api.main(cmd,db),/Use (checkpoint|finish)/);
+    assert.deepEqual(db.read(id),before);
+  }
+});
+
 for(const phase of ['running','finishing'])test('pending file requests can end just the wait during '+phase,async t=>{
   const {db,api,id}=fixture(t);
   db.sql('UPDATE jobs SET state=?,kind=? WHERE id=?').run(phase,phase==='running'?'script':'migration',id);

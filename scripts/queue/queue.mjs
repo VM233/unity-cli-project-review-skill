@@ -11,7 +11,7 @@ import {createRuntime} from './runtime.mjs';
 import {idleMemory} from './idle-memory.mjs';
 import {handoff} from './handoff.mjs';
 import {resolveReview} from './review-resolution.mjs';
-import {reviewView,reviews,watchMine,watchFiles,acknowledge,pendingSections,fileWaits,finishFailure,sectionReminder} from './review-progress.mjs';
+import {reviewView,reviews,watchMine,watchFiles,watchesFiles,acknowledge,pendingSections,fileWaits,finishFailure,sectionReminder} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor} from './file-claims.mjs';
@@ -250,6 +250,21 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
   function requestsForMe(db,mask=masks[defaultScope]){
     return pendingSections(db,owner,roles.filter(role=>masks[role]&mask));
+  }
+  // Put the inbox and the correct continuation before a potentially large
+  // compiler result. Only read active registrations when returning to a caller.
+  function printTicket(db,ticket,{untilRepair,throughReview}={}){
+    if(!ticket.mine)return print(ticket);
+    const {id,state,sectionRequests,waitReason}=ticket;
+    let fileWatch,sectionWait;
+    if(!terminal(state)&&!['ready','review'].includes(state)&&!ticket.entryReview&&
+       (sectionRequests?.length||watchesFiles(db,owner,roles,Date.now()))){
+      if(state==='held')fileWatch=['files','watch'];
+      else sectionWait=['wait',id,'--until-request',...(untilRepair?['--until-repair']:[]),
+        ...(throughReview?['--through-review']:[])];
+    }
+    print({id,state,waitReason,fileWatch,sectionWait,sectionRequests,...ticket});
+    if(sectionRequests?.length&&waitReason!=='section-request')console.error(sectionReminder(sectionRequests));
   }
   // Do not hold a database snapshot across terminal I/O or append private
   // requests to anyone's progress row. No extra scheduler or Git scan.
@@ -1627,18 +1642,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             const set=c.diagnostics?.locations;
             if(set)c.diagnostics.locations=errorReceipt(db,id,[c.side,'--pass',String(set.pass)]);
           }
-          print({...summary,...result});
+          printTicket(db,{...summary,...result});
         }
         return row.code??0;
       }
       const repairs=summary.repairs??summary.after?.repairs;
       const repairReason=untilRepair&&repairWaitReason(repairs);
       if(repairReason){
-        print({...summary,waitReason:repairReason});
+        printTicket(db,{...summary,waitReason:repairReason},{untilRepair,throughReview});
         return 3;
       }
       if(untilRequest&&summary.sectionRequests?.length){
-        print({...summary,waitReason:'section-request'});
+        printTicket(db,{...summary,waitReason:'section-request'},{untilRepair,throughReview});
         return 3;
       }
       const review=summary.blockingReview;
@@ -1647,7 +1662,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         console.error('Waiting through review. Do not preempt the holder.',JSON.stringify(review));
       reviewNotice=update;
       if(Date.now()>=until||!throughReview&&summary.blockingState==='review'){
-        print(summary);
+        printTicket(db,summary,{untilRepair,throughReview});
         return 3; // the ticket remains valid, including when the waiting conversation closes
       }
       for(const c of summary.compilers){
@@ -1758,7 +1773,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'plan patch [scope] (read-only local listener history, no patch body or Editor probe)\n'+
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
-        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> | finish <id> [compile] | refresh [scope] | manual [scope] | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-repair] | cancel <id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
+        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] | finish <id> [compile [--until-request] [--until-repair]] | refresh [scope] | manual [scope] | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-repair] | cancel <id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
       return 0;
     }
     if(action==='memory'&&(!id||id==='status')&&!args.length){
@@ -2090,7 +2105,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const summary=info(db,db.read(ticket));
           warnRisks(summary.playRisks);
           warnPatchListeners(summary.patchListeners);
-          print(summary);
+          printTicket(db,summary);
           break;
         }
         case 'manual':
@@ -2137,16 +2152,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           break;
         }
         case 'checkpoint':
-          if(args.length)throw Error('Use checkpoint <migration id>.');
+          if(args.length&&!(args.length===1&&args[0]==='--until-request'))
+            throw Error('Use checkpoint <migration id> [--until-request].');
           db.requestMigration(id,'checkpoint');
-          return await wait(db,id,waitSeconds);
-        case 'finish':
-          if(args.length===2&&args[0]==='compile'&&args[1]==='--until-repair'){
-            const parent=db.mine(id);
-            if(parent.kind!=='migration'||parent.mask!==3)throw Error('Use --until-repair for paired migrations.');
-            db.requestMigration(id,'final');
-            return await wait(db,id,waitSeconds,{untilRepair:true});
-          }
+          return await wait(db,id,waitSeconds,{untilRequest:args.length===1});
+        case 'finish':{
+          // The combined form returns a new ticket immediately. Preserve
+          // every script argument, including tokens that look like wait flags.
           if(args[0]==='compile'&&args[1]==='--submit-verify'){
             const verify=args.slice(2);
             // Use the ordinary verify payload in the worker. The parent is
@@ -2156,26 +2168,35 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             const ticket=await enqueue(db,'verify',verify,id);
             const summary=info(db,db.mine(ticket));
             warnRisks(summary.playRisks);
-            print(summary);
+            printTicket(db,summary);
             break;
           }
-          if(args.length&&!(args.length===1&&args[0]==='compile'))throw Error('Use finish <id> [compile [--submit-verify <scope> [--follow-latest] <test>]].');
-          if(db.mine(id).kind==='migration'){
-            if(!args.length)throw Error('Migration requires finish <id> compile.');
+          const compile=args[0]==='compile';
+          const flags=compile?args.slice(1):args;
+          if(!compile&&flags.length||flags.some(f=>!['--until-request','--until-repair'].includes(f))||
+            new Set(flags).size!==flags.length)
+            throw Error('Use finish <id> [compile [--until-request] [--until-repair]] or finish <id> compile --submit-verify <scope> [--follow-latest] <test>.');
+          const parent=db.mine(id);
+          const options={untilRequest:flags.includes('--until-request'),untilRepair:flags.includes('--until-repair')};
+          if(options.untilRepair&&(parent.kind!=='migration'||parent.mask!==3))
+            throw Error('Use --until-repair for paired migrations.');
+          if(parent.kind==='migration'){
+            if(!compile)throw Error('Migration requires finish <id> compile.');
             db.requestMigration(id,'final');
-            return await wait(db,id,waitSeconds);
+            return await wait(db,id,waitSeconds,options);
           }
-          if(db.mine(id).kind==='write'){
+          if(parent.kind==='write'){
             // Release first. Two writers requesting compilation must never wait
             // on one another while either still owns a partial batch.
             const mask=db.releaseWrite(id);
-            if(!args.length){print(info(db,db.read(id)));break;}
+            if(!compile){print(info(db,db.read(id)));break;}
             const side=Object.keys(masks).find(name=>masks[name]===mask);
             const ticket=await enqueue(db,'compile',[side]);
-            return await wait(db,ticket,waitSeconds);
+            return await wait(db,ticket,waitSeconds,options);
           }
-          db.finishEdit(id,args[0]==='compile');
-          return await wait(db,id,waitSeconds);
+          db.finishEdit(id,compile);
+          return await wait(db,id,waitSeconds,options);
+        }
         case 'status':{
           const detail=id&&id!=='--recent'?info(db,db.read(id)):undefined;
           const requests=detail?.mine?detail.sectionRequests:requestsForMe(db);
@@ -2184,7 +2205,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           warnTests(inbox);
           warnRisks(detail?.playRisks);
           warnPatchListeners(detail?.patchListeners);
-          if(detail){print(detail);break;}
+          if(detail){printTicket(db,detail);break;}
           warnNotices(notices(db)?.filter(n=>n.mine||n.compiledByMe));
           warnStartups(recentStartups(db,roles,masks));
           const progress=testProgressSnapshot(db);

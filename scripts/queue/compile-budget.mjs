@@ -15,7 +15,8 @@ export function memoryBudget(pressure){
   const parallel=Math.max(minimumFree,(pressure?.floorMiB??0)*MiB);
   const recovery=Math.max(recoveredFree,parallel);
   const reason=pressure?pressureLabel+' #'+pressure.seq+' ('+pressure.minimumMiB+' MiB low). Parallel floor '+
-    parallel/MiB+' MiB. Recheck for '+recovery/MiB+' MiB across three 2-second samples.':memoryReason;
+    parallel/MiB+' MiB'+(pressure.cappedFromMiB?' (capped from '+pressure.cappedFromMiB+' MiB)':'')+
+    '. Recheck for '+recovery/MiB+' MiB across three 2-second samples.':memoryReason;
   return {parallel,recovery,reason};
 }
 
@@ -47,8 +48,9 @@ function pairedLow(rows,field,now){
     Math.abs(lows[0].minimumAt-lows[1].minimumAt)>4000)return;
   const minimumMiB=Math.min(...lows.map(m=>m.minimumMiB));
   const dropMiB=launch.dispatchMiB-minimumMiB;
-  return {seq:rows[0].seq,pass:field,dispatchMiB:launch.dispatchMiB,minimumMiB,dropMiB,
-    floorMiB:Math.min(2*minimumFree/MiB,dropMiB+reserveMiB),expiresAt};
+  const estimate=dropMiB+reserveMiB,floorMiB=Math.min(2*minimumFree/MiB,estimate);
+  return {seq:rows[0].seq,pass:field,dispatchMiB:launch.dispatchMiB,minimumMiB,dropMiB,floorMiB,
+    ...(floorMiB<estimate?{cappedFromMiB:estimate}:{}),expiresAt};
 }
 
 // One bounded read of this queue's terminal pairs. No new state or polling.

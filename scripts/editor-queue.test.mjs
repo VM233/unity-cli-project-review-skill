@@ -4847,6 +4847,28 @@ test('reload pressure uses verified concurrent pairs, local roles, bounded histo
   assert.equal(recentReloadPressure(db,roles,now),undefined);
 });
 
+test('reload pressure reports an estimate above the cap and defers a repeated near-cap launch',async t=>{
+  const {db,id,run,started,left,right}=harness(t,{resources:{...enough,free:8119*MiB}});
+  const seq=recordReloadPair(db,Date.now(),{change(t,side){
+    t.admission.availableMiB=8098;
+    if(side==='right')t.admission.dispatchMiB=8119;
+    t.physicalMemory.minimumMiB=side==='right'?608:572;
+  }});
+  const work=run();await flush();
+  assert.deepEqual(started,['left']);
+  assert.match(db.compilers(id)[1].reason,/8192 MiB \(capped from 8571 MiB\)/);
+  const {admission}=db.compilers(id)[0].timing;
+  assert.equal(admission.reloadPressure.seq,seq);
+  assert.equal(admission.reloadPressure.dropMiB,7547);
+  assert.equal(admission.parallelFloorMiB,8192);
+  assert.equal(admission.recoveryFloorMiB,8192);
+  assert.match(compilerDurations({admission}),/low=572MiB capped-from=8571MiB/);
+  left.resolve(good);await flush();
+  assert.deepEqual(started,['left','right']);
+  right.resolve(good);await work;
+  assert.equal(db.read(id).state,'succeeded');
+});
+
 test('reload pressure ignores non-overlap, a single low, incomplete and mismatched passes',t=>{
   const {db}=fixture(t,true),now=Date.now();
   for(const change of [

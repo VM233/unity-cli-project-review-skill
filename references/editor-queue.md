@@ -113,10 +113,12 @@ node $q --project $p files recheck $requestId $anotherId
 
 1. 等行替换走 `route=split` 时，`mapping` 显示基线行 `baseLine`。默认只提议尚未改动的行，`--existing` 要求选定行都在等行数的替换区间内。未跟踪或无法对齐时，普通行号请求可走 `route=owner`，由唯一的其他登记者处理请求并负责文件和 `.meta` 的提交。未跟踪文件不能拆成两个首次提交。索引与 HEAD 不一致时保留暂存，查看 `publish status`，由暂存者处理提交或合并冲突。即便索引内容恰与申请时的工作区一致，也要等此文件的 Git 基线确定。文件对象、模式、导入信息和约定范围都没变时，已确认的分段可重试 `files review <id>`。若对方已提交该文件，先核对新 HEAD 与工作区的剩余差异，确认需要重新划分后关闭本人的旧申请，用 `files lines <角色> <路径> <当前行号> --existing` 核对已落盘的独立改动，再用 `files claim <角色> --tag <任务> --lines <当前行号> <路径> --existing` 重提并取得确认。
    - 整行增删须得到 `route=split`、`anchored=true`。逐处核对 `after`、`baseAfter`、`insert` 和 `remove`。每侧使用三行上下文，靠近文件边缘时连同边界核对。两侧必须分别唯一对应，间隔至少保留三行。未落盘的删除目标必须与 HEAD 一致。登记重叠、其他改动占用上下文、重复区段、超出范围或基线不明时拒绝，不自动转成整文件交接。可重新划分区段，确需交回原作者时先协调。
-2. 发起者用短任务名说明意图。原登记者在 `files`、`files check` 查 `sections`。用 `files pending` 只读查看需要本人确认的请求。登记后要长时间在票外工作时，可在本对话另起只读命令 `files watch [秒数]`，与准备工作并行。连续提交多张票时用 [`reviews watch --mine`](#定位复核阻塞与本地提醒) 同时等本人所有票和申请。单票用 `wait <id> [秒数] --until-request`，有待确认申请时提前结束本次等待，退出码为 3，`waitReason=section-request`。原票继续执行，查看申请后用原 ID 接着等。接受前核对工作文件、原差异、任务名和拟提交范围。所有其他有效登记者都接受才进入 `accepted`。交回原登记者的请求进入 `assigned`，发起者不能代提。因协作需要等待时先在票外准备，禁止持有发布权等回复。
+2. 发起者用短任务名说明意图。原登记者在 `files`、`files check` 查 `sections`。用 `files pending` 只读查看需要本人确认的请求。登记后要长时间在票外工作时，可在本对话另起只读命令 `files watch [秒数]`，与准备工作并行。连续提交多张票时用 [`reviews watch --mine`](#定位复核阻塞与本地提醒) 同时等本人所有票和申请。单票用 `wait <id> [秒数] --until-request`，有待确认申请时提前结束本次等待，退出码为 3，`waitReason=section-request`。原票继续执行，查看申请后按 `sectionWait` 用原 ID 接着等。接受前核对工作文件、原差异、任务名和拟提交范围。所有其他有效登记者都接受才进入 `accepted`。交回原登记者的请求进入 `assigned`，发起者不能代提。因协作需要等待时先在票外准备，禁止持有发布权等回复。
+   - `checkpoint <迁移票 id> --until-request` 和 `finish <id> compile --until-request` 先提交操作，有申请时只结束本地等待。仍处于 `finishing` 时禁止直写，回复申请不移交 Editor。查看 `sectionRequests`，处理后执行回执中的 `sectionWait`，不要重发检查点或最终编译。普通写票归还后编译使用新票 ID。双端迁移最终编译可同时加 `--until-repair`。修复许可先提示，待审申请仍一并列出。若原票已回到 `held` 或结束，保留真实结果和退出码。
+   - `finish … compile --submit-verify` 本身立即交回新验证票，按回执 `sectionWait` 等待。不要把等待选项加到测试参数中。本人仍有文件登记时，`held` 回执会给出 `fileWatch`。在检查点之间处理编译错误时，用这条只读命令并行接收新申请。只在下一次命令开始时检查，可能错过这段时间。
    - `files watch` 每秒只读一次本人有效的文件登记和待确认请求，不要求有活跃的 Editor 票。默认等待一小时，可指定 0 到 86400 秒。收到请求时返回 3 和 `waitReason=section-request`，超时返回 3 和 `timeout`。没有登记或登记已全部释放、过期时返回 0 和 `idle`。直接编辑的路径不计入。处理后仍需等其他申请时重新运行。该命令不联系 Editor、不续期、不自动接受，也不会跨对话发送消息。
    - `sectionRequests` 显示待本人确认的申请。按 `inspect` 给出的参数检查工作区。`pendingMs` 从本次提议或实际修订起算，满五分钟标记 `longPending`。原文和登记不变的复查不重置时间，旧请求缺少时间时为 `null`。`waitingBehindYou` 只列发起者被本人直接挡住的票号和阻塞票号，无法据此认定写入范围。普通 `status` 和 `status --recent` 在本人的一条记录上附完整申请列表，查询其他人的票时只在本地标准错误流提醒。持续 `wait` 会在新申请、修订、满五分钟或直接阻塞关系改变时提醒，同一状态约每分钟再提醒一次。
-   - 长脚本期间，`wait` 和 `run` 的进度行、`holds`、`reviews`、`cases <id>` 与 `notices --tests` 的标准错误流也会提示本人待确认的总数和已满五分钟的数量。跨端统计，进度行不列文件名或双方身份。用 `files pending` 查看详情。`run` 输出长脚本结果后仍有申请时再次提示数量。终端若收起标准错误流，用 `submit` 后接 `wait <id> --until-request`，或另起只读命令 `reviews watch --mine`。只读提醒不代批、不唤醒离线对话。
+   - 长脚本期间，`wait` 和 `run` 的进度行、`holds`、`reviews`、`cases <id>` 与 `notices --tests` 的标准错误流也会提示本人待确认的总数、最早一条已知的等待秒数和已满五分钟的数量。跨端统计，进度行不列文件名或双方身份。用 `files pending` 查看详情。`run` 输出长脚本结果后仍有申请时再次提示数量。终端若收起标准错误流，用 `submit` 后接 `wait <id> --until-request`，或另起只读命令 `reviews watch --mine`。只读提醒不代批、不唤醒离线对话。
    - `mapping[].changed` 只描述提议时该行与 Git 基线的差异。参与者用 `files check` 查看 `pendingSnapshot.worktree` 的当前文件摘要比对结果。取值为 `same`、`file-changed`、`metadata-changed` 或 `unknown`，其他入口未读取文件时为 `unchecked`。这次只读检查最多读取 16 MiB，不确认 Git 基线或代替接受。
    - 新的 `pending` 分段若仅有其他行改动或原登记续期，发起人和原登记者均可用 `files recheck <请求 id>`。双端可在同一条命令列出两份请求编号。某一份失败时看 `conflicts[].side`、`path`、原 `selection` 和 `reason`，能定位到具体基线行时还会给出 `baseLine`。保留通过项，逐端处理冲突。从原 HEAD 行或锚点重新定位，核对 `checked[].previous`、`selection`、`mapping`。普通待写行须在两边唯一，已落盘的独立修改还须投影为相同 Git 对象。目标、行尾、锚点、文件对象、模式、导入信息或登记身份改变，重叠、已过期、已关闭或旧请求缺少依据时，按 `conflicts` 核对后重新提议。
    - 重核通过仍为 `pending`，保留原编号和截止时间。工作区或登记基线变化时会更新 `revision`，清除本申请原有的部分确认，数量见 `cleared`。所有原登记者须查看新范围，再执行 `files accept <请求 id>`。已经全部接受、尚未 `review` 的阶段仍按下步核验。
@@ -286,7 +288,7 @@ node $q --project $p wait $test.id
 
 独占和迁移默认遇忙即返回。希望排队时用 `begin both --migration --wait` 或 `begin --exclusive --wait`。到号的 `ready` 只保留 60 秒，原对话须在期内执行 `take <id>` 并确认已变为 `held` 后才能动笔。无人领取会自动取消，无需其他对话解锁。
 
-分析和准备先在票外完成。需要先删除旧接口、用编译器定位调用者、再迁移时，先确认手动刷新，使用 `begin --migration`。涉及多端显式选 `begin both --migration`。只在拿到 held 后删除旧入口，立即执行 `checkpoint <id>`。它在原票中编译每个目标并保留结果，预期的编译错误会返回非零，状态仍为 held。等待时可用 [errors 按端和轮次读取编译错误位置](#读取各轮编译错误位置)，在可导入目录外准备修改。检查点期间必须等本票重新回到 `held` 并核对 `output` 后才能落盘。迁完消费者再 `finish <id> compile`。最后一次编译失败仍保留票，修复后再次 finish。成功才归还。
+分析和准备先在票外完成。需要先删除旧接口、用编译器定位调用者、再迁移时，先确认手动刷新，使用 `begin --migration`。涉及多端显式选 `begin both --migration`。只在拿到 held 后删除旧入口，立即执行 `checkpoint <id>`，有文件登记时加 [`--until-request`](#同文件分段与交接)。它在原票中编译每个目标并保留结果，预期的编译错误会返回非零，状态仍为 held。等待时可用 [errors 按端和轮次读取编译错误位置](#读取各轮编译错误位置)，在可导入目录外准备修改。检查点期间必须等本票重新回到 `held` 并核对 `output` 后才能落盘。迁完消费者再 `finish <id> compile`。最后一次编译失败仍保留票，修复后再次 finish。成功才归还。
 
 两次编译间保护的是同一 checkout 的未完成版本，不能让其他刷新、测试或独占修改采用它。此时仍接受其他对话的独立源码写入，不占用其他项目或无关的 Editor。编译前才暂停新增写入并等已开批次归还。不要持票做长时间调研。迁移中断时先查原票、修复并核实版本，不能直接放行中间版本。
 
@@ -629,7 +631,7 @@ C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复
 
 同组双端近期并行重载时若曾严重缺内存，队列会暂时提高第二端的并行门槛。每次双端编译准入只读最近 4 小时内最多 8 张成功的双端编译票，检查各票最后一轮和保留的前一轮。只采纳两条编译命令有重叠、两端都已成功核验且都有域重载耗时的记录。两端各有至少 3 个物理内存样本，至少一半低于 4 GiB。两端最低值都须低于 1 GiB，时刻相差不超过 4 秒，并且都在两条命令退出后、任一端首次核验完成前。
 
-用第二端派发时的可用余量减去两端记录中较低的系统余量，再留 1 GiB。取合格记录中的最高门槛，限制在 4 至 8 GiB。恢复门槛取 5 GiB 与并行门槛中的较大值。记录从较早核验完成时起最多有效 4 小时。没有合格记录时恢复默认值。单端、强制串行及同票未改端增量复查沿用原规则。这个估算受其他进程影响，无法由此推算 Unity 独占内存。
+用第二端派发时的可用余量减去两端记录中较低的系统余量，再留 1 GiB。取合格记录中的最高门槛，限制在 4 至 8 GiB。估算超过上限时，`reloadPressure.cappedFromMiB` 和 `wait` 的 `capped-from` 显示限制前的估算值，实际并行门槛仍为 8 GiB，此时可能留不够 1 GiB。恢复门槛取 5 GiB 与并行门槛中的较大值。记录从较早核验完成时起最多有效 4 小时。没有合格记录时恢复默认值。单端、强制串行及同票未改端增量复查沿用原规则。这个估算受其他进程影响，无法由此推算 Unity 独占内存。
 
 双端回执 `compilers[].timing.admission` 记录派发模式、初始余量、最低值、派发耗时及本轮并行和恢复门槛 `parallelFloorMiB`、`recoveryFloorMiB`。后发端另有派发余量和复查样本数。余量已扣同组近期离线启动估算量，最低值仅覆盖派发前的采样点。若采用历史记录，`reloadPressure` 给出票号、轮次、第二端派发余量、系统最低值、估算降幅及到期时刻。`wait` 显示 `parallel-floor` 和对应的 `pressure`。等待后重读基线可见 `baselineRefreshed` 或下文的 `preflight.expired`。
 

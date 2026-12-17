@@ -47,8 +47,14 @@ const requestAge=(since,now)=>Number.isSafeInteger(since)?Math.max(0,now-since):
 // progress private even when stderr is merged into the terminal transcript.
 export function sectionReminder(items,now=Date.now()){
   if(!items?.length)return '';
-  const long=items.filter(r=>requestAge(r.pendingSince,now)>=delay).length;
+  let oldest=0,long=0;
+  for(const item of items){
+    const ms=requestAge(item.pendingSince,now);
+    if(ms>=delay)long++;
+    if(ms>oldest)oldest=ms;
+  }
   return items.length+' pending file request'+(items.length===1?'':'s')+
+    (oldest>=1000?' (oldest '+Math.floor(oldest/1000)+'s)':'')+
     (long?' ('+long+' waiting at least 5 min)':'')+'. Inspect with files pending.';
 }
 
@@ -76,7 +82,7 @@ export function pendingSections(db,who,sides,now=Date.now()){
 
 // File registrations can outlive a whole series of tests. Never hold a
 // snapshot, start an Editor or renew the registration while waiting.
-function watchesFiles(db,who,sides,now){
+export function watchesFiles(db,who,sides,now){
   if(!has(db,'file_claims'))return false;
   for(const row of db.sql('SELECT side,path FROM file_claims WHERE owner=? AND expires>?').iterate(who,now))
     if(sides.includes(row.side)&&!directPath(row.path))return true;

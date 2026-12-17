@@ -66,6 +66,7 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
       (admission.peer?' dispatch='+admission.dispatchMiB+'MiB':'')+
       (admission.parallelFloorMiB?' parallel-floor='+admission.parallelFloorMiB+'MiB':'')+
       (admission.reloadPressure?' pressure=#'+admission.reloadPressure.seq+' low='+admission.reloadPressure.minimumMiB+'MiB':'')+
+      (admission.reloadPressure?.cappedFromMiB?' capped-from='+admission.reloadPressure.cappedFromMiB+'MiB':'')+
       (admission.baselineRefreshed?' baseline-refreshed':'')+
       (admission.duringPeerConfirmation?' during-peer-confirmation':'')+
       (admission.reloadWait?' reload-wait='+seconds(admission.reloadWait.ms)+'/'+admission.reloadWait.end:'')+
