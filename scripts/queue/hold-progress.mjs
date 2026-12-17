@@ -1,5 +1,7 @@
 // A worker polling its own ticket is not evidence of user activity.
 // A report describes only what the owner said at that time.
+import {nativeView} from './native-operation.mjs';
+
 export const holdLimit=30*60*1000;
 const longHold=5*60*1000;
 
@@ -144,8 +146,9 @@ export function testProgressSnapshot(db){
     // runner has exited, that restoration succeeded, or that the test passed.
     const stage=row.exited?'script-exited':!known||!completed?'armed':
       total===completed?'cases-reported':'reporting-cases';
+    const native=row.native&&nativeView(db,row.id);
     progress.set(row.id,{
-      stage,completed:known?completed:null,total,...(row.native?{nativePending:true}:{}),
+      stage,completed:known?completed:null,total,...(row.native?{nativePending:true}:{}),...(native?{native}:{}),
       lastProgressAt:known&&completed>0&&Number.isSafeInteger(at)&&at>0&&at<=8640000000000000?at:null
     });
   }
@@ -154,9 +157,11 @@ export function testProgressSnapshot(db){
 
 export function testProgressMessage(seq,progress){
   if(!progress)return '';
-  const {completed,total,lastProgressAt,stage}=progress;
+  const {completed,total,lastProgressAt,stage,native}=progress;
+  const job=native&&['native='+native.status,'last-step='+new Date(native.progressed).toISOString(),
+    native.cancellation&&'cancel='+native.cancellation,native.deadline&&'until='+new Date(native.deadline).toISOString()].filter(Boolean).join(' ');
   return ['#'+seq,stage,completed==null?'case progress unknown':'cases='+completed+'/'+(total??'?'),
-    lastProgressAt?'last-progress='+new Date(lastProgressAt).toISOString():''].filter(Boolean).join(' ');
+    lastProgressAt?'last-progress='+new Date(lastProgressAt).toISOString():'',job].filter(Boolean).join(' ');
 }
 
 // Read the actual scheduler decision, including eligible single-side work

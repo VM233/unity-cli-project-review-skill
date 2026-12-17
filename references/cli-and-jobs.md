@@ -57,6 +57,7 @@ Windows 的原生子进程命令行仍有长度上限，即使外层使用 NDJSO
 - 长操作取得 `jobId`、类型、poll route 和 capability 后，先把 capability 存在项目私有临时检查点中，不放进 Git 或公开报告。
 - 某些任务首次 authorized poll 才从 queued 获准运行；取得 receipt 后立即按当前 contract 轮询原任务。
 - reload、连接暂时中断、日志停止或 CLI 超时都不等于 Job 失败。恢复当前官方连接后继续原 ID/capability；不能创建替代任务或换传输。
+- 原任务轮询以 `succeeded`、`failed`、`canceled`、`interrupted` 为终态，也识别 `cancelled`。共享客户端在队列的 `nativeJob` 内为既有脚本将 `canceled` 映射为 `cancelled`，保留 `nativeStatus` 原值。独立调用收到原值。两者都可用 `nativeJobFailed(status)` 识别非成功终态。取消应答不能代替原轮询。见[限时等待与取消](editor-queue.md#原生任务的限时等待与取消)。
 - 以 terminal status 和任务自己的 completion evidence 为准。失败、取消、中断分别报告；不靠固定 sleep、进程存活或日志尾部推断完成。
 - 取消和清理使用同一个 owner 公布的正式 route。临时资源在成功、失败、取消、reload 和退出时成对闭合，验证 finally 后读回无残留。
 

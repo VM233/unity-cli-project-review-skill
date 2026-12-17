@@ -242,6 +242,7 @@ node $q --project $p progress $edit.id reviewing
 ```
 
 - 测试行看 `testProgress`。运行票的 `status <id>` 也有此字段，直接等待它的票看 `blockingTest` 和 `blockedBySeq`。`wait <本人票 id>` 在进度变化时向标准错误流提示，例如 `#42 reporting-cases cases=12/20 last-progress=…`。只显示汇总，不展开用例名、单项判定、路径、参数或文件登记。双端测试提前归还一端后，只有仍被该票阻塞的等待者继续看到它的进度。
+- `testProgress.native` 和 `blockingTest.native` 显示持久任务的匿名状态、开始时间 `started`、最近读数 `observed` 和最近变化 `progressed`，时间为 Unix 毫秒。状态、阶段文本或进度值变化会立即更新。相同读数每五秒至多记一次。持续可读且没有变化时，先查原任务的执行条件。仅凭等待时长不能认定任务卡死。详见[原生任务的限时等待与取消](#原生任务的限时等待与取消)。
 - `testProgress.stage` 区分已允许派工但尚无分项进度的 `armed`、已有分项进度的 `reporting-cases`、声明数量已报齐的 `cases-reported` 和已读到脚本退出码的 `script-exited`。原生任务仍待确认时另有 `nativePending=true`。进度不改变 `testStage` 的派工记录。报齐不代表通过、恢复完成或已交还 Editor。
 - `completed` 统计已收到的分项终态，含成功和失败。`total` 取本次完整选择或脚本明确提供的总数。缺少总数、出现清单外用例或完成数超出声明时显示 `null`，等待提示用 `?`。没有分项登记和进度报告时完成数也未知。`lastProgressAt` 是最近一次收到新进度的 UTC 毫秒时间戳，无记录时为 `null`。日志更新、反复检查边界或查询状态都不刷新它。
 - `stage=armed` 表示已登记派工，`script-exited` 表示脚本已退出，队列仍在核验或恢复。完成数达到总数不能证明验证通过或 Editor 已归还。长时间没有新回执也不能据此认定脚本挂起。进度不改变顺位、超时、失败判定或交接条件。
@@ -594,6 +595,30 @@ C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复
 - `before-test` 命中明确的 Burst 编译错误时保留 C# 结果，票为 `failed`，脚本保持 `not-armed`。较早加载域的错误不沿用。缺少可靠日志时标为 `unavailable`，不据此判定 Burst 通过或失败。
 - 已绑定日志时，通用 CLI 客户端在发起新 Play 前检查增量。一个 Play 内连续跑多项的 Node 脚本，在上一项原生任务已终结、下一项开始前调用 `editorQueue.testBoundary()`，放在单项捕获之外。遇到 `burst_compile_error` 退出余下用例，仍在 `finally` 按原票收尾。不要将检查放在轮询、退出或恢复操作里。未接入该调用的脚本在同一次 Play 内不会自动逐项中止。
 - 队列在提前归还该端或整票恢复时独立核对 `during-test` 区间，每端最多 64 MiB。命中错误或已绑定的证据轮转、截断、超限时，脚本即使返回零也不能通过。版本漂移和原生结果不明仍分别保留 `stale` 和 `review`。没有观察到日志错误不能替代实际运行验收。
+
+### 原生任务的限时等待与取消
+
+1. 原持票人在外层运行 `status <票 id>`。只有本人正在执行的测试通过共享客户端新提交了显式 `runAsJob: true` 的 `vm_pt_*` 工作项，确认了项目、凭据和原任务身份，且仍在排队或运行，才会提供 `nativeOperation.cancel`。核对私有回执与当前用例，确认可以取消后，照该数组使用同一队列入口执行 `cancel-native <票 id> <操作 id>`。不得把旧操作 id 换成下一项。
+2. 请求只登记在原票。执行脚本下次核对同一非终态快照时，使用原凭据调用一次 `vm_auto_jobs_cancel`（`jobs/cancel`）。`cancellation` 的 `requested`、`sent`、`unconfirmed` 分别表示待处理、已尝试和回包未确认。任何一个都不足以归还 Editor。断线不重发，只轮询原 `vm_job_status`。已有任务先完成时，以原任务的实际终态和完成证据为准。
+3. 如已进入 `review`，由原持票人读 `review.nativeRecovery` 和原私有回执。旧脚本、接续存量回执、Play 和监听切换不会获得新取消入口。仅在本人确认原工作仍可取消、此前未发送取消时，才可按原项目正式契约调用 `vm_auto_jobs_cancel`，传原 `jobId`、`jobType` 和 `jobAccessToken`。重读原轮询，核实原进程结束、清理完成、本人启动的 Play 已恢复且他人的监听未受影响，再按原票 `resolve <票 id> --verified` 失败收尾。身份或终态不明时保留隔离。
+
+新脚本可以在 `nativeJob` 内使用限时等待。先把带完整轮询参数的回执写到受保护的本机临时目录。以下仅示意允许取消的独立项目测试，保存函数由调用方提供。
+
+```js
+const result = await nativeJob(async settled => {
+  const receipt = await client.automation(tool, { ...args, runAsJob: true })
+  if (!receipt.polling) return receipt.result
+  await savePrivateReceipt(receipt)
+  const job = await settled.waitForJob(client, receipt.polling, {
+    timeoutMs: 420000, cancelAfterIdleMs: 360000
+  })
+  return job.result
+})
+```
+
+`timeoutMs` 从进入等待开始，硬截止显示在 `deadline`。默认不自动取消。可按用例选择 `cancelAfterMs`（自开始等待起）或 `cancelAfterIdleMs`（自最近一次阶段变化起）。二者同时指定时取较早者。设置取消时需为原任务终态核对至少预留十秒。阶段推进后若剩余时间不足以设置新的空闲时限及预留时间，就只保留绝对时限。只有读到身份一致的可取消快照才尝试一次，无法保证引擎及时响应。默认每 800 毫秒复查，可设 `intervalMs`。可提供同步 `retry(error)`，仅对已识别的暂时性只读轮询错误返回 true。
+
+原任务确认失败、取消、中断或自动取消后迟到的成功均抛出 `native_job_terminal`。仅在 `nativePending()` 为假、已核验该项清理和下一项的独立前提后，记录该项失败，继续在同一票调用 `testBoundary()` 并执行其余独立项。整批保留失败退出码。无终态、身份不符、超时且无法确认时保留原回执与占用，返回 75，禁止另发同一作业。
 
 ### 脚本与故障证据
 

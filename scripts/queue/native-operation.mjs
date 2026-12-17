@@ -1,0 +1,154 @@
+// Only the script holding the original receipt can contact its job. SQLite
+// carries a one-use operation ID and anonymous progress, never a capability.
+import {randomUUID} from 'node:crypto';
+import {setTimeout as pause} from 'node:timers/promises';
+import {UnityCliError,redactCapabilities,nativeJobFailed} from '../unity-cli-client.mjs';
+
+export function nativeView(db,id,details=false){
+  if(!db.hasNativeOperations)return;
+  const row=db.sql("SELECT * FROM native_operations WHERE id=?").get(id);
+  if(!row)return;
+  const {status,started,observed,progressed,deadline,cancellation}=row;
+  const view={status,started,observed,progressed,deadline:deadline??undefined,cancellation:cancellation??undefined};
+  if(details){
+    view.side=row.side;
+    if(row.can_cancel&&!cancellation&&['queued','running'].includes(status))
+      view.cancel=['cancel-native',id,row.operation];
+  }
+  return view;
+}
+
+export function requestNativeCancel(db,id,operation){
+  return db.transaction(()=>{
+    const job=db.mine(id);
+    if(job.state!=='running'||job.requested!=='native'||!db.hasLiveProcess(job)||
+        !db.sql("UPDATE native_operations SET cancellation='requested' WHERE id=? AND operation=? "+
+          "AND can_cancel=1 AND status IN ('queued','running') AND cancellation IS NULL "+
+          "AND EXISTS(SELECT 1 FROM test_reports WHERE id=? AND script_code IS NULL)").run(id,operation,id).changes)
+      throw Error('No matching cancellable work. Recheck status for this ticket. Do not target a later job.');
+    return {id,seq:job.seq,requested:true,nativePending:true,
+      next:'Wait for the original status. A request cannot release the Editor or confirm cancellation.'};
+  });
+}
+
+const present=s=>typeof s==='string'&&s.length>0;
+const cancelTool='vm_auto_jobs_cancel';
+const confirmed=s=>s==='succeeded'||nativeJobFailed(s);
+const mismatch=()=>new UnityCliError('native_job_mismatch','Check the original native job identity. No replacement or retry.');
+const timeout=()=>new UnityCliError('native_job_pending','Original job has no confirmed terminal receipt. Keep the ticket and resume only its original poll.');
+
+export function nativeOperation(db,id,token,roots,settled){
+  let current,last,limit,automatic=false,nextHeartbeat=0;
+  const check=(client,poll)=>{
+    const c=current;
+    if(!c||c.client!==client||client.projectPath!==roots[c.side]||poll?.command!=='vm_job_status'||
+        poll.arguments?.job_id!==c.job_id||poll.arguments.job_type!==c.job_type||
+        poll.arguments.job_access_token!==c.job_access_token||poll.arguments.agent_id!==c.agent_id||
+        !db.owns(id,token,c.mask)||db.read(id).requested!=='native')throw mismatch();
+    return c;
+  };
+  function admitted(client,command,receipt,requested){
+    if(!receipt.polling||command===cancelTool)return;
+    bind(client,receipt.polling,command,requested,receipt.result);
+  }
+  function bind(client,p,command,requested,result){
+    const a=p?.arguments;
+    if(p?.command!=='vm_job_status'||!present(a?.job_id)||!present(a.job_type))throw mismatch();
+    const index=Object.values(roots).indexOf(client.projectPath);
+    if(current||index<0||!db.owns(id,token,1<<index)||db.read(id).requested!=='native'||
+       command!==undefined&&(result?.jobId!==a.job_id||result.jobType!==a.job_type))throw mismatch();
+    const side=Object.keys(roots)[index],operation=randomUUID(),now=Date.now();
+    // Scope manual cancellation to newly submitted asynchronous project
+    // tests. Never offer it on a recovered receipt, Play, cleanup or a build.
+    const test=!!db.sql('SELECT 1 FROM test_reports WHERE id=? AND script_code IS NULL').get(id);
+    const canCancel=test&&requested===true&&/^vm_pt_[a-z0-9_]+$/.test(command)&&present(a.job_access_token)&&
+      result.jobAccessToken===a.job_access_token;
+    current={...a,operation,client,mask:1<<index,side,canCancel,terminal:false};
+    db.sql("INSERT INTO native_operations(id,operation,side,started,progressed,status,can_cancel) "+
+      "VALUES(?,?,?,?,?,'submitted',?)").run(id,operation,side,now,now,Number(canCancel));
+  }
+  async function observed(client,poll,snapshot){
+    if(!current)return;
+    const c=check(client,poll);
+    if(c.terminal||snapshot?.jobId!==c.job_id||snapshot.jobType!==c.job_type)throw mismatch();
+    const state=snapshot.status;
+    if(confirmed(state)){c.terminal=true;return;}
+    const status=['queued','running'].includes(state)?state:'pending';
+    // Timestamps, polling traffic and storage activity are not step progress.
+    const sample=JSON.stringify([status,snapshot.statusMessage,snapshot.progress]);
+    const now=Date.now(),tick=performance.now();
+    // A new step wins a race against the idle timer. It never moves the
+    // absolute soft limit or extends the overall verification deadline.
+    if(last!==sample&&limit?.idleMs){
+      const idleAt=tick+limit.idleMs;
+      limit.cancelAt=Math.min(limit.absolute,idleAt<=limit.end-10000?idleAt:Infinity);
+    }
+    const due=limit&&tick>=limit.cancelAt;
+    // Keep unchanged polls read-only for five seconds, but always see an
+    // owner's request on the next poll, even inside the heartbeat interval.
+    let row;
+    if(last!==sample||now>=nextHeartbeat){
+      row=db.sql('UPDATE native_operations SET status=?,observed=?,progressed=CASE WHEN ? THEN ? ELSE progressed END '+
+        'WHERE id=? AND operation=? RETURNING cancellation').get(status,now,Number(last!==sample),now,id,c.operation);
+      last=sample;
+      nextHeartbeat=now+5000;
+    }else row=db.sql('SELECT cancellation FROM native_operations WHERE id=? AND operation=?').get(id,c.operation);
+    if(!row)throw mismatch();
+    if(!c.canCancel||status==='pending'||(row.cancellation!=='requested'&&!due))return;
+    const budget=limit?Math.min(5000,Math.floor((limit.end-performance.now())/2)):5000;
+    if(budget<1)return;
+    // Mark before dispatch. A lost response or killed caller must never
+    // replay the mutation, nor settle on its acknowledgement.
+    if(!db.sql("UPDATE native_operations SET cancellation='sent' WHERE id=? AND operation=? "+
+      "AND (cancellation IS NULL OR cancellation='requested')").run(id,c.operation).changes)return;
+    automatic=!!due;
+    try{
+      await client.automation(cancelTool,{jobId:c.job_id,jobType:c.job_type,jobAccessToken:c.job_access_token},
+        {timeoutMs:budget});
+    }catch{
+      db.sql("UPDATE native_operations SET cancellation='unconfirmed' WHERE id=? AND operation=?").run(id,c.operation);
+    }
+  }
+  async function waitForJob(client,poll,{timeoutMs,cancelAfterMs,cancelAfterIdleMs,intervalMs=800,retry}={}){
+    const c=beforePoll(client,poll,true);
+    if(limit||!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>86400000||
+       !Number.isSafeInteger(intervalMs)||intervalMs<1||intervalMs>60000||
+       [cancelAfterMs,cancelAfterIdleMs].some(ms=>ms!==undefined&&
+         (!c.canCancel||!Number.isSafeInteger(ms)||ms<1||timeoutMs-ms<10000)))
+      throw Error('Supply a bounded wait and reserve at least 10 seconds after optional cancellation of a project test.');
+    const begin=performance.now(),absolute=cancelAfterMs===undefined?Infinity:begin+cancelAfterMs;
+    limit={end:begin+timeoutMs,absolute,cancelAt:absolute,idleMs:cancelAfterIdleMs};
+    db.sql('UPDATE native_operations SET deadline=? WHERE id=? AND operation=?').run(Date.now()+timeoutMs,id,c.operation);
+    for(;;){
+      const now=performance.now(),until=limit.cancelAt>now?Math.min(limit.cancelAt,limit.end):limit.end;
+      if(now>=limit.end)throw timeout();
+      let job;
+      try{job=await client.poll(poll,{timeoutMs:Math.max(1,Math.min(60000,Math.floor(until-now)))});}
+      catch(error){
+        if(error.code==='native_job_mismatch'||!(error.code==='cli_deadline'||retry?.(error)===true))throw error;
+      }
+      if(job&&confirmed(job.status)){
+        if(!c.terminal)throw mismatch();
+        const late=automatic||performance.now()>=limit.end;
+        if(job.status==='succeeded'&&!late)return job;
+        settled();
+        const state=job.nativeStatus??job.status;
+        const detail=job.error==null?'':': '+JSON.stringify(redactCapabilities(job.error)).slice(0,1600);
+        throw new UnityCliError('native_job_terminal','Original job '+(late?'deadline':state)+' (confirmed '+state+')'+detail);
+      }
+      const remaining=limit.end-performance.now();
+      if(remaining<=0)throw timeout();
+      if(now<limit.cancelAt&&performance.now()>=limit.cancelAt)continue;
+      await pause(Math.min(intervalMs,remaining,limit.cancelAt>performance.now()?limit.cancelAt-performance.now():Infinity));
+    }
+  }
+  function beforePoll(client,poll,requireJob=false){
+    // Keep other published polling commands on their own CLI contracts.
+    if(!current&&!requireJob&&poll?.command!=='vm_job_status')return;
+    // A saved receipt may be resumed read-only. Bind it before the first
+    // poll so a nonterminal snapshot cannot release the native reservation.
+    if(!current)bind(client,poll);
+    return check(client,poll);
+  }
+  return {admitted,beforePoll,observed,waitForJob,unresolved:()=>current&&!current.terminal};
+}

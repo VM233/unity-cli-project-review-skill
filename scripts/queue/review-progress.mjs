@@ -26,6 +26,12 @@ export function reviewView(db,row,roles,who,now=Date.now()){
     ageMs>=delay?'long-review':ageMs===null?'review-time-unknown':'review-needed';
   return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===who,kind:row.kind,entered,ageMs,acknowledged,
     elapsedSinceDeadlineMs,event:hold?.event,workerOrChildLive:live,nativePending,warning,hint,recovery,
+    nativeRecovery:row.owner===who&&nativePending?
+      (live?'Wait for the original worker and its saved receipt. Do not retry or release.':
+        'Check the original saved receipt. For a job, read vm_job_status with the same identity. '+
+        'Only the holder may request vm_auto_jobs_cancel (jobs/cancel) for their own pending cancellable work. '+
+        'Confirm succeeded, failed, canceled, cancelled or interrupted on the original poll. '+
+        'Verify cleanup and restore only your own Play before resolve --verified. Unknown outcome stays in review.'):undefined,
     listenerFailure:row.owner===who?listenerFailureAdvice(db,row,roles,listener,live):undefined,
     listener:listener?{side:listener.side,stage:listener.stage}:undefined};
 }

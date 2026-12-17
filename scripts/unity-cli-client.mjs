@@ -9,8 +9,12 @@ const maximumPendingRequests = 8;
 // Scope dispatch evidence to one operation, including nested asynchronous
 // calls. A poll refers to an earlier submission even if this poll is invalid.
 const dispatchObserver = new AsyncLocalStorage();
-export function observeUnityDispatch(mark, action) {
-  return dispatchObserver.run(mark, action);
+export function observeUnityDispatch(mark, action, operation) {
+  return dispatchObserver.run({mark, operation}, action);
+}
+
+export function nativeJobFailed(status) {
+  return ['failed', 'canceled', 'cancelled', 'interrupted'].includes(status);
 }
 
 export class UnityCliError extends Error {
@@ -125,7 +129,7 @@ export class UnityCliClient {
     const line = JSON.stringify({ id, argv }) + '\n';
     if (Buffer.byteLength(line) > maximumRequestBytes)
       throw new UnityCliError('client_request_limit', 'Request exceeds 4 MiB; use the published arguments-file contract.');
-    dispatchObserver.getStore()?.();
+    dispatchObserver.getStore()?.mark();
     if (!this.#child) this.#startProcess();
     const response = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.#retire('cli_deadline',
@@ -150,7 +154,7 @@ export class UnityCliClient {
       throw new UnityCliError('invalid_deadline', 'timeoutMs must be an integer in 1..60000.');
     if (this.#pending.size >= maximumPendingRequests || Buffer.byteLength(JSON.stringify(argv)) > maximumRequestBytes)
       throw new UnityCliError('client_request_limit', 'Too many commands or command arguments too large.');
-    dispatchObserver.getStore()?.();
+    dispatchObserver.getStore()?.mark();
     const id = String(++this.#sequence);
     return new Promise((resolve, reject) => {
       const child = this.#spawnProcess(this.#executablePath,
@@ -229,7 +233,7 @@ export class UnityCliClient {
   async automation(command, args = {}, options) {
     return this.#automation(command, {
       arguments_json: JSON.stringify({ ...args, expectedProjectPath: this.projectPath })
-    }, options);
+    }, options, args?.runAsJob === true);
   }
 
   async contract(name, options) {
@@ -245,7 +249,7 @@ export class UnityCliClient {
     return this.#automation(command, { arguments_file: argumentsFile }, options);
   }
 
-  async #automation(command, source, options) {
+  async #automation(command, source, options, requested = false) {
     if (command === 'vm_auto_editor_play_mode' && process.env.UNITY_QUEUE_TEST_INPUTS) {
       const {checkPlayRequest} = await import('./queue/test-inputs.mjs');
       try { checkPlayRequest(source, process.env.UNITY_QUEUE_TEST_INPUTS); }
@@ -264,14 +268,24 @@ export class UnityCliClient {
       throw new UnityCliError('automation_failed',
         `${command}: ${owner.error.code}: ${owner.error.message}`, { owner });
     }
+    dispatchObserver.getStore()?.operation?.admitted(this, command, owner, requested);
     return owner;
   }
 
   async poll(polling, options) {
-    dispatchObserver.getStore()?.();
+    const context = dispatchObserver.getStore();
+    context?.mark();
     if (typeof polling?.command !== 'string' || !polling.arguments || typeof polling.arguments !== 'object')
       throw new UnityCliError('invalid_polling_receipt', 'Keep the original published polling command and arguments.');
-    return this.command(polling.command, polling.arguments, options);
+    const operation = context?.operation;
+    operation?.beforePoll(this, polling);
+    const state = await this.command(polling.command, polling.arguments, options);
+    if (operation) await operation.observed(this, polling, state);
+    // Existing queued scripts check the queue spelling. Preserve the wire
+    // value for diagnostics. Standalone CLI clients receive the raw snapshot.
+    if (operation && polling.command === 'vm_job_status' && state?.status === 'canceled')
+      return { ...state, status: 'cancelled', nativeStatus: state.status };
+    return state;
   }
 
   close() {

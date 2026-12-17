@@ -3,6 +3,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {mkdirSync,lstatSync} from 'node:fs';
 import path from 'node:path';
 import {observeUnityDispatch,UnityCliError} from '../unity-cli-client.mjs';
+import {nativeOperation} from './native-operation.mjs';
 import {availableBytes,MiB,offlineGrant} from './compile-budget.mjs';
 import {timingView,passTotals} from './compiler-timing.mjs';
 import {recordPublication} from './file-claims.mjs';
@@ -72,6 +73,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.queries=new Map();
       this.hasPatchLinks=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='patch_dependencies'").get();
       this.hasListenerChoices=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_choices'").get();
+      this.hasNativeOperations=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_operations'").get();
       this.hasTurns=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation_turns'").get();
       if(readOnly)return;
       this.db.exec(`
@@ -85,6 +87,11 @@ export function createStore(directory,allMask,roots={},presentJobs){
           requested TEXT,version TEXT,output TEXT,errors TEXT
         );
         CREATE INDEX IF NOT EXISTS active_jobs ON jobs(seq) WHERE finished IS NULL;
+        CREATE TABLE IF NOT EXISTS native_operations(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,operation TEXT NOT NULL,side TEXT NOT NULL,
+          started INTEGER NOT NULL,observed INTEGER,progressed INTEGER NOT NULL,deadline INTEGER,
+          status TEXT NOT NULL,can_cancel INTEGER NOT NULL,cancellation TEXT
+        );
         CREATE TABLE IF NOT EXISTS worker_reloads(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           generation INTEGER NOT NULL,source TEXT NOT NULL,at INTEGER NOT NULL,nonce TEXT
@@ -1450,6 +1457,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       });
     }
     native(id,token,begin){
+      if(!this.db.isTransaction)return this.transaction(()=>this.native(id,token,begin));
       // A previously spawned helper cannot keep submitting jobs after its
       // inherited paired guard has been retired. Polls remain protected.
       const required=begin&&process.env.UNITY_QUEUE_TEST_INPUTS?
@@ -1458,6 +1466,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         AND state='running' AND requested IS ? AND (mask & ?)=?`)
         .run(begin?'native':null,id,digest(token),owner,begin?null:'native',required,required);
       if(!changed.changes)throw Error('Native job ownership is missing or a previous operation is still unresolved.');
+      this.sql('DELETE FROM native_operations WHERE id=?').run(id);
     }
     requestMigration(id,stage,who=owner){
       if(!['checkpoint','final'].includes(stage))throw Error('Invalid migration stage.');
@@ -1713,12 +1722,15 @@ export function createStore(directory,allMask,roots={},presentJobs){
       db.native(id,token,true);
       let pending=true;
       const settled=()=>{
+        if(operation.unresolved())throw new UnityCliError('native_job_pending','Check the original native job before continuing.');
         if(pending)db.native(id,token,false);
         pending=false;
       };
+      const operation=nativeOperation(db,id,token,roots,settled);
+      settled.waitForJob=operation.waitForJob;
       let dispatched=false;
       try{
-        const result=await observeUnityDispatch(()=>{dispatched=true;},()=>action(settled));
+        const result=await observeUnityDispatch(()=>{dispatched=true;},()=>action(settled),operation);
         settled();
         return result;
       }catch(error){
@@ -1726,7 +1738,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           ['invalid_deadline','invalid_argv','invalid_native_arguments','client_request_limit','stale_test_inputs','outside_test_scope','burst_compile_error','repeated_editor_exception'].includes(error.code);
         if(rejectedLocally&&error.code==='stale_test_inputs')
           db.sql('UPDATE refresh_windows SET pending=2 WHERE id=?').run(id);
-        if(rejectedLocally||error.code==='automation_failed')settled();
+        if(!operation.unresolved()&&(rejectedLocally||error.code==='automation_failed'))settled();
         throw error;
       }
     }finally{if(!store)db.close();}

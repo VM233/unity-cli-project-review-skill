@@ -34,6 +34,7 @@ import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStart
 import {compilerActivity,compilerActivityLabel,recentReloadPressure} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure} from './test-preparation.mjs';
+import {nativeView,requestNativeCancel} from './native-operation.mjs';
 import {readManifest,captureManifest,manifestIssue,publicationGuard} from './verification-inputs.mjs';
 import {listenerHandoff,outsidePlay,idlePlay,patchListeners,warnPatchListeners} from './listener.mjs';
 import {reserveRecovery,attachRecovery,reserveResume,verifyStoppedEditors,rememberEditors,parkForTransfer} from './listener-recovery.mjs';
@@ -442,6 +443,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       workerPid:row.pid,childPid:row.child,compilers,compilation,blockingCompilation,testStage:testStage(row,report),...report,
       ...(['compile','edit','patch'].includes(row.kind)?db.patchBatch(row.id):{}),
       listener:db.listener(row.id),nativePending:row.requested==='native',
+      nativeOperation:details&&row.owner===owner&&row.state==='running'&&row.requested==='native'?
+        nativeView(db,row.id,true):undefined,
       blockingSource:blocking?'ticket':playSource(row.reason),
       blockedBy:blocking?.id,blockedBySeq:blocking?.seq,blockedByKind:blocking?.kind,blockingState:blocking?.state,
       blockingPreparationForSeq:blocking?.inheritedSeq??undefined,
@@ -1886,7 +1889,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'plan patch [scope] (read-only local listener history, no patch body or Editor probe)\n'+
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
-        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] [--until-errors] | finish <id> [compile [--until-request] [--until-errors] [--until-repair]] | refresh [scope] | manual [scope] | list | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] | cancel <id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
+        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] [--until-errors] | finish <id> [compile [--until-request] [--until-errors] [--until-repair]] | refresh [scope] | manual [scope] | list | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] | cancel <id> | cancel-native <own running test id> <current operation id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
       return 0;
     }
     if(action==='memory'&&(!id||id==='status')&&!args.length){
@@ -2404,6 +2407,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           return await wait(db,id,seconds,{throughReview:args.includes('--through-review'),
             untilRequest:args.includes('--until-request'),untilRepair:args.includes('--until-repair'),untilErrors:args.includes('--until-errors')});
         }
+        case 'cancel-native':
+          if(!id||args.length!==1||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+            throw Error('Use the current nativeOperation.cancel command from your own status <id>.');
+          print(requestNativeCancel(db,id,args[0]));
+          break;
         case 'cancel':db.cancel(id);print(info(db,db.read(id)));break;
         case 'recover-write':{
           if(args.length!==3||args[2]!=='--verified'||!/^\d{10}$/.test(args[1]))

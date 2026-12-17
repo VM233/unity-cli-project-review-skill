@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {nativeJobFailed} from '../unity-cli-client.mjs';
 import {verifyFailedListener,failedListenerMessage} from './listener-recovery.mjs';
 
 // A project explicitly registers how to recognize its own saved listener.
@@ -91,7 +92,7 @@ export function listenerHandoff({db,id,token,runtime,policy,original,mask,native
             if(action==='stop'&&state.result?.changed===false)throw Error('Listener was already stopped.');
             return;
           }
-          if(['cancelled','failed','interrupted'].includes(state?.status)){
+          if(nativeJobFailed(state?.status)){
             settled();
             throw Error('Listener transition '+state.status);
           }

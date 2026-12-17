@@ -1,0 +1,243 @@
+// Real queue and managed CLI client, in-memory storage, no live Editor.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {createEditorQueue} from './editor-queue.mjs';
+import {createUnityCliClient,UnityCliError,nativeJobFailed} from './unity-cli-client.mjs';
+
+const token='test-proof',projectPath=path.resolve('test-project');
+const identity={jobId:'original-job',jobType:'test-work'};
+const polling={command:'vm_job_status',arguments:{job_id:identity.jobId,job_type:identity.jobType,
+  job_access_token:'private-value',agent_id:'cli'}};
+const receipt={ok:true,result:{...identity,jobAccessToken:'private-value'},polling};
+function fixture(t,{armed=true}={}){
+  t.mock.method(fs.realpathSync,'native',p=>p);
+  t.mock.method(fs,'lstatSync',()=>({isDirectory:()=>true}));
+  const api=createEditorQueue({projects:{left:projectPath}}),db=new api.Queue(':memory:');
+  const id=db.create({kind:'script',mask:1,token,version:null});
+  assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,'revision'));
+  if(armed)db.armTest(id,token,null,{casePlan:{entry:'Tools/Test.mjs',keys:['A','B'],cases:{A:[],B:[]}}});
+  const client=createUnityCliClient({projectPath,executablePath:'test',commandMode:'oneshot',spawnProcess:assert.fail});
+  t.after(()=>{client.close();db.close();});
+  const view=()=>api.info(db,db.read(id));
+  const run=action=>api.nativeJob(action,db,id,token);
+  const report=(key,ok)=>api.reportCase(key,ok,{},db,id,token);
+  const output=[],commands=[],reads=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  const backend={poll:()=>({status:'running'}),cancel:()=>receipt};
+  t.mock.method(client,'command',async(name,args,options)=>{
+    assert.equal(db.db.isTransaction,false);
+    if(name==='vm_job_status'){
+      assert.deepEqual(args,polling.arguments);
+      reads.push(options?.timeoutMs);
+      return {...identity,...await backend.poll()};
+    }
+    assert.equal(name,'vm_automation_call');
+    commands.push(args.command);
+    if(args.command==='vm_auto_jobs_cancel'){
+      assert.deepEqual(JSON.parse(args.arguments_json),{...identity,jobAccessToken:'private-value',expectedProjectPath:projectPath});
+      return backend.cancel();
+    }
+    return structuredClone(receipt);
+  });
+  const start=async(command='vm_pt_verify',runAsJob=true)=>
+    (await client.automation(command,{runAsJob})).polling;
+  return {db,id,api,client,start,run,view,report,output,commands,reads,backend};
+}
+
+for(const terminal of ['canceled','cancelled','failed','interrupted'])
+test('a confirmed '+terminal+' ends one original operation before an independent case',async t=>{
+  const {db,id,client,start,run,report,view,backend,commands}=fixture(t);
+  backend.poll=()=>({status:terminal});
+  assert.equal((await client.poll(polling)).status,terminal);
+  await assert.rejects(run(async settled=>{
+    const state=await client.poll(await start());
+    assert.ok(nativeJobFailed(state.status));
+    if(terminal==='canceled')assert.equal(state.nativeStatus,'canceled');
+    settled();
+    throw Error('failed case');
+  }),/failed case/);
+  assert.equal(view().nativePending,false);
+  report('A',false);
+  backend.poll=()=>({status:'succeeded',result:42});
+  const next=await run(async settled=>settled.waitForJob(client,await start(),{timeoutMs:5000}));
+  assert.equal(next.result,42);
+  report('B',true);
+  assert.equal(view().testProgress.completed,2);
+  assert.equal(db.read(id).state,'running');
+  assert.deepEqual(commands,['vm_pt_verify','vm_pt_verify']);
+});
+
+for(const lost of [true,false])
+test('owner cancellation is bound to one original job and survives a lost response: '+lost,async t=>{
+  const {api,db,id,client,start,run,view,commands,reads,backend,output,report}=fixture(t);
+  let time=Date.now(),cancel;
+  t.mock.method(Date,'now',()=>time);
+  backend.poll=()=>({status:'running',progress:0.25,statusMessage:'sensitive path'});
+  backend.cancel=()=>{
+    if(lost)throw new UnityCliError('automation_failed','uncertain');
+    return {...receipt,result:{...receipt.result,status:'canceled'}};
+  };
+  await assert.rejects(run(async settled=>{
+    const p=await start();
+    assert.equal(view().nativeOperation.cancel,undefined);
+    await client.poll(p);
+    const prior=view();
+    cancel=prior.nativeOperation.cancel;
+    assert.equal(cancel[0],'cancel-native');
+    assert.equal(cancel[1],id);
+    const others=api.info(db,{...db.read(id),owner:'foreign'});
+    assert.equal(others.nativeOperation,undefined);
+    assert.doesNotMatch(JSON.stringify(others),/original-job|private-value|sensitive path|cancel-native/);
+    const writes=()=>db.sql('SELECT total_changes() AS n').get().n;
+    const initial=writes();
+    time+=1500;
+    await client.poll(p);
+    assert.equal(writes(),initial);
+    assert.equal(view().nativeOperation.observed,prior.nativeOperation.observed);
+    time+=60000;
+    await client.poll(p);
+    assert.equal(view().testProgress.native.observed,time);
+    assert.equal(view().testProgress.native.progressed,prior.testProgress.native.progressed);
+    assert.equal(view().testProgress.completed,0);
+    assert.doesNotMatch(JSON.stringify(db.sql('SELECT * FROM native_operations').all()),/private-value|sensitive path|original-job/);
+    await assert.rejects(api.main(['cancel-native',id,'stale'],db),/No matching/);
+    assert.equal(await api.main(cancel,db),0);
+    assert.equal(output.pop().nativePending,true);
+    await assert.rejects(api.main(cancel,db),/No matching/);
+    assert.deepEqual(commands,['vm_pt_verify']);
+    await client.poll(p);
+    assert.equal(view().nativeOperation.cancellation,lost?'unconfirmed':'sent');
+    assert.ok(view().nativePending);
+    assert.throws(()=>report('A',false),/settled case/);
+    assert.throws(settled,/original native job/);
+    await client.poll(p);
+    backend.poll=()=>({status:'canceled'});
+    await settled.waitForJob(client,p,{timeoutMs:1500});
+  }),{code:'native_job_terminal'});
+  assert.equal(reads.length,6);
+  assert.equal(view().nativePending,false);
+  assert.deepEqual(commands,['vm_pt_verify','vm_auto_jobs_cancel']);
+  report('A',false);
+  await run(async()=>{
+    const p=await start();
+    backend.poll=()=>({status:'running'});
+    await client.poll(p);
+    await assert.rejects(api.main(cancel,db),/No matching/);
+    backend.poll=()=>({status:'succeeded'});
+    return client.poll(p);
+  });
+  assert.equal(commands.filter(k=>k==='vm_auto_jobs_cancel').length,1);
+});
+
+for(const reason of ['timeout','wrong response','poll mutation','premature return','lost result'])
+test('an unresolved receipt keeps the original native reservation: '+reason,async t=>{
+  const {client,start,view,run,backend,commands}=fixture(t);
+  await assert.rejects(run(async settled=>{
+    const p=await start();
+    if(reason==='wrong response')backend.poll=()=>({status:'succeeded',jobId:'other'});
+    if(reason==='poll mutation')p.arguments.job_id='other';
+    if(reason==='premature return')return client.poll(p);
+    if(reason==='lost result')backend.poll=()=>{throw new UnityCliError('automation_failed','transport');};
+    return settled.waitForJob(client,p,{timeoutMs:20,intervalMs:2});
+  }),{code:reason==='lost result'?'automation_failed':['wrong response','poll mutation'].includes(reason)?
+    'native_job_mismatch':'native_job_pending'});
+  assert.ok(view().nativePending);
+  assert.deepEqual(commands,['vm_pt_verify']);
+  await assert.rejects(run(()=>true),/unresolved/);
+});
+
+for(const type of ['play','sync','standalone'])
+test('no job cancellation for '+type,async t=>{
+  const {client,start,view,run,backend,commands}=fixture(t,{armed:type!=='standalone'});
+  await run(async settled=>{
+    const p=await start(type==='play'?'vm_auto_editor_play_mode':'vm_pt_verify',type!=='sync');
+    await client.poll(p);
+    assert.equal(view().nativeOperation.cancel,undefined);
+    await assert.rejects(settled.waitForJob(client,p,{timeoutMs:20000,cancelAfterMs:5000}),/bounded wait/);
+    backend.poll=()=>({status:'succeeded'});
+    await client.poll(p);
+  });
+  assert.equal(commands.length,1);
+});
+
+test('explicit soft limit reserves time to verify the original job, never counts late success as passing',async t=>{
+  const {client,start,view,run,backend,commands,reads}=fixture(t);
+  let clock=100;
+  t.mock.method(performance,'now',()=>clock);
+  backend.poll=()=>{
+    if(reads.length===1){clock+=6000;return {status:'running'};}
+    return {status:'succeeded'};
+  };
+  await assert.rejects(run(async settled=>settled.waitForJob(client,await start(),{
+    timeoutMs:20000,cancelAfterMs:6000,intervalMs:5})),/deadline.*confirmed succeeded/);
+  assert.deepEqual(commands,['vm_pt_verify','vm_auto_jobs_cancel']);
+  assert.deepEqual(reads,[6000,14000]);
+  assert.equal(view().nativePending,false);
+});
+
+test('idle budget resets on a changed step, never on repeated successful polls',async t=>{
+  const {client,start,view,run,backend,commands,reads}=fixture(t);
+  let clock=0;
+  t.mock.method(performance,'now',()=>clock);
+  backend.poll=()=>{
+    clock+=1000;
+    if(reads.length===5)return {status:'canceled'};
+    assert.equal(commands.length,1);
+    return {status:'running',progress:0.5,statusMessage:reads.length===1?'first':'second'};
+  };
+  await assert.rejects(run(async settled=>settled.waitForJob(client,await start(),{
+    timeoutMs:20000,cancelAfterIdleMs:2000,intervalMs:2})),/deadline.*confirmed canceled/);
+  assert.deepEqual(commands,['vm_pt_verify','vm_auto_jobs_cancel']);
+  assert.deepEqual(reads,[20000,2000,2000,1000,16000]);
+  assert.equal(view().nativePending,false);
+});
+
+test('late success confirms settlement but misses the hard deadline',async t=>{
+  const {client,start,run,backend,view,commands}=fixture(t);
+  let clock=40;
+  t.mock.method(performance,'now',()=>clock);
+  backend.poll=()=>{clock+=6000;return {status:'succeeded'};};
+  await assert.rejects(run(async settled=>settled.waitForJob(client,await start(),{timeoutMs:5000})),
+    /deadline.*confirmed succeeded/);
+  assert.equal(view().nativePending,false);
+  assert.deepEqual(commands,['vm_pt_verify']);
+});
+
+test('recovered job can only be polled, never offered to cancel',async t=>{
+  const {client,view,backend,run,commands}=fixture(t);
+  await run(async settled=>{
+    await client.poll(polling);
+    assert.equal(view().nativeOperation.cancel,undefined);
+    backend.poll=()=>({status:'succeeded'});
+    await settled.waitForJob(client,polling,{timeoutMs:3000});
+  });
+  assert.deepEqual(commands,[]);
+  assert.equal(view().nativePending,false);
+});
+
+test('recovered nonterminal work stays protected and only its owner receives recovery advice',async t=>{
+  const {db,id,api,client,view,run}=fixture(t);
+  await assert.rejects(run(()=>client.poll(polling)),{code:'native_job_pending'});
+  assert.equal(view().nativePending,true);
+  db.complete(id,'review',{reason:'Unconfirmed original operation.'},['running']);
+  db.sql('UPDATE jobs SET pid=NULL,child=NULL WHERE id=?').run(id);
+  assert.match(view().review.nativeRecovery,/vm_job_status.*canceled.*resolve --verified/);
+  assert.equal(api.info(db,{...db.read(id),owner:'other'}).review.nativeRecovery,undefined);
+  assert.equal(view().nativeOperation,undefined);
+});
+
+test('another owner cannot request a cancellation with the exact operation identifier',async t=>{
+  const {api,db,id,client,start,view,run,commands}=fixture(t);
+  await assert.rejects(run(async()=>{
+    const p=await start();
+    await client.poll(p);
+    const args=view().nativeOperation.cancel;
+    db.sql("UPDATE jobs SET owner='different' WHERE id=?").run(id);
+    await assert.rejects(api.main(args,db));
+    assert.equal(db.sql('SELECT cancellation FROM native_operations').get().cancellation,null);
+    await client.poll(p);
+  }),{code:'native_job_mismatch'});
+  assert.deepEqual(commands,['vm_pt_verify']);
+});
