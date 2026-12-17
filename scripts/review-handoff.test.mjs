@@ -477,6 +477,39 @@ test('section wake during '+stage+' does not replay or release either compiler',
   assert.equal(done.sectionWait,undefined);
 });
 
+test('pending sections accompany publication and unrelated file receipts across both roles',async t=>{
+  const {db,api,id}=fixture(t);
+  const {output,errors,ask}=sectionInbox(t,db);
+  const before=db.list();
+  const claims=()=>db.sql('SELECT * FROM file_claims ORDER BY side').all();
+  const initial=claims();
+  db.sql("INSERT INTO git_publications VALUES(?,?,?,1,'one',NULL,NULL)").run('short',owner,Date.now());
+  assert.equal(await api.main(['publish','status'],db),0);
+  const status=output.pop();
+  assert.deepEqual(status.fileWatch,['files','watch']);
+  assert.equal(status.sectionRequests,undefined);
+  ask();
+  for(const cmd of [['publish','release','short'],['files','retained','one'],['publish','status'],['files','check','one','Assets/Unrelated.cs']]){
+    assert.equal(await api.main(cmd,db),cmd[1]==='check'?3:0);
+    const result=output.pop();
+    assert.deepEqual(result.sectionRequests.map(r=>r.id),['ask-one','ask-two']);
+    assert.deepEqual(result.sectionRequests[1].inspect,['files','check','two',source]);
+    assert.deepEqual(result.fileWatch,['files','watch']);
+    if(cmd[1]==='release')assert.equal(result.released,'short');
+    if(cmd[1]==='release'||cmd[1]==='retained'){
+      assert.equal(result.claimReview.active,1);
+      assert.equal(result.claimReview.unconfirmed,1);
+    }
+    assert.match(errors.at(-1),/2 pending file requests.*files pending/);
+  }
+  await assert.rejects(api.main(['files','retained','invalid'],db),/scope/);
+  await assert.rejects(api.main(['files','retained','one','two'],db),/scope/);
+  assert.deepEqual(claims(),initial);
+  assert.ok(sectionList(db,owner).every(r=>r.state==='pending'));
+  assert.equal(db.read(id).state,'held');
+  assert.deepEqual(db.list(),before);
+});
+
 test('section wake covers the held gap, immediate finish and queued verification without exposing the inbox to a peer',async t=>{
   const {db,api,id,next,advance}=fixture(t);
   assert.ok(db.register(next,token));

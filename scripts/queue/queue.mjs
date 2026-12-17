@@ -14,7 +14,7 @@ import {resolveReview} from './review-resolution.mjs';
 import {reviewView,reviews,watchMine,watchFiles,watchesFiles,acknowledge,pendingSections,fileWaits,finishFailure,sectionReminder} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
-import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor} from './file-claims.mjs';
+import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,retainedClaims} from './file-claims.mjs';
 import {toolActivity,warnToolActivity,warnToolPlans} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
@@ -250,6 +250,25 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
   function requestsForMe(db,mask=masks[defaultScope]){
     return pendingSections(db,owner,roles.filter(role=>masks[role]&mask));
+  }
+  // Re-read the caller's entire inbox after any slow Git work. A request
+  // may concern the other project or a previous batch. Keep it before the
+  // potentially large file/repository listing, without changing exit codes.
+  function printCoordination(store,result){
+    if(result?.route==='direct'||Array.isArray(result))return print(result);
+    let inbox;
+    try{
+      const read=db=>({sectionRequests:requestsForMe(db),
+        fileWatch:watchesFiles(db,owner,roles,Date.now())?['files','watch']:undefined});
+      inbox=store.snapshot?store.snapshot(read):read(store);
+    }catch{console.error('Could not read the file inbox. Inspect with files pending.');}
+    const review=result.claimReview;
+    if(review?.clean?.length)console.error('Git reports no changes on '+review.clean.length+
+      ' of your registered paths. Inspect claimReview.clean and outstanding sections before releasing finished work.');
+    if(review?.unavailable||review?.unconfirmed)
+      console.error('Some registered paths could not be confirmed. Recheck with files retained.');
+    print({...inbox,...result});
+    if(inbox?.sectionRequests)console.error(sectionReminder(inbox.sectionRequests));
   }
   function releasedForMe(db,targets){
     const released=releasedSections(db,owner,roles,Date.now(),targets);
@@ -1792,6 +1811,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'latest pins the last intervening listener writer at submission, including a paired exclusive update. With no intervening writer the original listener stays exact.\n'+
         'accept-listener <own queued verification id> <migration seq|latest> (same choice in place before admission, no change to order or protected files)\n'+
         'plan [verify <scope>] <test action> [args...] (offline, includes registered scripts, no ticket)\n'+
+        'files retained [scope] (read-only review of your registrations and outstanding section requests)\n'+
         'publish status | scan|begin [scope] [--module <path>] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
         '  check/verify options: [--core <role> | --pin <commit> [--consumer <role> <path> | --no-consumer <role>]...] [--separate <section id>]... [--reviewed-shared]\n'+
         '  Declare changed consumers that remain after the commit. Omit deleted paths and use the new path for a rename.\n'+
@@ -1859,6 +1879,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       print({checked:targets.map(t=>t.path),side,toolActivity:[],...toolActivity(store??Queue,roots,owner,targets,Date.now())});
       return 0;
     }
+    if(action==='files'&&id==='retained'){
+      const [scope=defaultScope]=args;
+      if(args.length>1||!Object.hasOwn(masks,scope))throw Error('Use files retained [scope].');
+      const sides=roles.filter(role=>masks[role]&masks[scope]);
+      const claimReview=await retainedClaims(store??Queue,roots,owner,sides);
+      printCoordination(store??Queue,{owner,scope,claimReview});
+      return 0;
+    }
     if(action==='files'&&id==='pending'){
       if(args.length)throw Error('Use files pending.');
       const read=db=>requestsForMe(db)??[];
@@ -1877,7 +1905,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     if(action==='files'&&id==='lines'){
       const plan=await inspectLines(roots,args);
-      print(await linePreview(store??Queue,owner,plan));
+      printCoordination(store??Queue,await linePreview(store??Queue,owner,plan));
       return 0;
     }
     if(action==='handoff'&&id==='plan'){
@@ -1984,7 +2012,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(action==='publish'&&id==='scan'){
       const result=await scanPublication(roots,args,undefined,plan=>store?
         publicationOrder(store,owner,plan):Queue.snapshot(db=>publicationOrder(db,owner,plan)));
-      print(result);
+      printCoordination(store??Queue,result);
       return result.conflicts.length?3:0;
     }
     const db=store??new Queue();
@@ -2040,7 +2068,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       if(action==='publish'){
         const result=await publicationCommand(db,roots,owner,id?[id,...args]:[]);
-        print(result);
+        printCoordination(db,result);
         return result.conflicts?.length?3:0;
       }
       if(action==='recover-listener'||action==='resume-migration'){
@@ -2054,7 +2082,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         // This is independent of job ownership, including reap and recovery.
         if(['propose','accept','review','separate','close','recheck','adopt'].includes(id)||id==='claim'&&args[3]==='--lines'){
           const result=await sectionCommand(db,roots,owner,[id,...args]);
-          print(result);
+          printCoordination(db,result);
           return result.conflicts?.length?3:0;
         }
         const result=await fileCommand(db,roots,owner,id?[id,...args]:[]);
@@ -2077,7 +2105,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           n.errors.some(e=>e.path.toLowerCase()===f.path.toLowerCase())));
         if(relevant?.length)result.compileNotices=relevant;
         result.testNotices=testInbox(db,affected);
-        print(result);
+        printCoordination(db,result);
         return result.conflicts?.length?3:0;
       }
       if(action==='admit-offline'){

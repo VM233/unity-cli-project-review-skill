@@ -1,7 +1,7 @@
 // Cooperative reservation for a registered set of worktrees. It neither
 // submits an Editor job nor runs a mutating Git command.
 import {createHash,randomUUID} from 'node:crypto';
-import {patchConflicts,sharedNotices,hasReviewFiles} from './file-claims.mjs';
+import {patchConflicts,sharedNotices,hasReviewFiles,retainedClaims} from './file-claims.mjs';
 import {publicationSections,publicationBindings,sectionList,separateSection} from './file-sections.mjs';
 import {oid,readPublication} from './publication-git.mjs';
 
@@ -153,7 +153,7 @@ function assess(db,who,lock,repos,plan,expected,bindings,separate){
 
 const list=db=>db.sql('SELECT id,owner,started,mask,scope,submodule,base IS NOT NULL AS prepared FROM git_publications ORDER BY started').all();
 
-export async function publicationCommand(db,roots,who,[action='status',...args],read=readPublication,observe,readSection){
+export async function publicationCommand(db,roots,who,[action='status',...args],read=readPublication,observe,readSection,runGit){
   if(action==='status'&&!args.length)return {owner:who,active:list(db),...publicationOrder(db,who)};
   if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
     throw Error('Coordinate Git publication outside Editor jobs.');
@@ -222,7 +222,14 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
       if(!db.sql('DELETE FROM git_publications WHERE id=? AND owner=? AND base IS ?')
         .run(id,row.owner,row.base).changes)throw Error('Git reservation changed during recovery.');
     }else if(!remove(id,row.owner))throw Error('Git reservation changed.');
-    return {released:id,owner:row.owner};
+    const receipt={released:id,owner:row.owner};
+    if(action==='release'){
+      // Git inspection is advisory and must never keep another publisher
+      // waiting or turn a successful release into an ambiguous failure.
+      try{receipt.claimReview=await retainedClaims(db,roots,who,lock.sides,runGit);}
+      catch{receipt.claimReview={unavailable:true,inspect:['files','retained',lock.scope]};}
+    }
+    return receipt;
   }
   if(!lock.base)throw Error('Publication inspection is still pending.');
   const expected=action==='verify'?args.shift():undefined;

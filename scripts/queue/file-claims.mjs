@@ -336,6 +336,47 @@ async function gitState(root,files,run=promisify(execFile),metadata=new Set()){
   return result;
 }
 
+// A publication lock has already been returned when this runs. Only
+// compare the caller's live registrations, with no database snapshot or
+// Git reservation held across a status read. A clean path can still have
+// an outstanding collaboration or work which has not started.
+export async function retainedClaims(store,roots,who,sides,run){
+  const claims=()=>{
+    const query=db=>{
+      const at=Date.now();
+      return db.sql(`SELECT c.rowid AS entry,c.side,c.path,c.tag,c.seq,c.expires,
+          b.observed,json_extract(b.baseline,'$.metaOnly') AS metaOnly,
+          EXISTS(SELECT 1 FROM file_claims other WHERE other.side=c.side AND other.name=c.name
+            AND other.owner<>c.owner AND other.expires>?) AS shared,
+          (SELECT COUNT(*) FROM file_sections s WHERE s.side=c.side AND s.name=c.name AND s.expires>?) AS sections
+        FROM file_claims c LEFT JOIN claim_baselines b USING(side,name,owner)
+        WHERE c.owner=? AND c.expires>? ORDER BY c.side,c.name`).all(at,at,who,at)
+        .filter(row=>sides.includes(row.side)&&!directPath(row.path));
+    };
+    return store.snapshot?store.snapshot(query):query(store);
+  };
+  const before=claims(),measured=new Map();
+  if(before.length)await Promise.all(sides.map(async side=>{
+    const items=before.filter(row=>row.side===side);
+    if(!items.length)return;
+    const meta=new Set(items.filter(row=>row.metaOnly).map(row=>key(row.path)));
+    const states=await gitState(roots[side],items.map(row=>row.path),run,meta);
+    for(const item of items)measured.set(item.entry,{item,state:states.get(item.path)});
+  }));
+  const active=before.length?claims():before,clean=[];
+  let changed=0,unconfirmed=0;
+  for(const row of active){
+    const {side,path:file,tag,seq,expires,shared,sections}=row;
+    const sample=measured.get(row.entry);
+    if(!sample||['side','path','tag','seq','expires','observed','metaOnly'].some(k=>sample.item[k]!==row[k])||
+       sample.state?.git==='unknown'){unconfirmed++;continue;}
+    if(sample.state?.git!=='clean'){changed++;continue;}
+    clean.push({side,path:file,tag,seq,expires,...(shared?{shared:true}:{}),...(sections?{sections}:{}),
+      inspect:['files','check',side,file+(row.metaOnly?'.meta':'')]});
+  }
+  return {active:active.length,changed,unconfirmed,clean};
+}
+
 // A claim records contact information. Even the sole claimant cannot
 // infer who wrote an existing difference. Keep only bounded observations.
 const document=file=>/^Docs\/|\.mdx?$/i.test(file)||rootDocument(file);

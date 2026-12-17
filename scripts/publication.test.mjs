@@ -1,4 +1,6 @@
 import test from 'node:test';
+import fs from 'node:fs';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import {createStore} from './queue/store.mjs';
 import {sectionCommand} from './queue/file-sections.mjs';
@@ -129,6 +131,85 @@ test('reserving overlapping Git indexes is atomic even during a suspended read a
   assert.equal((await other('begin','second')).conflicts[0].id,pair.id);
   assert.equal((await mine('begin','first')).conflicts[0].id,pair.id);
   assert.equal(db.read(ticket).state,'checking');
+});
+
+// Suspend a clean-up observation after the publication. It must never
+// hold the index, renew a file or hide the current section conversation.
+test('publish release returns the index before checking personal Git-clean registrations',async t=>{
+  const f=fixture(t),{db}=f;
+  const lock=await f.mine('begin','first');
+  const expires=Date.now()+60000,scope='first';
+  const register=(side,file,owner='one',until=expires)=>db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)')
+    .run(side,file.toLowerCase(),file,owner,'batch',51,until);
+  const files=['Clean.cs','Shared.cs','Staged.cs','Dirty.cs','Metadata.cs','Unknown.cs','New.cs','Ignored.cs',
+    'Renewed.cs','Released.cs','Linked.cs','Folder','Common/Nested.cs'];
+  for(const file of files)register(scope,'Assets/'+file);
+  db.sql('INSERT INTO claim_baselines VALUES(?,?,?,?,?)').run(scope,'assets/folder','one',Date.now(),'{"metaOnly":true}');
+  register(scope,'Assets/Shared.cs','two');
+  register(scope,'Assets/OnlyTheirs.cs','two');
+  register(scope,'Assets/Expired.cs','one',Date.now()-1);
+  register(scope,'Docs/Ledger.md');
+  register('second','Assets/Other.cs');
+  const root=roots.first,nested=path.join(root,'Assets','Common');
+  t.mock.method(fs,'lstatSync',file=>{
+    if(file===path.join(nested,'.git'))return {isFile:()=>true,isDirectory:()=>false};
+    if([path.join(root,'.git'),path.join(root,'Assets'),nested,path.join(root,'Assets','Folder')].includes(file))
+      return {isDirectory:()=>true,isFile:()=>false,isSymbolicLink:()=>false};
+    if(file.endsWith('Linked.cs'))return {isSymbolicLink:()=>true};
+  });
+  const gate=Promise.withResolvers(),calls=[];
+  const git=async(command,args,{cwd})=>{
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(command,'git');
+    assert.ok(args.includes('--no-optional-locks')&&args.includes('--literal-pathspecs')&&args.includes('status'));
+    calls.push([cwd,args.slice(args.indexOf('--')+1)]);
+    if(cwd===nested)return {stdout:''};
+    await gate.promise;
+    return {stdout:'M  Assets/Staged.cs\0 M Assets/Dirty.cs\0 M Assets/Metadata.cs.meta\0'+
+      'UU Assets/Unknown.cs\0?? Assets/New.cs\0!! Assets/Ignored.cs\0'};
+  };
+  const release=publicationCommand(db,roots,'one',['release',lock.id],f.read,undefined,undefined,git);
+  assert.equal(calls.length,1);
+  assert.deepEqual((await f.mine('status')).active,[]);
+  const next=await f.other('begin','first');
+  assert.ok(next.id);
+  db.sql("UPDATE file_claims SET expires=expires+1 WHERE path='Assets/Renewed.cs'").run();
+  db.sql("DELETE FROM file_claims WHERE path='Assets/Released.cs'").run();
+  const request={id:'new-request',side:scope,path:'Assets/Clean.cs',state:'pending',requester:'tester',route:'split',
+    owners:[{owner:'one',tag:'batch',seq:51,expires}],accepted:[],selection:'59',expires};
+  db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(request.id,scope,'assets/clean.cs','tester',expires,JSON.stringify(request));
+  const all=()=>db.sql('SELECT * FROM file_claims ORDER BY rowid').all();
+  const before=all();
+  gate.resolve();
+  const {released,claimReview:review}=await release;
+  assert.equal(released,lock.id);
+  assert.deepEqual(all(),before);
+  assert.deepEqual((await f.mine('status')).active.map(a=>a.id),[next.id]);
+  assert.equal(review.active,12);
+  assert.equal(review.changed,6);
+  assert.equal(review.unconfirmed,2);
+  assert.deepEqual(review.clean.map(c=>c.path),['Assets/Clean.cs','Assets/Common/Nested.cs','Assets/Folder','Assets/Shared.cs']);
+  assert.equal(review.clean[0].sections,1);
+  assert.equal(review.clean[3].shared,true);
+  assert.ok(review.clean.every(c=>c.side===scope&&c.tag==='batch'&&c.seq===51));
+  assert.deepEqual(review.clean[2].inspect,['files','check',scope,'Assets/Folder.meta']);
+  assert.deepEqual(calls[1],[nested,['Nested.cs','Nested.cs.meta']]);
+  assert.ok(calls[0][1].includes('Assets/Folder.meta')&&!calls[0][1].includes('Assets/Folder'));
+  assert.doesNotMatch(JSON.stringify(calls),/Other.cs|OnlyTheirs|Expired|Docs|Linked/);
+});
+
+for(const mode of ['timeout','malformed','absent'])test('claim review leaves inconclusive Git evidence unconfirmed: '+mode,async t=>{
+  const {db,mine,read}=fixture(t);
+  const {id}=await mine('begin','first');
+  db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)').run('first','assets/a.cs','Assets/A.cs','one','old',1,Date.now()+60000);
+  t.mock.method(fs,'lstatSync',file=>mode!=='absent'&&file===path.join(roots.first,'.git')?{isDirectory:()=>true}:undefined);
+  const receipt=await publicationCommand(db,roots,'one',['release',id],read,undefined,undefined,async()=>{
+    if(mode==='timeout')throw Error('Git did not answer');
+    return {stdout:' M Assets/A.cs'};
+  });
+  assert.equal(receipt.released,id);
+  assert.deepEqual(receipt.claimReview,{active:1,changed:0,unconfirmed:1,clean:[]});
+  assert.deepEqual((await mine('status')).active,[]);
 });
 
 test('pre-existing staged work and failed inspection never grant a reservation or alter the index',async t=>{
