@@ -78,6 +78,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasSectionPatches=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='section_patches'").get();
       this.hasPatchLinks=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='patch_dependencies'").get();
       this.hasListenerChoices=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_choices'").get();
+      this.hasListenerRequests=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_listener_requests'").get();
       this.hasNativeOperations=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_operations'").get();
       this.hasEntryGuards=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entry_guards'").get();
       this.hasTurns=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation_turns'").get();
@@ -243,6 +244,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS verification_listeners(
           id TEXT PRIMARY KEY REFERENCES verification_links(id) ON DELETE CASCADE,
           side TEXT NOT NULL,build INTEGER NOT NULL,allow_host INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS verification_listener_requests(
+          id TEXT PRIMARY KEY REFERENCES verification_listeners(id) ON DELETE CASCADE,
+          requested NOT NULL,via TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS verification_reuse(
           id TEXT PRIMARY KEY REFERENCES verification_listeners(id) ON DELETE CASCADE,
@@ -561,9 +566,13 @@ export function createStore(directory,allMask,roots={},presentJobs){
       for(const key of ['versions','writers','guard'])if(link[key])link[key]=JSON.parse(link[key]);
       // Read-only status can run against a store created by older workers.
       if(this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_listeners'").get()){
-        const saved=this.sql('SELECT side,build,allow_host FROM verification_listeners WHERE id=?').get(id);
+        const saved=this.hasListenerRequests?
+          this.sql(`SELECT side,build,allow_host,requested,via FROM verification_listeners
+            LEFT JOIN verification_listener_requests USING(id) WHERE id=?`).get(id):
+          this.sql('SELECT side,build,allow_host FROM verification_listeners WHERE id=?').get(id);
         if(saved){
           link.listener={side:saved.side,build:saved.build,allowHost:!!saved.allow_host};
+          if(saved.via)link.listener.request={value:saved.requested,via:saved.via};
           const proof=this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_reuse'").get()&&
             this.sql('SELECT assemblies FROM verification_reuse WHERE id=?').get(id);
           if(proof)link.listener.reuse=proof;
@@ -685,11 +694,21 @@ export function createStore(directory,allMask,roots={},presentJobs){
       return ['queued','waiting'].includes(row.state)&&!row.started&&!row.requested&&
         !this.window(row.id)&&!this.preparation(row.id)?.began;
     }
+    // Receipt only. Preserve the submitted choice even when latest resolves
+    // to the original finish. Only listener_choices can select another build.
+    #listenerRequest(id,requested,via){
+      this.sql(`INSERT INTO verification_listener_requests VALUES(?,?,?)
+        ON CONFLICT(id) DO UPDATE SET requested=excluded.requested,via=excluded.via`).run(id,requested,via);
+    }
     // One owner-approved exception to the listener's exact finish. The peer
     // still compiles under its original manifest. Resolve "latest" exactly
     // once from the original reservation, never from later queue activity.
-    acceptListener(id,seq,who=owner){
-      if(!this.db.isTransaction)return this.transaction(()=>this.acceptListener(id,seq,who));
+    acceptListener(id,seq,who=owner,via='accept-listener'){
+      if(!this.db.isTransaction)return this.transaction(()=>this.acceptListener(id,seq,who,via));
+      this.#selectListener(id,seq,who);
+      this.#listenerRequest(id,seq,via);
+    }
+    #selectListener(id,seq,who){
       const row=this.mine(id,who),link=this.verification(id,true),host=link?.listener;
       if(!this.listenerSelectionOpen(row))
         throw Error('Choose a listener only while your verification is queued, before preparation or admission.');
@@ -906,6 +925,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           const host=parent.kind==='migration'&&this.listener(parent.id);
           if(host)this.sql('INSERT INTO verification_listeners VALUES(?,?,?,?)')
             .run(id,host.side,build,Number(allowHost===true));
+          if(host&&guard&&acceptListener===undefined)this.#listenerRequest(id,'original',finishWith?'finish':'verify');
           if(host&&autoListener)this.sql('INSERT INTO verification_reuse(id) VALUES(?)').run(id);
           // Snapshot possible writers in the same transaction that reserves
           // the real queue position. A writer can still cancel or change nothing.
@@ -914,7 +934,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           if(writers.length||guard)this.sql('INSERT INTO verification_policies(id,writers,guard,allowed,files) VALUES(?,?,?,?,?)')
             .run(id,JSON.stringify(writers),guard?JSON.stringify(guard):null,guard?.mask??0,guard?.files.length??0);
         }
-        if(acceptListener!==undefined)this.acceptListener(id,acceptListener,who);
+        if(acceptListener!==undefined)this.acceptListener(id,acceptListener,who,finishWith?'finish':'verify');
         if(kind==='write'){
           this.sql('UPDATE jobs SET started=? WHERE id=?').run(now,id);
           startHold(this,id,now);

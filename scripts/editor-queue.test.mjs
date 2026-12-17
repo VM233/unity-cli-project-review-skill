@@ -504,7 +504,9 @@ test('paired migration owns stop, failed checkpoint, failed final, repair and re
 const followSpec={kind:'script',test:true,mask:3,build:1,allowHost:true};
 const follow=(db,spec=followSpec,who)=>db.create({...spec,who,token,version:null,followFinish:true});
 
-for(const scope of ['auto','both','left'])test('finish CLI keeps the paired manifest and declared verification policy: '+scope,async t=>{
+for(const [scope,latest] of [['auto'],['both'],['left'],['left',true]])
+test('finish CLI keeps the paired manifest and declared verification policy: '+scope+(latest?' latest':''),async t=>{
+  const flags=latest?['--accept-listener','latest']:[];
   const {db,api,id,other,root,right,run,runtime}=listenerFixture(t,undefined,undefined,false,{
     script:{allowHost:()=>true},census:{file:'combined.mjs',test:true,verify:true,allowHost:()=>true}
   });
@@ -531,11 +533,12 @@ for(const scope of ['auto','both','left'])test('finish CLI keeps the paired mani
   const pause=runtime.pause;
   runtime.pause=async()=>{
     if(db.read(id).state!=='held')return pause();
-    if(scope==='left'){
+    if(latest)db.sql("UPDATE jobs SET kind='census' WHERE id=?").run(other);
+    if(scope==='left'&&!latest){
       const task=api.services.describe('edit',['both','--idle-listener','right',right.scene]);
       db.create({...task,who:'other-pair',token,version:null});
     }
-    await api.main(['finish',id,'compile','--submit-verify',scope,'--follow-latest','script',relative],db);
+    await api.main(['finish',id,'compile','--submit-verify',scope,'--follow-latest',...flags,'script',relative],db);
     if(scope==='auto'){
       await assert.rejects(api.main(['submit','verify','auto','--follow-latest',id,'census','impact-stress'],db),error=>{
         assert.match(error.message,new RegExp('submit verify left --follow-latest '+id));
@@ -574,7 +577,28 @@ for(const scope of ['auto','both','left'])test('finish CLI keeps the paired mani
     assert.equal(followLatest.latestEditors,after.latestEditors);
     assert.equal(followLatest.exactEditors,after.exactEditors);
     assert.equal(followLatest.preview,undefined);
-    if(scope==='left'){
+    if(latest){
+      assert.equal(launches.length,1);
+      assert.deepEqual(followLatest.exactWriters,[]);
+      assert.equal(followLatest.exactFromSeq,1);
+      assert.equal(followLatest.exactEditors,'right');
+      assert.deepEqual(followLatest.listenerRequest,{value:'latest',via:'finish',resolution:'no-intervening-writer'});
+      assert.match(followLatest.summary,/--accept-listener latest.*no intervening right writer.*#1/);
+      assert.equal(after.listenerDependency.version,'exact');
+      assert.equal(after.listenerDependency.migrationSeq,undefined);
+      assert.equal(api.dispatchSpec(launch.request.kind,launch.request.args).acceptListener,'latest');
+      assert.equal(await api.main(['status',launch.id],db),0);
+      assert.deepEqual(logs.at(-1).followLatest,followLatest);
+      assert.match(warnings.join(' '),/--accept-listener latest.*no intervening/);
+      // A pre-upgrade ticket has the same pin but cannot prove which option was used.
+      db.sql('DELETE FROM verification_listener_requests WHERE id=?').run(launch.id);
+      const historical=api.info(db,db.read(launch.id)).followLatest;
+      assert.equal(historical.listenerRequest.value,'unrecorded');
+      assert.equal(historical.exactFromSeq,1);
+      assert.match(historical.summary,/No intervening right writer/);
+      assert.doesNotMatch(historical.summary,/--accept-listener latest found/);
+    }else if(scope==='left'){
+      assert.deepEqual(followLatest.listenerRequest,{value:'original',via:'finish',resolution:'original-finish'});
       assert.deepEqual(followLatest.exactWriters,[3]);
       assert.equal(followLatest.exactFromSeq,1);
       assert.match(followLatest.summary,/Only left can follow.*right listener.*#1.*#3.*entire test even if all protected paths match/);
@@ -583,6 +607,8 @@ for(const scope of ['auto','both','left'])test('finish CLI keeps the paired mani
       assert.ok(Object.keys(logs[0]).indexOf('followLatest')<Object.keys(logs[0]).indexOf('after'));
       await api.main(followLatest.selectListener,db);
       assert.equal(logs.at(-1).followLatest.exactFromSeq,3);
+      assert.deepEqual(logs.at(-1).followLatest.listenerRequest,
+        {value:3,via:'accept-listener',resolution:'selected-migration'});
       assert.equal(logs.at(-1).followLatest.selectListener,undefined);
       assert.doesNotMatch(logs.at(-1).followLatest.summary,/not selected|invalidate/);
       assert.equal(db.read(launch.id).seq,4);
@@ -590,7 +616,7 @@ for(const scope of ['auto','both','left'])test('finish CLI keeps the paired mani
     assert.equal(after.id,id);
     assert.equal(after.protectedFiles,2);
     assert.equal(after.latestEditors,scope==='both'?'both':'left');
-    assert.deepEqual(launch.request.args,[scope,'--follow-latest',id,'script',relative]);
+    assert.deepEqual(launch.request.args,[scope,'--follow-latest',id,...flags,'script',relative]);
     if(scope==='both'){
       assert.match(warnings.join(' '),/restores right in Play Mode/);
       assert.equal(after.listenerDependency,undefined);
@@ -651,6 +677,7 @@ test('follow-latest plans use the active finish, never reserve a candidate or sk
     if(db.read(id).state!=='held')return pause();
     const empty=await plan(id,'left','--accept-listener','latest');
     assert.equal(empty.exactFromSeq,1);
+    assert.deepEqual(empty.listenerRequest,{value:'latest',via:'plan',resolution:'no-intervening-writer'});
     assert.deepEqual(empty.exactWriters,[]);
     const writer=add({...spec,exclusiveListener:true});
     const unowned=await plan(writer,'left');
@@ -974,7 +1001,13 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
   assert.equal(db.read(child).seq,position);
   assert.deepEqual(db.verification(child,true).guard,guard);
   assert.equal(db.verification(child).versions.right,original);
-  if(mode==='lost selection')db.sql('DELETE FROM listener_choices WHERE id=?').run(child);
+  if(mode==='lost selection'){
+    db.sql('DELETE FROM listener_choices WHERE id=?').run(child);
+    const info=api.info(db,db.read(child)).followLatest;
+    assert.equal(info.listenerRequest.resolution,'missing-selection');
+    assert.equal(info.selectListener,undefined);
+    assert.notEqual(info.exactFromSeq,seq);
+  }
   if(mode==='protected'||mode.endsWith('metadata'))files.set(path.join(projects.right,'Assets','Retired.cs'+(mode.endsWith('metadata')?'.meta':'')),'new');
   if(mode==='origin')db.sql('DELETE FROM listener_origins').run();
   if(mode==='binding')db.sql("UPDATE listener_builds SET binding='another pair'").run();
@@ -1126,7 +1159,10 @@ for(const mode of ['none','last paired','later client only','different scene','w
     const link=db.verification(child,true);
     assert.deepEqual(link.guard,guard);
     assert.equal(link.listener.choice?.id,desired);
-    const dep=api.info(db,db.read(child)).after.listenerDependency;
+    const {after:{listenerDependency:dep},followLatest}=api.info(db,db.read(child));
+    assert.deepEqual(followLatest.listenerRequest,{value:'latest',via:'finish',
+      resolution:desired?'selected-migration':'no-intervening-writer'});
+    assert.equal(followLatest.exactFromSeq,db.read(desired||id).seq);
     assert.equal(dep.version,desired?'migration':'exact');
     assert.equal(dep.latestCandidateAtSubmit,desired?db.read(desired).seq:undefined);
     if(mode==='later ticket cancelled')assert.equal(dep.migrationState,'cancelled');

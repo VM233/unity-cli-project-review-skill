@@ -497,7 +497,9 @@ $check.followLatest
 ```
 
 - `latest` 在登记验收票的同一事务里，取原票与验收票之间最后一张可能写入监听端的票。其计划必须是同一项目组、同一端和同一场景的双端借用。没有中间写者时保留原精确版本。最后一张没有匹配计划时立即拒绝，不跳过它选择更早的版本。联合提交失败时原写票保持可写。提交后再到的票不参与选择。
-- 查看 `after.writersAtSubmit` 中的 `plannedListener` 和 `exclusiveListener`。有符合条件的末张写票时，`after.listenerDependency.latestCandidateAtSubmit` 给出序号。它只表示提交时的候选。未选择时监听端仍精确绑定原票。选择后，`latestEditors` 仍只列实际重编端，`exactEditors` 中的监听端改为精确绑定选定票。
+- 看 `followLatest.listenerRequest` 区分请求和结果。`value` 记录 `latest`、指定序号或默认的 `original`，`via` 说明来自 `plan`、`finish`、追加的 `verify` 或排队中执行的 `accept-listener`。旧票未记录选择方式时显示 `unrecorded`，仍可核对实际绑定。计划只预览，提交与排队中改选以这张验证票登记的写者为准。
+- `resolution=no-intervening-writer` 表示中间没有可写该端的票。比如原迁移和后继验证之间只有采样票，显式选择 `latest` 仍精确匹配原迁移。`selected-migration` 表示选定另一张迁移票，`original-finish` 表示仍用原票，`missing-selection` 表示缺少应有的选择记录。核对 `followLatest.exactFromSeq` 和 `after.listenerDependency`。请求本身不能代替恢复证明。
+- `after.writersAtSubmit` 中的 `plannedListener`、`exclusiveListener` 及 `after.listenerDependency.latestCandidateAtSubmit` 仅说明提交时的候选。即使成功选定后票，`latestEditors` 仍只列实际重编端，监听端始终在 `exactEditors` 中。
 
 - 联合提交时可用 `finish <编辑票 id> compile --submit-verify client --follow-latest --accept-listener <迁移序号> script Tools/Check.mjs`。也可选 `auto`。最终编译期间追加测试用 `submit verify client --follow-latest <编辑票 id> --accept-listener <迁移序号> script Tools/Check.mjs`。仍从标准输入传清单。
 - 已排队且未改选时，看本人回执的 `followLatest.listenerCandidateSeq`。这是提交时看到的候选。`followLatest.selectListener` 给出可用的命令参数，形如 `accept-listener <验收票 id> <候选序号>`。确认接受该版本后，原申请人可在准备和准入前执行一次，保留验收票、顺位、脚本和原保护清单。也可填 `latest`，只在最初登记的写者中选择。候选已取消、结束却缺少恢复证明或验收已开始准备时，不再提示执行。已失效的验收票不能追认。

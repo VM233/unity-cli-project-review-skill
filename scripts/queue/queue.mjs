@@ -229,6 +229,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const candidate=side&&lastWriter?.plannedListener===side?lastWriter.seq:undefined;
     const listenerDependency=host&&host.allowHost&&(link.mask&masks[side])&&!(host.build&masks[side])?
       {side,mode:host.reuse?'auto':'explicit',version:choice?'migration':'exact',compileWhenPlaying:scopeName(host.build),
+        ...(host.request?{request:host.request}:{}),
         ...(candidate?{latestCandidateAtSubmit:candidate}:{}),
         ...(choice?{migrationSeq:choice.seq,migrationState:choice.state,
           assemblyProof:terminal(choice.state)?choice.confirmed:null}:
@@ -290,16 +291,27 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     const source=exactEditors?(selected??after.seq):undefined;
     const risk=after.writersAtSubmit.filter(w=>exactWriters.includes(w.seq)&&(!selected||w.seq>selected));
-    const selectListener=ticket&&candidate&&!selected?['accept-listener',ticket,String(candidate)]:undefined;
-    const summary=(exactEditors?'Only '+latestEditors+' can follow. '+exactEditors+(host?' listener':'')+
+    // The requested option and the selected version are separate facts.
+    // Never turn the recorded request (or a missing legacy receipt) into a pin.
+    const request=host&&(plan?{value:requested??'original',via:'plan'}:host.request??{value:'unrecorded'});
+    const latest=request?.value==='latest';
+    const missing=!selected&&(latest&&last!==undefined||Number.isInteger(request?.value));
+    const resolution=selected?'selected-migration':missing?'missing-selection':last?'original-finish':'no-intervening-writer';
+    const listenerRequest=request&&{...request,resolution};
+    const selectListener=ticket&&candidate&&!selected&&!missing?['accept-listener',ticket,String(candidate)]:undefined;
+    const choice=latest?(request.via==='accept-listener'?'accept-listener latest':'--accept-listener latest'):'';
+    const explanation=!host?'':missing?'Listener selection is missing. Check the verification before admission. ':
+      selected&&latest?choice+' selected #'+selected+'. ':
+      !last?(latest?choice+' found no intervening ':'No intervening ')+host.side+' writer. ':'';
+    const summary=explanation+(exactEditors?'Only '+latestEditors+' can follow. The '+exactEditors+(host?' listener':' inputs')+
       ' must match #'+source+' exactly.':latestEditors+' can follow.')+
       (risk.length?' Earlier writers '+risk.map(w=>'#'+w.seq+' ('+w.editors+')').join(', ')+' may change '+exactEditors+
         ' inputs and invalidate the entire test even if all protected paths match.':'')+
       (selected?' Requires verified restoration by #'+selected+'.':
-        candidate?' Candidate #'+candidate+' is not selected.'+(plan?' With protected sources on both sides, --accept-listener latest checks the last writer again at submission.':''):'')+
+        candidate&&!missing?' Candidate #'+candidate+' is not selected.'+(plan?' With protected sources on both sides, --accept-listener latest checks the last writer again at submission.':''):'')+
       (after.listenerConflict?' Waiting for '+after.listenerConflict.side+' to leave Play is required.':'');
     return {...preview,summary,finishSeq:after.seq,latestEditors,exactEditors,exactFromSeq:source,
-      exactWriters,listenerCandidateSeq:candidate,selectListener};
+      exactWriters,listenerRequest,listenerCandidateSeq:candidate,selectListener};
   }
 
   // armTest is committed before the child may start. Once armed, missing
