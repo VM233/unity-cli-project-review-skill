@@ -36,8 +36,36 @@ node $q --project $p files plan project $tool --clear
 - `plans` 只作提醒。每人每文件一条，重新填写会替换本人的计划，`--clear` 只撤回本人计划，1 小时自动过期。支持现有 UTF-8 普通文件，最多 2 MiB，按升序填写至多 32 段，插入时标出相邻行。不会取得写权、建立文件登记或要求批准。无需等待别人的计划过期。
 - 双方计划与当前文件的字节都一致时，`overlapWithMine` 列出相交的闭区间。空数组只表示计划范围分开，不能推断已有差异的作者。文件换版或无法确认时，`worktree` 为 `changed` 或 `unknown`，不再用旧坐标判断重叠。重新读对应段落和 Git 差异，再按最新内容合并。
 - `toolActivity[].entries` 列出直接依赖该入口的未结束票。`files impact`、`files check` 和 `files plan` 也在标准错误流列出票号和状态。`worktree=same` 表示当前内容匹配该票认可的入口，`changed` 表示有差异，`unknown` 表示缺少可核对的摘要或无法可靠读取。即使内容相同，保存新版仍可能使正在执行的整轮测试失效。
-- `check-before-start` 表示等待准入，换版会触发复核或令测试失效。`awaiting-entry-review` 表示正在等入口复核，精确恢复后新版工作进程会重新排队。`exact-retry` 仍绑定原版。`may-invalidate-run` 或 `script-in-use` 表示直接保存有影响当前任务的风险。可先准备改动，保存前再查一次。
-- 这是按需查询，不会拦截保存或锁定文件。结果不含脚本参数、入口摘要或其他对话的回执。间接调用、队列外进程、缺少入口记录的旧票可能不在列表中。`usageIncomplete` 提醒旧库缺少所需记录。测试入队时若入口已有改动计划，会提示查询。
+- `inUse=true` 表示该入口正在使用。`admission-in-progress` 包括正在检查和已封闭写入的等待票。`check-before-start` 表示还在等候，换版会触发复核或令测试失效。`awaiting-entry-review` 表示正在等入口复核，精确恢复后新版工作进程会重新排队。`exact-retry` 仍绑定原版。`may-invalidate-run` 或 `script-in-use` 表示直接保存有影响当前任务的风险。按下方步骤保存共用入口。
+- 以上提示按需查询，不会拦截保存或锁定文件。结果不含脚本参数、入口摘要或其他对话的回执。间接调用、队列外进程、缺少入口记录的旧票可能不在列表中。`usageIncomplete` 提醒旧库缺少所需记录。测试入队时若入口已有改动计划，会提示查询。
+
+### 保存正在共用的测试入口
+
+同一个入口可以按不同参数跑多项测试。只改一个分支也会改变整份脚本的摘要。**对共用的测试入口，先在内存中准备修改，保存前用 `files guard-entry`。** 无需 Editor 写票或他人批准。性能总表、证据附件和普通外部工具仍可直接编辑。
+
+1. 读取原文时记下完整文件的 SHA256。用 `files impact` 查看同一入口的使用者和其他编辑计划。还在排队的测试可能需要持票人复核新版，精确重试可能失效。能等这些用例完成时先让它们跑完。
+2. 准备好改动再申请保存。省略等待秒数就立即返回，可指定 0 至 3600 秒。等待只查看本队列的记录，不持有数据库事务或 Editor，不改变前票。返回码 3 或 `granted` 不为真时不要写入。遇到 `entry-changed` 重新读文件合并，遇到 `entry-in-use` 查看 `blocking`，遇到 `entry-reserved` 等前次保存结束。
+3. 仅在 `expires` 前按原文核对并立即写入，随后运行回执中的 `release`。一个窗口最长 60 秒，不续期，不能替别人归还。过期需重新申请。不要在窗口内准备方案、等编译或等 Git 发布。
+
+```powershell
+$role = 'project'  # 双端项目填入口实际所在端
+$file = Join-Path $p $tool
+$hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+# 按这个版本读原文，准备好独立修改后再继续
+$save = node $q --project $p files guard-entry $role $tool $hash 120 | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or !$save.granted) { throw "未取得保存时间 $($save.reason)" }
+try {
+    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $hash -or
+        [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $save.expires) { throw '重新核对原文和保存时间' }
+    # 只在这里按已核对的上下文保存自己的修改
+} finally {
+    $release = $save.release
+    node $q --project $p @release
+}
+```
+
+- 这个窗口只影响同一队列内直接登记的同一路径。既有的准入检查、执行、恢复和未解决的复核都优先。仅在等待且没有封闭写入的票可以让行。对同一入口，取得窗口和开始检查由数据库串行裁定。旧工作进程也要经过数据库准入。其他入口可继续申请空闲端，原票保留顺位和原有版本检查。`list` 和 `status` 显示 `entryGuard.expires`，`files impact` 还显示这次保存是否属于本人。
+- 支持 `Tools/` 下已有的普通 UTF-8 `.mjs` 或 `.ps1`，最大 2 MiB。命令不写脚本，不拦截外部保存，也不追踪间接依赖。手动绕过窗口写入或在过期后写入仍可能让整轮失效。入口换版时继续按[等待期间更新工具](#等待期间更新工具)及原票的版本复核处理。
 
 ## 等待期间更新工具
 

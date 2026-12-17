@@ -15,7 +15,7 @@ import {reviewView,reviews,watchMine,watchFiles,watchesFiles,acknowledge,pending
 import {preload,workerContext} from './worker-inputs.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,retainedClaims} from './file-claims.mjs';
-import {toolActivity,warnToolActivity,warnToolPlans} from './tool-activity.mjs';
+import {toolActivity,warnToolActivity,warnToolPlans,guardEntry,releaseEntry} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
 import {callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,inspectLines,linePreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
@@ -108,7 +108,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(value?.route==='direct'||value?.direct?.length){
       const scripts=!value.toolActivity&&(value.direct??[value]).some(f=>/^Tools\/.+\.(mjs|ps1)$/i.test(f.path));
       console.error('Direct edit. No Editor ticket, file claim or section approval needed for direct paths. Preserve other edits and stage only your changes.'+
-        (scripts?' Optional before saving a script, use files impact <role> <Tools/file> to see pending and running tickets.':''));
+        (scripts?' For shared test scripts, use files impact <role> <Tools/file> and files guard-entry before saving.':''));
     }
     warnToolActivity(value);
     const callers=value?.consumerReview??(value?.advisory&&value);
@@ -440,6 +440,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       exclusiveListener,
       inputReview:row.owner===owner&&(row.requested==='input-review'||ownTest&&link?.allowed&&terminal(row.state))?
         db.inputReview(row.id):undefined,
+      entryGuard:['queued','waiting'].includes(row.state)?db.entryGuard(row.id):undefined,
       entryReview:row.owner===owner&&row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(row.id):undefined,
       entryChange:ownTest&&row.state==='stale'?db.entryChange(row.id):undefined,
       inputChanges:ownTest&&row.state==='stale'?entry?.inputChanges:undefined,
@@ -1878,7 +1879,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const rows=db.list().filter(row=>row.finished==null);
         const progress=rows.some(row=>row.state==='running')?testProgressSnapshot(db):new Map();
         return rows.map(({id,seq,kind,state,mask,owner:who,sectionRequests,fileOverlaps})=>({
-          id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,testProgress:progress.get(id)
+          id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,testProgress:progress.get(id),
+          entryGuard:['queued','waiting'].includes(state)?db.entryGuard(id):undefined
         }));
       };
       print(store?read(store):Queue.snapshot(read));
@@ -1919,6 +1921,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
         'files pending | files overlaps | files watch [seconds] (read-only incoming requests and shared registrations)\n'+
         'files impact <role> <Tools/file...> (read-only script dependencies before saving, no Git or Editor calls)\n'+
+        'files guard-entry <role> <Tools/script.mjs|ps1> <SHA256> [wait seconds] | files release-entry <own guard id> (60s, pauses only admissions using this entry)\n'+
         'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
         'files claim <role> --tag <task> --lines <selection> <file> [--existing] (request a split only, awaits owners)\n'+
         'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|callers|separate <section id> | files close <section id> [--reason "short reason"] | files closed [section id] | files recheck <section ids...> | files adopt <accepted id> <preview hash> --verified\n'+
@@ -2222,6 +2225,20 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       if(action==='files'){
         // This is independent of job ownership, including reap and recovery.
+        if(id==='guard-entry'){
+          const [side,file,...options]=args;
+          if(!Object.hasOwn(roots,side)||!/^Tools\/.+\.(mjs|ps1)$/i.test(file))
+            throw Error('Use files guard-entry <role> <Tools/script.mjs|ps1> <SHA256> [wait seconds].');
+          const target=directEdit(roots,side,pathsFor([file])[0]);
+          const result=await guardEntry(db,roots,owner,target,options,pause);
+          print(result);
+          return result.granted?0:3;
+        }
+        if(id==='release-entry'){
+          const result=releaseEntry(db,owner,args);
+          print(result);
+          return result.released?0:3;
+        }
         if(['propose','accept','review','separate','close','recheck','adopt'].includes(id)||id==='claim'&&args[3]==='--lines'){
           const result=await sectionCommand(db,roots,owner,[id,...args]);
           printCoordination(db,result);

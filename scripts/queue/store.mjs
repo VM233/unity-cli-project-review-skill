@@ -76,6 +76,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasPatchLinks=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='patch_dependencies'").get();
       this.hasListenerChoices=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_choices'").get();
       this.hasNativeOperations=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_operations'").get();
+      this.hasEntryGuards=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entry_guards'").get();
       this.hasTurns=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation_turns'").get();
       if(readOnly)return;
       this.db.exec(`
@@ -153,6 +154,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
           tool TEXT NOT NULL,owner TEXT NOT NULL,tag TEXT NOT NULL,lines TEXT NOT NULL,
           version TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(tool,owner)
         );
+        CREATE TABLE IF NOT EXISTS entry_guards(
+          tool TEXT PRIMARY KEY,owner TEXT NOT NULL,lease TEXT UNIQUE NOT NULL,expires INTEGER NOT NULL
+        );
+        -- A worker already waiting before this upgrade also has to win the
+        -- queued/waiting -> checking transition. Never touch admitted work.
+        CREATE TRIGGER IF NOT EXISTS protect_entry_save BEFORE UPDATE OF state ON jobs
+        WHEN OLD.state IN ('queued','waiting') AND NEW.state='checking' AND EXISTS(
+          SELECT 1 FROM job_tools t JOIN entry_guards g USING(tool)
+          WHERE t.id=OLD.id AND g.expires>unixepoch('subsec')*1000)
+        BEGIN SELECT RAISE(IGNORE); END;
         CREATE TABLE IF NOT EXISTS test_entry_reviews(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,path TEXT NOT NULL,observed TEXT,
           changed INTEGER NOT NULL,deadline INTEGER NOT NULL,binding TEXT NOT NULL
@@ -968,6 +979,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
       const row=this.sql('SELECT state,mask,owner,pid FROM jobs WHERE id=? AND proof=?').get(id,digest(token));
       return !!row&&row.owner===owner&&row.state==='running'&&(row.mask&required)===required&&alive(row.pid);
     }
+    entryGuard(id){
+      if(this.hasEntryGuards)return this.sql(`SELECT g.expires FROM job_tools t JOIN entry_guards g USING(tool)
+        WHERE t.id=? AND g.expires>unixepoch('subsec')*1000`).get(id);
+    }
     blocker(row){
       if(row.kind==='write'||row.requested==='preparing'||row.requested==='entry-review'||row.requested==='input-review')return null;
       if((row.state==='checking'&&this.window(row.id))||(row.kind==='migration'&&row.state==='finishing'))return this.writer(row.mask);
@@ -978,6 +993,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // A blocked multi-Editor request must not reserve the unused side.
       // Inspect at most the active set, never history or result payloads.
       const active=this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.owner,j.reason,w.id AS sealed
+        ${this.hasEntryGuards?`,EXISTS(SELECT 1 FROM job_tools jt JOIN entry_guards g USING(tool)
+          WHERE jt.id=j.id AND g.expires>unixepoch('subsec')*1000) AS saving`:''}
         ${this.hasTurns?',origin.seq AS inheritedSeq':''}
         ${this.hasPatchLinks?',d.parent AS required':''}${this.hasListenerChoices?',l.migration AS selected':''}
         FROM jobs j LEFT JOIN refresh_windows w ON w.id=j.id
@@ -1005,7 +1022,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       let earlier=0,preparing=0;
       for(const p of active.sort((a,b)=>rank(a)-rank(b))){
         if(rank(p)>=position)break;
-        if(p.kind==='write'||(p.mask&preparing)||busy(p.mask)||required(p))continue;
+        if(p.saving||p.kind==='write'||(p.mask&preparing)||busy(p.mask)||required(p))continue;
         if(p.state!=='queued'&&!(p.state==='waiting'&&p.sealed&&!writing(p.mask)))continue;
         if(p.mask&row.mask)return p;
         if(p.inheritedSeq&&!(earlier&p.mask))preparing|=p.mask;
@@ -1137,6 +1154,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         AND h.kind<>'write' AND h.state NOT IN ('queued','waiting') AND h.requested IS NOT 'entry-review'
         ORDER BY h.seq LIMIT 1`).get(id);
       if(busy&&(!offer||busy.review===busy.blocker))return false;
+      if(this.entryGuard(id))return false;
       // FIFO among eligible jobs. A younger job may already own the Editor
       // when an older parked ticket wakes up. Never preempt that owner.
       return this.transaction(()=>{

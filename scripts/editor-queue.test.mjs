@@ -14,7 +14,7 @@ import {testPreparation,preparationProgress} from './queue/test-preparation.mjs'
 import {MiB,minimumFree,recoveredFree,recentReloadPressure} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
 import {fileCommand,patchConflicts} from './queue/file-claims.mjs';
-import {warnToolPlans} from './queue/tool-activity.mjs';
+import {warnToolPlans,guardEntry,releaseEntry} from './queue/tool-activity.mjs';
 import {sectionCommand} from './queue/file-sections.mjs';
 import {compilerNotices} from './queue/compile-notices.mjs';
 import {testNotices,casePlan} from './queue/test-notices.mjs';
@@ -11461,6 +11461,167 @@ function directTools(t){
   const check=(who,side='left')=>command(who,'check',side,relative,other);
   return {...f,relative,other,file,files,command,plan,check,tick:ms=>{clock+=ms;}};
 }
+
+function guardedTools(t){
+  const input=directTools(t),{api,db,projects,file,files,relative}=input;
+  const hash=createHash('sha256').update(files.get(file)).digest('hex');
+  const acquire=['files','guard-entry','left',relative,hash];
+  const output=[],warnings=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',s=>warnings.push(s));
+  const reap=t.mock.method(db,'reap',()=>{});
+  const call=async(args,code=0)=>{
+    const before=reap.mock.callCount();
+    assert.equal(await api.main(args,db),code);
+    if(args[0]!=='status')assert.equal(reap.mock.callCount(),before);
+    return output.at(-1);
+  };
+  const make=(who,opts={})=>{
+    const id=db.create({kind:'script',test:true,mask:3,file,token,version:hash,who,args:['private-args'],...opts});
+    assert.ok(db.register(id,token));
+    return id;
+  };
+  const guard=(pause,seconds='10')=>guardEntry(db,projects,api.owner,{side:'left',path:relative},[hash,seconds],pause);
+  return {...input,call,make,guard,warnings,acquire,hash};
+}
+
+test('files guard-entry refuses an in-flight entry from admission through restore and review, including our own',async t=>{
+  const {api,db,make,call,acquire,relative,warnings}=guardedTools(t);
+  const id=make(api.owner);
+  assert.ok(db.claim(id,token));
+  for(const state of ['checking','running','review']){
+    if(state==='running')assert.ok(db.start(id,token,stamp()));
+    if(state==='review')db.sql("UPDATE jobs SET state='review' WHERE id=?").run(id);
+    const prior=JSON.stringify(db.list());
+    const result=await call(acquire,3);
+    assert.deepEqual(result,{granted:false,reason:'entry-in-use',blocking:[{seq:1,state}]});
+    assert.equal(JSON.stringify(db.list()),prior);
+    const [impact]=(await call(['files','impact','left',relative])).toolActivity;
+    assert.equal(impact.inUse,true);
+    assert.equal(impact.entries[0].inUse,true);
+    assert.equal(impact.entries[0].impact,state==='checking'?'admission-in-progress':'may-invalidate-run');
+    assert.deepEqual(impact.guardCommand,acquire.slice(0,-1).concat('<SHA256>'));
+    assert.match(warnings.at(-1),/Do not save.*guard-entry/);
+    assert.equal(db.sql('SELECT count(*) AS n FROM entry_guards').get().n,0);
+  }
+});
+
+test('a parked but sealed test still protects its entry, while a simple waiter can yield',async t=>{
+  const {db,make,call,acquire,relative}=guardedTools(t);
+  const id=make('parked');
+  assert.ok(db.claim(id,token)&&db.seal(id,token)&&db.park(id,token,'writer'));
+  const later=make('waiting');
+  const report=(await call(['files','impact','left',relative])).toolActivity[0];
+  assert.deepEqual(report.entries.map(e=>[e.inUse,e.impact]),[[true,'admission-in-progress'],[false,'check-before-start']]);
+  assert.deepEqual((await call(acquire,3)).blocking,[{seq:1,state:'waiting'}]);
+  db.unseal(id);
+  const save=await call(acquire);
+  assert.ok(save.granted);
+  assert.equal(db.claim(id,token),false);
+  assert.equal(db.claim(later,token),false);
+  assert.ok((await call(save.release)).released);
+  assert.ok(db.claim(id,token));
+});
+
+test('a guard skips just this pending entry in FIFO and fences even old claim SQL, without changing queued versions',async t=>{
+  const {api,db,make,call,acquire,file,relative,projects,other,hash,warnings}=guardedTools(t);
+  const test=make('first'),second=make('second',{retryCases:'old'});
+  const otherJob=make('third',{file:path.join(projects.left,other),mask:1});
+  const otherRoot=make('fourth',{file:path.join(projects.right,relative),mask:2});
+  const save=await call(acquire);
+  assert.equal(save.granted,true);
+  assert.equal(save.expires>Date.now(),true);
+  assert.deepEqual(save.toolActivity[0].entries.map(e=>e.seq),[1,2]);
+  assert.match(warnings.at(-1),/review/);
+  warnToolPlans(db,file);
+  assert.match(warnings.at(-1),/save window/);
+  const again=await call(acquire,3);
+  assert.equal(again.mine,true);
+  assert.equal(again.expires,save.expires);
+  assert.equal(releaseEntry(db,'different',[save.release[2]]).released,false);
+  assert.equal(db.claim(test,token),false);
+  assert.equal(db.sql("UPDATE jobs SET state='checking' WHERE id=? AND state='queued'").run(test).changes,0);
+  assert.equal(db.claim(second,token),false);
+  const visible=await call(['status',test]);
+  assert.deepEqual(visible.entryGuard,{expires:save.expires});
+  const list=await call(['list']);
+  assert.deepEqual(list.map(j=>j.entryGuard?.expires),[save.expires,save.expires,undefined,undefined]);
+  const impact=await call(['files','impact','left',relative]);
+  assert.deepEqual(impact.toolActivity[0].guard,{mine:true,expires:save.expires});
+  for(const report of [visible,impact])assert.ok(!JSON.stringify(report).includes(save.release[2]));
+  assert.doesNotMatch(JSON.stringify([impact,warnings]),/private-args|private input|[a-f0-9]{64}/);
+  for(const id of [otherJob,otherRoot])assert.ok(db.claim(id,token)&&db.start(id,token,stamp()));
+  assert.ok((await call(save.release)).released);
+  assert.equal((await call(save.release,3)).released,false);
+  assert.equal(db.entryGuard(test),undefined);
+  assert.equal(db.claim(test,token),false);
+  for(const id of [otherJob,otherRoot])db.complete(id,'succeeded');
+  assert.equal(db.claim(second,token),false);
+  assert.ok(db.claim(test,token));
+  assert.equal(db.read(test).version,hash);
+  assert.equal(db.read(second).version,hash);
+});
+
+test('a lost save guard expires for existing and newly queued jobs, and an old release cannot unlock a new save',async t=>{
+  const {db,make,call,acquire}=guardedTools(t);
+  const old=await call(acquire);
+  const id=make('other',{kind:'tool',test:false});
+  assert.equal(db.claim(id,token),false);
+  db.sql('UPDATE entry_guards SET expires=1').run();
+  assert.equal(db.entryGuard(id),undefined);
+  const current=await call(acquire);
+  assert.equal((await call(old.release,3)).released,false);
+  assert.equal(db.claim(id,token),false);
+  db.sql('UPDATE entry_guards SET expires=1 WHERE lease=?').run(current.release[2]);
+  assert.ok(db.claim(id,token));
+  assert.equal((await call(acquire,3)).reason,'entry-in-use');
+});
+
+test('entry wait never holds a transaction, rechecks changed bytes after use and releases on unreadable input',async t=>{
+  const {db,guard,make,call,file,files,acquire,warnings}=guardedTools(t);
+  const first=make('run');
+  assert.ok(db.claim(first,token)&&db.start(first,token,stamp()));
+  const original=files.get(file);
+  let waits=0;
+  const end=bytes=>async ms=>{
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(db.sql('SELECT count(*) AS n FROM entry_guards').get().n,0);
+    assert.equal(ms,1000);
+    assert.ok(++waits<=2);
+    files.set(file,bytes);
+    assert.ok(db.complete(waits===1?first:second,'succeeded'));
+  };
+  const result=await guard(end(original+'extra'));
+  assert.equal(result.reason,'entry-changed');
+  assert.match(warnings.at(-1),/#1 running/);
+  assert.equal((await call(acquire,3)).reason,'entry-changed');
+  files.set(file,original);
+  const second=make('other');
+  assert.ok(db.claim(second,token)&&db.start(second,token,stamp()));
+  await assert.rejects(guard(end(Buffer.from([0]))),/UTF-8/);
+  assert.equal(db.sql('SELECT count(*) AS n FROM entry_guards').get().n,0);
+  assert.equal(waits,2);
+});
+
+test('entry wait ends on timeout or grants after release, and rejects invalid save targets and arguments',async t=>{
+  const {db,api,guard,make,hash,relative}=guardedTools(t);
+  for(const args of [['left','Docs/Test.mjs',hash],['both',relative,hash],['left','Tools/../Docs/Test.mjs',hash],
+    ['left',relative,'bad'],['left','Tools/Test.json',hash],['left',relative,hash,'3601'],['left',relative,hash,'1','2']])
+    await assert.rejects(api.main(['files','guard-entry',...args],db));
+  await assert.rejects(api.main(['files','release-entry','other'],db));
+  const id=make('external');
+  assert.ok(db.claim(id,token));
+  const clock=Date.now();
+  let now=clock;
+  t.mock.method(Date,'now',()=>now);
+  const timeout=await guard(async ms=>{now+=ms;},'1');
+  assert.equal(timeout.timeout,true);
+  assert.equal(timeout.granted,false);
+  assert.equal(db.read(id).state,'checking');
+  const granted=await guard(async ms=>{now+=ms;assert.ok(db.complete(id,'failed',{},['checking']));});
+  assert.equal(granted.granted,true);
+  assert.ok(db.entryGuard(make('new')));
+});
 
 test('tool plans report overlaps only on the same working bytes without granting any ownership',async t=>{
   const {plan,command,check,db,file,files,other,relative,tick}=directTools(t);
