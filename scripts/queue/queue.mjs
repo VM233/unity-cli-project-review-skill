@@ -20,14 +20,14 @@ import {compilerNotices,priorCompilerNotice} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
 import {checkPendingFiles,inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
-import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit} from './hold-progress.mjs';
+import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,testProgressSnapshot,testProgressMessage} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {inputTrace,inputChanges} from './test-inputs.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems} from './case-retry.mjs';
-import {caseResults,recordCase,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
-import {burstPreflight,burstSince,burstMessage,testBoundary} from './burst-evidence.mjs';
+import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
+import {burstPreflight,burstSince,burstMessage,testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
@@ -208,9 +208,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       files?.some(f=>n.files.some(hit=>hit.side===f.side&&hit.path.toLowerCase()===f.path.toLowerCase())));
     return found.length?found:undefined;
   }
-  function reportCase(key,passed,{stage}={},store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF){
+  function testBoundary(input,store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF){
+    if(!input||typeof input!=='object')return checkBoundary(input);
+    checkBoundary();
+    if(!id||!token)throw Error('Test progress requires an active test ticket.');
     const db=store??new Queue();
-    try{recordCase(db,id,token,key,passed,stage);}
+    try{recordBoundary(db,id,token,input);}
+    finally{if(!store)db.close();}
+  }
+  function reportCase(key,passed,{stage,total}={},store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF){
+    const db=store??new Queue();
+    try{recordCase(db,id,token,key,passed,stage,total);}
     finally{if(!store)db.close();}
   }
   function patchHints(db,mask){
@@ -236,8 +244,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const playSource=reason=>reason?.includes(idlePlay)?'idle-listener':
     reason?.includes(outsidePlay)?'outside-queue-play':undefined;
 
-  function info(db,row,details=true,includeNotices=details){
+  function info(db,row,details=true,includeNotices=details,progress){
     const blocking=terminal(row.state)?null:db.blocker(row);
+    if(row.state==='running'||blocking?.state==='running')progress??=testProgressSnapshot(db);
     const window=db.window(row.id),link=db.verification(row.id),report=db.testReport(row.id);
     const ownTest=details&&row.owner===owner&&(row.kind==='script'||actions[row.kind]?.test);
     const entry=ownTest&&db.testEntry(row.id);
@@ -266,6 +275,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       admission:['queued','waiting','checking'].includes(row.state)?
         (['edit','migration'].includes(row.kind)?offerWindow(db,row):automaticWindow(db,row)):undefined,
       blockingHold:blocking?.state==='held'?heldView(db,blocking.id):undefined,
+      testProgress:row.state==='running'?progress.get(row.id):undefined,
+      blockingTest:blocking?.state==='running'?progress.get(blocking.id):undefined,
       sourceWindow:details&&blocking?db.sourceWindow(row,blocking):undefined,
       after,afterPatch,preparation:preparationView(db,row),
       exclusiveListener:row.kind==='migration'&&db.exclusiveListener(row.id)||undefined,
@@ -1562,7 +1573,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const credit=summary.admission?.progressMs;
       const progress=[row.state,summary.reason,credit?'prior-work='+Math.round(credit/1000)+'s through #'+summary.admission.lastCompleted:'',
         summary.afterPatch?'patch=#'+summary.afterPatch.seq+' '+(summary.afterPatch.state??'missing'):'',
-        preparationLabel(summary.preparation),summary.blockedBy,holdMessage(summary.blockingHold),...summary.compilers.map(c=>
+        preparationLabel(summary.preparation),summary.blockedBy,holdMessage(summary.blockingHold),
+        testProgressMessage(summary.seq,summary.testProgress),testProgressMessage(summary.blockedBySeq,summary.blockingTest),
+        ...summary.compilers.map(c=>
         [c.side,c.phase,c.timing?.cliStatus,c.editorCheck&&'editor='+c.editorCheck,c.timing?.step,c.pid?'pid='+c.pid:'',c.reason,
           c.timing?.step&&c.timing.lastUnmet?'last unmet: '+c.timing.lastUnmet:'',
           c.timing?.peerCheck?.step,c.timing?.peerCheck?.step&&c.timing.peerCheck.lastUnmet?
@@ -1620,7 +1633,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         '  Declare changed consumers that remain after the commit. Omit deleted paths and use the new path for a rename.\n'+
         'reviews | reviews watch <id>|--mine [seconds] (read-only, --mine watches all your tickets and incoming file requests) | reviews ack <id> (owner response, no release)\n'+
         'memory status | enable | disable (local group only, idle Windows worker working sets)\n'+
-        'holds (read-only, direct waiters) | progress <held id> preparing|editing|reviewing [done total] (owner only, no extension)\n'+
+        'holds (read-only, writers, anonymous test progress and direct waiters) | progress <held id> preparing|editing|reviewing [done total] (owner only, no extension)\n'+
         'errors <id> [<role> [--pass N] [--offset N] [--limit 1..512]] (read-only, owner only)\n'+
         'notices --tests [scope] (case failures and repeated Editor exceptions) | stack <own ticket id> <role>\n'+
         'notices [scope] (read-only C# failures) | files written <held id> <scope> <Assets/file.cs...|->\n'+
@@ -1805,8 +1818,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return 0;
     }
     if(action==='holds'){
-      if(id!==undefined)throw Error('Use holds to inspect all open edit batches and their direct waiters.');
-      print(Queue.snapshot(db=>holdSnapshot(db,scopeName)));
+      if(id!==undefined)throw Error('Use holds to inspect open edit batches, active tests and their direct waiters.');
+      const read=db=>holdSnapshot(db,scopeName);
+      print(store?read(store):Queue.snapshot(read));
       return 0;
     }
     if(action==='publish'&&id==='scan'){
@@ -2069,7 +2083,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(detail){print(detail);break;}
           warnNotices(notices(db)?.filter(n=>n.mine||n.compiledByMe));
           warnStartups(recentStartups(db,roles,masks));
-          const rows=db.list().filter(row=>id==='--recent'?row.owner===owner:!row.finished).map(row=>info(db,row,false));
+          const progress=testProgressSnapshot(db);
+          const rows=db.list().filter(row=>id==='--recent'?row.owner===owner:!row.finished)
+            .map(row=>info(db,row,false,false,progress));
           // Keep the array contract. Attach the current inbox once, only to
           // our own ticket. Never put personal requests on another owner's row.
           const target=rows.find(r=>r.mine&&!terminal(r.state))??rows.findLast(r=>r.mine);

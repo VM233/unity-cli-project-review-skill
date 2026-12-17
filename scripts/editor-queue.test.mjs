@@ -4596,6 +4596,178 @@ test('a read-only hold snapshot shows the real blocked request and never ages ou
   assert.equal(refused.state,'blocked');
 });
 
+function progressFixture(t,{keys,total,paired=false,boundaries=false}={}){
+  const {api,db,create}=fixture(t,paired);
+  const id=create('script');
+  assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,'revision'));
+  assert.equal(api.info(db,db.read(id)).testProgress,undefined);
+  const plan=boundaries?undefined:{entry:'Tools/PrivateSuite.mjs',cases:{privateA:[]},keys};
+  const release=paired?{side:'right',keep:{mask:1,version:'left',loaded:'left',assemblies:'assembly'}}:null;
+  db.armTest(id,token,release,{casePlan:plan,privateValue:'not public'});
+  const report=(key,passed=true,n=total)=>api.reportCase(key,passed,{total:n},db,id,token);
+  const boundary=(progress,proof=token)=>api.testBoundary(progress,db,id,proof);
+  const view=()=>api.info(db,db.read(id)).testProgress;
+  const changes=()=>db.sql('SELECT total_changes() AS n').get().n;
+  return {api,db,id,report,boundary,view,changes};
+}
+
+test('anonymous test progress reaches a real waiter and holds snapshot without disclosing case data or writing',async t=>{
+  const {api,db,id,report,changes}=progressFixture(t,{keys:['privateA','privateB','privateC']});
+  const first=Date.now();
+  t.mock.method(Date,'now',()=>first);
+  report('privateA',false);
+  assert.throws(()=>report('privateA'),/Duplicate/);
+  report('privateB');
+  const original=api.info(db,db.read(id));
+  assert.deepEqual(original.caseResults,[{key:'privateA',passed:false},{key:'privateB',passed:true}]);
+  db.sql('UPDATE jobs SET owner=? WHERE id=?').run('other-owner',id);
+  const waiting=db.create({kind:'migration',mask:1,token,version:null});
+  db.register(waiting,token);
+  const output=[],warnings=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',(...s)=>warnings.push(s.join(' ')));
+  const expected={stage:'armed',completed:2,total:3,lastProgressAt:first};
+  const count=changes();
+  db.db.exec('PRAGMA query_only=ON');
+  t.mock.method(db,'testEntry',()=>assert.fail('Do not load a private entry into the waiter.'));
+  assert.equal(await api.main(['holds'],db),0);
+  const [running]=output.pop();
+  assert.deepEqual(running.testProgress,expected);
+  assert.deepEqual(running.blocking.map(w=>w.seq),[db.read(waiting).seq]);
+  assert.doesNotMatch(JSON.stringify(running),/private|not public|other-owner|passed|\.mjs|owner|\.cs/i);
+  assert.equal(running.id,undefined);
+  for(const subject of [id,waiting]){
+    assert.equal(await api.main(['status',subject],db),0);
+    const detail=output.pop();
+    assert.deepEqual(detail[subject===id?'testProgress':'blockingTest'],expected);
+    assert.equal(detail.caseResults,undefined);
+    assert.doesNotMatch(JSON.stringify(detail),/private|not public|\.mjs|\.cs/i);
+  }
+  assert.equal(await api.main(['wait',waiting,'0'],db),3);
+  assert.deepEqual(output.pop().blockingTest,expected);
+  assert.equal(changes(),count);
+  assert.doesNotMatch(warnings.join(' '),/private|not public/i);
+});
+
+for(const mode of ['sparse','manifest','hint','mismatch','overrun'])
+test('test progress counts only settled cases and never guesses the selection: '+mode,t=>{
+  const keys=['manifest','mismatch'].includes(mode)?['privateA','privateB']:undefined;
+  const {api,db,id,view,report,boundary,changes}=progressFixture(t,{keys});
+  assert.deepEqual(view(),{stage:'armed',completed:0,total:keys?2:null,lastProgressAt:null});
+  const time=Date.now();
+  let now=time;
+  t.mock.method(Date,'now',()=>now);
+  if(mode==='overrun')boundary({total:1});
+  report('privateA',false,mode==='hint'?2:undefined);
+  const count=changes();
+  now+=60000;
+  api.testBoundary();
+  if(mode==='hint'||mode==='manifest')boundary({total:2});
+  assert.equal(changes(),count);
+  assert.equal(view().lastProgressAt,time);
+  report(mode==='mismatch'?'privateC':'privateB');
+  const total=['hint','manifest'].includes(mode)?2:null;
+  assert.deepEqual(view(),{stage:'armed',completed:2,total,lastProgressAt:now});
+  assert.throws(()=>boundary({total:3,completed:2}),/fixed positive|Only reportCase/);
+  assert.equal(db.testEntry(id).privateValue,'not public');
+  db.recordTest(id,1);
+  assert.equal(view().stage,'script-exited');
+  assert.throws(()=>boundary({total:2}),/running test/);
+  db.complete(id,'failed',{code:1});
+  assert.equal(view(),undefined);
+  assert.deepEqual(holdSnapshot(db,String),[]);
+});
+
+test('waiting shows new settled test progress in place, not private labels or a fabricated total',async t=>{
+  const {api,db,id,report}=progressFixture(t);
+  const waiting=db.create({kind:'compile',mask:1,token,version:null});
+  db.register(waiting,token);
+  for(let i=0;i<52;i++)report('hidden-'+i);
+  const progress=[],out=[];
+  t.mock.method(console,'log',text=>out.push(JSON.parse(text)));
+  t.mock.method(console,'error',(...values)=>{
+    const line=values.join(' ');
+    if(!line.includes('cases='))return;
+    progress.push(line);
+    if(progress.length===1)report('hidden-last',false);
+    else db.cancel(waiting);
+  });
+  assert.equal(await api.main(['wait',waiting,'4'],db),130);
+  assert.equal(progress.length,2);
+  assert.match(progress[0],/armed cases=52\/\? last-progress=/);
+  assert.match(progress[1],/armed cases=53\/\? last-progress=/);
+  assert.doesNotMatch(progress.join(' '),/hidden|\.mjs|passed|PrivateSuite/);
+  assert.equal(out.pop().state,'cancelled');
+  assert.equal(db.read(id).state,'running');
+});
+
+test('test progress ignores conflicting hints without losing verdicts or changing case coverage',t=>{
+  const {api,db,id,report,view}=progressFixture(t);
+  report('one',false,'not a number');
+  assert.equal(view().total,null);
+  report('two',false,3);
+  report('three',true,7);
+  assert.equal(view().total,3);
+  assert.equal(view().completed,3);
+  assert.equal(api.info(db,db.read(id)).caseResults.length,3);
+  assert.equal(db.testEntry(id).casePlan.keys,undefined);
+});
+
+test('explicit test boundary counters cannot renew, override evidence or fabricate case verdicts',t=>{
+  const {db,id,boundary,view,changes}=progressFixture(t,{boundaries:true});
+  const job=db.read(id);
+  assert.deepEqual(view(),{stage:'armed',completed:null,total:null,lastProgressAt:null});
+  assert.throws(()=>boundary({total:4},'wrong'),/running test/);
+  for(const args of [{total:0},{total:'3'},{total:5,completed:-1},{total:2,completed:3},{total:3,completed:1.2}])
+    assert.throws(()=>boundary(args),/total/);
+  db.native(id,token,true);
+  assert.throws(()=>boundary({total:4}),/running test/);
+  db.native(id,token,false);
+  boundary({total:4});
+  assert.deepEqual(view(),{stage:'armed',completed:0,total:4,lastProgressAt:null});
+  const first=Date.now();
+  let now=first;
+  t.mock.method(Date,'now',()=>now);
+  boundary({total:4,completed:2});
+  now+=60000;
+  const count=changes();
+  boundary({total:4,completed:2});
+  assert.equal(changes(),count);
+  assert.throws(()=>boundary({total:4,completed:1}),/nondecreasing/);
+  assert.throws(()=>boundary({total:5,completed:3}),/fixed positive/);
+  assert.deepEqual(view(),{stage:'armed',completed:2,total:4,lastProgressAt:first});
+  boundary({total:4,completed:4});
+  assert.equal(view().lastProgressAt,now);
+  assert.equal(db.sql('SELECT count(*) AS n FROM test_cases').get().n,0);
+  assert.deepEqual(db.read(id),job);
+});
+
+test('test progress follows actual blocking across release and independent activity',t=>{
+  const {api,db,id,report}=progressFixture(t,{paired:true,keys:['privateA','privateB']});
+  report('privateA');
+  const next=mask=>db.create({kind:'compile',mask,token,version:null,who:'waiter'});
+  const left=next(1),right=next(2);
+  const progress=subject=>api.info(db,db.read(subject)).blockingTest;
+  assert.equal(progress(right).completed,1);
+  db.child(id,process.pid);
+  db.publish(id,token,'loaded');
+  db.reserveRelease(id,token,'right');
+  db.releaseSide(id,token,[]);
+  assert.equal(progress(right),undefined);
+  assert.equal(progress(left).completed,1);
+  assert.deepEqual(holdSnapshot(db,String)[0].blocking.map(w=>w.seq),[db.read(left).seq]);
+  assert.ok(db.register(right,token)&&db.claim(right,token));
+  report('privateB');
+  assert.equal(progress(left).completed,2);
+  assert.equal(progress(right),undefined);
+});
+
+test('old read-only queues can still show held edits without case tables',t=>{
+  const {db}=progressFixture(t);
+  db.db.exec('DROP TABLE test_cases; PRAGMA query_only=ON');
+  assert.deepEqual(holdSnapshot(db,String),[]);
+});
+
 test('only an active holder reports a bounded phase and counts, without disclosing text or renewing the deadline',t=>{
   const {api,db,create}=fixture(t);
   let now=1000;

@@ -47,12 +47,48 @@ function reportSample(){
   return [process.pid+'/'+performance.timeOrigin,performance.now(),metric(cpu),metric(rss),metric(available)];
 }
 
-export function recordCase(db,id,token,key,passed,stage){
+// A script can know its selection only after resolving prerequisites.
+// Counts are optional display hints, never an alternative case manifest.
+// Runners with case reports can declare the total, but only recordCase
+// advances their numerator. A bare boundary never produces a heartbeat.
+function saveProgress(db,id,value){
+  db.sql("UPDATE test_entries SET context=json_set(context,'$.caseProgress',json(?)) WHERE id=?")
+    .run(JSON.stringify(value),id);
+}
+function declareProgress(db,id,entry,total,completed){
+  const prior=entry.caseProgress,plan=entry.casePlan;
+  if(!Number.isSafeInteger(total)||total<1||plan&&total>128||
+     prior&&prior.total!==total||plan?.keys&&plan.keys.length!==total)
+    throw Error('Expected a fixed positive total for this test selection.');
+  if(plan){
+    if(completed!==undefined)throw Error('Only reportCase advances a registered case suite.');
+    if(plan.keys||prior)return;
+    if(db.sql('SELECT count(*) AS n FROM test_cases WHERE id=?').get(id).n>total)
+      throw Error('Fewer selected cases than existing reports.');
+  }else{
+    completed??=prior?.completed??0;
+    if(!Number.isSafeInteger(completed)||completed<(prior?.completed??0)||completed>total)
+      throw Error('Expected a nondecreasing completed count within the test total.');
+    if(prior?.completed===completed)return;
+  }
+  saveProgress(db,id,plan?{total}:{total,completed,at:completed?Date.now():null});
+}
+
+export function recordBoundary(db,id,token,{total,completed}){
+  db.transaction(()=>{
+    const row=db.read(id),entry=db.testEntry(id);
+    if(!entry||!token||!db.owns(id,token,row.mask)||row.requested!=null||db.testReport(id).scriptExitCode!==null)
+      throw Error('Only the running test can report a settled boundary.');
+    declareProgress(db,id,entry,total,completed);
+  });
+}
+
+export function recordCase(db,id,token,key,passed,stage,total){
   if(!label(key)||typeof passed!=='boolean'||!id||!token)throw Error('Expected an owned case name and boolean verdict.');
   const sample=reportSample();
   db.transaction(()=>{
     const row=db.read(id);
-    const plan=db.testEntry(id)?.casePlan;
+    const entry=db.testEntry(id),plan=entry?.casePlan;
     if(!plan||!db.owns(id,token,row.mask)||row.requested!=null||db.testReport(id).scriptExitCode!==null)
       throw Error('Only the running test can report a settled case.');
     const rule=Object.hasOwn(plan.cases,key)?plan.cases[key]:[];
@@ -64,6 +100,9 @@ export function recordCase(db,id,token,key,passed,stage){
       'SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM test_cases WHERE id=?)<128')
       .run(id,plan.entry,key,+passed,JSON.stringify(files),observed,id);
     if(!added.changes)throw Error('Duplicate case or case limit exceeded.');
+    // Invalid or conflicting optional hints never discard a real verdict.
+    if(!plan.keys&&!entry.caseProgress&&Number.isSafeInteger(total)&&total>0&&total<=128)
+      saveProgress(db,id,{total});
     db.sql(`INSERT INTO test_case_samples SELECT ?,?,?,?,?,?,?,?,
       json_group_array(json_array(seq,kind,mask,state,requested='preparing'))
       FROM jobs WHERE finished IS NULL AND id<>?`)

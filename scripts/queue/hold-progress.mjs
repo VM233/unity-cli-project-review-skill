@@ -112,15 +112,64 @@ export function heldView(db,id,now=Date.now(),legacy=false){
     report:reported==null?null:{stage,reportedAt:reported,ageMs:Math.max(0,now-reported),done,total}};
 }
 
+// Only return counters from armed, still-running tests. Do not fetch a runner's
+// payload, diagnostics, case names or contacts into a waiter's response. Read
+// the full active set once per status listing, including independent Editors.
+export function testProgressSnapshot(db){
+  const progress=new Map();
+  if(db.sql(`SELECT count(*) AS n FROM sqlite_schema WHERE type='table'
+    AND name IN ('test_entries','test_reports','test_cases')`).get().n!==3)return progress;
+  const rows=db.sql(`SELECT j.id,r.script_code IS NOT NULL AS exited,
+      json_type(e.context,'$.casePlan')='object' AS reports,
+      json_array_length(e.context,'$.casePlan.keys') AS expected,
+      json_extract(e.context,'$.caseProgress.total') AS declared,
+      json_extract(e.context,'$.caseProgress.completed') AS settled,
+      json_extract(e.context,'$.caseProgress.at') AS at,
+      (SELECT count(*) FROM json_each(e.context,'$.casePlan.keys') k
+        JOIN test_cases c ON c.id=j.id AND c.name=k.value) AS matched,
+      count(t.name) AS completed,max(t.observed) AS observed
+    FROM jobs j JOIN test_reports r ON r.id=j.id
+    LEFT JOIN test_entries e ON e.id=j.id LEFT JOIN test_cases t ON t.id=j.id
+    WHERE j.state='running' AND j.finished IS NULL GROUP BY j.id`).all();
+  for(const row of rows){
+    // A contact map can be sparse. Never infer a denominator from it or
+    // from arguments, previous runs, Play transitions or log activity.
+    const reported=row.reports||row.completed;
+    const completed=reported?row.completed:row.settled;
+    const total=row.expected==null?row.declared:row.matched===row.completed?row.expected:null;
+    const at=reported?row.observed:row.at;
+    const known=Number.isSafeInteger(completed)&&completed>=0;
+    progress.set(row.id,{
+      stage:row.exited?'script-exited':'armed',completed:known?completed:null,
+      total:Number.isSafeInteger(total)&&total>0&&(!known||completed<=total)?total:null,
+      lastProgressAt:known&&completed>0&&Number.isSafeInteger(at)&&at>0&&at<=8640000000000000?at:null
+    });
+  }
+  return progress;
+}
+
+export function testProgressMessage(seq,progress){
+  if(!progress)return '';
+  const {completed,total,lastProgressAt,stage}=progress;
+  return ['#'+seq,stage,completed==null?'case progress unknown':'cases='+completed+'/'+(total??'?'),
+    lastProgressAt?'last-progress='+new Date(lastProgressAt).toISOString():''].filter(Boolean).join(' ');
+}
+
 // Read the actual scheduler decision, including eligible single-side work
 // bypassing a parked pair. A queue position alone is not proof of blocking.
 export function holdSnapshot(db,scopeName,now=Date.now()){
   const legacy=!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='edit_holds'").get();
   const rows=db.sql('SELECT id,seq,kind,state,mask,created FROM jobs WHERE finished IS NULL ORDER BY seq').all();
   const holds=new Map();
-  for(const row of rows)if(row.state==='held'){
-    const view=heldView(db,row.id,now,legacy);
-    if(view)holds.set(row.id,{...view,editors:scopeName(row.mask),blocking:[]});
+  const tests=rows.some(r=>r.state==='running')?testProgressSnapshot(db):new Map();
+  for(const row of rows){
+    if(row.state==='held'){
+      const view=heldView(db,row.id,now,legacy);
+      if(view)holds.set(row.id,{...view,editors:scopeName(row.mask),blocking:[]});
+    }else if(tests.has(row.id)){
+      holds.set(row.id,{seq:row.seq,kind:row.kind,state:row.state,editors:scopeName(row.mask),
+        testProgress:tests.get(row.id),blocking:[]});
+    }
   }
   if(holds.size)for(const row of rows){
     const held=holds.get(db.blocker(row)?.id);
