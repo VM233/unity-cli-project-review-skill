@@ -3976,6 +3976,111 @@ test('large mixed compiler replies retain native up_to_date and completed states
   assert.deepEqual(JSON.parse(text).map(item=>item.reply.data.status),['up_to_date','completed']);
 });
 
+// Hold the first Editor at each boundary, including the read-only status
+// after the domain counter. Only the independent baseline may move ahead.
+for(const mode of ['ready','late baseline','stale','dip','recovered','stale failure','unknown status','wrong peer',
+  'no marker','serial','one cpu','exit nonzero','no completion','no bound peer']){
+  test('paired baseline during reload confirmation: '+mode,async t=>{
+    const {api,db,id,next,runtime,projects,run}=harness(t);
+    const idle=Promise.withResolvers(),domain=Promise.withResolvers(),status=Promise.withResolvers();
+    const peer=Promise.withResolvers(),right=Promise.withResolvers();
+    const calls=[],reads=[0,0],timeline=[];
+    const early=!['serial','one cpu','exit nonzero','no completion','no bound peer'].includes(mode);
+    const prefetch=early&&mode!=='no marker';
+    const expires=['dip','stale','stale failure','recovered'].includes(mode);
+    const testsBudget=mode==='dip'||mode==='recovered';
+    if(testsBudget)t.mock.timers.enable({apis:['setInterval']});
+    let now=1000,free=2344*MiB;
+    const resources={serial:mode==='serial',cpus:mode==='one cpu'?1:8,get free(){return free;}};
+    runtime.now=()=>now;
+    runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,resources,
+      editors:mode==='no bound peer'?budget.editors.slice(0,1):budget.editors,
+      manual:mask=>mask===1||mode!=='no marker',
+      readEditor:async()=>{
+        await idle.promise;
+        return {...ready,side:'left'};
+      },
+      readRefresh:async mask=>{
+        const n=++reads[mask-1];
+        if(mask===1){
+          if(n===1)return [{...state,side:'left'}];
+          await domain.promise;
+          return [{...state,side:'left',domains:2,compilations:3}];
+        }
+        if(n===1)await peer.promise;
+        if(n===2&&mode==='stale failure')throw Error('Editor changed');
+        return [{...state,side:mode==='wrong peer'?'left':'right',domains:n,compilations:n+1}];
+      },
+      launch(_,args){
+        if(args.at(-1)==='recompile_status'){
+          calls.push('confirm');
+          const task=fakeProcess(30,status.promise);
+          if(mode==='unknown status')Object.assign(task.child,{exitCode:null,signalCode:null});
+          return task;
+        }
+        const left=args.includes(projects.left);
+        calls.push(left?'left':'right');
+        timeline.push(now);
+        if(!left)return fakeProcess(31,right.promise);
+        const task=fakeProcess(20,{...flagged,data:{...flagged.data,status:mode==='no completion'?'triggered':'completed'}});
+        task.child.exitCode=mode==='exit nonzero'?1:0;
+        return task;
+      }});
+    const confirmed={status:'completed',failed:false,compilationFailed:false,errors:[]};
+    const result={...good,data:{...good.data,status:'up_to_date'}};
+    const work=run();
+    const blocked=['unknown status','wrong peer','stale failure'].includes(mode);
+    try{
+      await flush();
+      assert.deepEqual(calls,['left']);
+      assert.deepEqual(reads,[1,0]);
+      now+=67349; idle.resolve();await flush();
+      assert.deepEqual(reads,[2,Number(prefetch)]);
+      assert.deepEqual(calls,['left']);
+      if(mode!=='late baseline'){now+=1210;peer.resolve();await flush();}
+      assert.equal(db.claim(next,token),false);
+      domain.resolve();await flush();
+      assert.deepEqual(calls,['left','confirm']);
+      if(testsBudget){
+        free=recoveredFree;
+        now+=4000;t.mock.timers.tick(4000);await flush();
+        assert.deepEqual(calls,['left','confirm']);
+        now+=2000;t.mock.timers.tick(2000);
+        if(mode==='dip')free=512*MiB;
+        await flush();
+        assert.deepEqual(calls,mode==='dip'?['left','confirm']:['left','confirm','right']);
+        assert.equal(reads[1],mode==='dip'?1:2);
+      }
+      now+=expires?6200:1320;
+      const admitted=now;
+      status.resolve(confirmed);await flush();
+      if(mode==='late baseline'){
+        assert.equal(db.compilers(id)[0].editorCheck,'verified');
+        assert.deepEqual(calls,['left','confirm']);
+        now+=7000;peer.resolve();await flush();
+      }
+      assert.equal(db.claim(next,token),false);
+      assert.deepEqual(calls,blocked?['left','confirm']:['left','confirm','right']);
+      assert.equal(reads[1],mode==='no marker'?0:expires?2:1);
+      if(!blocked){
+        const admission=db.compilers(id)[1].timing.admission;
+        assert.equal(admission.mode,mode==='recovered'?'recovered':'serial');
+        assert.equal(timeline[1],mode==='late baseline'?now:mode==='recovered'?admitted-6200:admitted);
+        if(prefetch){
+          assert.deepEqual(admission.preflight,{overlapMs:mode==='late baseline'?1320:1210,expired:expires});
+          assert.match(compilerDurations({admission}),/preflight-overlap/);
+          assert.equal(compilerDurations({admission}).includes('baseline-refreshed'),expires);
+        }else assert.equal(admission.preflight,undefined);
+      }
+    }finally{
+      idle.resolve();peer.resolve();domain.resolve();status.resolve(confirmed);right.resolve(result);
+      await work;
+    }
+    assert.equal(db.read(id).state,blocked?'review':'succeeded',db.read(id).reason);
+    assert.equal(db.claim(next,token),!blocked);
+  });
+}
+
 // In a memory-limited pair the first Editor can prove its new domain
 // before the other CLI has even started. Hold both the second compiler
 // and the eventual joint status open to distinguish the two barriers.
@@ -4044,6 +4149,7 @@ test('an early reload confirmation cannot replace the joint Editor check: '+mode
       assert.equal(timing.statusBreakdown.results.reachable.totalMs,4923);
       assert.equal(timing.statusBreakdown.shellStarts,1);
       assert.match(compilerDurations(timing),/reload-check=reused/);
+      assert.match(compilerDurations(timing),/status-requests=1 .*editor-requests=1/);
     }
     waiting=false;
     time+=94000;

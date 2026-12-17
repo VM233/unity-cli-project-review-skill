@@ -556,7 +556,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     finally{session.close();}
   }
 
-  async function confirmStatus(root,mask,prior,trace,session,{readEditor,readRefresh,launch,sleep,expectedPid,now}){
+  async function confirmStatus(root,mask,prior,trace,session,{readEditor,readRefresh,launch,sleep,expectedPid,now,onIdle}){
     const {check}=trace;
     const deadline=now()+180000;
     let paused=false;
@@ -580,6 +580,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         if(!editor.pending&&expectedPid&&editor.pid!==expectedPid)return {reason:'Editor instance changed during reload confirmation.'};
         if(!unmet){
           check('vm_pt_queue_refresh_state');
+          onIdle?.(editor);
           const current=await reloadObservation(mask,prior,readRefresh,trace);
           if(current.reason)return current;
           if(!current.waiting){
@@ -712,6 +713,11 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     // can end at a known compiler exit rather than a later read-only check.
     const confirming=paired&&retryPeer&&(!sequential||sequential===memoryReason)?Promise.withResolvers():null;
     const lane=finished=>confirming?Promise.race([finished,confirming.promise]):finished;
+    // Only the second Editor's read-only baseline may start on this signal.
+    // The original memory/settlement gate still owns the compiler launch.
+    const preflight=sequential===memoryReason&&!retryPeer&&validPid(boundPid(editors,targets[1]))?
+      Promise.withResolvers():null;
+    let launchGate;
     let leader,firstLaunch,samples=0,minimum=initial;
     function recovered(){
       const bytes=freeNow();
@@ -732,8 +738,9 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       report('preparing');
       const expectedPid=boundPid(editors,root);
       const counters=mask=>readRefresh(mask,editors);
-      let prior;
-      if(requireManual||manual(target)){
+      let prior,preflightTiming,sampled;
+      const gate=first&&launchGate;
+      async function prepareBaseline(refresh=false){
         // The marker can precede the probe during first installation.
         // A missing reply or failed identity check is not a missing probe.
         let last;
@@ -749,10 +756,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
               }
               return editorWait(editor);
             }});
-          if(requireManual&&(prior?.manual!==true||prior.side!==side))
-            throw Error('Manual refresh required for a repair recompile.');
+          if((requireManual||gate)&&(prior?.manual!==true||prior.side!==side))
+            throw Error('Manual refresh baseline missing or changed.');
         }catch(error){
-          const installing=!requireManual&&!last&&(error instanceof InactiveRefresh||
+          const installing=!refresh&&!requireManual&&!last&&(error instanceof InactiveRefresh||
             error.code==='automation_failed'&&error.details?.owner?.error?.code==='command_not_found'||
             error.code==='cli_command_failed'&&error.details?.result?.errors?.[0]?.code==='COMMAND_NOT_FOUND');
           if(!installing){
@@ -761,6 +768,17 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
             return {side,issue};
           }
         }
+      }
+      const started=gate&&now();
+      if(requireManual||manual(target)){
+        const failure=await prepareBaseline();
+        if(failure)return failure;
+      }
+      if(gate){
+        sampled=now();
+        report('waiting',null,'Waiting for compiler admission after early preflight.');
+        const admitted=await gate;
+        if(prior)preflightTiming={overlapMs:Math.max(0,Math.min(sampled,admitted)-started),expired:false};
       }
       // Both baselines can run independently. The first side to actually
       // launch gets the single lane, even if its peer is still probing.
@@ -776,25 +794,42 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           free=freeNow();
         }
         let overlap=false;
-        if(peer&&!peer.done&&(first||reason)){
-          if(!peer.confirming&&(free<recoveredFree||constraints(free))){
-            report('waiting',null,'Headroom changed during preflight. Waiting for '+peer.side+'.');
-            await lane(peer.settled.promise);
-            free=freeNow();
-          }
-          if(!peer.done&&peer.confirming){
-            const limit=constraints(free);
-            overlap=side===retryPeer&&prior?.manual===true&&validPid(expectedPid)&&(!limit||limit===memoryReason);
-            if(!overlap){
-              report('waiting',null,'Waiting for '+peer.side+' confirmation. Incremental check conditions not met.');
-              await peer.settled.promise;
+        for(;;){
+          let waited=false;
+          if(peer&&!peer.done&&(first||reason)){
+            if(!peer.confirming&&(free<recoveredFree||constraints(free))){
+              report('waiting',null,'Headroom changed during preflight. Waiting for '+peer.side+'.');
+              await lane(peer.settled.promise);
+              waited=true;
               free=freeNow();
             }
+            if(!peer.done&&peer.confirming){
+              const limit=constraints(free);
+              overlap=side===retryPeer&&prior?.manual===true&&validPid(expectedPid)&&(!limit||limit===memoryReason);
+              if(!overlap){
+                report('waiting',null,'Waiting for '+peer.side+' confirmation. Incremental check conditions not met.');
+                await peer.settled.promise;
+                free=freeNow();
+              }
+            }
           }
+          if(first&&unknown()||peer?.done&&peer.issue)return skip(side);
+          // Headroom can drop again after three good samples. Check age
+          // after the last wait, then reapply the launch guard to any reread.
+          // Only one additional wait is possible, for the peer to settle.
+          if(!preflightTiming||preflightTiming.expired&&!waited)break;
+          const age=now()-sampled;
+          if(age>=0&&age<=5000)break;
+          preflightTiming.expired=true;
+          report('preparing',null,'Refreshing the early manual baseline before dispatch.');
+          const failure=await prepareBaseline(true);
+          if(failure)return failure;
+          sampled=now();
+          free=freeNow();
         }
-        if(first&&unknown()||peer?.done&&peer.issue)return skip(side);
         admission={mode:!peer?'first':peer.done||overlap?'serial':reason?'recovered':'parallel',
           ...(overlap?{duringPeerConfirmation:true}:{}),
+          ...(preflightTiming?{preflight:preflightTiming}:{}),
           peer:peer?.side,reason:reason||undefined,availableMiB:mib(initial),minimumMiB:mib(Math.min(minimum,free)),
           ...(peer?{dispatchMiB:mib(free),samples}:{}),sinceAdmissionMs:Math.max(0,now()-admittedAt)};
         firstLaunch??=run;
@@ -825,15 +860,19 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         // A completed, exited recompile with zero errors leaves only
         // the native flag to confirm. Never release on a transport error,
         // an unknown command state, or a still-live compiler process.
-        if(confirming&&run===firstLaunch&&side!==retryPeer&&validPid(expectedPid)&&
-           data.status==='completed'&&validPid(request.child.pid)&&request.child.exitCode===0&&!request.child.signalCode){
+        const drained=run===firstLaunch&&validPid(expectedPid)&&data.status==='completed'&&
+          validPid(request.child.pid)&&request.child.exitCode===0&&!request.child.signalCode;
+        if(confirming&&drained&&side!==retryPeer){
           run.confirming=true;
           confirming.resolve();
         }
         // Keep the bound observation local. Only the counters and compiler
         // status belong in the durable receipt, never scene or host details.
+        const onIdle=preflight&&drained&&prior.manual===true&&prior.side===side?editor=>{
+          if(editor.side===side&&editor.pid===expectedPid&&editor.playing===false)preflight.resolve(true);
+        }:undefined;
         ({editor:confirmedEditor,...postReload}=await confirmAfterReload(root,target,prior,trace,
-          {readEditor,readRefresh:counters,launch,sleep,expectedPid,now}));
+          {readEditor,readRefresh:counters,launch,sleep,expectedPid,now,onIdle}));
       }
       const passed=compilationPassed(reply,postReload);
       const locations=passed?undefined:collectCompilerErrors(root,reply,before,priorNotice?.(side));
@@ -884,8 +923,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       const [first,next]=targets;
       child(null,{side:nameOf(next),phase:'waiting',reason:'Waiting for '+nameOf(first)+'. '+sequential+' '+mib(initial)+' MiB at admission.'});
       const firstDone=Promise.allSettled([attempt(first)]).then(([result])=>leader=result);
-      if(sequential===memoryReason)await waitForHeadroom(lane(firstDone),recovered);
-      else await firstDone;
+      if(sequential===memoryReason){
+        const admission=waitForHeadroom(lane(firstDone),recovered);
+        if(preflight){
+          const startRead=await Promise.race([admission,preflight.promise]);
+          if(startRead===true)launchGate=admission.then(()=>now());
+        }else await admission;
+      }else await firstDone;
       const secondDone=Promise.allSettled([attempt(next,firstDone)]);
       settled=[await firstDone,...await secondDone];
     }else{

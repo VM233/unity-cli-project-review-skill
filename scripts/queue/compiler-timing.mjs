@@ -58,12 +58,15 @@ export function passTotals(previous,current){
 
 export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
   assemblyWaitMs,announcedWaitMs,pipelineWaitMs,finalizingWaitMs,statusBreakdown,afterReloadStatus,shellRenewal,postCliMemory,
+  probes,editorStateQueries,
   reusedReloadCheck,peerCheck,admission,incremental,physicalMemory,engine,editorReadMs,refreshReadMs,compilerStatusMs}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
   return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
     admission?'launch='+admission.mode+' initial='+admission.availableMiB+'MiB'+
       (admission.peer?' dispatch='+admission.dispatchMiB+'MiB':'')+
       (admission.duringPeerConfirmation?' during-peer-confirmation':'')+
+      (admission.preflight?' preflight-overlap='+seconds(admission.preflight.overlapMs)+
+        (admission.preflight.expired?' baseline-refreshed':''):'')+
       (admission.sinceAdmissionMs!=null?' to-launch='+seconds(admission.sinceAdmissionMs):''):'',
     incremental?'unity=up_to_date'+(incremental.previousVerified?' previous-pass=verified':'')+
       (incremental.sameLoadAs?' same-load=#'+incremental.sameLoadAs:''):'',
@@ -89,7 +92,9 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     announcedWaitMs!=null?'reload-announced='+seconds(announcedWaitMs):'',
     pipelineWaitMs!=null?'pipeline-stopped='+seconds(pipelineWaitMs):'',
     finalizingWaitMs!=null?'domain-finalizing='+seconds(finalizingWaitMs):'',
-    retryElapsedMs!=null?'retry-timer='+seconds(retryElapsedMs):''].filter(Boolean).join(' ');
+    retryElapsedMs!=null?'retry-timer='+seconds(retryElapsedMs):'',
+    probes?'status-requests='+probes:'',
+    editorStateQueries?'editor-requests='+editorStateQueries:''].filter(Boolean).join(' ');
 }
 
 // A slow read already consumed the polling interval. Never overlap probes.

@@ -614,6 +614,8 @@ C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复
 
 项目目录嵌套、Library、Library/Bee 或 Temp 使用目录链接、可用逻辑处理器不足 2 或设置 `UNITY_QUEUE_SERIAL_COMPILE=1` 时全程串行。仅因可用内存低于 4 GiB 而串行时，每 2 秒复查，连续 3 次达到 5 GiB 后重新评估派工条件。预检后余量不足则继续等首端。首端先返回就立即处理，无须等齐样本。首端结果不明时不再派发等待端。初次准入允许并行时，两端各自预检。先就绪的一端可先编译，另一端在派发前重新检查内存。此时若跌至 4 GiB 以下，采用同样的恢复门槛。双端回执 `compilers[].timing.admission` 保留派发模式、初始可用 MiB、最低采样值和准入至派发耗时，后发端另有当时余量和复查样本数。采样值已扣除同组近期离线启动估算量。最低值仅覆盖派发前的采样点，不能代表整轮最低内存。首端命令退出后的重载核实仍与后发端编译独立推进。
 
+仅因低内存串行时，两端已绑定原实例，首端编译进程正常退出且回报 `completed`、零错误，但仍有 `compilationFailed=true` 待核实，首端确认原实例空闲进入新域核验时，后发端即可并行读取手动刷新基线。这里只提前读取计数，编译仍等原准入条件。计数读完后等候超过 5 秒则在派发前重读，重读后再核对内存。后发端 `timing.admission.preflight.overlapMs` 是读取与等待准入重叠的时间，包含可能的读取重试，不能当作整票节省的时间。`expired=true` 表示已重读。提前读取不代替原实例、实际编译、新域和最终恢复检查。
+
 同一工作进程重试双端迁移的最终编译时，若仅一端输入改变，另一端上轮已编译成功并通过稳定检查，队列可提前安排未变端的官方增量检查。仅因内存等待、两端都有手动刷新基线且原实例已核实时适用。首端编译进程须已正常退出，正式回执为 `completed`、零错误且 `failed=false`。若只剩 `compilationFailed=true` 需要只读复核，后发端可在复核期间运行自己的 `recompile`。`admission.mode=serial` 和 `duringPeerConfirmation=true` 表示两条编译命令串行，后发端与首端只读复核重叠。首端编译仍在运行时沿用上述内存门槛。显式串行、路径冲突、缺少证明或编译命令结果不明时不走这条路径。未变端是否重编仍由 Unity 判断，最终结果仍须通过两端原有核验。
 
 离线编译器在启动进程前用同一入口 `admit-offline <活动数> <待启动数> <每进程估算MiB>` 取得本次新增数 `grant`。适用于最多 4 个分片的作业。每个构建保留一个推进名额，Editor 编译期间不扩容，其他时候只用 5 GiB 以上的余量扩容。最近 5 至 6 秒获准启动的估算量会从同组可用内存中暂扣，之后按系统实时余量计算。此操作不创建 Editor 票、不回收别人的票、不停止现有进程。阈值只用于启动决策，不能保证覆盖 Unity、Tundra 或原生编译器的峰值。
@@ -764,7 +766,7 @@ node $q --project $p resume-migration $ticket --verified
 迁移票的 `compilers[].totals` 按端累计以上前四项和计入的轮数 `passes`，含当前轮与已记录的失败轮。每次真正派发的命令只计一次。旧版本已覆盖的轮次无法恢复。状态查询与重试是命令退出后耗时的一部分。两端可能并行，累计值不能相加当作整票墙钟时间。
 
 - 每次迁移检查点和最终编译都通过官方刷新确认各端当前输入。`timing.cliStatus` 保留 Unity 返回的状态，长回执截短时也保留该字段。同票修复一端后重复 `finish <id> compile` 时，仍由 Unity 检查两端。只有本轮成功的 `up_to_date` 才表示该端沿用已有编译产物，无需新域重载。上一轮通过、磁盘摘要相同或仅一端有源码改动都不能代替本轮检查。
-- 官方 `status` 明确报告 `compiling` 或 `reloading` 时不继续发送 Editor 查询。`exitToEditorStateMs` 记录编译命令结束到首次请求 `vm_auto_editor_state` 的时间，`editorStateQueries` 记录请求次数。`completed` 成功回执可能先于域重载。已取得手动刷新基线时，还要确认新域和恰好一次新编译。
+- 官方 `status` 明确报告 `compiling` 或 `reloading` 时不继续发送 Editor 查询。`exitToEditorStateMs` 记录编译命令结束到首次请求 `vm_auto_editor_state` 的时间，`editorStateQueries` 记录请求次数。`wait` 的 `status-requests` 和 `editor-requests` 显示各自累计发起次数，同一步骤重复出现时可用它们区分重试和仍在等同一次应答。`completed` 成功回执可能先于域重载。已取得手动刷新基线时，还要确认新域和恰好一次新编译。
 - 编译后的每段连续轮询按端复用官方 `unity shell` 进程。按[CLI 绑定约定](cli-and-jobs.md#绑定与参数)，状态查询、单次命令、`recompile` 和只读 `recompile_status` 都从各自目标项目的根目录启动。每次 `status` 仍指定绝对项目路径并核对主实例。收到 `STATUS_PIPELINE_LOAD_PENDING` 等结构化应答后可以复用进程。若同一查询进程在观察到域重载结束前的最后一次和结束后的首次查询都只报 `STATUS_ALL_UNREACHABLE`，且已绑定原 PID，则关闭该端的查询进程。下一次例行查询使用新进程，仍按原项目和 PID 核验。每端每轮至多这样换一次，不额外探测、不延长时限，也不重发编译。仅凭重载日志、低内存或另一端忙碌都不会换进程或放行。
 - 单次状态查询超时 20 秒，超时、管道关闭或协议错误时回收该端查询进程。核验收尾时关闭，不跨票共享。动态命令继续单独调用官方 CLI，沿用[命令回执约定](cli-and-jobs.md)。
 - `shellStarts` 与 `shellReuses` 分别统计新建和复用外层官方 shell 的请求。CLI 仍可能为每条 `status` 启动独立进程。这两个数字无法说明内部进程数、Pipeline 重连次数或握手耗时。`reachable` 仅表示能从状态应答识别主实例，仍须核实是否空闲。对照 `spentMs.vm_auto_editor_state`、`spentMs.vm_pt_queue_refresh_state` 和 `timing.engine` 分析同一时间段。
