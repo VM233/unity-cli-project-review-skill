@@ -10,7 +10,7 @@ import {standalone,bind,createEditorQueue} from './editor-queue.mjs';
 import {createRuntime,serialReason} from './queue/runtime.mjs';
 import {reserveRecovery,failedListenerMessage} from './queue/listener-recovery.mjs';
 import {compilerTiming,timingView,compilerDurations,recheckTail} from './queue/compiler-timing.mjs';
-import {testPreparation,preparationProgress} from './queue/test-preparation.mjs';
+import {testPreparation,preparationProgress,preparationLabel} from './queue/test-preparation.mjs';
 import {MiB,minimumFree,recoveredFree,recentReloadPressure} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
 import {fileCommand,patchConflicts} from './queue/file-claims.mjs';
@@ -5876,6 +5876,35 @@ for(const status of ['completed','up_to_date'])test('offline expansion respects 
   assert.equal(expanding().grant,3);
 });
 
+test('plan-offline is read-only even with headroom and accounts for pending starts exactly once',async t=>{
+  const {db,api}=fixture(t,true),out=[];
+  t.mock.method(console,'log',s=>out.push(JSON.parse(s)));
+  t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>5920*MiB);
+  t.mock.method(process,'availableMemory',()=>7000*MiB);
+  t.mock.timers.enable({apis:['Date'],now:10000});
+  const plan=async()=>{
+    assert.equal(await api.main(['plan-offline','1','2','800'],db),0);
+    return out.pop();
+  };
+  db.db.exec('PRAGMA query_only=ON');
+  const preview=await plan();
+  assert.deepEqual(preview,{preview:true,wouldGrant:1,active:1,remaining:2,reason:'available',editorBusy:false,
+    freeMiB:5920,workerMiB:800,reserveMiB:5120,requiredFreeMiB:5920,shortfallMiB:0,pendingMiB:0});
+  assert.equal(db.pendingBytes(),0);
+  assert.equal(db.offlineBudget(1,2,800,5920*MiB-1).shortfallMiB,1);
+  assert.equal(db.offlineBudget(0,4,800,32*MiB).reason,'first-worker');
+  db.db.exec('PRAGMA query_only=OFF');
+  assert.equal(db.admitOffline(1,2,800).grant,1);
+  db.db.exec('PRAGMA query_only=ON');
+  const second=await plan();
+  assert.equal(second.wouldGrant,0);
+  assert.equal(second.pendingMiB,800);
+  assert.equal(second.shortfallMiB,800);
+  assert.equal(db.pendingBytes(),800*MiB);
+  t.mock.timers.tick(6000);
+  assert.deepEqual(await plan(),preview);
+});
+
 test('offline launches are counted only briefly, and live compiler demand limits additional workers',async t=>{
   t.mock.timers.enable({apis:['setInterval','Date'],now:10000});
   const resources={...enough,free:minimumFree+128*MiB};
@@ -5888,6 +5917,8 @@ test('offline launches are counted only briefly, and live compiler demand limits
   assert.equal(db.compilers(id)[1].phase,'waiting');
   const during=db.admitOffline(1,3,768,32*1024*MiB);
   assert.equal(during.editorBusy,true);
+  assert.equal(during.reason,'editor-busy');
+  assert.equal(during.shortfallMiB,0);
   assert.equal(during.grant,0);
   t.mock.timers.tick(6000);await flush();
   assert.equal(db.pendingBytes(),0);
@@ -11611,15 +11642,35 @@ test('a shared build is observable from the waiting preparation and never admits
     process.env.UNITY_QUEUE_PREPARING_TEST='1';
     process.env.UNITY_QUEUE_PREPARATION_ID=id;
     assert.equal(await api.main(['_preparation','building','Renderer','112','378'],db),0);
+    const observed=db.preparation(id).updated;
+    t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>5206*MiB);
+    t.mock.method(process,'availableMemory',()=>6000*MiB);
+    const out=[];
+    t.mock.method(console,'log',s=>out.push(JSON.parse(s)));
+    assert.equal(await api.main(['admit-offline','1','2','800'],db),0);
+    assert.equal(out[0].shortfallMiB,714);
+    assert.equal(out[0].reason,'memory');
+    assert.equal(db.pendingBytes(),0);
+    assert.equal(db.preparation(id).updated,observed);
     process.env.UNITY_QUEUE_PREPARATION_ID=other;
     assert.equal(await api.main(['_preparation','waiting','Renderer'],db),0);
     const view=()=>api.info(db,db.read(other)).preparation;
     assert.equal(view().relatedBuild.seq,db.read(id).seq);
     assert.equal(view().relatedBuild.observed,112);
     assert.equal(view().relatedBuild.total,378);
+    assert.equal(view().relatedBuild.id,undefined);
+    assert.equal(view().lastOffline.shortfallMiB,714);
+    assert.deepEqual(view().lastOffline,api.info(db,db.read(id)).preparation.lastOffline);
+    assert.match(preparationLabel(view()),/1 active, 2 pending, 5206 MiB available, 714 MiB short/);
+    assert.doesNotMatch(preparationLabel({...view(),lastOffline:{...view().lastOffline,at:Date.now()-20000}}),/MiB/);
+    assert.equal(db.lastOffline(id,db.preparation(id).began+1,'Renderer'),undefined);
+    assert.equal(db.lastOffline(id,db.preparation(id).began,'OtherProduct'),undefined);
+    db.admitOffline(1,1,800,4000*MiB,other);
+    assert.equal(db.lastOffline(other,db.preparation(other).began,'Renderer'),undefined);
     assert.equal(db.claim(other,token),false);
     db.cancel(id);
     assert.equal(view().relatedBuild,undefined);
+    assert.equal(view().lastOffline,undefined);
     assert.equal(db.read(other).state,'waiting');
     db.reap(()=>false);
     assert.equal(db.read(other).state,'failed');

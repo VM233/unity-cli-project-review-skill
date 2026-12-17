@@ -81,6 +81,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasListenerRequests=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_listener_requests'").get();
       this.hasNativeOperations=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_operations'").get();
       this.hasEntryGuards=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entry_guards'").get();
+      this.hasPreparationBudgets=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation_budgets'").get();
       this.hasTurns=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation_turns'").get();
       if(readOnly)return;
       this.db.exec(`
@@ -221,6 +222,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,mask INTEGER,
           began INTEGER,ended INTEGER,issues TEXT,ticket TEXT,
           phase TEXT,product TEXT,observed INTEGER,total INTEGER,updated INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS preparation_budgets(
+          id TEXT PRIMARY KEY REFERENCES test_preparations(id) ON DELETE CASCADE,
+          began INTEGER NOT NULL,product TEXT NOT NULL,observed INTEGER NOT NULL,decision TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS preparation_turns(
           parent TEXT NOT NULL REFERENCES test_preparations(id) ON DELETE CASCADE,
@@ -1467,19 +1472,40 @@ export function createStore(directory,allMask,roots={},presentJobs){
       return this.sql('SELECT COALESCE(SUM(bytes),0) AS bytes FROM offline_starts WHERE second BETWEEN ? AND ?')
         .get(Math.floor(now/1000)-5,Math.floor(now/1000)).bytes;
     }
-    admitOffline(active,remaining,workerMiB,free){
+    offlineBudget(active,remaining,workerMiB,free,now=Date.now()){
+      // A successful CLI can leave a large domain reload in flight. Keep
+      // the first offline lane, but defer expansion until verification.
+      // A later paired identity read cannot reopen this reservation.
+      const busy=!!this.sql(`SELECT 1 FROM jobs j WHERE j.finished IS NULL AND EXISTS(
+        SELECT 1 FROM editor_compilers c LEFT JOIN compiler_times t USING(id,side)
+        WHERE c.id=j.id AND (c.phase IN ('preparing','waiting','compiling','confirming') OR
+          (j.state IN ('running','finishing') AND c.phase='succeeded' AND
+           json_extract(t.timing,'$.cliStatus')='completed' AND json_extract(t.timing,'$.verifiedAt') IS NULL
+           AND json_extract(t.timing,'$.step') IS NOT NULL))) LIMIT 1`).get();
+      const pending=this.pendingBytes(now);
+      return {...offlineGrant(active,remaining,workerMiB,(free??availableBytes())-pending,busy),pendingMiB:pending/MiB};
+    }
+    lastOffline(id,began,product){
+      if(!this.hasPreparationBudgets)return;
+      const row=this.sql('SELECT observed,decision FROM preparation_budgets WHERE id=? AND began=? AND product=?')
+        .get(id,began,product);
+      if(row)return {at:row.observed,...JSON.parse(row.decision)};
+    }
+    admitOffline(active,remaining,workerMiB,free,preparingFor){
       return this.transaction(()=>{
         const now=Date.now(),second=Math.floor(now/1000);
-        // A successful CLI can leave a large domain reload in flight. Keep
-        // the first offline lane, but defer expansion until verification.
-        // A later paired identity read cannot reopen this reservation.
-        const busy=!!this.sql(`SELECT 1 FROM jobs j WHERE j.finished IS NULL AND EXISTS(
-          SELECT 1 FROM editor_compilers c LEFT JOIN compiler_times t USING(id,side)
-          WHERE c.id=j.id AND (c.phase IN ('preparing','waiting','compiling','confirming') OR
-            (j.state IN ('running','finishing') AND c.phase='succeeded' AND
-             json_extract(t.timing,'$.cliStatus')='completed' AND json_extract(t.timing,'$.verifiedAt') IS NULL
-             AND json_extract(t.timing,'$.step') IS NOT NULL))) LIMIT 1`).get();
-        const decision=offlineGrant(active,remaining,workerMiB,(free??availableBytes())-this.pendingBytes(now),busy);
+        const decision=this.offlineBudget(active,remaining,workerMiB,free,now);
+        // One sample per independent builder. Reading a sample must never
+        // update progress, extend a wait, or reserve a launch.
+        const p=preparingFor&&this.activePreparation(preparingFor);
+        if(p?.phase==='building'&&p.product){
+          const prior=this.lastOffline(p.id,p.began,p.product);
+          if(!prior||decision.grant||now-prior.at>=10000||
+             ['reason','active','remaining','workerMiB'].some(k=>prior[k]!==decision[k]))
+            this.sql(`INSERT INTO preparation_budgets(id,began,product,observed,decision) VALUES(?,?,?,?,?)
+              ON CONFLICT(id) DO UPDATE SET began=excluded.began,product=excluded.product,
+              observed=excluded.observed,decision=excluded.decision`).run(p.id,p.began,p.product,now,JSON.stringify(decision));
+        }
         if(decision.grant){
           this.sql('DELETE FROM offline_starts WHERE second NOT BETWEEN ? AND ?').run(second-5,second);
           this.sql(`INSERT INTO offline_starts(second,bytes) VALUES(?,?)

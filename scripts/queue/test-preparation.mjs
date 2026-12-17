@@ -41,19 +41,27 @@ export function preparationView(db,row){
   }
   const view={phase:p.phase,product:p.product??undefined,began:prior?.began??p.began,ended:p.ended??undefined,
     recheck,elapsedMs:(prior?.elapsed??0)+Math.max(0,(p.ended??Date.now())-p.began),issues:JSON.parse(p.issues),ticket:ticket||undefined};
-  const other=p.phase==='waiting'&&db.sql(`SELECT j.seq,p.observed,p.total,p.updated FROM test_preparations p
+  const other=p.phase==='waiting'&&db.sql(`SELECT j.seq,p.id,p.began,p.observed,p.total,p.updated FROM test_preparations p
     JOIN jobs j ON j.id=p.id WHERE j.state='waiting' AND j.requested='preparing' AND p.phase='building'
     AND p.product=? AND (p.mask & ?)<>0 AND p.total IS NOT NULL ORDER BY p.updated DESC LIMIT 1`).get(p.product,p.mask);
-  if(other)view.relatedBuild=other;
+  if(other){
+    const {id,began,...progress}=other;
+    view.relatedBuild=progress;
+    view.lastOffline=db.lastOffline(id,began,p.product);
+  }else if(p.phase==='building'&&p.product)view.lastOffline=db.lastOffline(row.id,p.began,p.product);
   if(p.total)view.progress={observed:p.observed,total:p.total,updated:p.updated};
   return view;
 }
 
 export function preparationLabel(view){
   if(!view||view.ended!=null)return '';
-  const p=view.relatedBuild??view.progress,t=view.ticket;
+  const p=view.relatedBuild??view.progress,t=view.ticket,b=view.lastOffline;
+  const limit=b&&b.grant===0&&Date.now()-b.at<15000&&
+    (b.editorBusy?'Editor compiling or reloading':b.shortfallMiB==null?'memory unknown':
+      b.freeMiB+' MiB available, '+b.shortfallMiB+' MiB short');
   return [view.phase,view.product,view.recheck&&'rechecked after #'+view.recheck.seq,
     view.relatedBuild&&'same product #'+p.seq,p&&p.observed+'/'+p.total,
+    limit&&b.active+' active, '+b.remaining+' pending, '+limit,
     t&&'#'+t.seq+' '+t.kind+' '+t.state,t?.orderSeq&&t.orderSeq!==t.seq&&'order #'+t.orderSeq,
     t?.blockedBySeq&&'behind #'+t.blockedBySeq].filter(Boolean).join(' ');
 }

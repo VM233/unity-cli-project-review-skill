@@ -130,5 +130,11 @@ export function offlineGrant(active,remaining,workerMiB,free,editorBusy){
     throw Error('Invalid offline compiler request.');
   const spare=Number.isFinite(free)?Math.max(0,Math.floor((free-recoveredFree)/(workerMiB*MiB))):0;
   const grant=Math.min(remaining,Math.max(active?0:1,editorBusy?0:spare));
-  return {grant,editorBusy,freeMiB:Math.max(0,Math.floor(free/MiB)),workerMiB};
+  // Report the margin for adding a worker, independently of the one
+  // guaranteed lane. Round the shortfall up, including pending launches.
+  const netMiB=Number.isFinite(free)?Math.floor(free/MiB):null;
+  const reserveMiB=recoveredFree/MiB,requiredFreeMiB=reserveMiB+workerMiB;
+  const reason=grant?(!active&&(editorBusy||!spare)?'first-worker':'available'):editorBusy?'editor-busy':'memory';
+  return {grant,active,remaining,reason,editorBusy,freeMiB:netMiB===null?null:Math.max(0,netMiB),workerMiB,
+    reserveMiB,requiredFreeMiB,shortfallMiB:netMiB===null?null:Math.max(0,requiredFreeMiB-netMiB)};
 }

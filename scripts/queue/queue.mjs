@@ -2130,6 +2130,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         '  Declare changed consumers that remain after the commit. Omit deleted paths and use the new path for a rename.\n'+
         'reviews | reviews watch <id>|--mine [seconds] (read-only, --mine watches all your tickets and incoming file requests) | reviews ack <id> (owner response, no release)\n'+
         'memory status | enable | disable (local group only, idle Windows worker working sets)\n'+
+        'plan-offline <active> <remaining> <worker MiB> (read-only, no reservation)\n'+
         'holds (read-only, writers, anonymous test progress and direct waiters) | progress <held id> preparing|editing|reviewing [done total] (owner only, no extension)\n'+
         'errors <id> [<role> [--pass N] [--offset N] [--limit 1..512]] (read-only, owner only)\n'+
         'downstream <own migration id> <role> [--roslyn] (current official failure, offline advice only)\n'+
@@ -2158,6 +2159,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
         'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] [--until-errors] | finish <id> [compile [--until-request] [--until-errors] [--until-repair]] | refresh [scope] | manual [scope] | list | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] [--until-progress] | cancel <id> | cancel-native <own running test id> <current operation id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
+      return 0;
+    }
+    if(action==='plan-offline'){
+      if(args.length!==2)throw Error('Use plan-offline <active> <remaining> <worker MiB>.');
+      const query=db=>db.offlineBudget(Number(id),Number(args[0]),Number(args[1]));
+      const result=store?query(store):Queue.snapshot(query);
+      if(Array.isArray(result))throw Error('No local queue database for this preview.');
+      const {grant,...budget}=result;
+      print({preview:true,wouldGrant:grant,...budget});
       return 0;
     }
     if(action==='memory'&&(!id||id==='status')&&!args.length){
@@ -2502,7 +2512,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       if(action==='admit-offline'){
         if(args.length!==2)throw Error('Use admit-offline <active> <remaining> <worker MiB>.');
-        print(db.admitOffline(Number(id),Number(args[0]),Number(args[1])));
+        const parent=process.env.UNITY_QUEUE_PREPARING_TEST==='1'&&!process.env.UNITY_QUEUE_TICKET?
+          process.env.UNITY_QUEUE_PREPARATION_ID:undefined;
+        print(db.admitOffline(Number(id),Number(args[0]),Number(args[1]),undefined,parent));
         return 0;
       }
       if(action==='_worker'){
