@@ -7509,6 +7509,61 @@ function mockFailedReport(t,db,file,body,mode){
   return {publish,get reads(){return reads;},get closed(){return closed;}};
 }
 
+const closeWait={index:51,stage:'runtime-wait',waits:1,error:
+  '[ForcedWait] Example.Storage.Transaction.Complete (Transaction.cs:180) waited for task awaiter, '+
+  'elapsedMs=209.8725, ticks=2098725, frequency=10000000, request=0, detail=0, resource=0, thread=1'};
+const closeObservation={caseIndex:51,stage:'runtime-wait',waitCount:1,site:'Example.Storage.Transaction.Complete',
+  sourceFile:'Transaction.cs',line:180,operation:'task awaiter',elapsedMs:209.8725,request:'0',detail:'0',resource:'0',thread:'1'};
+
+test('only a matching failed case retains a structured runtime wait in status and review',async t=>{
+  const {api,db,run,review,suite}=retryFixture(t);
+  const message=JSON.stringify([{stage:'cleanup',error:'private'},closeWait]);
+  const row=await run(suite,publish=>{
+    const reports=[{key:'alpha',passed:true,error:message},{key:'beta',passed:false,error:message},
+      {key:'gamma',passed:false,error:'Disconnected'}];
+    for(const r of reports)publish(r.key,r.passed);
+    return {code:1,output:JSON.stringify({passed:false,reports})};
+  });
+  const info=()=>api.info(db,row).caseResults;
+  assert.deepEqual(info().map(r=>r.runtimeWait),[undefined,closeObservation,undefined]);
+  assert.equal(api.info(db,{...row,owner:'foreign'}).caseResults,undefined);
+  const result=await review(row.id);
+  assert.deepEqual(result.forcedWaits,[{key:'beta',...closeObservation}]);
+  assert.deepEqual(result.retryKeys,['beta','gamma']);
+  assert.doesNotMatch(JSON.stringify(result),/private|Disconnected/);
+  db.sql("UPDATE jobs SET output=replace(output,'beta','wrong') WHERE id=?").run(row.id);
+  assert.ok(info().every(r=>!r.runtimeWait));
+});
+
+for(const mode of ['ok','wrong stage','bad count','clipped','quoted','bad index','missing count','multiple'])
+test('runtime wait lookup validates a bounded failed case report: '+mode,async t=>{
+  const {api,db,run,log,suite}=retryFixture(t);
+  const root=path.resolve('single-project-fixture'),runId='run-'+'d'.repeat(32);
+  const file=path.join(root,'Logs','Verification',runId,'checks','beta.json');
+  const failure={...closeWait};
+  if(mode==='wrong stage')failure.stage='unrelated';
+  if(mode==='bad count')failure.waits=0;
+  if(mode==='missing count')delete failure.waits;
+  if(mode==='clipped')failure.error=failure.error.slice(0,-1);
+  if(mode==='quoted')failure.error='private '+failure.error;
+  if(mode==='bad index')failure.index='private';
+  const body=Buffer.from(JSON.stringify({passed:false,failures:mode==='multiple'?[failure,closeWait]:[failure]}));
+  const observed=mockFailedReport(t,db,file,body,mode);
+  const row=await run(suite,publish=>{
+    observed.publish();
+    publish('beta',false);
+    return {code:1,output:JSON.stringify({passed:false,reports:[{key:'beta',passed:false,error:'private'}]})};
+  });
+  db.sql('INSERT INTO job_runs VALUES(?,?)').run(row.id,runId);
+  const inspect=()=>api.main(['cases',row.id,'--wait-report','left','checks','beta'],db);
+  if(mode==='ok'){
+    assert.equal(await inspect(),0);
+    assert.deepEqual(log.at(-1).wait,closeObservation);
+  }else await assert.rejects(inspect(),/No complete wait/);
+  assert.equal(observed.reads,1);
+  assert.equal(observed.closed,1);
+});
+
 const mixedWait=ms=>'[ForcedWait] Example.Prepare waited for capture admission '+
   '(mixed initial owners; detail is the Example.WriteBlock bit mask), elapsedMs='+ms+
   ', ticks='+Math.round(ms*10000)+', frequency=10000000, request=120, detail=20, resource=0, thread=1';

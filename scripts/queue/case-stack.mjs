@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {validSource} from './repeated-exceptions.mjs';
-import {forcedWait} from './test-evidence.mjs';
+import {forcedWait,runtimeWait} from './test-evidence.mjs';
 
 function firstStack(text,root,side){
   if(typeof text!=='string'||text.length>65536)return;
@@ -107,6 +107,7 @@ export function caseWaitReport({seq,side,key,file,start,end}){
   try{
     const report=readFailedReport(file,start,end,8388608n);
     if(typeof report?.forcedWait==='string')wait=forcedWait(report.forcedWait,true);
+    wait??=runtimeWait(report?.failures);
   }catch{/* Retired or changing evidence cannot establish a wait. */}
   if(!wait)throw Error('No complete wait in a matching failed report. Keep the original result.');
   return {seq,side,key,source:'failed-case-report',wait};

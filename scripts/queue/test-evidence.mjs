@@ -98,6 +98,25 @@ export function forcedWait(error,whole=false){
     ...(mixed?{mixedInitialOwners:true}:{}),...(whole||mixed?{thread:hit[7]}:{})};
 }
 
+// A native case may publish its wait counter and a complete marker in
+// failures[] instead of a top-level forcedWait. Keep the reported sample,
+// not an invented first event or the sum of several waits.
+export function runtimeWait(failures){
+  if(!Array.isArray(failures)||failures.length>128)return;
+  let sample;
+  for(const f of failures){
+    if(f?.stage!=='runtime-wait')continue;
+    if(sample||!Number.isSafeInteger(f.index)||f.index<0||!Number.isSafeInteger(f.waits)||f.waits<=0||
+       typeof f.error!=='string')return;
+    const wait=forcedWait(f.error,true);
+    if(!wait)return;
+    const source=/ \(([A-Za-z_][\w. -]{0,92}\.cs):([1-9]\d{0,7})\) waited for /.exec(f.error);
+    sample={...wait,stage:'runtime-wait',caseIndex:f.index,waitCount:f.waits,
+      ...(source?{sourceFile:source[1],line:Number(source[2])}:{})};
+  }
+  return sample;
+}
+
 const waitKey=/^[A-Za-z0-9_][\w.-]{0,79}$/;
 
 // Observe stderr before the normal tail limit. Drop oversized lines as a

@@ -3,7 +3,7 @@
 import {caseResults} from './test-notices.mjs';
 import {protocolFailure} from './native-review.mjs';
 import {casePollDetails} from './case-polls.mjs';
-import {forcedWait} from './test-evidence.mjs';
+import {forcedWait,runtimeWait} from './test-evidence.mjs';
 import {MiB,minimumFree} from './compile-budget.mjs';
 import {validSource} from './repeated-exceptions.mjs';
 
@@ -25,6 +25,25 @@ export function settledCases(output,rows){
   return {remaining,interrupted:!!doc.interrupted,reports:doc.reports};
 }
 
+// Only trust a complete array in the matching, ordered case summary.
+// A clipped terminal line cannot establish the case index or the counter.
+function summaryWait(text){
+  if(typeof text!=='string'||text.length>65536||!text.includes('runtime-wait')||!/^\s*\[/.test(text))return;
+  try{return runtimeWait(JSON.parse(text));}catch{/* Retain the original verdict. */}
+}
+
+export function caseDetails(db,row){
+  const details=caseResults(db,row.id,true);
+  if(details&&row.state==='failed'){
+    const summary=settledCases(db.result(row.id).output,details);
+    summary?.reports.forEach(({passed,error},i)=>{
+      const wait=!passed&&summaryWait(error);
+      if(wait)details[i].runtimeWait=wait;
+    });
+  }
+  return details;
+}
+
 export function caseWaits(summary,rows,errors){
   const waits=[];
   // A stale Play can exit before writing the summary. A prefixed stderr
@@ -33,7 +52,7 @@ export function caseWaits(summary,rows,errors){
   for(const {key,passed,error:message,forcedWait:marker} of summary?.reports??rows){
     if(passed)continue;
     const error=summary?message:lines.find(line=>line.startsWith(key+' ')&&line.includes('[ForcedWait]'));
-    const primary=typeof error==='string'&&forcedWait(error);
+    const primary=typeof error==='string'&&((summary&&summaryWait(error))||forcedWait(error));
     if(primary)waits.push({key,...primary});
     // A script may report an exception and an independent forced wait.
     // Use only this failed case's full marker. Do not read sibling logs.

@@ -26,7 +26,7 @@ import {startEvidence,finishEvidence,scriptWaitMonitor,scriptWaitDiagnostic} fro
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {inputTrace,inputChanges,beforeTestChanges} from './test-inputs.mjs';
 import {caseEvidence,waitReportStage,caseWaitSource,caseWaitReport} from './case-stack.mjs';
-import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems} from './case-retry.mjs';
+import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems,caseDetails} from './case-retry.mjs';
 import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,requestedListener,caseListener,warnRisks} from './test-notices.mjs';
 import {editorPreflight,burstSince,burstMessage,testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
@@ -462,7 +462,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       playRisks:ownTest&&includeNotices?risksFor(db,row,entry):undefined,
       patchListeners:row.kind==='patch'&&row.owner===owner&&!row.started&&!row.finished?
         patchHints(db,row.mask):undefined,
-      caseResults:entry?.casePlan?caseResults(db,row.id,true):undefined,
+      caseResults:entry?.casePlan?caseDetails(db,row):undefined,
       caseRetry:entry?.retry,caseReview:entry?.casePlan&&['failed','stale','review'].includes(row.state)?['cases',row.id]:undefined,
       repeatedExceptions:entry?exceptions(db,row.id):undefined,
       errorPreview:details?errorPreview(row,compilers,row.requested==='final'&&row.mask===3&&!exclusiveListener):undefined,
