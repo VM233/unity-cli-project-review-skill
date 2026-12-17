@@ -35,6 +35,10 @@ export function preparationView(db,row){
       began:prior.began,ended:prior.began+prior.elapsed,elapsedMs:prior.elapsed,recheck,issues:JSON.parse(p.issues)};
   }
   const ticket=p.ticket&&db.sql('SELECT id,seq,kind,state FROM jobs WHERE id=?').get(p.ticket);
+  if(ticket&&['queued','waiting','checking'].includes(ticket.state)){
+    ticket.orderSeq=db.preparationOrder(ticket.id)??ticket.seq;
+    ticket.blockedBySeq=db.blocker(db.read(ticket.id))?.seq;
+  }
   const view={phase:p.phase,product:p.product??undefined,began:prior?.began??p.began,ended:p.ended??undefined,
     recheck,elapsedMs:(prior?.elapsed??0)+Math.max(0,(p.ended??Date.now())-p.began),issues:JSON.parse(p.issues),ticket:ticket||undefined};
   const other=p.phase==='waiting'&&db.sql(`SELECT j.seq,p.observed,p.total,p.updated FROM test_preparations p
@@ -50,7 +54,8 @@ export function preparationLabel(view){
   const p=view.relatedBuild??view.progress,t=view.ticket;
   return [view.phase,view.product,view.recheck&&'rechecked after #'+view.recheck.seq,
     view.relatedBuild&&'same product #'+p.seq,p&&p.observed+'/'+p.total,
-    t&&'#'+t.seq+' '+t.kind+' '+t.state].filter(Boolean).join(' ');
+    t&&'#'+t.seq+' '+t.kind+' '+t.state,t?.orderSeq&&t.orderSeq!==t.seq&&'order #'+t.orderSeq,
+    t?.blockedBySeq&&'behind #'+t.blockedBySeq].filter(Boolean).join(' ');
 }
 
 export function testPreparation(hook,projects,masks,actions){

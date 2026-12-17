@@ -10,7 +10,7 @@ import {standalone,bind,createEditorQueue} from './editor-queue.mjs';
 import {createRuntime,serialReason} from './queue/runtime.mjs';
 import {reserveRecovery,failedListenerMessage} from './queue/listener-recovery.mjs';
 import {timingView,compilerDurations} from './queue/compiler-timing.mjs';
-import {testPreparation} from './queue/test-preparation.mjs';
+import {testPreparation,preparationProgress} from './queue/test-preparation.mjs';
 import {MiB,minimumFree,recoveredFree,recentReloadPressure} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
 import {fileCommand,patchConflicts} from './queue/file-claims.mjs';
@@ -10080,6 +10080,175 @@ test('ticket issued by submit is visible before any check or generation and cann
     stdout.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+function preparationOrderFixture(t,older=false){
+  const f=fixture(t,true),{db}=f;
+  const add=(options,register=true)=>{
+    const id=db.create({kind:'compile',mask:1,token,version:null,...options});
+    if(register)assert.ok(db.register(id,token));
+    return id;
+  };
+  const first=older&&add({});
+  if(first)assert.ok(db.claim(first,token)&&db.park(first,token,'External Play'));
+  const id=add({kind:'script',mask:3,test:true,trackPreparation:true});
+  assert.ok(db.claim(id,token)&&db.seal(id,token));
+  assert.ok(db.beginPreparation(id,token,3,[{side:'left',product:'Renderer',reason:'inputs-changed'}]));
+  assert.ok(preparationProgress(db,id,'building','Renderer'));
+  const sub=opts=>add({preparingFor:id,...opts});
+  return {...f,first,id,add,sub,seq:db.read(id).seq};
+}
+
+test('preparation order gives the active product its test turn without reserving the peer or changing job numbers',t=>{
+  const {api,db,id,seq,add,sub,root}=preparationOrderFixture(t);
+  const paired=add({kind:'migration',mask:3,who:'other'});
+  const later=add({kind:'script',mask:3,test:true,who:'next'});
+  const peer=add({mask:2,who:'peer'});
+  const compile=sub();
+  const view=()=>api.info(db,db.read(id)).preparation.ticket;
+  assert.ok(db.read(compile).seq>db.read(later).seq);
+  assert.equal(view().orderSeq,seq);
+  assert.equal(view().seq,db.read(compile).seq);
+  assert.equal(api.info(db,db.read(compile)).preparationForSeq,seq);
+  assert.equal(api.info(db,db.read(later)).blockingPreparationForSeq,seq);
+  for(const other of [paired,later]){
+    assert.equal(db.claim(other,token),false);
+    assert.equal(db.blocker(db.read(other)).id,compile);
+  }
+  assert.equal(db.window(id),undefined);
+  assert.ok(db.claim(compile,token)&&db.start(compile,token,null));
+  assert.ok(db.claim(peer,token)&&db.start(peer,token,null));
+  db.complete(compile,'succeeded',{code:0});
+  const action=sub({kind:'export',file:path.join(root,'Tools','Export.mjs')});
+  assert.equal(view().orderSeq,seq);
+  db.complete(peer,'succeeded',{code:0});
+  assert.equal(db.claim(paired,token),false);
+  assert.ok(db.claim(action,token)&&db.start(action,token,null));
+  db.complete(action,'succeeded',{code:0});
+  // Long-running offline work owns nothing. An intervening grant is final.
+  assert.ok(preparationProgress(db,id,'building','Renderer','1','100'));
+  assert.ok(db.claim(paired,token)&&db.seal(paired,token)&&db.start(paired,token,null));
+  assert.ok(preparationProgress(db,id,'publishing','Renderer'));
+  const publish=sub({kind:'edit',offer:true});
+  assert.equal(view().orderSeq,seq);
+  assert.equal(view().blockedBySeq,db.read(paired).seq);
+  assert.equal(db.claim(publish,token),false);
+  db.complete(paired,'succeeded',{code:0},['held']);
+  assert.equal(db.claim(later,token),false);
+  assert.ok(db.claim(publish,token)&&db.sealAfterInspection(publish,token)&&db.start(publish,token,null));
+  db.complete(publish,'succeeded',{code:0},['held']);
+  assert.ok(db.endPreparation(id,token));
+  assert.equal(db.blocker(db.read(later)).id,id);
+  assert.ok(db.claim(id,token));
+});
+
+test('preparation order rechecks the first seal when a builder arrives inside a read-only probe',async t=>{
+  const {api,db,add,sub,runtime}=preparationOrderFixture(t);
+  const spec={kind:'compile',mask:3};
+  const other=add(spec,false),probe=runtime.inspectEditors;
+  let child,checks=0,dispatched=0;
+  runtime.inspectEditors=async(...args)=>{
+    if(!checks++){
+      child=sub();
+      assert.equal(db.claim(child,token),false);
+    }
+    return probe(...args);
+  };
+  runtime.pause=async()=>{
+    assert.equal(db.read(other).state,'queued');
+    assert.equal(db.read(other).started,null);
+    assert.equal(db.window(other),undefined);
+    assert.equal(dispatched,0);
+    assert.ok(db.claim(child,token)&&db.sealAfterInspection(child,token)&&db.start(child,token,null));
+    db.complete(child,'succeeded',{code:0});
+  };
+  const execute=runtime.execute;
+  runtime.execute=async(...args)=>{
+    assert.equal(db.read(child).state,'succeeded');
+    assert.ok(checks>=2);
+    dispatched++;
+    return execute(...args);
+  };
+  await api.work(db,other,token,spec,runtime);
+  assert.equal(db.read(other).state,'succeeded',db.read(other).reason);
+  assert.equal(dispatched,1);
+});
+
+for(const stage of ['sealed','ready','review'])test('preparation order respects existing '+stage+' ownership',t=>{
+  const {db,add,sub}=preparationOrderFixture(t);
+  const other=add({kind:'migration',mask:3,who:'other'});
+  assert.ok(db.claim(other,token)&&db.sealAfterInspection(other,token));
+  if(stage==='ready')assert.ok(db.offer(other,token,Date.now()+60000));
+  if(stage==='review'){
+    assert.ok(db.start(other,token,null));
+    db.complete(other,'review',{reason:'Check original Editor.'},['held']);
+  }
+  const child=sub();
+  assert.equal(db.claim(child,token),false);
+  assert.equal(db.blocker(db.read(child)).id,other);
+  assert.equal(db.sealAfterInspection(other,token),false);
+  assert.equal(db.read(other).state,stage==='sealed'?'checking':stage);
+});
+
+test('preparation order honors prior eligible work, role limits, cancellation and parked children',t=>{
+  const {db,first,id,add,sub,seq}=preparationOrderFixture(t,true);
+  assert.ok(db.retryAdmission(first,token));
+  const other=add({who:'other'});
+  assert.throws(()=>sub({who:'foreign'}),/No active preparation/);
+  const peer=sub({mask:2});
+  assert.equal(db.preparationOrder(peer),undefined);
+  db.complete(peer,'cancelled',{},['queued']);
+  const child=sub();
+  assert.equal(db.preparationOrder(child),seq);
+  assert.equal(db.blocker(db.read(child)).id,first);
+  db.complete(first,'cancelled',{},['queued']);
+  assert.ok(db.claim(child,token)&&db.park(child,token,'External Play'));
+  assert.ok(!db.blocker(db.read(other)));
+  assert.ok(db.retryAdmission(child,token));
+  assert.equal(db.claim(other,token),false);
+  db.cancel(id);
+  assert.equal(db.preparationOrder(child),undefined);
+  assert.ok(db.claim(other,token));
+  assert.equal(db.read(child).state,'queued');
+});
+
+test('preparation order frees the other role while a child is paused and credits only completed shared work',t=>{
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const {db,api,add,sub}=preparationOrderFixture(t);
+  const paired=add({kind:'migration',mask:3,who:'other'});
+  const later=add({kind:'script',test:true,mask:3,who:'later'});
+  const peer=add({mask:2,who:'peer'}),child=sub();
+  assert.equal(db.claim(paired,token),false);
+  assert.equal(db.read(child).state,'queued');
+  assert.ok(db.claim(peer,token)&&db.start(peer,token,null));
+  assert.equal(db.read(child).state,'queued');
+  assert.ok(db.claim(child,token)&&db.start(child,token,null));
+  now+=30000;
+  assert.equal(api.info(db,db.read(later)).admission.progressMs,0);
+  db.complete(child,'succeeded',{code:0});
+  const info=api.info(db,db.read(later));
+  assert.equal(info.admission.progressMs,30000);
+  assert.equal(info.admission.lastCompleted,db.read(child).seq);
+  assert.equal(db.read(peer).state,'running');
+  assert.equal(db.blocker(db.read(later)).id,peer);
+});
+
+test('preparation order cannot be renewed by repeating a step or issuing extra unrelated actions',t=>{
+  const {db,id,add,sub,seq}=preparationOrderFixture(t);
+  const other=add({who:'other'});
+  for(const opts of [{kind:'patch'},{kind:'migration'},{kind:'edit',offer:true},{mask:3}]){
+    const extra=sub(opts);
+    assert.equal(db.preparationOrder(extra),undefined);
+    db.complete(extra,'cancelled',{},['queued']);
+  }
+  const child=sub();
+  assert.equal(db.preparationOrder(child),seq);
+  db.complete(child,'cancelled',{},['queued']);
+  assert.ok(preparationProgress(db,id,'building','Renderer'));
+  const retry=sub();
+  assert.equal(db.preparationOrder(retry),undefined);
+  assert.equal(db.blocker(db.read(retry)).id,other);
 });
 
 test('tracked preparation has a bounded publisher slot at capacity without jumping ahead of other work',t=>{

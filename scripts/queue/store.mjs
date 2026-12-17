@@ -47,6 +47,14 @@ export function createStore(directory,allMask,roots={}){
 
   const fields='seq,id,owner,kind,mask,state,reason,created,started,finished,pid,child,code,requested,version';
   const maxActive=16,history=64;
+  // Recompute rank from the live link. Cancellation, replacement or a
+  // returned builder removes priority without changing either ticket number.
+  const turnJoin=`LEFT JOIN preparation_turns t ON t.ticket=j.id AND t.mask=j.mask
+    LEFT JOIN test_preparations p ON p.id=t.parent AND p.ticket=j.id AND p.began IS NOT NULL
+      AND (p.product IS NULL OR p.product=t.product) AND p.ended IS NULL AND (p.mask & j.mask)=j.mask
+    LEFT JOIN jobs origin ON origin.id=p.id AND origin.owner=j.owner AND origin.seq<j.seq
+      AND origin.state='waiting' AND origin.requested='preparing' AND origin.finished IS NULL
+      AND (origin.mask & j.mask)=j.mask`;
   class Queue {
     static projectBinding=digest(JSON.stringify(roots));
     static snapshot(read){
@@ -64,6 +72,7 @@ export function createStore(directory,allMask,roots={}){
       this.queries=new Map();
       this.hasPatchLinks=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='patch_dependencies'").get();
       this.hasListenerChoices=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_choices'").get();
+      this.hasTurns=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation_turns'").get();
       if(readOnly)return;
       this.db.exec(`
         PRAGMA busy_timeout=5000;
@@ -177,6 +186,11 @@ export function createStore(directory,allMask,roots={}){
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,mask INTEGER,
           began INTEGER,ended INTEGER,issues TEXT,ticket TEXT,
           phase TEXT,product TEXT,observed INTEGER,total INTEGER,updated INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS preparation_turns(
+          parent TEXT NOT NULL REFERENCES test_preparations(id) ON DELETE CASCADE,
+          ticket TEXT UNIQUE NOT NULL,product TEXT NOT NULL,step TEXT NOT NULL,mask INTEGER NOT NULL,
+          PRIMARY KEY(parent,product,step,mask)
         );
         CREATE TABLE IF NOT EXISTS verification_links(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
@@ -641,7 +655,7 @@ export function createStore(directory,allMask,roots={}){
         AND id IN (SELECT id FROM verification_links WHERE parent=? AND versions IS NULL)`).run(hash,parent);
       if(paired)return {side:host.side,assemblies:hash};
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,listener,replaceEdit}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,requireAll,trackPreparation=false,preparingFor,prepare,offer,exclusiveListener=false,listener,replaceEdit}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -697,7 +711,7 @@ export function createStore(directory,allMask,roots={}){
           const p=this.activePreparation(preparingFor,who);
           if(!p||test||(p.mask&mask)!==mask)throw Error('No active preparation in this scope.');
           // A parked test may need an independent publisher even at capacity.
-          // Only one such extra slot per live preparation, never a FIFO bypass.
+          // Extra capacity alone never changes dispatch order.
           if(active.length>=maxActive&&active.some(j=>j.id===p.ticket))
             throw Error('Preparation already has an active ticket at capacity.');
         }
@@ -741,7 +755,7 @@ export function createStore(directory,allMask,roots={}){
           this.sql('INSERT INTO test_play_requests VALUES(?,?)').run(id,playMask);
         }
         if(trackPreparation&&test)this.sql('INSERT INTO test_preparations(id) VALUES(?)').run(id);
-        if(preparingFor)this.sql('UPDATE test_preparations SET ticket=? WHERE id=?').run(id,preparingFor);
+        if(preparingFor)this.#linkPreparation(preparingFor,id,mask,kind,tool&&!build&&!allowHost&&kind!=='open',offer,prepare);
         if(parent){
           const overlap=parent.mask&mask;
           this.sql('INSERT INTO verification_links(id,parent,seq,mask) VALUES(?,?,?,?)')
@@ -782,6 +796,33 @@ export function createStore(directory,allMask,roots={}){
         for(const run of runs)this.sql('INSERT INTO job_runs(id,run) VALUES(?,?)').run(id,run);
         return id;
       });
+    }
+    #linkPreparation(parent,ticket,mask,kind,action,offer,prepare){
+      const p=this.preparation(parent);
+      this.sql('UPDATE test_preparations SET ticket=? WHERE id=?').run(ticket,parent);
+      // Bind only a step of a product identified by the original admission
+      // check. A builder's progress report cannot add a product or a role.
+      const issues=JSON.parse(p.issues);
+      const product=p.product??(prepare&&new Set(issues.map(i=>i.product)).size===1?issues[0].product:null);
+      if(!product)return;
+      const scope=Object.keys(roots).reduce((bits,side,index)=>
+        issues.some(i=>i.side===side&&i.product===product)?bits|(1<<index):bits,0);
+      if((mask&scope)!==mask)return;
+      const building=p.phase==='building'&&p.observed==null;
+      const step=building&&kind==='compile'?'compile':
+        action&&(prepare||building)?'action':
+        p.phase==='publishing'&&kind==='edit'&&offer?'publish':null;
+      if(!step)return;
+      // One turn per product, step and affected role, including retries.
+      // Retain the charge until the parent expires, even if a child ages out.
+      this.sql(`INSERT INTO preparation_turns(parent,ticket,product,step,mask)
+        SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM preparation_turns
+          WHERE parent=? AND product=? AND step=? AND (mask & ?)<>0)`)
+        .run(parent,ticket,product,step,mask,parent,product,step,mask);
+    }
+    preparationOrder(id){
+      if(this.hasTurns)return this.sql(`SELECT origin.seq FROM jobs j ${turnJoin}
+        WHERE j.id=? AND j.finished IS NULL`).get(id)?.seq??undefined;
     }
     preparation(id){
       return this.sql('SELECT * FROM test_preparations WHERE id=?').get(id);
@@ -889,15 +930,20 @@ export function createStore(directory,allMask,roots={}){
       if(row.kind==='write'||row.requested==='preparing'||row.requested==='entry-review')return null;
       if((row.state==='checking'&&this.window(row.id))||(row.kind==='migration'&&row.state==='finishing'))return this.writer(row.mask);
       if(!['queued','waiting'].includes(row.state))return null;
+      return this.#pendingBlocker(row);
+    }
+    #pendingBlocker(row){
       // A blocked multi-Editor request must not reserve the unused side.
       // Inspect at most the active set, never history or result payloads.
       const active=this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.owner,j.reason,w.id AS sealed
+        ${this.hasTurns?',origin.seq AS inheritedSeq':''}
         ${this.hasPatchLinks?',d.parent AS required':''}${this.hasListenerChoices?',l.migration AS selected':''}
         FROM jobs j LEFT JOIN refresh_windows w ON w.id=j.id
+        ${this.hasTurns?turnJoin:''}
         ${this.hasPatchLinks?'LEFT JOIN patch_dependencies d ON d.id=j.id':''}
         ${this.hasListenerChoices?'LEFT JOIN listener_choices l ON l.id=j.id':''}
         WHERE j.finished IS NULL AND j.requested IS NOT 'entry-review' ORDER BY j.seq`).all();
-      const occupied=active.filter(p=>p.kind!=='write'&&!['queued','waiting'].includes(p.state));
+      const occupied=active.filter(p=>p.id!==row.id&&p.kind!=='write'&&!['queued','waiting'].includes(p.state));
       const busy=mask=>occupied.find(p=>p.mask&mask);
       const writing=mask=>active.find(p=>p.kind==='write'&&(p.mask&mask));
       const owner=busy(row.mask);
@@ -907,11 +953,22 @@ export function createStore(directory,allMask,roots={}){
       // A nominated earlier migration may itself be parked for external
       // Play. Neither it nor its dependent can reserve the free peer.
       const required=p=>(p?.required||p?.selected)&&active.find(j=>j.id===(p.required||p.selected));
-      const prerequisite=required(active.find(j=>j.id===row.id));
+      const current=active.find(j=>j.id===row.id);
+      const prerequisite=required(current);
       if(prerequisite)return prerequisite;
       if(row.state==='waiting'&&this.window(row.id)&&writing(row.mask))return writing(row.mask);
-      return active.find(p=>p.seq<row.seq&&p.kind!=='write'&&(p.mask&row.mask)&&
-        (p.state==='queued'||p.state==='waiting'&&p.sealed&&!writing(p.mask))&&!busy(p.mask)&&!required(p));
+      // Preserve ordinary FIFO barriers. Only a dispatchable single-role
+      // preparation child can free the peer of a later paired waiter.
+      const rank=p=>p.inheritedSeq??p.seq,position=rank(current??row);
+      let earlier=0,preparing=0;
+      for(const p of active.sort((a,b)=>rank(a)-rank(b))){
+        if(rank(p)>=position)break;
+        if(p.kind==='write'||(p.mask&preparing)||busy(p.mask)||required(p))continue;
+        if(p.state!=='queued'&&!(p.state==='waiting'&&p.sealed&&!writing(p.mask)))continue;
+        if(p.mask&row.mask)return p;
+        if(p.inheritedSeq&&!(earlier&p.mask))preparing|=p.mask;
+        earlier|=p.mask;
+      }
     }
     writer(mask){
       return this.sql(`SELECT id,seq,kind,state,owner FROM jobs WHERE kind='write' AND finished IS NULL
@@ -962,6 +1019,21 @@ export function createStore(directory,allMask,roots={}){
         WHERE j.kind='migration' AND j.state='held' AND w.loaded IS NOT NULL
           AND NOT EXISTS(SELECT 1 FROM exclusive_migrations e WHERE e.id=j.id)`).all())mask|=row.mask;
       return mask;
+    }
+    sealAfterInspection(id,token){
+      // A preparation child can arrive during a read-only Editor probe.
+      // Yield only before the first seal, never during an offer or dispatch.
+      return this.transaction(()=>{
+        const row=this.read(id);
+        if(row.state!=='checking'||this.window(id)||!this.ownsWorker(id,token))return false;
+        const prior=this.#pendingBlocker(row);
+        if(prior?.inheritedSeq&&row.started===null&&row.child===null&&row.requested===null){
+          this.sql("UPDATE jobs SET state='queued',reason=? WHERE id=?")
+            .run('Waiting for preparation #'+prior.seq+' of test #'+prior.inheritedSeq+'.',id);
+          return 'queued';
+        }
+        return this.seal(id,token);
+      });
     }
     seal(id,token){
       // Once the Editor is ready, close admission to new disk writers. Any earlier

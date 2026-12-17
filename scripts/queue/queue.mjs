@@ -391,6 +391,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       blockingTest:blocking?.state==='running'?progress.get(blocking.id):undefined,
       sourceWindow:details&&blocking?db.sourceWindow(row,blocking):undefined,
       after,afterPatch,preparation:preparationView(db,row),
+      preparationForSeq:['queued','waiting','checking'].includes(row.state)?db.preparationOrder(row.id):undefined,
       exclusiveListener,
       entryReview:row.owner===owner&&row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(row.id):undefined,
       entryChange:ownTest&&row.state==='stale'?db.entryChange(row.id):undefined,
@@ -423,6 +424,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       listener:db.listener(row.id),nativePending:row.requested==='native',
       blockingSource:blocking?'ticket':playSource(row.reason),
       blockedBy:blocking?.id,blockedBySeq:blocking?.seq,blockedByKind:blocking?.kind,blockingState:blocking?.state,
+      blockingPreparationForSeq:blocking?.inheritedSeq??undefined,
       blockingReview:reviewBlocker(db,blocking)};
   }
 
@@ -731,7 +733,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               reusing={...host,reuse:choice};
             }
             if(spec.kind==='probe')break;
-            if(!db.window(id)&&!db.seal(id,token))return;
+            if(!db.window(id)){
+              const sealed=db.sealAfterInspection(id,token);
+              if(!sealed)return;
+              if(sealed==='queued'){
+                waited=true;
+                continue;
+              }
+            }
             const writer=db.writer(job.mask);
             if(!writer)break;
             if(interactive)throw Error('Wait for source batch '+writer.id+' before retrying begin. Inspect with holds.');

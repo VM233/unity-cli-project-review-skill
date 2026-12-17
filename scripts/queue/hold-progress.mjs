@@ -44,7 +44,7 @@ export function advanceAdmissions(db,prior,state,end){
       AND a.through<? AND a.credit<? AND w.created+?+a.credit>?
       AND NOT EXISTS(SELECT 1 FROM test_preparations p WHERE p.id=w.id AND p.began IS NOT NULL)
       AND NOT EXISTS(SELECT 1 FROM preparation_rechecks r WHERE r.id=w.id)`)
-    .run(holdLimit,end,prior.started,end,prior.seq,prior.seq,prior.mask,end,holdLimit,holdLimit,end);
+    .run(holdLimit,end,prior.started,end,prior.seq,db.preparationOrder(prior.id)??prior.seq,prior.mask,end,holdLimit,holdLimit,end);
 }
 
 export function automaticWindow(db,row,now=Date.now()){
