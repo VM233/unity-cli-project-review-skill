@@ -18,13 +18,18 @@ export async function readManifest(stream,target='--follow-latest'){
 }
 
 function checkPath(relative,hashOnly=false){
+  const invalid='Expected an Assets-relative source, or a supported hashOnly asset or metadata file.';
   const extension=hashOnly?/\.(asset|mat|shader|hlsl|cginc|compute|shadergraph|shadersubgraph|shadervariants|meta)$/i:
     /\.(cs|shader|hlsl|cginc|compute|asmdef|asmref|rsp)$/i;
   if(typeof relative!=='string'||relative.length>512||!relative.isWellFormed()||!relative.startsWith('Assets/')||
-     !extension.test(relative)||/\.meta\.meta$/i.test(relative)||
+     /\.meta\.meta$/i.test(relative)||
      relative.split('/').some(p=>!p||/^[. ]|[. ~]$|[\\:*?"<>|\x00-\x1f]/.test(p)||
        /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(p)))
-    throw Error('Expected an Assets-relative source, or a supported hashOnly asset or metadata file.');
+    throw Error(invalid);
+  if(!hashOnly&&/\.meta$/i.test(relative))
+    throw Error('A standalone .meta entry needs "hashOnly":true with "absent":true for a deleted file or "sha256" for a present file. '+
+      'An ordinary source entry already tracks the current state of its .meta.');
+  if(!extension.test(relative))throw Error(invalid);
 }
 
 const inventoryBytes=256*1024;

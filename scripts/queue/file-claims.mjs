@@ -100,7 +100,8 @@ function reportSection(db,job,side,file,hash,at){
   const item=JSON.parse(row.body);
   if(item.route!=='split')return;
   if(item.state==='accepted'&&!sectionContacts(db,side,key(file),job.owner,at).length)
-    throw new DeclarationConflict('Original owner released '+file+'. Use files recheck '+row.id+' before reporting.');
+    throw new DeclarationConflict('Original owner released '+file+'. Use files recheck '+row.id+
+      ' before reporting. A whole-file claim leaves the split open. Verify the full diff and use files adopt only on a matching preview.');
   if(item.state!=='reviewed')
     throw new DeclarationConflict('Complete approvals and files review '+row.id+' before reporting this section of '+file+'.');
   if(!item.binding||!item.approval?.lines||!item.expected||item.path!==file||item.version!==hash||

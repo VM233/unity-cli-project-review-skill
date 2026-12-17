@@ -9435,6 +9435,7 @@ test('returned registration hints reach ready and take receipts without Git, nev
   t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
   t.mock.method(console,'error',(...args)=>errors.push(args.join(' ')));
   const item={id:'accepted',side:'right',path:'Assets/Shared/F.cs',selection:'78,237,244',requester:who,
+    owners:[{owner:'prior'}],accepted:['prior'],
     base:'a'.repeat(40),route:'split',state:'accepted',expires:Date.now()+60000};
   db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(item.id,item.side,item.path.toLowerCase(),who,item.expires,JSON.stringify(item));
   db.sql('INSERT INTO section_releases VALUES(?,?,?,?,?)').run(item.id,Date.now(),'1'.repeat(40),'b'.repeat(40),'b'.repeat(40));
@@ -9455,6 +9456,9 @@ test('returned registration hints reach ready and take receipts without Git, nev
   db.sql('DELETE FROM section_releases WHERE section=?').run(item.id);
   assert.equal(await api.main(['status',id],db),0);
   assert.equal(output.pop().releasedSections[0].atRelease,null);
+  assert.equal(await api.main(['files','claim',item.side,item.path],db),0);
+  assert.equal(output.pop().releasedSections[0].wholeFileClaim,true);
+  assert.ok(errors.some(e=>/before.*writ.*files adopt/i.test(e)));
 });
 
 test('independent reporting keeps both copies together, preserves unrelated sources and refuses unsafe reads',async t=>{
@@ -11370,6 +11374,25 @@ test('a directory sidecar is queried literally in the parent repo, even at a sub
   removed=false;linked=true;
   assert.equal((await check()).conflicts[0].reason,'git-unavailable');
   assert.equal(calls,2);
+});
+
+test('a standalone deleted source sidecar needs an explicit hash-only assertion',t=>{
+  const {manifest,entries,files,projects}=guardedFollow(t);
+  const source={side:'left',path:'Assets/Retired.cs',absent:true};
+  const meta={...source,path:source.path+'.meta'};
+  assert.throws(()=>manifest([source,meta]),/\.meta.*"hashOnly":true.*"absent":true/);
+  assert.throws(()=>manifest([source,{side:'right',path:'Assets/Keep.cs.meta'}]),/hashOnly.*sha256/);
+  assert.throws(()=>manifest([source,{...meta,path:'Assets/../bad.cs.meta'}]),/Expected an Assets-relative/);
+  assert.throws(()=>manifest([source,{...meta,path:'Assets/Bad.meta.meta'}]),/Expected an Assets-relative/);
+  const ordinary=manifest([source]);
+  const explicit=manifest([entries[0],{...meta,hashOnly:true}]);
+  const check=guard=>manifestIssue(projects,{left:1,right:2},3,guard,[]);
+  assert.equal(check(ordinary),'');
+  assert.equal(check(explicit),'');
+  files.set(path.join(projects.left,meta.path),'guid: unexpected');
+  assert.match(check(ordinary),/Protected metadata changed/);
+  assert.match(check(explicit),/Retired.cs.meta/);
+  assert.throws(()=>manifest([source,{...meta,hashOnly:true}]),/did not match/);
 });
 
 test('supplementary hash-only assets protect exact leaves without expanding scope or replacing the source guard',t=>{

@@ -322,7 +322,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const changed=released.filter(r=>r.atRelease?.fileChanged).length;
       console.error('No other active owner on '+released.length+' accepted section(s).'+
         (changed?' Git file changed at release on '+changed+'.':'')+
-        ' Before writing inspect files recheck '+released.map(s=>s.id).join(' ')+'. Check releasedSections.');
+        ' Before writing inspect files recheck '+released.map(s=>s.id).join(' ')+'. Check releasedSections.'+
+        (released.some(r=>r.wholeFileClaim)?' A whole-file claim leaves the split open. Verify the preview and use its files adopt command to close it before writing.':''));
     }
     return released;
   }

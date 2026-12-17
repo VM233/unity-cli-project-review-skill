@@ -496,11 +496,12 @@ async function recheckPending(db,roots,item,saved,read,now){
 // Issuing or taking an Editor ticket must not wait for Git. This hint is
 // only for the requester. Its release-time observation cannot grant a claim.
 export function releasedSections(db,who,sides,now=Date.now(),targets){
-  const rows=db.sql(`SELECT s.id,s.side,s.name,s.body,r.observed,r.head,r.blob,r.staged
+  const rows=db.sql(`SELECT s.id,s.side,s.name,s.body,r.observed,r.head,r.blob,r.staged,own.path AS claimed
     FROM file_sections s LEFT JOIN section_releases r ON r.section=s.id
+    LEFT JOIN file_claims own ON own.side=s.side AND own.name=s.name AND own.owner=s.requester AND own.expires>?
     WHERE s.requester=? AND s.expires>? AND json_extract(s.body,'$.state')='accepted'
       AND NOT EXISTS(SELECT 1 FROM file_claims c WHERE c.side=s.side AND c.name=s.name AND c.owner<>? AND c.expires>?)
-    ORDER BY s.rowid`).all(who,now,who,now);
+    ORDER BY s.rowid`).all(now,who,now,who,now);
   const result=[];
   for(const row of rows){
     const {id,side,name,observed,head,blob,staged}=row;
@@ -509,7 +510,7 @@ export function releasedSections(db,who,sides,now=Date.now(),targets){
     if(item.route!=='split')continue;
     result.push({id,side,path:item.path,selection:item.selection,base:item.base,
       atRelease:observed?{observed,head,blob,fileChanged:item.base!==blob,indexChanged:staged!==blob}:null,
-      inspect:['files','recheck',id]});
+      ...(row.claimed===item.path?{wholeFileClaim:true}:{}),inspect:['files','recheck',id]});
   }
   return result.length?result:undefined;
 }
@@ -529,7 +530,8 @@ function releasedRecord(db,who,id,at){
     throw Error('Another section is active on this file. Coordinate with the other requester.');
   const own=db.sql('SELECT path,tag,seq,expires FROM file_claims WHERE side=? AND name=? AND owner=? AND expires>?')
     .get(row.side,row.name,who,at);
-  return {item,identity:digest([row.body,own])};
+  if(own&&own.path!==item.path)throw Error('Registered path differs from the accepted path. Inspect files check first.');
+  return {item,wholeFileClaim:!!own,identity:digest([row.body,own])};
 }
 
 // A preapproved replacement binds positions before the edit. A fresh diff
@@ -610,21 +612,33 @@ async function releasedProjection(roots,item,read){
     mapping:replay?.mapping??remaining.mapping,changes:remaining.changes,omitted:remaining.omitted};
 }
 
-async function releasedClaim(db,roots,who,id,read,now,confirmation){
-  const {item,identity}=releasedRecord(db,who,id,now());
-  const proof=await releasedProjection(roots,item,read);
+async function releasedClaim(db,roots,who,id,read,now,confirmation,detail){
+  const {item,identity,wholeFileClaim}=releasedRecord(db,who,id,now());
   const {side,path:file}=item;
-  const hash=digest([identity,proof]);
   const confirm=()=>{
     const at=now();
     if(releasedRecord(db,who,id,at).identity!==identity)throw Error('Request or claim changed. Check files recheck again.');
     return at;
   };
+  let proof;
+  try{proof=await releasedProjection(roots,item,read);}
+  catch(error){
+    if(wholeFileClaim&&detail){
+      confirm(); // Do not suggest sole ownership after a concurrent handoff.
+      detail.wholeFileClaim=true;
+      detail.advice='Your whole-file claim left the split open. Compare HEAD, index, full diff, .meta and live claims. Resolve conflicts before any further write. No verified adoption.';
+    }
+    throw error;
+  }
+  const hash=digest([identity,proof]);
   const result={id,side,path:file,previous:item.selection,previousBase:item.base,...proof};
   if(!confirmation){
     confirm();
     return {...result,state:'accepted',adopt:['files','adopt',id,hash,'--verified'],
-      advice:'Review the whole remaining diff and metadata first. Adoption closes only your request and registers this file. No write or staging permission.'};
+      ...(wholeFileClaim?{wholeFileClaim:true,beforeWrite:'adopt'}:{}),
+      advice:wholeFileClaim?
+        'You hold the whole file. Before writing, verify the full diff and metadata. Run the returned files adopt command to close the open split and keep your claim. No files review needed.':
+        'Review the whole remaining diff and metadata first. Adoption closes only your request and registers this file. No write or staging permission.'};
   }
   if(hash!==confirmation)throw Error('Preview changed. Inspect files recheck again before adopting.');
   return db.transaction(()=>{
@@ -634,7 +648,7 @@ async function releasedClaim(db,roots,who,id,read,now,confirmation){
       {git:'clean',entries:[]};
     const expires=claimReleased(db,item,at,baseline);
     if(!db.sql('DELETE FROM file_sections WHERE id=? AND requester=?').run(id,who).changes)throw Error('Request no longer active.');
-    return {...result,state:'claimed',owner:who,expires,fileWatch:['files','watch']};
+    return {...result,state:'claimed',owner:who,expires,closedSection:id,claimRetained:wholeFileClaim,fileWatch:['files','watch']};
   });
 }
 
@@ -646,7 +660,7 @@ async function recheckOne(db,roots,who,id,read,now,detail){
   if(directPath(item.path))return {id,...directEdit(roots,item.side,item.path),state:'not-required'};
   Object.assign(detail,{side:item.side,path:item.path,selection:item.selection});
   if(item.state==='pending')return recheckPending(db,roots,item,saved,read,now);
-  if(item.state==='accepted')return releasedClaim(db,roots,who,id,read,now);
+  if(item.state==='accepted')return releasedClaim(db,roots,who,id,read,now,undefined,detail);
   const {side,path:file,approval}=item;
   if(item.state!=='reviewed'||item.route!=='split'||!item.expected||!approval?.commit||!approval.lines||
      !item.owners.every(c=>item.accepted.includes(c.owner)))throw Error('Requires a reviewed split with its original commit and line hashes.');
@@ -964,9 +978,16 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     return {id,closed:true,reason};
   });
   const original=lookup();
-  if(action==='review'&&original.state==='accepted'&&original.route==='split'&&
-     !contacts(db,original.side,key(original.path),who,now()).length)
-    throw Error('No other active file registration. Check files recheck '+id+' for the current Git object before adopting.');
+  if(action==='review'&&original.state==='accepted'&&original.route==='split'){
+    const at=now(),name=key(original.path);
+    if(!contacts(db,original.side,name,who,at).length){
+      const own=db.sql('SELECT path FROM file_claims WHERE side=? AND name=? AND owner=? AND expires>?')
+        .get(original.side,name,who,at);
+      if(own?.path===original.path)throw Error('You hold the whole file but the split is open. Before writing, use files recheck '+id+
+        ' and verify the complete diff and metadata. Only on success use the returned files adopt command to close the split and keep your claim.');
+      throw Error('No other active file registration. Check files recheck '+id+' for the current Git object before adopting.');
+    }
+  }
   const {side,path:file,selection}=original;
   if(directPath(file))return {id,...directEdit(roots,side,file),state:'not-required'};
   const applied=original.anchored&&action==='review'&&!original.existing;

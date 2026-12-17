@@ -890,6 +890,61 @@ test('released split refuses '+problem+' between preview and confirmation',async
   assert.equal(db.sql('SELECT count(*) AS n FROM file_claims WHERE owner=?').get(mover).n,0);
 });
 
+for(const applied of [false,true])test('whole-file claimant must close the released split via verified adoption before writing: '+applied,async t=>{
+  const {ask,db,files,id,source}=await releasedFixture(t,{applied});
+  const [released]=releasedSections(db,mover,[side]);
+  assert.equal(released.wholeFileClaim,undefined);
+  const {checked:[old]}=await ask(mover,'recheck',id);
+  assert.equal(old.wholeFileClaim,undefined);
+  await files(mover,'claim');
+  const saved=()=>[db.sql('SELECT * FROM file_claims').all(),db.sql('SELECT * FROM claim_baselines').all()];
+  const before=saved();
+  const [hint]=releasedSections(db,mover,[side]);
+  assert.equal(hint.wholeFileClaim,true);
+  assert.deepEqual(hint.inspect,['files','recheck',id]);
+  await assert.rejects(ask(mover,...old.adopt.slice(1)),/Preview changed/);
+  await assert.rejects(ask(mover,'review',id),/whole file.*files recheck.*files adopt/i);
+  const {checked:[preview],conflicts}=await ask(mover,'recheck',id);
+  assert.deepEqual(conflicts,[]);
+  assert.equal(preview.state,'accepted');
+  assert.equal(preview.wholeFileClaim,true);
+  assert.equal(preview.beforeWrite,'adopt');
+  assert.match(preview.advice,/before.*writ.*files adopt.*close.*keep/i);
+  if(!applied)assert.equal(preview.base,preview.expected);
+  assert.deepEqual(saved(),before);
+  assert.equal(db.sql('SELECT count(*) AS n FROM file_sections').get().n,1);
+  const prior=source.bytes;
+  source.bytes=Buffer.concat([prior,Buffer.from('other line\r\n')]);
+  const refused=await ask(mover,'recheck',id);
+  assert.equal(refused.checked.length,0);
+  assert.equal(refused.conflicts[0].wholeFileClaim,true);
+  assert.match(refused.conflicts[0].advice,/HEAD.*index.*\.meta/);
+  assert.equal(refused.conflicts[0].adopt,undefined);
+  await assert.rejects(ask(mover,...preview.adopt.slice(1)));
+  source.bytes=prior;
+  assert.deepEqual(saved(),before);
+  const adopted=await ask(mover,...preview.adopt.slice(1));
+  assert.equal(adopted.closedSection,id);
+  assert.equal(adopted.claimRetained,true);
+  assert.equal(db.sql('SELECT count(*) AS n FROM file_sections').get().n,0);
+  assert.deepEqual(saved(),before);
+});
+
+test('a co-owner returning during recheck removes the whole-file handoff advice',async t=>{
+  const {db,ask,id,files,source}=await releasedFixture(t);
+  await files(mover,'claim');
+  source.refresh=async()=>{
+    assert.equal(db.db.isTransaction,false);
+    await files('next-owner','share');
+    return source;
+  };
+  const {checked,conflicts}=await ask(mover,'recheck',id);
+  assert.deepEqual(checked,[]);
+  assert.match(conflicts[0].reason,/still registered/);
+  assert.equal(conflicts[0].wholeFileClaim,undefined);
+  assert.equal(releasedSections(db,mover,[side]),undefined);
+});
+
 test('released split cannot retain a lock or outrun a new claimant while history is paused',async t=>{
   const {ask,id,source,db,files}=await releasedFixture(t,{applied:true});
   const {checked:[{adopt}]}=await ask(mover,'recheck',id);
