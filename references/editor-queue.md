@@ -599,8 +599,10 @@ C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复
 ### 原生任务的限时等待与取消
 
 1. 原持票人在外层运行 `status <票 id>`。只有本人正在执行的测试通过共享客户端新提交了显式 `runAsJob: true` 的 `vm_pt_*` 工作项，确认了项目、凭据和原任务身份，且仍在排队或运行，才会提供 `nativeOperation.cancel`。核对私有回执与当前用例，确认可以取消后，照该数组使用同一队列入口执行 `cancel-native <票 id> <操作 id>`。不得把旧操作 id 换成下一项。
-2. 请求只登记在原票。执行脚本下次核对同一非终态快照时，使用原凭据调用一次 `vm_auto_jobs_cancel`（`jobs/cancel`）。`cancellation` 的 `requested`、`sent`、`unconfirmed` 分别表示待处理、已尝试和回包未确认。任何一个都不足以归还 Editor。断线不重发，只轮询原 `vm_job_status`。已有任务先完成时，以原任务的实际终态和完成证据为准。
+2. 请求只登记在原票。执行脚本下次核对同一非终态快照时，使用原凭据调用一次 `vm_auto_jobs_cancel`（`jobs/cancel`）。`cancellation` 的 `requested`、`sent`、`unconfirmed` 分别表示待处理、已尝试和回包未确认。任何一个都不足以归还 Editor。断线不重发，只轮询原 `vm_job_status`。如原快照已标记 `cancellationRequested`，则显示 `observed` 并撤去本地取消入口。已有任务先完成时，以原任务的实际终态和完成证据为准。
 3. 如已进入 `review`，由原持票人读 `review.nativeRecovery` 和原私有回执。旧脚本、接续存量回执、Play 和监听切换不会获得新取消入口。仅在本人确认原工作仍可取消、此前未发送取消时，才可按原项目正式契约调用 `vm_auto_jobs_cancel`，传原 `jobId`、`jobType` 和 `jobAccessToken`。重读原轮询，核实原进程结束、清理完成、本人启动的 Play 已恢复且他人的监听未受影响，再按原票 `resolve <票 id> --verified` 失败收尾。身份或终态不明时保留隔离。
+
+共享客户端在 `nativeJob` 内还会核验资源回收。原生 `cleanupStatus` 仍是 `queued` 或 `running` 时，轮询返回 `status=cleanup`，保留 `nativeStatus`，继续等原任务。清理过程中不再发送取消。已启动并声明 `async-cleanup-receipt-v1` 的任务必须返回清理成功、相同的任务与清理凭据、`ResourcesReleased=true` 且没有回收错误。清理失败、未证实释放或身份变化均保留占用。没有此协议时，任务终态本身不能证明下游异步工作结束。项目工具需在完成前收齐本次创建的后台任务、读取者、独占事务及资源归还，或由取消和退出路径核对同一回收任务。不可用 Editor 空闲来代替。
 
 新脚本可以在 `nativeJob` 内使用限时等待。先把带完整轮询参数的回执写到受保护的本机临时目录。以下仅示意允许取消的独立项目测试，保存函数由调用方提供。
 
@@ -868,7 +870,9 @@ node $q --project $p downstream $ticket $role --roslyn
 - `verifiedAt` 和 `exitToVerifiedMs` 保留首次确认时间。`lastUnmet` 是最近一次未满足的条件，确认成功后仍保留。检查当前阻塞时看 `editorCheck`、当前步骤和票的 `reason`。有 `peerCheck` 时，它的 `startedAt`、`step`、`verifiedAt` 反映最近一轮，`elapsedMs` 和 `statusElapsedMs` 只累计额外复查期间的时间。两轮间空闲时间、脚本收尾及另行核验监听的时间单独处理。
 - 有手动刷新计数基线、本轮 `recompile` 返回 `completed` 且需要验证新域时，队列会检查本次编译的日志。若同一份日志先记录 `CopyFiles Library/ScriptAssemblies/*.dll`，再记录唯一一次有更新的 Tundra 构建成功，原 PID 仍在，`assembly_updated` 表示等待 Unity 开始重载。每秒复查，最迟在 CLI 退出后 40 秒结束此阶段，计入原复核期限。出现重载宣告或停服时立即转入对应阶段，服务已重启或重载已结束时直接查官方状态。`assemblyWaitMs` 单独计时。仅更新 PDB、编译失败或 `up_to_date` 时不进入该阶段。
 - 同一份可信的本轮增量日志出现 `Reloading assemblies after forced synchronous recompile.`，且原 PID 仍在时，`reload_announced` 表示 Unity 已宣布强制重载。每秒复查，最多暂缓 20 秒，避免查询即将退出的旧域。`announcedWaitMs` 单独计时。停服后改用下述阶段。普通输出、重复宣告均不续期，重载结束、服务重启、证据有歧义或无进展到期时恢复官方查询。所有暂缓都计入原有复核窗口。
-- 本轮唯一日志依次出现域重载开始和 `Pipeline Server stopped`，且能确认原 PID 仍在时，队列每秒检查日志和进程，暂缓状态查询。`step` 显示 `pipeline_stopped`，`reloadProgress` 记录最近阶段、观察时间、暂缓期限与恢复查询的原因。停服、插件刷新、模式初始化、类型初始化依次为 `stopped`、`plugins`、`modes`、`types`。停服时只有新阶段才能从观察时起再暂缓最多 20 秒。没有进展就恢复查询。重复行、普通输出与单独的失联提示均不能续期。停服与重启后收尾共用首次观察停服起的 80 秒观察窗口，计入原复核期限。
+- 本轮唯一日志依次出现域重载开始和 `Pipeline Server stopped`，且能确认原 PID 仍在时，队列每秒检查日志和进程，暂缓状态查询。`step` 显示 `pipeline_stopped`，`reloadProgress` 记录最近阶段、观察时间、暂缓期限与恢复查询的原因。停服、插件刷新、模式初始化、类型初始化依次为 `stopped`、`plugins`、`modes`、`types`。停服时每个新阶段从观察时起最多暂缓 20 秒。没有进展就恢复查询。重复行、普通输出与单独的失联提示均不能续期。停服与重启后收尾共用首次观察停服起的 80 秒观察窗口，计入原复核期限。
+- 仍停在本轮 `stopped` 且首轮静默等待结束后，只有官方查询单独返回 `STATUS_PIPELINE_LOAD_PENDING` 才错开下次查询。间隔最多增加上次请求的耗时，且与该请求合计最多 20 秒，按整秒向下取整。继续逐秒检查原 PID 和同一日志，服务重启、日志轮转或身份不确定时立即恢复查询。新间隔只在原 80 秒观察窗口内生效，不算阶段进展，也不延长核验。次数见 `reloadProgress.loadPendingPauses`。
+- `timing.pendingPipeline` 表示本轮已见停服、尚未见重启、至少两次返回等待加载且尚未取得 Editor 状态。本人和等待者的 `blockingReview.compilers` 可核对 `observedMs`（从观察到停服到当前检查或停止核验）、`calls` 和 `statusMs`（本轮等待加载的次数与查询耗时）。两段时间可能重叠。复核期间不再累加。先核对原实例和原日志，不凭此推断崩溃、具体阻塞位置或回收完成。
 - HTTP 服务启动或 Pipeline 描述文件写入后立即查一次官方状态。服务可能在 InitializeOnLoad 阶段启动，随后 Unity 仍在唤醒对象。只有本轮同一日志已明确出现停服与重启、原 PID 仍在、域重载尚未完成，且重启后的官方状态只返回 `STATUS_ALL_UNREACHABLE` 或 `STATUS_PIPELINE_LOAD_PENDING` 时，才进入 `domain_finalizing`。每次这样的应答最多暂缓下一次查询 20 秒。期间逐秒复查，见到域重置完成、域重载剖析或强制重载刷新结束就恢复查询。仅有错误文本、混合错误或其他故障均不据此延后查询。
 - 官方状态、空闲状态或刷新计数读取期间若出现重载迹象，队列丢弃跨域的读数，重新核对项目、原 PID、空闲状态和新域计数。`reloadProgress.discardedReads` 记录丢弃次数，`before` 与 `lastBarrier` 标出最近受阻的步骤和原因。`discardedProbeMs` 只累计被直接作废的查询时长，属于 `recovery.probeMs` 的一部分，可能与引擎重载重叠。编译只派发一次。
 - 原 PID 无法确认、日志轮转或重载区间不明确时，立即恢复官方查询。每份日志仅读本轮新增的最多 512 KiB，超限时直接查 CLI。日志及进程存在性均不能证明服务就绪、批准派工或归还 Editor。

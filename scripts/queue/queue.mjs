@@ -213,7 +213,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     return {...reviewView(db,row,roles,owner),testStage:testStage(row,db.testReport(row.id)),
       compilers:db.compilers(row.id,false).map(({side,phase,editorCheck,timing})=>
         ({side,phase,editorCheck,step:timing?.peerCheck?.step??timing?.step,
-          lastUnmet:(timing?.peerCheck??timing)?.lastUnmet}))};
+          lastUnmet:(timing?.peerCheck??timing)?.lastUnmet,...(timing?.pendingPipeline?{pendingPipeline:timing.pendingPipeline}:{})}))};
   }
 
   function notices(db,mask=masks[defaultScope]){

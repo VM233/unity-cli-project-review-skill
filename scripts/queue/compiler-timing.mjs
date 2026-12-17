@@ -47,7 +47,16 @@ export function timingView(timing,live,now=Date.now()){
     const sum=steps=>steps.reduce((ms,k)=>ms+elapsed(k),0);
     const probeMs=sum(probeSteps),deferredMs=sum(deferredSteps),retryMs=view.retryElapsedMs;
     view.recovery={probeMs,deferredMs,retryMs,otherMs:Math.max(0,view.postCliElapsedMs-probeMs-deferredMs-retryMs)};
-    const seen=timing.reloadSamples;
+    const seen=timing.reloadSamples,progress=timing.reloadProgress;
+    const pending=timing.statusBreakdown?.results?.STATUS_PIPELINE_LOAD_PENDING;
+    // Also classify old receipts at read time. Do not charge a review's
+    // age to the stopped phase, or mistake CLI wall time for engine time.
+    if(seen?.stoppedAt!=null&&seen.serverAt==null&&progress?.stage==='stopped'&&
+        !progress.serverAt&&!progress.reloadedAt&&[undefined,'no_progress','limit'].includes(progress.resumedBy)&&
+        pending?.calls>=2&&timing.verifiedAt==null&&!timing.editorStateQueries&&end>=seen.stoppedAt){
+      view.pendingPipeline={lastMarker:'stop-without-observed-restart',
+        observedMs:end-(progress.observedAt??seen.stoppedAt),calls:pending.calls,statusMs:pending.totalMs};
+    }
     if(seen?.refreshAt!=null&&seen.probeMsAtRefresh!=null)
       view.recovery.afterRefreshProbeMs=Math.max(0,probeMs-seen.probeMsAtRefresh);
   }
@@ -69,7 +78,7 @@ export function passTotals(previous,current){
 
 export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
   assemblyWaitMs,announcedWaitMs,pipelineWaitMs,finalizingWaitMs,statusBreakdown,afterReloadStatus,shellRenewal,postCliMemory,
-  probes,editorStateQueries,editorStateResults,recovery,reloadProgress,
+  probes,editorStateQueries,editorStateResults,recovery,reloadProgress,pendingPipeline,
   reusedReloadCheck,peerCheck,admission,incremental,physicalMemory,engine,editorReadMs,refreshReadMs,compilerStatusMs}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
   return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
@@ -89,6 +98,9 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     postCliElapsedMs!=null?'after-cli='+seconds(postCliElapsedMs):'',
     statusElapsedMs!=null?'status='+seconds(statusElapsedMs):'',
     recovery?.deferredMs?'deferred='+seconds(recovery.deferredMs)+' probe-time='+seconds(recovery.probeMs):'',
+    pendingPipeline?'no-restart-observed='+seconds(pendingPipeline.observedMs)+' load-pending='+pendingPipeline.calls+
+      '/'+seconds(pendingPipeline.statusMs):'',
+    reloadProgress?.loadPendingPauses?'load-pending-pauses='+reloadProgress.loadPendingPauses:'',
     reloadProgress?.discardedProbeMs?'discarded-probe='+seconds(reloadProgress.discardedProbeMs):'',
     recovery?.afterRefreshProbeMs!=null?'probe-after-refresh>='+seconds(Math.floor(recovery.afterRefreshProbeMs/100)*100):'',
     statusBreakdown?'status-shells='+statusBreakdown.shellStarts+' reused='+statusBreakdown.shellReuses:'',
@@ -323,8 +335,19 @@ function watchReload(root,starts,now,originalAlive,observe){
   // A listener can reopen in InitializeOnLoad, well before Unity finishes
   // restoring objects. Always probe on restart. Only an explicit negative
   // answer to that probe can defer its next retry within the original cap.
-  function response(outcome,unavailable){
-    if(done||!restarted)return;
+  let retryAt,loadPendingPauses=0;
+  function response(outcome,unavailable,ms){
+    if(done)return;
+    if(!restarted){
+      // The first real probe after a quiet stop may spend several seconds
+      // discovering that Pipeline is still loading. Space only that exact
+      // negative reply, never a timeout, a missing instance or mere silence.
+      // Keep the existing 20s cadence ceiling and 80s observation limit.
+      const gap=Math.floor(Math.min(ms,quietMs-ms)/1000)*1000;
+      if(first!=null&&highest===0&&!paused&&unavailable&&outcome==='STATUS_PIPELINE_LOAD_PENDING'&&gap>0)
+        retryAt=now()+gap;
+      return;
+    }
     if(!unavailable){done=true;return;}
     miss=outcome;
   }
@@ -470,6 +493,8 @@ function watchReload(root,starts,now,originalAlive,observe){
       return false;
     }
     first??=at;
+    const pendingUntil=retryAt;
+    retryAt=undefined;
     if(active.started){
       if(!restarted){
         restarted=true;
@@ -489,6 +514,11 @@ function watchReload(root,starts,now,originalAlive,observe){
       until=Math.min(at+quietMs,first+reloadStages.length*quietMs);
       paused=true;
       observe({stage:reloadStages[highest],observedAt:at,until,resumedBy:undefined});
+    }
+    else if(!paused&&highest===0&&pendingUntil>at){
+      until=Math.min(pendingUntil,first+reloadStages.length*quietMs);
+      paused=true;
+      observe({loadPendingPauses:++loadPendingPauses,until,resumedBy:undefined});
     }
     // A quiet log must yield to another real status probe. No polling
     // interval, stage or reply can move the overall observation limit.
@@ -879,7 +909,7 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
       if(renew)timing.shellRenewal={retiredAt:now(),trigger:outcome,triggerMs:ms};
       else if(fresh&&timing.shellRenewal&&!timing.shellRenewal.outcome)
         Object.assign(timing.shellRenewal,{outcome,ms});
-      reload.response(outcome,unavailable);
+      reload.response(outcome,unavailable,ms);
       statusSample(timing,outcome,ms,fresh);
       if(unavailable&&timing.reloadProgress?.reloadedAt!=null&&timing.stepSince>=timing.reloadProgress.reloadedAt)
         sampleDuration(timing.afterReloadStatus??={},outcome,ms);

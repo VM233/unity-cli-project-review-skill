@@ -3355,7 +3355,8 @@ test('a migration gets at most one extra check window for a recent reload milest
 // Synthetic phase times, real Unity log markers. A status sent at 20, 30,
 // 40 or 50s takes 10s and cannot succeed before the server restarts at 57s.
 for(const mode of ['baseline','progress','previous failure','late progress','silent','repeat','replaced',
-  'gone','unknown PID','ambiguous','descriptor','input changed','deadline','timer deadline']){
+  'gone','unknown PID','ambiguous','descriptor','input changed','deadline','timer deadline',
+  'slow pending','pending restart','pending rotation','pending mixed']){
   test('bounded Pipeline pause: '+mode,async t=>{
     const {api,db,create,runtime,root}=fixture(t);
     const id=create('compile'),next=create('compile','other');
@@ -3373,7 +3374,9 @@ for(const mode of ['baseline','progress','previous failure','late progress','sil
       now+=ms;
       if(mode==='repeat')log.append(steps[0][1]+'\nnot a stage\n');
       if(mode==='ambiguous'&&now===3000)log.append('Begin MonoManager ReloadAssembly\n');
-      if(mode==='descriptor'&&now===6000)log.append('Pipeline: Descriptor written to project\n');
+      if(mode==='descriptor'&&now===6000||mode==='pending restart'&&now===29000)
+        log.append('Pipeline: Descriptor written to project\n');
+      if(mode==='pending rotation'&&now===29000)log.rotate();
       if(['progress','previous failure','replaced','input changed','late progress'].includes(mode)){
         while(steps.length&&steps[0][0]<=now){
           const [at,line]=steps.shift();
@@ -3421,6 +3424,12 @@ for(const mode of ['baseline','progress','previous failure','late progress','sil
       probes.push(now);
       assert.equal(db.claim(next,token),false);
       if(mode==='gone')throw noInstances();
+      if(mode==='slow pending'||mode.startsWith('pending ')&&now<29000){
+        advance(7000);
+        const code='STATUS_PIPELINE_LOAD_PENDING',errors=[{code}];
+        if(mode==='pending mixed')errors.push({code:'STATUS_ALL_UNREACHABLE'});
+        throw new UnityCliError('cli_command_failed',code,{response:{envelope:{errors}}});
+      }
       if(mode==='timer deadline'){
         advance(2000);
         const code='STATUS_ALL_UNREACHABLE';
@@ -3442,7 +3451,7 @@ for(const mode of ['baseline','progress','previous failure','late progress','sil
     });
     await api.work(db,id,token,{kind:'compile',mask:1},runtime);
     const row=db.read(id),{timing}=db.compilers(id)[0],evidence=timing.reloadProgress;
-    const review=['gone','replaced','input changed','deadline','timer deadline'].includes(mode);
+    const review=['gone','replaced','input changed','deadline','timer deadline','slow pending'].includes(mode);
     assert.equal(row.state,review?'review':'succeeded',row.reason);
     assert.equal(db.claim(next,token),!review);
     assert.equal(dispatches,1);
@@ -3466,6 +3475,27 @@ for(const mode of ['baseline','progress','previous failure','late progress','sil
     }
     if(mode==='ambiguous')assert.deepEqual(probes,[3000]);
     if(mode==='descriptor')assert.deepEqual(probes,[6000]);
+    if(mode==='slow pending'){
+      assert.deepEqual(probes.slice(0,6),[20000,34000,48000,62000,76000,83000]);
+      assert.equal(evidence.loadPendingPauses,4);
+      assert.equal(evidence.observedAt,0);
+      assert.equal(timing.step,'verification_timeout');
+      // Same 180s cutoff and 7s status response time. 23 attempts without pacing.
+      assert.equal(now,181000);
+      assert.equal(probes.length,19);
+      assert.equal(timing.pendingPipeline.calls,19);
+      assert.equal(timing.pendingPipeline.statusMs,133000);
+      assert.equal(timing.pendingPipeline.observedMs,181000);
+      assert.match(compilerDurations(timing),/no-restart-observed=181.0s load-pending=19\/133.0s/);
+      const blocker=api.info(db,db.read(next)).blockingReview;
+      assert.deepEqual(blocker.compilers[0].pendingPipeline,timing.pendingPipeline);
+    }
+    if(mode==='pending mixed')assert.deepEqual(probes,[20000,27000,34000]);
+    if(['pending restart','pending rotation'].includes(mode)){
+      assert.deepEqual(probes,[20000,29000]);
+      assert.equal(evidence.loadPendingPauses,1);
+      assert.equal(timing.pendingPipeline,undefined);
+    }
     if(mode==='timer deadline'){
       assert.equal(probes.at(-1),175000);
       assert.equal(now,180000);

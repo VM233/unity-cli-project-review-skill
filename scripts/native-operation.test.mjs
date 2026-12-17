@@ -194,6 +194,79 @@ test('idle budget resets on a changed step, never on repeated successful polls',
   assert.equal(view().nativePending,false);
 });
 
+const cleanupOwner={asyncCleanupContract:'async-cleanup-receipt-v1',resourceOwnerLifetime:'owner',
+  startedAt:'start',cleanupToken:'retirement-proof'};
+const released={JobID:identity.jobId,CleanupToken:cleanupOwner.cleanupToken,ResourcesReleased:true};
+
+test('cancellation while retirement is in progress cannot release the ticket or stop cleanup',async t=>{
+  const {api,db,client,start,view,run,backend,commands}=fixture(t);
+  await assert.rejects(run(async settled=>{
+    const p=await start();
+    await client.poll(p);
+    const command=view().nativeOperation.cancel;
+    await api.main(command,db);
+    backend.poll=()=>({...cleanupOwner,status:'canceled',cleanupStatus:'running'});
+    const state=await client.poll(p);
+    assert.equal(state.status,'cleanup');
+    assert.equal(state.nativeStatus,'canceled');
+    assert.equal(view().nativeOperation.status,'cleanup');
+    assert.equal(view().nativeOperation.cancel,undefined);
+    assert.throws(settled,/original native job/);
+    assert.doesNotMatch(JSON.stringify(view()),/retirement-proof/);
+    backend.poll=()=>({...cleanupOwner,status:'canceled',cleanupStatus:'succeeded',cleanupResult:released});
+    await settled.waitForJob(client,p,{timeoutMs:4000});
+  }),{code:'native_job_terminal'});
+  assert.deepEqual(commands,['vm_pt_verify']);
+  assert.equal(view().nativePending,false);
+});
+
+test('an external cancellation observed before dispatch consumes the local request',async t=>{
+  const {api,db,client,start,view,run,backend,commands}=fixture(t);
+  await run(async settled=>{
+    const p=await start();
+    await client.poll(p);
+    const command=view().nativeOperation.cancel;
+    await api.main(command,db);
+    backend.poll=()=>({status:'running',tags:['cancellationRequested']});
+    await client.poll(p);
+    assert.equal(view().nativeOperation.cancellation,'observed');
+    assert.equal(view().nativeOperation.cancel,undefined);
+    await assert.rejects(api.main(command,db),/No matching/);
+    backend.poll=()=>({status:'succeeded'});
+    return settled.waitForJob(client,p,{timeoutMs:3000});
+  });
+  assert.deepEqual(commands,['vm_pt_verify']);
+});
+
+for(const [name,change] of Object.entries({
+  missing:{cleanupResult:null},
+  unreleased:{cleanupResult:{...released,ResourcesReleased:false}},
+  'other job':{cleanupResult:{...released,JobID:'foreign'}},
+  'other token':{cleanupResult:{...released,CleanupToken:'foreign'}},
+  'other owner':{resourceOwnerLifetime:'changed'},
+  'contract changed':{asyncCleanupContract:'other'},
+  failure:{cleanupStatus:'failed'},
+  'owner failure':{cleanupResult:{...released,Failure:{code:'retirement-error'}}}
+}))test('a terminal job with invalid cleanup remains reserved: '+name,async t=>{
+  const {client,start,view,run,backend}=fixture(t);
+  await assert.rejects(run(async settled=>{
+    const p=await start();
+    backend.poll=()=>({...cleanupOwner,status:'running',cleanupStatus:'available'});
+    await client.poll(p);
+    backend.poll=()=>({...cleanupOwner,status:'succeeded',cleanupStatus:'succeeded',cleanupResult:released,...change});
+    return settled.waitForJob(client,p,{timeoutMs:500,retry:()=>true});
+  }),{code:['other owner','contract changed'].includes(name)?'native_job_mismatch':'native_cleanup_unconfirmed'});
+  assert.ok(view().nativePending);
+  await assert.rejects(run(()=>42),/unresolved/);
+});
+
+test('an owner can prove retirement on a recovered original job',async t=>{
+  const {client,view,run,backend}=fixture(t);
+  backend.poll=()=>({...cleanupOwner,status:'succeeded',cleanupStatus:'succeeded',cleanupResult:released});
+  await run(settled=>settled.waitForJob(client,polling,{timeoutMs:500}));
+  assert.equal(view().nativePending,false);
+});
+
 test('late success confirms settlement but misses the hard deadline',async t=>{
   const {client,start,run,backend,view,commands}=fixture(t);
   let clock=40;

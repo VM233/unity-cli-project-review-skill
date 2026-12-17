@@ -280,7 +280,8 @@ export class UnityCliClient {
     const operation = context?.operation;
     operation?.beforePoll(this, polling);
     const state = await this.command(polling.command, polling.arguments, options);
-    if (operation) await operation.observed(this, polling, state);
+    const pendingCleanup = await operation?.observed(this, polling, state);
+    if (pendingCleanup) return pendingCleanup;
     // Existing queued scripts check the queue spelling. Preserve the wire
     // value for diagnostics. Standalone CLI clients receive the raw snapshot.
     if (operation && polling.command === 'vm_job_status' && state?.status === 'canceled')

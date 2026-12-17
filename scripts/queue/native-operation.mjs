@@ -37,6 +37,32 @@ const confirmed=s=>s==='succeeded'||nativeJobFailed(s);
 const mismatch=()=>new UnityCliError('native_job_mismatch','Check the original native job identity. No replacement or retry.');
 const timeout=()=>new UnityCliError('native_job_pending','Original job has no confirmed terminal receipt. Keep the ticket and resume only its original poll.');
 
+// The source verdict and the owner's asynchronous retirement are separate.
+// Keep tokens in the script only and bind the first published identity.
+function trackCleanup(c,snapshot){
+  c.started||=present(snapshot.startedAt)||snapshot.status==='running';
+  for(const field of ['asyncCleanupContract','cleanupToken','resourceOwnerLifetime']){
+    if(!present(snapshot[field]))continue;
+    if(c[field]&&c[field]!==snapshot[field])throw mismatch();
+    c[field]=snapshot[field];
+  }
+}
+
+function requireRetirement(c,snapshot){
+  const result=snapshot.cleanupResult;
+  const status=snapshot.cleanupStatus;
+  const reject=()=>{throw new UnityCliError('native_cleanup_unconfirmed',
+    'Original job cleanup is not confirmed. Check the resource owner and the original receipt before continuing.');};
+  if(snapshot.cleanupError||result?.ResourcesReleased===false||
+     status!=null&&!['none','available','succeeded'].includes(status))reject();
+  if(!c.asyncCleanupContract)return;
+  if(c.asyncCleanupContract!=='async-cleanup-receipt-v1')reject();
+  // A canceled job which never started has no resource owner to retire.
+  if(!c.started&&!c.cleanupToken&&!result&&['canceled','cancelled'].includes(snapshot.status))return;
+  if(status!=='succeeded'||!present(c.cleanupToken)||result?.JobID!==c.job_id||
+     result.CleanupToken!==c.cleanupToken||result.ResourcesReleased!==true||result.Failure!=null)reject();
+}
+
 export function nativeOperation(db,id,token,roots,settled){
   let current,last,limit,automatic=false,nextHeartbeat=0;
   const check=(client,poll)=>{
@@ -64,6 +90,7 @@ export function nativeOperation(db,id,token,roots,settled){
     const canCancel=test&&requested===true&&/^vm_pt_[a-z0-9_]+$/.test(command)&&present(a.job_access_token)&&
       result.jobAccessToken===a.job_access_token;
     current={...a,operation,client,mask:1<<index,side,canCancel,terminal:false};
+    if(result)trackCleanup(current,result);
     db.sql("INSERT INTO native_operations(id,operation,side,started,progressed,status,can_cancel) "+
       "VALUES(?,?,?,?,?,'submitted',?)").run(id,operation,side,now,now,Number(canCancel));
   }
@@ -71,9 +98,23 @@ export function nativeOperation(db,id,token,roots,settled){
     if(!current)return;
     const c=check(client,poll);
     if(c.terminal||snapshot?.jobId!==c.job_id||snapshot.jobType!==c.job_type)throw mismatch();
+    trackCleanup(c,snapshot);
     const state=snapshot.status;
-    if(confirmed(state)){c.terminal=true;return;}
-    const status=['queued','running'].includes(state)?state:'pending';
+    const cleanup=['queued','running'].includes(snapshot.cleanupStatus);
+    if(!cleanup&&confirmed(state)){
+      requireRetirement(c,snapshot);
+      c.terminal=true;
+      return;
+    }
+    if(c.canCancel&&(cleanup||snapshot.cancellationRequested===true||
+        Array.isArray(snapshot.tags)&&snapshot.tags.includes('cancellationRequested'))){
+      // The holder might already have canceled through the original CLI.
+      // Never queue another mutation against this job or its retirement.
+      c.canCancel=false;
+      db.sql("UPDATE native_operations SET can_cancel=0, cancellation=CASE WHEN ? THEN cancellation ELSE 'observed' END "+
+        "WHERE id=? AND operation=?").run(Number(cleanup),id,c.operation);
+    }
+    const status=cleanup?'cleanup':['queued','running'].includes(state)?state:'pending';
     // Timestamps, polling traffic and storage activity are not step progress.
     const sample=JSON.stringify([status,snapshot.statusMessage,snapshot.progress]);
     const now=Date.now(),tick=performance.now();
@@ -94,6 +135,7 @@ export function nativeOperation(db,id,token,roots,settled){
       nextHeartbeat=now+5000;
     }else row=db.sql('SELECT cancellation FROM native_operations WHERE id=? AND operation=?').get(id,c.operation);
     if(!row)throw mismatch();
+    if(cleanup)return {...snapshot,status:'cleanup',nativeStatus:state};
     if(!c.canCancel||status==='pending'||(row.cancellation!=='requested'&&!due))return;
     const budget=limit?Math.min(5000,Math.floor((limit.end-performance.now())/2)):5000;
     if(budget<1)return;
@@ -125,7 +167,7 @@ export function nativeOperation(db,id,token,roots,settled){
       let job;
       try{job=await client.poll(poll,{timeoutMs:Math.max(1,Math.min(60000,Math.floor(until-now)))});}
       catch(error){
-        if(error.code==='native_job_mismatch'||!(error.code==='cli_deadline'||retry?.(error)===true))throw error;
+        if(['native_job_mismatch','native_cleanup_unconfirmed'].includes(error.code)||!(error.code==='cli_deadline'||retry?.(error)===true))throw error;
       }
       if(job&&confirmed(job.status)){
         if(!c.terminal)throw mismatch();
