@@ -960,14 +960,88 @@ for(const mode of ['two owners','only requester changes'])test('read-only reques
   assert.equal(snapshot(),before);
 });
 
+// Six owner lines before a nine-row replacement. A moved closing brace
+// splits the fresh diff into a contraction and an insertion. The final
+// selected brace stays unchanged and must remain part of the agreement.
+function shiftedBlock(){
+  const lines=Array.from({length:505},(_,i)=>'line '+(i+1));
+  lines.splice(482,9,'old 1','old 2','old 3','old 4','old 5','old 6','old 7','  }','}');
+  const requested=lines.slice();
+  requested.splice(482,9,'new 1','  }','new 2','new 3','new 4','new 5','new 6','new 7','}');
+  const owner=values=>[...values.slice(0,230),'one','two','three','four','five','six',...values.slice(230)];
+  return {original:encode(lines),initial:encode(owner(lines),'\r\n'),updated:encode(owner(requested),'\r\n'),
+    expected:blob(encode(requested)),selection:'489-497'};
+}
+
+test('a reviewed block needs the original plan, both approval digests and exact outside bytes',async t=>{
+  const {db,source,ask}=await fixture(t);
+  const {original,initial,updated,selection,expected}=shiftedBlock();
+  const target='Assets/Example.cs';
+  Object.assign(source,{binding:'a'.repeat(64),commit:'1'.repeat(40),base:blob(original),original,bytes:initial});
+  await fileCommand(db,roots,existing,['claim',side,target]);
+  const {id}=await ask(mover,'propose',side,target,selection,'--tag','compound');
+  await ask(existing,'accept',id);
+  source.bytes=updated;
+  assert.equal((await ask(mover,'review',id)).expected,expected);
+  const stored=()=>db.sql('SELECT body FROM file_sections WHERE id=?').get(id).body;
+  const record=stored();
+  assert.equal(JSON.parse(record).approval.replacement.from,createHash('sha256').update(initial).digest('hex'));
+  const preview=()=>ask(existing,'separate',id);
+  assert.equal((await preview()).step,'owner');
+  source.bytes=Buffer.from(updated.toString().replace('one\r\n','other\r\n'));
+  await assert.rejects(preview(),/since review/);
+  source.bytes=updated;
+  for(const alter of [i=>i.mapping[0].line++,i=>i.mapping[2].baseLine++,i=>i.mapping[7].changed=true,
+    i=>i.lines='wrong',i=>i.outside='wrong',i=>i.expected='9'.repeat(40),i=>i.approval.lines='wrong',
+    i=>i.approval.replacement.from='wrong',i=>i.approval.replacement.to='wrong']){
+    const item=JSON.parse(record);
+    alter(item);
+    const changed=JSON.stringify(item);
+    db.sql('UPDATE file_sections SET body=? WHERE id=?').run(changed,id);
+    await assert.rejects(preview(),/review|mapping|approved|accepted|projected/i);
+    assert.equal((await ask(mover,'recheck',id)).conflicts.length,1);
+    assert.equal(stored(),changed);
+  }
+});
+
+test('a released owner must have committed exactly the preapproved block exterior',async t=>{
+  const {source,ask,files}=await fixture(t);
+  const {original,initial,updated,selection}=shiftedBlock();
+  Object.assign(source,{binding:'a'.repeat(64),commit:'1'.repeat(40),base:blob(original),original,
+    bytes:initial,history:async()=>original});
+  const {id}=await ask(mover,'propose',side,file,selection,'--tag','released');
+  await ask(existing,'accept',id);
+  await files(existing,'release');
+  const middle=Buffer.from(initial.toString().replaceAll('\r\n','\n'));
+  Object.assign(source,{commit:'2'.repeat(40),original:middle,base:blob(middle),bytes:updated});
+  const {checked:[next],conflicts}=await ask(mover,'recheck',id);
+  assert.deepEqual(conflicts,[]);
+  assert.equal(next.expected,blob(Buffer.from(updated.toString().replaceAll('\r\n','\n'))));
+  assert.equal(next.mapping[0].baseLine,489);
+  source.bytes=Buffer.from(updated.toString().replace('line 300','unapproved'));
+  assert.equal((await ask(mover,'recheck',id)).conflicts.length,1);
+  await assert.rejects(ask(mover,...next.adopt.slice(1)),/Unapproved/);
+});
+
 async function separateFixture(t,anchored){
-  const f=await (anchored?anchorFixture(t):fixture(t));
+  const block=anchored==='shifted'?shiftedBlock():undefined;
+  const f=await (anchored&&!block?anchorFixture(t):fixture(t));
   const {db,source,ask}=f;
   Object.assign(source,{binding:'a'.repeat(64),commit:'1'.repeat(40)});
+  if(block)Object.assign(source,{original:block.original,base:blob(block.original),bytes:block.initial});
   const original=source.original;
   source.history=async()=>original;
   let receipt;
-  if(anchored)receipt=await f.review();
+  if(block){
+    const {id}=await ask(mover,'propose',side,file,block.selection,'--tag','block');
+    await ask(existing,'accept',id);
+    source.bytes=block.updated;
+    const current=await inspectLines(roots,[side,file,block.selection,'--existing'],f.read);
+    assert.equal(current.route,'owner');
+    assert.ok(current.changes.some(r=>r.oldCount===7&&r.newCount===1));
+    receipt=await ask(mover,'review',id);
+    assert.equal(receipt.expected,block.expected);
+  }else if(anchored)receipt=await f.review();
   else{
     const {id}=await ask(mover,...args);
     await ask(existing,'accept',id);
@@ -976,7 +1050,7 @@ async function separateFixture(t,anchored){
   }
   const {id}=receipt;
   const repo={side,nested:false,head:source.commit,key:'root',ref:'refs/heads/main',staged:[]};
-  const remainder=Buffer.from((anchored?f.initial:work).toString().replaceAll('\r\n','\n'));
+  const remainder=Buffer.from((block?.initial??(anchored?f.initial:work)).toString().replaceAll('\r\n','\n'));
   const combined=Buffer.from(source.bytes.toString().replaceAll('\r\n','\n'));
   const read=async(root,name,locked)=>{
     assert.equal(db.db.isTransaction,false);
@@ -1146,10 +1220,14 @@ for(const changed of ['worktree','co-owner','closed'])test('owner-first history 
   if(changed==='closed')assert.equal(db.sql('SELECT * FROM file_sections').get(),undefined);
 });
 
-for(const anchored of [true,false])test('separate publication checks both commits without changing either registration, anchors '+anchored,async t=>{
+for(const anchored of [true,false,'shifted'])test('separate publication checks both commits without changing either registration, anchors '+anchored,async t=>{
   const {ask,db,source,id,receipt,repo,remainder,combined,publish,entry}=await separateFixture(t,anchored);
   const snapshot=()=>JSON.stringify(db.sql('SELECT * FROM file_sections').all());
   const before=snapshot(),preview=await ask(existing,'separate',id);
+  if(anchored==='shifted'){
+    assert.equal((await ask(mover,'recheck',id)).checked[0].expected,receipt.expected);
+    assert.equal(snapshot(),before);
+  }
   assert.equal(preview.first.to,blob(remainder));
   assert.equal(preview.second.from,preview.first.to);
   assert.equal(preview.second.to,blob(combined));
@@ -1215,6 +1293,10 @@ for(const anchored of [true,false])test('separate publication checks both commit
       const {checked:[next],conflicts}=await ask(mover,'recheck',id);
       assert.deepEqual(conflicts,[]);
       assert.equal(next.expected,blob(combined));
+      if(anchored==='shifted'){
+        assert.deepEqual(next.mapping.map(m=>m.baseLine),[489,490,491,492,493,494,495,496,497]);
+        assert.equal(next.mapping.at(-1).changed,false);
+      }
       assert.deepEqual(next.publish,['--separate',id,'--reviewed-shared']);
       assert.equal(snapshot(),before);
     }

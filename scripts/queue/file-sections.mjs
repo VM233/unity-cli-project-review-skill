@@ -532,6 +532,45 @@ function releasedRecord(db,who,id,at){
   return {item,identity:digest([row.body,own])};
 }
 
+// A preapproved replacement binds positions before the edit. A fresh diff
+// can pair a moved brace across the block or omit unchanged selected lines.
+// Undo just those positions and reproduce the accepted plan from the Git
+// object. No searching for similar text, and no new permission for --existing.
+async function replayReplacement(roots,item,snapshot,applied){
+  if(item.anchored||item.existing!==false)return;
+  const {side,path:file,selection,approval}=item;
+  const head=rows(snapshot.original),work=rows(snapshot.bytes);
+  const selected=numbers(selection),mapping=[];
+  if(!item.lines||selected.length!==item.mapping.length||applied.outside!==item.outside)
+    throw Error('Unapproved worktree changes or a different line mapping. Inspect the entire file.');
+  for(const [i,{line,baseLine,changed}] of item.mapping.entries()){
+    if(line!==selected[i]||changed!==false||!Number.isSafeInteger(baseLine)||!head[baseLine-1]||!work[line-1])
+      throw Error('Cannot reproduce the approved replacement mapping. Check the original selection.');
+    const old=head[baseLine-1];
+    mapping.push({line,baseLine:line,changed:content(old)!==content(work[line-1])});
+    work[line-1]=content(old)+ending(work[line-1]);
+  }
+  const plan=await inspectLines(roots,[side,file,selection],async()=>({...snapshot,bytes:Buffer.from(work.join(''))}));
+  const proof=approval?.replacement;
+  const invalidProof=proof&&(plan.version!==proof.from||applied.version!==proof.to||
+    proof.selection!==selection||proof.outside!==item.outside);
+  if(plan.route!=='split'||plan.outside!==item.outside||plan.lines!==item.lines||
+     plan.mapping.some((m,i)=>m.baseLine!==item.mapping[i].baseLine)||
+     (!approval&&plan.version!==item.version)||invalidProof)
+    throw Error('Cannot reproduce the accepted lines on the original file. Recheck the base and worktree.');
+  const expected=applied.project(plan);
+  if(approval&&(applied.version!==item.version||applied.lines!==approval.lines||expected!==item.expected))
+    throw Error('Reviewed lines or projected Git object changed.');
+  return {plan,mapping,expected};
+}
+
+// Once the complete owner-only blob has been proved, every replacement
+// sits on its working row. Apply it forward and verify the entire result.
+function projectRemainder(remaining,replay){
+  if(replay)return remaining.project({...remaining,outside:replay.plan.outside,mapping:replay.mapping});
+  if(remaining.route==='split')return remaining.project(remaining);
+}
+
 // Reproduce the owner's complete blob, both before editing and after applying
 // exactly the accepted edits. No original registration or approval is revived.
 async function releasedProjection(roots,item,read){
@@ -546,12 +585,15 @@ async function releasedProjection(roots,item,read){
   const version=sha(current.bytes),applied=item.existing||version!==item.version;
   const chosen=applied&&item.anchored&&!item.existing?appliedSelection(item.mapping):selection;
   const args=[side,file,chosen,...(applied?['--existing']:[])];
-  const prior=await inspectLines(roots,args,async()=>({...current,original,base,commit:item.commit}));
+  const snapshot={...current,original,base,commit:item.commit};
+  const observed=await inspectLines(roots,args,async()=>snapshot);
+  const replay=applied?await replayReplacement(roots,item,snapshot,observed):undefined;
+  const prior=replay?.plan??observed;
   if(prior.route!=='split'||prior.outside!==item.outside||prior.mapping.length!==item.mapping.length||
      prior.mapping.some((m,i)=>m.baseLine!==item.mapping[i].baseLine||m.line!==item.mapping[i].line))
     throw Error('Unapproved worktree changes or a different line mapping. Inspect the entire file.');
   if(applied){
-    const expected=prior.project(item);
+    const expected=replay?.expected??observed.project(item);
     if(item.existing&&expected!==item.pendingProof.expected)throw Error('Accepted projection changed.');
   }else if(prior.lines!==item.lines||prior.span!==item.span)throw Error('Original selection or anchor changed.');
   const objects=ownerObjects(original,current.bytes,applied?prior:{mapping:[]});
@@ -559,13 +601,13 @@ async function releasedProjection(roots,item,read){
     throw Error('HEAD does not exactly match the owner-only file. Check overlaps, missing commits and unrelated edits.');
   const remaining=await inspectLines(roots,args,async()=>current);
   const expected=blob(objects.combined,base.length);
-  if(remaining.route!=='split'||(applied?remaining.project(remaining)!==expected:expected!==current.base))
+  if(applied?projectRemainder(remaining,replay)!==expected:remaining.route!=='split'||expected!==current.base)
     throw Error('Remaining diff does not exactly match the accepted selection.');
   const fresh=await (current.refresh?current.refresh('independent'):read(root,file));
   if(fresh.commit!==current.commit||fresh.base!==current.base||fresh.mode!==mode||fresh.binding!==binding||
      fresh.meta!==meta||sha(fresh.bytes)!==version)throw Error('Git or working file changed during inspection.');
   return {commit:current.commit,base:current.base,version,applied,expected,selection:remaining.selection,
-    mapping:remaining.mapping,changes:remaining.changes,omitted:remaining.omitted};
+    mapping:replay?.mapping??remaining.mapping,changes:remaining.changes,omitted:remaining.omitted};
 }
 
 async function releasedClaim(db,roots,who,id,read,now,confirmation){
@@ -616,10 +658,18 @@ async function recheckOne(db,roots,who,id,read,now,detail){
     if(!item.binding)throw Error('Changed Git file without an original binding. Review and propose again.');
     return recheckSeparate(db,roots,who,item,snapshot,read,now);
   }
-  const current=await inspectLines(roots,[side,file,item.selection,'--existing'],async()=>snapshot,item.mapping);
-  if(current.route!=='split'||!sameBase({...item,commit:approval.commit},current)||current.base!==item.base||current.mode!==item.mode||
-     current.meta!==item.meta||current.lines!==approval.lines||current.project(current)!==item.expected)
-    throw Error('HEAD, metadata, protected lines or projected Git object changed.');
+  let current;
+  if(item.binding&&!item.anchored&&item.existing===false&&sha(snapshot.bytes)===item.version){
+    checkBase(item,snapshot);
+    const applied=await inspectLines(roots,[side,file,item.selection,'--existing'],async()=>snapshot);
+    await replayReplacement(roots,item,snapshot,applied);
+    current=item; // Preserve the accepted coordinates and pre-edit hashes.
+  }else{
+    current=await inspectLines(roots,[side,file,item.selection,'--existing'],async()=>snapshot,item.mapping);
+    if(current.route!=='split'||!sameBase({...item,commit:approval.commit},current)||current.base!==item.base||current.mode!==item.mode||
+       current.meta!==item.meta||current.lines!==approval.lines||current.project(current)!==item.expected)
+      throw Error('HEAD, metadata, protected lines or projected Git object changed.');
+  }
   return db.transaction(()=>{
     const at=now(),row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
     if(row?.body!==saved.body)throw Error('The original request changed or expired during review.');
@@ -699,10 +749,12 @@ async function separateProjection(roots,item,current,read,locked){
     throw Error('Missing or mismatched original Git objects.');
   const project=async(original,base)=>inspectLines(roots,[side,file,selection,'--existing'],
     async()=>({...current,original,base}));
-  const before=await project(original,base);
+  const observed=await project(original,base);
+  const replay=await replayReplacement(roots,item,{...current,original,base},observed);
+  const before=replay?.plan??observed;
   const fields=before.anchored?['after','baseAfter','insert','remove','context']:['line','baseLine'];
-  if(before.route!=='split'||before.lines!==item.approval.lines||before.project(before)!==item.expected||
-     before.mapping.length!==item.mapping.length||before.mapping.some((m,i)=>fields.some(k=>m[k]!==item.mapping[i][k])))
+  if(!replay&&(before.route!=='split'||before.lines!==item.approval.lines||before.project(before)!==item.expected||
+     before.mapping.length!==item.mapping.length||before.mapping.some((m,i)=>fields.some(k=>m[k]!==item.mapping[i][k]))))
     throw Error('Cannot reproduce the reviewed selection on the original file.');
   const {remainder,combined}=ownerObjects(original,current.bytes,before);
   const middle=blob(remainder,base.length),last=blob(combined,base.length);
@@ -720,7 +772,7 @@ async function separateProjection(roots,item,current,read,locked){
   // A second forward projection must reproduce every final byte including
   // the approved insertions and deletions at their shifted working gaps.
   const after=await project(remainder,middle);
-  if(after.route!=='split'||after.project(after)!==last)
+  if(projectRemainder(after,replay)!==last)
     throw Error('Cannot isolate the requester on the owner-only file.');
   const first={owner:item.owners[0].owner,from:base,to:middle},second={owner:item.requester,from:middle,to:last};
   const step=current.base===base?'owner':current.base===middle?'requester':current.base===last?'complete':null;
@@ -733,7 +785,7 @@ async function separateProjection(roots,item,current,read,locked){
        fresh.meta!==item.meta||sha(fresh.bytes)!==item.version)
       throw Error('Working file, metadata or Git base changed during inspection. Check the remainder again.');
   }
-  return {first,second,step,mapping:after.mapping};
+  return {first,second,step,mapping:replay?.mapping??after.mapping};
 }
 
 // Retain the original approval. The alternate target is valid only with
