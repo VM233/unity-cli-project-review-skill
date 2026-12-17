@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createStore} from './queue/store.mjs';
 import {lineChanges} from './queue/verification-inputs.mjs';
-import {fileCommand} from './queue/file-claims.mjs';
+import {fileCommand,retainedClaims} from './queue/file-claims.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {closedSections,fileOverlaps,releasedSections,checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
@@ -628,6 +628,76 @@ function applyGaps(rows){
   return result;
 }
 
+const mixedBefore='4-5,after:5+2,10,after:15-2,18,after:23+1';
+const mixedAfter='4-5,after:5+2,12,after:17-2,18,after:23+1';
+function editMixed(rows){
+  const out=rows.slice();
+  for(const index of [3,4,9,17])out[index]='replacement '+index;
+  out.splice(23,0,'new last');
+  out.splice(15,2);
+  out.splice(5,0,'new first','new second');
+  return out;
+}
+for(const late of [false,true])
+test('one mixed request projects replacements, adjacent inserts, deletes and both publication orders, late='+late,async t=>{
+  const {source,ask,read,db}=await fixture(t),original=encode(textRows),other=textRows.slice();
+  other[29]='owner';
+  const updated=encode(editMixed(other),'\r\n'),ownerOnly=encode(other);
+  Object.assign(source,{original,base:blob(original),commit:'1'.repeat(40),history:async()=>original,
+    binding:'a'.repeat(64),bytes:late?updated:encode(other,'\r\n')});
+  const choose=late?mixedAfter:mixedBefore,flags=late?['--existing']:[];
+  const preview=await inspectLines(roots,[side,file,choose,...flags],read);
+  assert.equal(preview.mixed,true);
+  assert.equal(preview.route,'split');
+  assert.deepEqual(preview.mapping.map(m=>m.baseAfter),[3,5,9,15,17,23]);
+  const {id}=await ask(mover,'claim',side,'--tag','mixed','--lines',choose,file,...flags);
+  if(!late)await assert.rejects(ask('third','propose',side,file,'4','--tag','clash'),/Overlapping/);
+  await ask(existing,'accept',id);
+  source.bytes=updated;
+  const reviewed=await ask(mover,'review',id);
+  assert.equal(reviewed.selection,mixedAfter);
+  assert.equal(reviewed.expected,blob(encode(editMixed(textRows))));
+  assert.equal((await ask(mover,'recheck',id)).checked[0].expected,reviewed.expected);
+  const split=await ask(existing,'separate',id);
+  assert.equal(split.first.to,blob(ownerOnly));
+  assert.equal(split.second.to,blob(encode(editMixed(other))));
+  Object.assign(source,{base:blob(ownerOnly),original:ownerOnly,commit:'2'.repeat(40)});
+  assert.equal((await ask(mover,'recheck',id)).checked[0].expected,split.second.to);
+  assert.doesNotMatch(db.sql('SELECT body FROM file_sections WHERE id=?').get(id).body,/new first|replacement 9/);
+});
+
+test('mixed preview, pending shift and review preserve every gap and refuse an ambiguous or foreign edit',async t=>{
+  const {source,ask,read}=await fixture(t),base=encode(textRows);
+  Object.assign(source,{original:base,base:blob(base),commit:'1'.repeat(40),binding:'a'.repeat(64),bytes:base});
+  const inspect=part=>inspectLines(roots,[side,file,part],read);
+  for(const selection of ['3-8,after:5+1','after:5-1,6','after:4+1,9-6','0,after:3+1',
+    '1-128,after:128+1','after:5+1,8,8','after:5+1,7-9,after:8-1','after:6+1,3'])
+    await assert.rejects(inspect(selection));
+  const choice='9,after:10+1,12,after:21-1';
+  const other=textRows.slice();
+  for(const line of [9,10,11,12,22]){
+    other[line-1]='foreign';
+    source.bytes=encode(other);
+    await assert.rejects(inspect(choice),/working change|between selected edits/);
+    other[line-1]=textRows[line-1];
+  }
+  source.bytes=base;
+  const {id}=await ask(mover,'propose',side,file,choice,'--tag','mixed');
+  other.unshift('new owner row');
+  source.bytes=encode(other);
+  assert.equal((await ask(existing,'recheck',id)).checked[0].selection,'10,after:11+1,13,after:22-1');
+  await ask(existing,'accept',id);
+  other[9]='replacement one';
+  other[12]='replacement two';
+  other.splice(22,1);
+  other.splice(11,0,'new row');
+  source.bytes=encode(other);
+  source.bytes=Buffer.from(source.bytes.toString().replace('base 10\n','wander\n'));
+  await assert.rejects(ask(mover,'review',id),/between selected edits/);
+  source.bytes=encode(other);
+  assert.equal((await ask(mover,'review',id)).selection,'10,after:11+1,14,after:23-1');
+});
+
 async function anchorFixture(t,existingChange=false){
   const f=await fixture(t),base=encode(textRows);
   const other=textRows.slice();
@@ -805,6 +875,114 @@ test('a repeated boundary cannot simulate an existing insertion or deletion in a
   Object.assign(source,{original,bytes:original,base:blob(original)});
   for(const step of ['after:0-1','after:0+1'])
     await assert.rejects(inspectLines(roots,[side,file,step,'--existing'],read),/Ambiguous/);
+});
+
+async function handoffFixture(t){
+  const {Queue}=createStore('unused',3),db=new Queue(':memory:');
+  t.after(()=>db.close());
+  const roots={left:path.resolve('left'),right:path.resolve('right')},sources=new Map(),ids=[];
+  const read=async root=>{
+    assert.equal(db.db.isTransaction,false);
+    return sources.get(root);
+  };
+  const ask=(who,...argv)=>sectionCommand(db,roots,who,argv,{read});
+  await fileCommand(db,roots,existing,['claim','both',file]);
+  const ownerRows=textRows.slice();
+  ownerRows[29]='owner';
+  for(const [side,root] of Object.entries(roots)){
+    const original=encode(textRows),source={original,bytes:encode(ownerRows,'\r\n'),base:blob(original),
+      mode:'100644',binding:'b'.repeat(64),commit:'1'.repeat(40),history:async()=>original,meta:'a'};
+    sources.set(root,source);
+    const {id}=await ask(mover,'propose',side,file,mixedBefore,'--tag','ready');
+    ids.push(id);
+    await ask(existing,'accept',id);
+    Object.assign(source,{original:encode(ownerRows),base:blob(encode(ownerRows)),commit:'2'.repeat(40)});
+  }
+  const claims=()=>db.sql('SELECT side,owner FROM file_claims ORDER BY side').all().map(c=>[c.side,c.owner]);
+  return {db,ask,ids,roots,claims,sources};
+}
+
+test('publish cleanup suggests paired handoff, returns only the original claims and leaves adoption to the requester',async t=>{
+  const {db,ask,ids,roots,claims}=await handoffFixture(t);
+  const live=claims();
+  t.mock.method(fs,'lstatSync',name=>{
+    if(name.endsWith(path.sep+'.git'))return {isDirectory:()=>true};
+  });
+  const retained=run=>retainedClaims(db,roots,existing,Object.keys(roots),run);
+  const clean=async()=>({stdout:''});
+  const review=await retained(clean);
+  assert.deepEqual(review.handoffs,[{path:file,requester:mover,tag:'ready',roles:['left','right'],
+    command:['files','handoff',...ids]}]);
+  assert.equal((await retained(async()=>({stdout:' M '+file+'.meta\0'}))).handoffs,undefined);
+  assert.deepEqual(claims(),live);
+  const receipt=await ask(existing,...review.handoffs[0].command.slice(1));
+  assert.deepEqual(claims(),[]);
+  assert.deepEqual(receipt.nextForRequester,['files','recheck',...ids]);
+  assert.deepEqual(releasedSections(db,mover,Object.keys(roots)).map(s=>s.atRelease.fileChanged),[true,true]);
+  const {checked,conflicts}=await ask(mover,...receipt.nextForRequester.slice(1));
+  assert.deepEqual(conflicts,[]);
+  assert.equal(checked.length,2);
+  for(const part of checked){
+    assert.equal(part.applied,false);
+    await ask(mover,...part.adopt.slice(1));
+  }
+  assert.deepEqual(claims(),[['left',mover],['right',mover]]);
+});
+
+test('handoff checks the owner, both approvals, unchanged content and Git before dropping either registration',async t=>{
+  const {db,ask,ids,roots,claims,sources}=await handoffFixture(t),before=claims();
+  const pair=()=>ask(existing,'handoff',...ids),right=sources.get(roots.right);
+  await assert.rejects(ask(mover,'handoff',...ids),/original owner/);
+  await assert.rejects(ask(existing,'handoff',ids[0],ids[0]),/Use files handoff/);
+  for(const [field,value] of [['meta','b'],['mode','100755'],['binding','d'.repeat(64)],
+      ['bytes',encode(textRows)],['refresh',async kind=>{assert.equal(kind,'independent');throw Error('index drift');}]]){
+    const saved=right[field];
+    right[field]=value;
+    await assert.rejects(pair());
+    assert.deepEqual(claims(),before);
+    right[field]=saved;
+  }
+  const body=db.sql('SELECT body FROM file_sections WHERE id=?').get(ids[1]).body;
+  const set=change=>db.sql('UPDATE file_sections SET body=? WHERE id=?').run(JSON.stringify({...JSON.parse(body),...change}),ids[1]);
+  for(const change of [{state:'pending'},{tag:'unrelated'},{existing:true},{accepted:[]}]){
+    set(change);
+    await assert.rejects(pair());
+    assert.deepEqual(claims(),before);
+  }
+  set({});
+  db.db.exec("CREATE TRIGGER fail_second BEFORE DELETE ON file_claims WHEN old.side='right' BEGIN SELECT RAISE(ABORT,'refused'); END");
+  await assert.rejects(pair(),/refused/);
+  assert.deepEqual(claims(),before);
+  assert.equal(db.sql('SELECT COUNT(*) AS n FROM section_releases').get().n,0);
+});
+
+test('handoff samples both tips again after the slower historical comparison',async t=>{
+  const {ask,ids,roots,claims,sources}=await handoffFixture(t),before=claims();
+  const left=sources.get(roots.left),right=sources.get(roots.right);
+  const original=right.history,entered=Promise.withResolvers(),resume=Promise.withResolvers();
+  right.history=async()=>{entered.resolve();await resume.promise;return original();};
+  const result=ask(existing,'handoff',...ids);
+  await entered.promise;
+  sources.set(roots.left,{...left,meta:'different'});
+  resume.resolve();
+  await assert.rejects(result,/changed during inspection/);
+  assert.deepEqual(claims(),before);
+});
+
+test('a paused handoff probe holds no transaction and a competing registration prevents release',async t=>{
+  const {db,ask,ids,roots,claims,sources}=await handoffFixture(t);
+  const entered=Promise.withResolvers(),resume=Promise.withResolvers();
+  const right=sources.get(roots.right);
+  right.refresh=async()=>{entered.resolve();await resume.promise;return right;};
+  const result=ask(existing,'handoff',...ids);
+  await entered.promise;
+  assert.equal(db.db.isTransaction,false);
+  await fileCommand(db,roots,'peer',['share','left',file]);
+  const before=claims();
+  assert.equal(before.length,3);
+  resume.resolve();
+  await assert.rejects(result,/registration changed/);
+  assert.deepEqual(claims(),before);
 });
 
 async function releasedFixture(t,{anchor=false,applied=false,late=false}={}){

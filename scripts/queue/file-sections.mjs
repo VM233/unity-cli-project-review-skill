@@ -149,9 +149,9 @@ async function observe(root,relative,lockedCommit){
 export async function inspectLines(roots,[side,file,selection,...extra],read=observe,priorMapping){
   const existing=extra.length===1&&extra[0]==='--existing';
   if(!Object.hasOwn(roots,side)||extra.length&&!existing||pathsFor([file])[0]!==file)
-    throw Error('Use files lines <one role> <exact file> <lines or after:N+K,after:M-K> [--existing].');
+    throw Error('Use files lines <one role> <exact file> <lines,after:N+K,after:M-K> [--existing].');
   if(directPath(file))return {...directEdit(roots,side,file),selection,existing};
-  const anchored=typeof selection==='string'&&selection.startsWith('after:');
+  const anchored=typeof selection==='string'&&/(?:^|,)after:/.test(selection);
   let selected=anchored?null:numbers(selection);
   const {base,mode,original,bytes,meta,commit,binding,history,refresh}=await read(roots[side],file);
   const working=rows(bytes),head=original===null?[]:rows(original);
@@ -178,7 +178,7 @@ export async function inspectLines(roots,[side,file,selection,...extra],read=obs
     if(existing&&expected===base)throw Error('No independent anchored change to publish.');
     const span=digest(mapping.map(m=>working.slice(m.after,m.after+(existing?m.insert:m.remove))));
     return tracked({side,path:file,selection:plan.selection,commit,binding,base,mode,existing,version,outside,meta,span,
-      anchored:true,route:'split',reason:'anchored',mapping,lines,
+      anchored:true,...(mapping.some(m=>m.insert&&m.remove)?{mixed:true}:{}),route:'split',reason:'anchored',mapping,lines,
       project(previous){
         if(!existing||!previous.anchored||!sameBase(previous,{commit,binding})||previous.base!==base||previous.mode!==mode||
            previous.meta!==meta||previous.outside!==outside||previous.existing&&previous.version!==version||
@@ -515,19 +515,25 @@ export function releasedSections(db,who,sides,now=Date.now(),targets){
   return result.length?result:undefined;
 }
 
-function releasedRecord(db,who,id,at){
-  const row=db.sql('SELECT * FROM file_sections WHERE id=? AND requester=? AND expires>?').get(id,who,at);
+function acceptedRecord(db,id,at){
+  const row=db.sql('SELECT * FROM file_sections WHERE id=? AND expires>?').get(id,at);
   const item=row&&JSON.parse(row.body);
-  if(!item||item.requester!==who||item.id!==id||item.side!==row.side||item.state!=='accepted'||
+  if(!item||item.requester!==row.requester||item.id!==id||item.side!==row.side||item.state!=='accepted'||
      item.route!=='split'||!item.binding||!oid(item.base)||!oid(item.commit)||!item.lines||
      item.owners.length!==1||item.accepted.length!==1||item.accepted[0]!==item.owners[0].owner||
      !item.pendingProof?.contacts?.[0]||item.pendingProof.contacts.length!==1||item.expires!==row.expires||
      directPath(item.path)||pathsFor([item.path])[0]!==item.path||key(item.path)!==row.name)
     throw Error('Requires your live accepted split with one original owner and a tracked file binding.');
-  if(contacts(db,row.side,row.name,who,at).length)
-    throw Error('A file owner is still registered. Keep the split and coordinate files review with that owner.');
   if(db.sql('SELECT 1 FROM file_sections WHERE side=? AND name=? AND expires>? AND id<>?').get(row.side,row.name,at,id))
     throw Error('Another section is active on this file. Coordinate with the other requester.');
+  return {...row,item};
+}
+
+function releasedRecord(db,who,id,at){
+  const row=acceptedRecord(db,id,at),{item}=row;
+  if(item.requester!==who)throw Error('Requires your live accepted split.');
+  if(contacts(db,row.side,row.name,who,at).length)
+    throw Error('A file owner is still registered. Keep the split and coordinate files review with that owner.');
   const own=db.sql('SELECT path,tag,seq,expires FROM file_claims WHERE side=? AND name=? AND owner=? AND expires>?')
     .get(row.side,row.name,who,at);
   if(own&&own.path!==item.path)throw Error('Registered path differs from the accepted path. Inspect files check first.');
@@ -575,7 +581,7 @@ function projectRemainder(remaining,replay){
 
 // Reproduce the owner's complete blob, both before editing and after applying
 // exactly the accepted edits. No original registration or approval is revived.
-async function releasedProjection(roots,item,read){
+async function releasedProjection(roots,item,read,confirmations){
   const {side,path:file,selection,base,mode,binding,meta}=item;
   if(!Object.hasOwn(roots,side))throw Error('Unknown project.');
   const root=roots[side],current=await read(root,file);
@@ -605,11 +611,60 @@ async function releasedProjection(roots,item,read){
   const expected=blob(objects.combined,base.length);
   if(applied?projectRemainder(remaining,replay)!==expected:remaining.route!=='split'||expected!==current.base)
     throw Error('Remaining diff does not exactly match the accepted selection.');
-  const fresh=await (current.refresh?current.refresh('independent'):read(root,file));
-  if(fresh.commit!==current.commit||fresh.base!==current.base||fresh.mode!==mode||fresh.binding!==binding||
-     fresh.meta!==meta||sha(fresh.bytes)!==version)throw Error('Git or working file changed during inspection.');
+  const confirm=async()=>{
+    const fresh=await (current.refresh?current.refresh('independent'):read(root,file));
+    if(fresh.commit!==current.commit||fresh.base!==current.base||fresh.mode!==mode||fresh.binding!==binding||
+       fresh.meta!==meta||sha(fresh.bytes)!==version)throw Error('Git or working file changed during inspection.');
+  };
+  if(confirmations)confirmations.push(confirm);
+  else await confirm();
   return {commit:current.commit,base:current.base,version,applied,expected,selection:remaining.selection,
     mapping:replay?.mapping??remaining.mapping,changes:remaining.changes,omitted:remaining.omitted};
+}
+
+// Only the registered owner can return a finished, unmodified claim.
+// Approval stays with the requester, who must independently verify and
+// adopt. Git observations run outside the SQLite transaction.
+async function handoffSections(db,roots,who,ids,read,now){
+  if(!ids.length||ids.length>2||new Set(ids).size!==ids.length)
+    throw Error('Use files handoff <accepted id> [matching second role id].');
+  function source(id,at){
+    const record=acceptedRecord(db,id,at),{item,name,body}=record;
+    if(item.owners[0].owner!==who||item.requester===who||item.existing||!Object.hasOwn(roots,item.side))
+      throw Error('Only the sole original owner may hand off a split accepted before editing.');
+    const [owner]=renewedOwners(db,item,at,item.pendingProof.contacts);
+    if(contacts(db,item.side,name,who,at).length||
+       db.sql('SELECT path FROM file_claims WHERE side=? AND name=? AND owner=?').get(item.side,name,who)?.path!==item.path)
+      throw Error('Another registration or a different path is present. Check files check first.');
+    return {item,identity:digest([body,owner])};
+  }
+  const start=now(),records=ids.map(id=>source(id,start));
+  const [{item:first},second]=records;
+  if(second&&(first.side===second.item.side||['path','requester','tag'].some(k=>first[k]!==second.item[k])))
+    throw Error('Paired handoff requires the same file, requester and task on two distinct roles.');
+  // Complete both historical comparisons before sampling the two tips,
+  // indices, files and sidecars again, even when one checkout is slow.
+  const confirmations=[];
+  const checked=await Promise.all(records.map(async({item})=>{
+    const proof=await releasedProjection(roots,item,read,confirmations);
+    if(proof.applied)throw Error('Requester changes already present. Keep the split for files review.');
+    return proof;
+  }));
+  await Promise.all(confirmations.map(confirm=>confirm()));
+  return db.transaction(()=>{
+    const at=now();
+    for(const {item,identity} of records)
+      if(source(item.id,at).identity!==identity)throw Error('Registration or split changed during handoff. Check again.');
+    const changed=records.map(({item:{id,side,path:file}},i)=>{
+      const {commit,base}=checked[i];
+      if(db.sql('DELETE FROM file_claims WHERE side=? AND name=? AND owner=?').run(side,key(file),who).changes!==1)
+        throw Error('File registration changed during handoff.');
+      db.sql('INSERT OR REPLACE INTO section_releases(section,observed,head,blob,staged) VALUES(?,?,?,?,?)')
+        .run(id,at,commit,base,base);
+      return {id,side,path:file,commit,base};
+    });
+    return {owner:who,requester:first.requester,changed,nextForRequester:['files','recheck',...ids]};
+  });
 }
 
 async function releasedClaim(db,roots,who,id,read,now,confirmation,detail){
@@ -902,6 +957,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     if(args.length!==1)throw Error('Use files separate <reviewed section id>.');
     return separateSection(db,roots,who,args[0],undefined,read);
   }
+  if(action==='handoff')return handoffSections(db,roots,who,args,read,now);
   if(action==='recheck')return recheckSections(db,roots,who,args,read,now);
   if(action==='adopt'){
     if(args.length!==3||!/^\w[\w-]*$/.test(args[0])||!/^[a-f0-9]{64}$/.test(args[1])||args[2]!=='--verified')

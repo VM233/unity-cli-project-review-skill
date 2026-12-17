@@ -375,7 +375,30 @@ export async function retainedClaims(store,roots,who,sides,run){
     clean.push({side,path:file,tag,seq,expires,...(shared?{shared:true}:{}),...(sections?{sections}:{}),
       inspect:['files','check',side,file+(row.metaOnly?'.meta':'')]});
   }
-  return {active:active.length,changed,unconfirmed,clean};
+  const handoffs=[];
+  if(clean.some(c=>c.sections===1&&!c.shared)){
+    const candidates=db=>{
+      const at=Date.now(),groups=new Map();
+      for(const {side,path,sections,shared} of clean){
+        if(shared||sections!==1)continue;
+        const rows=db.sql('SELECT body FROM file_sections WHERE side=? AND name=? AND expires>?').all(side,key(path),at);
+        if(rows.length!==1)continue;
+        const item=JSON.parse(rows[0].body);
+        if(item.state!=='accepted'||item.route!=='split'||item.existing||item.path!==path||!item.binding||
+           item.owners.length!==1||item.owners[0].owner!==who||item.accepted[0]!==who||
+           !item.pendingProof?.contacts?.[0]||!sectionOwnersMatch(db,item,at)||
+           sectionContacts(db,side,key(path),who,at).length)continue;
+        const {requester,tag}=item,k=JSON.stringify([requester,path,tag]);
+        if(!groups.has(k))groups.set(k,{requester,path,tag,roles:[],command:['files','handoff']});
+        const group=groups.get(k);
+        group.roles.push(side);
+        group.command.push(item.id);
+      }
+      return [...groups.values()];
+    };
+    handoffs.push(...(store.snapshot?store.snapshot(candidates):candidates(store)));
+  }
+  return {active:active.length,changed,unconfirmed,clean,...(handoffs.length?{handoffs}:{})};
 }
 
 // A claim records contact information. Even the sole claimant cannot

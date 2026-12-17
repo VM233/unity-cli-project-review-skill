@@ -342,6 +342,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const review=result.claimReview;
     if(review?.clean?.length)console.error('Git reports no changes on '+review.clean.length+
       ' of your registered paths. Inspect claimReview.clean and outstanding sections before releasing finished work.');
+    if(review?.handoffs?.length)console.error('Accepted sections awaiting handoff. After publishing your work, review claimReview.handoffs. No claims were released.');
     if(review?.unavailable||review?.unconfirmed)
       console.error('Some registered paths could not be confirmed. Recheck with files retained.');
     print({...inbox,...result});
@@ -1980,7 +1981,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'files guard-entry <role> <Tools/script.mjs|ps1> <SHA256> [wait seconds] | files release-entry <own guard id> (60s, pauses only admissions using this entry)\n'+
         'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
         'files claim <role> --tag <task> --lines <selection> <file> [--existing] (request a split only, awaits owners)\n'+
-        'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|callers|separate <section id> | files close <section id> [--reason "short reason"] | files closed [section id] | files recheck <section ids...> | files adopt <accepted id> <preview hash> --verified\n'+
+        'files lines <role> <file> <lines,after:N+K,after:M-K> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|callers|separate <section id> | files close <section id> [--reason "short reason"] | files closed [section id] | files recheck <section ids...> | files handoff <accepted id> [peer id] | files adopt <accepted id> <preview hash> --verified\n'+
         'Select replacements 12,20-22 or anchored whole-line edits after:12+2,after:90-3 (insert 2, delete 3).\n'+
         'begin both --migration [--idle-listener <role> Assets/...unity] [--repair-root <role> Assets/<private sources>] [--wait]\n'+
         'handoff park <held migration> --verified (owner only, after settled pass)\n'+
@@ -2303,7 +2304,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           print(result);
           return result.released?0:3;
         }
-        if(['propose','accept','review','separate','close','recheck','adopt'].includes(id)||id==='claim'&&args[3]==='--lines'){
+        if(['propose','accept','review','separate','close','recheck','handoff','adopt'].includes(id)||id==='claim'&&args[3]==='--lines'){
           const result=await sectionCommand(db,roots,owner,[id,...args]);
           printCoordination(db,result);
           return result.conflicts?.length?3:0;

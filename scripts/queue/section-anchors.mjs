@@ -6,18 +6,46 @@ const radius=3;
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const ending=row=>row?.match(/\r?\n$/)?.[0]??'';
 const normalized=row=>row.replace(/\r\n$/,'\n');
-const coordinate=({after,insert,remove})=>'after:'+after+(insert?'+'+insert:'-'+remove);
+const replacement=m=>m.insert>0&&m.insert===m.remove;
+function coordinate(m){
+  if(replacement(m))return String(m.after+1)+(m.insert===1?'':'-'+(m.after+m.insert));
+  return 'after:'+m.after+(m.insert?'+'+m.insert:'-'+m.remove);
+}
 
 function parse(selection){
-  if(selection.length>1024||selection.split(',').length>32)throw Error('Use at most 32 anchors.');
+  if(selection.length>1024||selection.split(',').length>32)throw Error('Use at most 32 anchored positions.');
   let total=0;
   return selection.split(',').map(part=>{
-    const match=/^after:(0|[1-9]\d{0,4})([+-])([1-9]\d{0,2})$/.exec(part);
-    if(!match)throw Error('Use after:10+2,after:90-3 for whole-line insertions and deletions.');
-    const [,line,sign,count]=match;
-    if((total+=Number(count))>128)throw Error('Select at most 128 inserted or deleted lines.');
-    return {after:Number(line),insert:sign==='+'?Number(count):0,remove:sign==='-'?Number(count):0};
+    const gap=/^after:(0|[1-9]\d{0,4})([+-])([1-9]\d{0,2})$/.exec(part);
+    const range=/^([1-9]\d{0,4})(?:-([1-9]\d{0,4}))?$/.exec(part);
+    if(!gap&&!range)throw Error('Use 3,7-9,after:15+2,after:90-3 for replacements and whole-line edits.');
+    const count=gap?Number(gap[3]):Number(range[2]??range[1])-Number(range[1])+1;
+    if(count<1||(total+=count)>128)throw Error('Select 1 to 128 ordered lines including replacements.');
+    if(range)return {after:Number(range[1])-1,insert:count,remove:count};
+    return {after:Number(gap[1]),insert:gap[2]==='+'?count:0,remove:gap[2]==='-'?count:0};
   });
+}
+
+// An adjacent replacement can be part of an insertion's context. Locate
+// their outer flanks once, but keep each operation and every intervening
+// unselected row distinct. Offsets are in the supplied worktree coordinates.
+function intervals(edits,existing){
+  const groups=[];
+  for(const [index,edit] of edits.entries()){
+    let group=groups.at(-1);
+    let gap=group?edit.after-group.after-group.span:0;
+    if(!group||gap>=radius){
+      group={index,after:edit.after,span:0,removed:0,parts:[]};
+      groups.push(group);
+      gap=0;
+    }else if(gap<0||!replacement(edit)&&!replacement(edits[index-1]))
+      throw Error('Order disjoint changes and leave three unchanged lines between separate insertion or deletion anchors.');
+    const span=existing?edit.insert:edit.remove;
+    group.parts.push({edit,index,span,gap,offset:group.removed+gap});
+    group.span+=gap+span;
+    group.removed+=gap+edit.remove;
+  }
+  return groups;
 }
 
 // Revisit the originally agreed gaps after applying the earlier changes.
@@ -71,33 +99,41 @@ export function anchoredEdits(head,working,selection,existing,priorMapping){
   let oldEnd=0,newEnd=0;
   const edits=parse(selection);
   if(priorMapping&&priorMapping.length!==edits.length)throw Error('Missing anchor mapping.');
-  for(const [index,edit] of edits.entries()){
-    const {insert,remove}=edit,span=existing?insert:remove;
-    const prior=priorMapping?.[index];
-    const after=prior?locate(a,prior.baseAfter,remove,b,span):edit.after;
-    const baseAfter=locate(b,after,span,a,remove);
-    if(prior&&(prior.baseAfter!==baseAfter||prior.insert!==insert||prior.remove!==remove)||
-       locate(a,baseAfter,remove,b,span)!==after)throw Error('Anchor moved to a different base.');
-    if(index&&(after-newEnd<radius||baseAfter-oldEnd<radius))
+  for(const group of intervals(edits,existing)){
+    const prior=priorMapping?.[group.index];
+    const start=prior?locate(a,prior.baseAfter,group.removed,b,group.span):group.after;
+    const base=locate(b,start,group.span,a,group.removed);
+    if(locate(a,base,group.removed,b,group.span)!==start)throw Error('Anchor moved to a different base.');
+    if(group.index&&(start-newEnd<radius||base-oldEnd<radius))
       throw Error('Order anchors and leave three unchanged lines between them.');
-    if(!existing&&remove&&a.slice(baseAfter,baseAfter+remove).some((row,i)=>row!==b[after+i]))
-      throw Error('Cannot delete another working change.');
-    if(insert&&after&&!ending(current[after-1])||insert&&baseAfter&&!ending(original[baseAfter-1]))
-      throw Error('Cannot insert after an unterminated line.');
-    const context=digest([current.slice(Math.max(0,after-radius),after),
-      current.slice(after+span,after+span+radius)]);
-    const added=existing?current.slice(after,after+insert):[];
-    const eol=ending(original[baseAfter-1])||ending(original[baseAfter])||'\n';
-    const local=ending(current[after-1])||ending(current[after+span])||'\n';
-    if(added.some(row=>ending(row)!==local||row.startsWith('\uFEFF')))
-      throw Error('Inserted lines must be complete and preserve local line endings.');
-    mapping.push({after,baseAfter,insert,remove,context});
-    changes.push([baseAfter,remove,insert,context,added]);
-    for(let i=oldEnd;i<baseAfter;i++)projected.push(original[i]);
-    for(const row of added)projected.push(row.slice(0,-ending(row).length)+eol);
-    for(let i=newEnd;i<after;i++)outside.push(current[i]);
-    oldEnd=baseAfter+remove;
-    newEnd=after+span;
+    const context=digest([current.slice(Math.max(0,start-radius),start),
+      current.slice(start+group.span,start+group.span+radius)]);
+    for(const {edit,index,span,gap,offset} of group.parts){
+      const {insert,remove}=edit,after=start+edit.after-group.after,baseAfter=base+offset;
+      const saved=priorMapping?.[index];
+      if(saved&&(saved.baseAfter!==baseAfter||saved.insert!==insert||saved.remove!==remove))
+        throw Error('Anchor moved to a different base.');
+      for(let i=1;i<=gap;i++)if(a[baseAfter-i]!==b[after-i])
+        throw Error('A line between selected edits changed. Keep unselected rows intact.');
+      if(!existing&&remove&&a.slice(baseAfter,baseAfter+remove).some((row,i)=>row!==b[after+i]))
+        throw Error(replacement(edit)?'Cannot replace another working change.':'Cannot delete another working change.');
+      if(existing&&replacement(edit)&&a.slice(baseAfter,baseAfter+remove).every((row,i)=>row===b[after+i]))
+        throw Error('No replacement at working line '+(after+1)+'. Check the selected rows.');
+      if(insert&&after&&!ending(current[after-1])||insert&&baseAfter&&!ending(original[baseAfter-1]))
+        throw Error('Cannot insert after an unterminated line.');
+      const added=existing?current.slice(after,after+insert):[];
+      const eol=ending(original[baseAfter-1])||ending(original[baseAfter])||'\n';
+      const local=ending(current[after-1])||ending(current[after+span])||'\n';
+      if(added.some(row=>ending(row)!==local||row.startsWith('\uFEFF')))
+        throw Error('Inserted lines must be complete and preserve local line endings.');
+      mapping.push({after,baseAfter,insert,remove,context});
+      changes.push([baseAfter,remove,insert,context,added]);
+      for(let i=oldEnd;i<baseAfter;i++)projected.push(original[i]);
+      for(const row of added)projected.push(row.slice(0,-ending(row).length)+eol);
+      for(let i=newEnd;i<after;i++)outside.push(current[i]);
+      oldEnd=baseAfter+remove;
+      newEnd=after+span;
+    }
   }
   for(let i=oldEnd;i<original.length;i++)projected.push(original[i]);
   for(let i=newEnd;i<current.length;i++)outside.push(current[i]);
