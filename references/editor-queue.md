@@ -439,7 +439,9 @@ foreach ($report in $result.protectedChanges) {
 
 ### 监听启动失败后在原迁移票修复
 
-原对话发现自己的最终编译已通过，但恢复 Play 后监听明确启动失败并进入 `review` 时，保留现场。在原票上执行 `recover-listener <id> --verified`。旧票若未记录对端 PID 和场景，必须附上用户或原持票人已核实的**原对端** PID 和项目相对场景。不能根据当前进程猜测。对端指监听之外的 Editor。
+等待本人多张票可用 `reviews watch --mine`。恢复监听时，项目若明确报告启动失败、无世界且无会话，原票进入 `review`。持票人的 `review.listenerFailure` 会指出失败端和原票查询命令。仅等后继测试时，`wait`、`status <id>` 和 `reviews watch <id>` 也会在 `after.listenerFailure` 提示同一次尚未处理的复核。该测试仍为 `stale`，修复后要重新提交。只读提醒不会启动恢复、发送消息或唤醒离线对话。
+
+保留现场，先按 `inspect` 查原票，再核实主机失败原因和下列条件。原工作进程退出、原生回执齐全且本机记录满足恢复前提后，`afterVerification` 才会列出 `recover-listener <id> --verified`。执行时仍会重新核实现场。旧票若未记录对端 PID 和场景，必须附上用户或原持票人已核实的**原对端** PID 和项目相对场景。不能根据当前进程猜测。对端指监听之外的 Editor。
 
 ```powershell
 # 在已登记项目用原票的 GUID。旧票提供对端原 PID 和原场景

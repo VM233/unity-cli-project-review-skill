@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {verifyFailedListener} from './listener-recovery.mjs';
+import {verifyFailedListener,failedListenerMessage} from './listener-recovery.mjs';
 
 // A project explicitly registers how to recognize its own saved listener.
 // The queue owns both Editors across the handoff. No nested ticket is created.
@@ -111,8 +111,7 @@ export function listenerHandoff({db,id,token,runtime,policy,original,mask,native
     for(;;){
       const [s]=await runtime.inspectEditors(mask,undefined,{before:original});
       if(expectReady&&same(s)&&s.playing&&s.failedHost===true&&s.idleHost===false)
-        throw Error('Listener startup failed with no world or sessions. Check the host failure. '+
-          'Only the original owner may use recover-listener after verification.');
+        throw Error(failedListenerMessage);
       if(same(s)&&(!expectReady||s.playing&&s.idleHost===true))return s;
       const detail=s?.pending&&s.busy?' '+s.busy:'';
       if(!s||s.closed||!s.pending&&(s.pid!==host.pid||s.stable&&!same(s))||now()>=deadline)

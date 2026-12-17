@@ -11,26 +11,50 @@ function receipt(db,id){
   return poll;
 }
 
+export const failedListenerMessage='Listener startup failed with no world or sessions. Check the host failure. '+
+  'Only the original owner may use recover-listener after verification.';
+
+// Share the local preconditions with the inbox. Actual recovery repeats them
+// under the transaction, then checks the native job and both live Editors.
+function recoveryPeer(db,row,args,roles){
+  const id=row.id,host=db.listener(id),compilers=db.compilers(id,false);
+  if(row.kind!=='migration'||row.mask!==3||row.state!=='review'||row.requested!==null||row.child||
+     !row.started||!row.pid||db.hasLiveProcess(row)||host?.stage!=='restoring'||!db.window(id)?.loaded||
+     db.writer(3)||db.sql("SELECT 1 FROM migration_repairs WHERE id=? AND state IN ('writing','interrupted')").get(id)||
+     roles.length!==2||!roles.includes(host.side)||!roles.every(side=>compilers.some(c=>c.side===side&&
+       c.phase==='succeeded'&&c.finishedAt&&!c.pid&&c.editorCheck==='verified')))
+    throw Error('Requires a stopped, reviewed paired migration with verified compilers and no unresolved native work.');
+  receipt(db,id);
+  const saved=db.listenerPeer(id),side=roles.find(s=>s!==host.side);
+  const peer=args.length===4?{side,pid:Number(args[1]),scene:args[2]}:saved;
+  if(!peer||peer.side!==side||!Number.isSafeInteger(peer.pid)||peer.pid<1||peer.pid===host.editorPid||
+     !peer.scene?.startsWith('Assets/')||!peer.scene.endsWith('.unity')||peer.scene.includes('\\')||
+     peer.scene.split('/').some(s=>!s||s==='.'||s==='..')||saved&&(peer.pid!==saved.pid||peer.scene!==saved.scene))
+    throw Error('Provide the verified original peer via --peer <PID> Assets/...unity. Do not guess its identity.');
+  return peer;
+}
+
+export function listenerFailureAdvice(db,row,roles,host,live){
+  if(row.kind!=='migration'||host?.stage!=='restoring'||row.reason!==failedListenerMessage)return;
+  const notice={observed:'failed-empty-host',side:host.side,inspect:['status',row.id],
+    verify:'Inspect the host failure and original Play result. Confirm the same saved Editors, uninterrupted Play, no world and zero sessions.'};
+  if(live||row.requested!==null||!db.constructor.listenerRecoveryEnabled)return notice;
+  try{
+    recoveryPeer(db,row,['--verified'],roles);
+    notice.afterVerification=['recover-listener',row.id,'--verified'];
+  }catch{
+    // A legacy or incomplete record must not suggest a stop or expose poll data.
+  }
+  return notice;
+}
+
 export function reserveRecovery(db,id,token,args,roles,inspectFailedHost){
   if(!inspectFailedHost||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
     throw Error('Recover from the owning conversation with a registered failed-listener check.');
   if(!(args.length===1||args.length===4&&args[0]==='--peer')||args.at(-1)!=='--verified')
     throw Error('Use recover-listener <id> [--peer <original PID> <scene>] --verified.');
   return db.transaction(()=>{
-    const row=db.mine(id),host=db.listener(id),compilers=db.compilers(id,false);
-    if(row.kind!=='migration'||row.mask!==3||row.state!=='review'||row.requested!==null||row.child||
-       !row.started||!row.pid||db.hasLiveProcess(row)||host?.stage!=='restoring'||!db.window(id)?.loaded||
-       db.writer(3)||db.sql("SELECT 1 FROM migration_repairs WHERE id=? AND state IN ('writing','interrupted')").get(id)||
-       roles.length!==2||!roles.includes(host.side)||!roles.every(side=>compilers.some(c=>c.side===side&&
-         c.phase==='succeeded'&&c.finishedAt&&!c.pid&&c.editorCheck==='verified')))
-      throw Error('Requires a stopped, reviewed paired migration with verified compilers and no unresolved native work.');
-    receipt(db,id);
-    const saved=db.listenerPeer(id),side=roles.find(s=>s!==host.side);
-    const peer=args.length===4?{side,pid:Number(args[1]),scene:args[2]}:saved;
-    if(!peer||peer.side!==side||!Number.isSafeInteger(peer.pid)||peer.pid<1||peer.pid===host.editorPid||
-       !peer.scene?.startsWith('Assets/')||!peer.scene.endsWith('.unity')||peer.scene.includes('\\')||
-       peer.scene.split('/').some(s=>!s||s==='.'||s==='..')||saved&&(peer.pid!==saved.pid||peer.scene!==saved.scene))
-      throw Error('Provide the verified original peer via --peer <PID> Assets/...unity. Do not guess its identity.');
+    const peer=recoveryPeer(db,db.mine(id),args,roles);
     // Remain occupied through worker startup. Rotate ownership so delayed
     // workers from previous attempts cannot adopt or complete this attempt.
     if(!db.sql("UPDATE jobs SET state='running',pid=?,proof=?,reason='Checking failed listener' "+

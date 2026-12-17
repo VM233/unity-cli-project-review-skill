@@ -11,7 +11,7 @@ import {createRuntime} from './runtime.mjs';
 import {idleMemory} from './idle-memory.mjs';
 import {handoff} from './handoff.mjs';
 import {resolveReview} from './review-resolution.mjs';
-import {reviewView,reviews,watchMine,watchFiles,acknowledge,pendingSections,fileWaits} from './review-progress.mjs';
+import {reviewView,reviews,watchMine,watchFiles,acknowledge,pendingSections,fileWaits,finishFailure} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor} from './file-claims.mjs';
@@ -61,6 +61,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const key=process.platform==='win32'?primary.toLowerCase():primary;
   const folder=directory??path.join(home,'VMUnityAutomation','EditorQueue',digest(key));
   const {Queue,nativeJob:dispatchNative,nativePending}=createStore(folder,masks[defaultScope],roots);
+  Queue.listenerRecoveryEnabled=typeof inspectFailedHost==='function';
   const {nativeJob,take:takeEvidence,clear:clearEvidence}=caseEvidence(dispatchNative,roots,masks);
   const services=createRuntime({roots,masks,names,primary,actions,defaultScope,inspectHost});
   const binding=Queue.projectBinding;
@@ -284,6 +285,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       diagnostic.reason='Waiting for #'+blocking.seq+' ('+blocking.kind+', '+blocking.state+').';
     }
     const after=verificationInfo(link),afterPatch=row.owner===owner?db.patchDependency(row.id):undefined;
+    if(details&&link&&row.state==='stale')after.listenerFailure=finishFailure(db,row,roles,owner,link);
     if(details&&row.owner===owner&&row.state==='queued'&&link&&!link.versions){
       const parent=db.read(link.id);
       if(parent.owner===owner&&parent.seq===link.seq&&parent.kind==='migration'&&parent.mask===3&&
@@ -1594,6 +1596,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(result.output)process.stdout.write(result.output.endsWith('\n')?result.output:result.output+'\n');
           if(result.errors)process.stderr.write(result.errors);
           if(summary.reason)console.error(summary.reason);
+          if(summary.after?.listenerFailure)console.error('Finish needs review',JSON.stringify(summary.after.listenerFailure));
           if(summary.caseReview)console.error('Review individual cases with',...summary.caseReview);
           if(summary.entryChange)console.error(JSON.stringify({entryChange:summary.entryChange}));
           if(summary.inputChanges)console.error(JSON.stringify({inputChanges:summary.inputChanges}));
@@ -1876,7 +1879,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const entryReview=row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(ticket):undefined;
           const waitReason=entryReview?'entry-review':row.state==='ready'?'ready':
             sectionRequests&&!terminal(row.state)&&row.state!=='review'?'section-request':undefined;
+          const failure=row.state==='stale'&&finishFailure(db,row,roles,owner,db.verification(ticket));
           return {id:ticket,seq:row.seq,state:row.state,entryReview,review:reviewView(db,row,roles,owner),
+            after:failure?{listenerFailure:failure}:undefined,
             expiresAt:row.state==='ready'?Number(row.requested):undefined,sectionRequests,waitReason};
         };
         const current=store?read(store):Queue.snapshot(read);

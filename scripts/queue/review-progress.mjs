@@ -1,6 +1,6 @@
 // A local inbox. Do not mistake a timeout, a missing worker or a stale
 // report for evidence that a conversation has been abandoned.
-import {resumeCandidate} from './listener-recovery.mjs';
+import {resumeCandidate,listenerFailureAdvice} from './listener-recovery.mjs';
 import {incomingSections} from './file-sections.mjs';
 import {directPath} from './file-claims.mjs';
 import {restartAdvice} from './review-resolution.mjs';
@@ -26,7 +26,19 @@ export function reviewView(db,row,roles,who,now=Date.now()){
     ageMs>=delay?'long-review':ageMs===null?'review-time-unknown':'review-needed';
   return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===who,kind:row.kind,entered,ageMs,acknowledged,
     elapsedSinceDeadlineMs,event:hold?.event,workerOrChildLive:live,nativePending,warning,hint,recovery,
+    listenerFailure:row.owner===who?listenerFailureAdvice(db,row,roles,listener,live):undefined,
     listener:listener?{side:listener.side,stage:listener.stage}:undefined};
+}
+
+// A stale follow-up never ran. Point only its owner back to the same
+// outstanding review, never to a later attempt or to a transferred ticket.
+export function finishFailure(db,row,roles,who,link){
+  if(row.owner!==who||row.state!=='stale'||row.started||!row.finished||!link||link.versions||
+     row.reason!=='Cannot verify finish #'+link.seq+' (review). No test dispatched.'||!has(db,'review_events'))return;
+  const parent=db.sql(`SELECT j.id,j.seq,j.owner,j.kind,j.mask,j.state,j.reason,j.requested,j.started,j.pid,j.child
+    FROM jobs j JOIN review_events r ON r.id=j.id WHERE j.id=? AND j.seq=? AND j.owner=?
+    AND j.state='review' AND r.entered<=?`).get(link.id,link.seq,who,row.finished);
+  if(parent)return listenerFailureAdvice(db,parent,roles,db.listener(parent.id),db.hasLiveProcess(parent));
 }
 
 export function pendingSections(db,who,sides,now=Date.now()){

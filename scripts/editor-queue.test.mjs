@@ -8,7 +8,7 @@ import {promisify} from 'node:util';
 import {setImmediate as flush} from 'node:timers/promises';
 import {standalone,bind,createEditorQueue} from './editor-queue.mjs';
 import {createRuntime,serialReason} from './queue/runtime.mjs';
-import {reserveRecovery} from './queue/listener-recovery.mjs';
+import {reserveRecovery,failedListenerMessage} from './queue/listener-recovery.mjs';
 import {timingView,compilerDurations} from './queue/compiler-timing.mjs';
 import {testPreparation} from './queue/test-preparation.mjs';
 import {MiB,minimumFree,recoveredFree} from './queue/compile-budget.mjs';
@@ -1621,7 +1621,7 @@ for(const transition of ['stop','play'])test('an unresolved '+transition+' recei
 });
 
 test('a proven failed empty host enters review on the first stable Play read and never issues another stop',async t=>{
-  const {db,id,other,run,runtime,right,calls}=listenerFixture(t);
+  const {api,db,id,other,run,runtime,right,calls}=listenerFixture(t);
   const pause=runtime.pause;
   let extraWaits=0;
   runtime.pause=async ms=>{
@@ -1634,6 +1634,10 @@ test('a proven failed empty host enters review on the first stable Play read and
   await run();
   assert.equal(db.read(id).state,'review');
   assert.match(db.read(id).reason,/recover-listener/);
+  const notice=api.info(db,db.read(id)).review.listenerFailure;
+  assert.equal(notice.observed,'failed-empty-host');
+  assert.deepEqual(notice.inspect,['status',id]);
+  assert.equal(notice.afterVerification,undefined);
   assert.equal(db.read(id).requested,null);
   assert.equal(db.listener(id).stage,'restoring');
   assert.equal(db.claim(other,token),false);
@@ -1658,10 +1662,10 @@ test('a starting listener without a failure still gets the original recovery win
   assert.equal(waits,3);
 });
 
-for(const mode of ['ok','legacy','peer','dirty','new PID','active','manual','job busy','job changed','native pending','stop lost','worker alive','other owner'])
+for(const mode of ['ok','legacy','peer','dirty','new PID','active','manual','job busy','job changed','native pending','stop lost','worker alive','other owner','incomplete receipt','no adapter'])
 test('recover only a verified failed listener on the original migration: '+mode,async t=>{
   const history=[],checks=[];
-  const failed=async()=>{checks.push('failed');return mode!=='active';};
+  const failed=mode==='no adapter'?undefined:async()=>{checks.push('failed');return mode!=='active';};
   const {api,db,runtime,create}=fixture(t,true,{inspectHost:async()=>false,inspectFailedHost:failed});
   const id=create('migration'),next=create('compile','second');
   db.register(next,token);
@@ -1684,15 +1688,50 @@ test('recover only a verified failed listener on the original migration: '+mode,
   db.requestMigration(id,'final');
   for(const side of ['left','right'])db.child(id,null,{side,phase:'succeeded',timing:{exitToResultMs:12,verifiedAt:13}});
   db.listenerStep(id,token,'checking_restore');db.listenerStep(id,token,'restoring');
+  const child=follow(db);
   db.native(id,token,true);
   const poll={command:'vm_job_status',arguments:{job_type:'play-mode-transition',job_id:'original',job_access_token:'private'}};
-  db.listenerReceipt(id,token,'play',poll);
+  db.listenerReceipt(id,token,'play',mode==='incomplete receipt'?{command:'vm_job_status'}:poll);
   if(mode!=='native pending')db.native(id,token,false);
-  db.complete(id,'review',{reason:'Listener not ready'});
+  db.complete(id,'review',{reason:mode==='active'?'Listener not ready':failedListenerMessage});
   db.sql('UPDATE jobs SET pid=?,owner=? WHERE id=?').run(old,mode==='other owner'?'someone':api.owner,id);
+  const row=db.read(child),origin=db.read(id);
+  assert.equal(row.state,'stale');
+  assert.equal(row.started,null);
+  const notice=api.info(db,origin).review.listenerFailure;
+  assert.deepEqual(api.info(db,row).after.listenerFailure,notice);
+  if(['other owner','active'].includes(mode))assert.equal(notice,undefined);
+  else{
+    assert.equal(notice.side,'right');
+    assert.deepEqual(notice.inspect,['status',id]);
+    const blocked=['legacy','native pending','worker alive','incomplete receipt','no adapter'].includes(mode);
+    assert.deepEqual(notice.afterVerification,blocked?undefined:['recover-listener',id,'--verified']);
+  }
+  if(mode==='ok'){
+    const out=[],warnings=[];
+    t.mock.method(console,'log',s=>out.push(JSON.parse(s)));
+    t.mock.method(console,'error',(...args)=>warnings.push(args.join(' ')));
+    const writes=()=>db.sql('SELECT total_changes() AS n').get().n,before=writes();
+    for(const target of ['--mine',id,child]){
+      assert.equal(await api.main(['reviews','watch',target,'0'],db),target===child?0:3);
+      const result=out.at(-1),view=result.tickets?.find(r=>r.id===id)??result;
+      assert.deepEqual((target===child?view.after:view.review).listenerFailure,notice);
+    }
+    assert.equal(writes(),before);
+    assert.equal(await api.main(['wait',child,'0'],db),1);
+    assert.deepEqual(out.at(-1).after.listenerFailure,notice);
+    assert.doesNotMatch(JSON.stringify([out,warnings]),/private|job_access_token|Listener\.unity/);
+    assert.deepEqual(checks,[]);
+    assert.deepEqual(history,[]);
+    assert.deepEqual(db.read(id),origin);
+    assert.deepEqual(db.read(child),row);
+    assert.equal(api.info(db,{...row,owner:'another'}).after.listenerFailure,undefined);
+    const entered=db.sql('SELECT entered FROM review_events WHERE id=?').get(id).entered;
+    assert.equal(api.info(db,{...row,finished:entered-1}).after.listenerFailure,undefined);
+  }
   const args=['--peer','4',left.scene,'--verified'];
   const reserve=()=>reserveRecovery(db,id,'fresh',args,['left','right'],failed);
-  if(['worker alive','native pending','other owner'].includes(mode)){
+  if(['worker alive','native pending','other owner','incomplete receipt','no adapter'].includes(mode)){
     assert.throws(reserve);
     assert.equal(db.read(id).state,'review');assert.equal(db.claim(next,token),false);
     return;
@@ -1700,6 +1739,7 @@ test('recover only a verified failed listener on the original migration: '+mode,
   if(mode==='legacy')assert.throws(()=>reserveRecovery(db,id,'fresh',['--verified'],['left','right'],failed),/original peer/);
   else assert.throws(()=>reserveRecovery(db,id,'fresh',['--peer','99',left.scene,'--verified'],['left','right'],failed),/original peer/);
   const recovery=reserve();
+  assert.equal(api.info(db,row).after.listenerFailure,undefined);
   assert.throws(reserve);
   assert.equal(db.claim(next,token),false);
   if(mode==='peer')left.playing=true;
