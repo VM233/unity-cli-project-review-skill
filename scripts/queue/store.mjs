@@ -7,7 +7,7 @@ import {nativeOperation} from './native-operation.mjs';
 import {casePolls} from './case-polls.mjs';
 import {availableBytes,MiB,offlineGrant} from './compile-budget.mjs';
 import {timingView,passTotals} from './compiler-timing.mjs';
-import {recordPublication} from './file-claims.mjs';
+import {recordPublication,sectionOwnersMatch} from './file-claims.mjs';
 import {toolKey} from './tool-activity.mjs';
 import {compilerSites,recordNotice} from './compile-notices.mjs';
 import {recordCompilerErrors} from './compiler-errors.mjs';
@@ -1595,6 +1595,52 @@ export function createStore(directory,allMask,roots={},presentJobs){
           JOIN listener_choices l USING(id))`)
         .run(history);
     }
+    // Only the owner who accepted this exact split before submitting can
+    // review its replacement. A listener proof covers one nominated build,
+    // never the latest arbitrary bytes on the non-compiling side.
+    reviewedInput(id,file,to){
+      const row=this.mine(id),link=this.verification(id),side=file.side;
+      const index=Object.keys(roots).indexOf(side),mask=1<<index;
+      if(index<0||!link?.allowed||!(link.mask&mask)||file.hashOnly||file.rows||
+         !file.hash||!to||file.hash===to||!/\.cs$/i.test(file.path))return;
+      const host=link.listener,choice=host?.choice;
+      const listener=!(link.allowed&mask);
+      if(listener&&(!choice?.confirmed||host.side!==side||!host.allowHost||host.build!==link.allowed))return;
+      const now=Date.now();
+      // Writers were frozen by the same transaction as the verification.
+      // Use the exact requester and ticket, not the nearest compile time.
+      const candidates=this.sql(`SELECT s.id,s.body,s.requester,j.seq,j.started,j.finished FROM file_sections s
+        JOIN jobs j ON j.owner=s.requester AND j.seq>? AND j.seq<? AND (j.mask & ?)<>0
+        WHERE s.side=? AND s.name=? AND s.expires>? AND j.state='succeeded' AND j.code=0
+          AND j.finished IS NOT NULL AND j.kind IN ('edit','migration') ORDER BY j.seq`)
+        .all(link.seq,row.seq,mask,side,file.path.toLowerCase(),now);
+      let found;
+      for(const candidate of candidates){
+        const {seq,body,requester}=candidate;
+        if(listener&&choice.seq!==seq||!link.writers?.some(w=>w.seq===seq&&(w.mask&mask)))continue;
+        const item=JSON.parse(body),proof=item.approval?.replacement;
+        if(!proof||item.id!==candidate.id||item.side!==side||item.path!==file.path||item.requester!==requester||
+           item.state!=='reviewed'||item.route!=='split'||item.anchored||item.existing||!item.binding||
+           !item.expected||proof.from!==file.hash||proof.to!==to||item.version!==to||item.meta!==file.meta||
+           !Number.isSafeInteger(proof.acceptedThrough)||proof.acceptedThrough>=row.seq||
+           !Number.isSafeInteger(proof.reviewedAt)||!candidate.started||proof.reviewedAt<candidate.started||
+           proof.reviewedAt>candidate.finished||
+           item.selection!==proof.selection||item.outside!==proof.outside||
+           !item.owners.some(c=>c.owner===row.owner)||!item.owners.every(c=>item.accepted.includes(c.owner))||
+           !sectionOwnersMatch(this,item,now))continue;
+        if(found)return; // No unique association with a preceding writer.
+        found={id:item.id,selection:item.selection,writerSeq:seq,proof:digest(body),
+          ...(listener?{listenerSeq:seq}:{})};
+      }
+      return found;
+    }
+    #currentSections(id,guard,files){
+      return files.every(file=>{
+        if(!file.section)return true;
+        const old=guard.files.find(f=>f.side===file.side&&f.path===file.path&&f.hash===file.from);
+        return old&&JSON.stringify(this.reviewedInput(id,old,file.to))===JSON.stringify(file.section);
+      });
+    }
     // No Editor work has started. Drop the tentative seal and let other
     // tickets pass. A ticket can request exactly one bounded review.
     pauseInputs(id,token,guard,proposal,limit){
@@ -1606,7 +1652,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const ready=this.sql(`SELECT 1 FROM verification_links v JOIN verification_policies p USING(id)
           WHERE v.id=? AND v.versions IS NOT NULL AND p.guard=? AND p.allowed=? AND p.adopted IS NULL`)
           .get(id,JSON.stringify(guard),guard.mask);
-        if(!ready)return false;
+        if(!ready||!this.#currentSections(id,guard,proposal.files))return false;
         this.sql('INSERT INTO verification_input_reviews VALUES(?,?,?,?,?,?,NULL)')
           .run(id,Queue.projectBinding,proposal.digest,JSON.stringify(proposal.files),now,deadline);
         this.unseal(id);
@@ -1634,6 +1680,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.transaction(()=>{
         const row=this.mine(id),review=this.inputReview(id);
         if(!review?.confirm||review.digest!==proposal.digest||row.pid!==pid||this.window(id)||
+           !this.#currentSections(id,guard,proposal.files)||
            !this.sql('UPDATE verification_policies SET guard=? WHERE id=? AND guard=? AND allowed=? AND adopted IS NULL')
              .run(JSON.stringify(proposal.next),id,JSON.stringify(guard),guard.mask).changes)
           throw Error('Input review changed or expired. Inspect status again.');

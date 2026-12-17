@@ -948,7 +948,11 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
         throw Error('Selected file section changed since proposal. Review and propose again.');
       if(item.binding)item.commit=current.commit;
       item.accepted.push(who);
-      if(item.accepted.length===item.owners.length)item.state=item.route==='split'?'accepted':'assigned';
+      if(item.accepted.length===item.owners.length){
+        item.state=item.route==='split'?'accepted':'assigned';
+        if(item.state==='accepted'&&item.pendingProof&&!item.anchored&&!item.existing&&/\.cs$/i.test(file))
+          item.pendingProof.acceptedThrough=db.sql('SELECT coalesce(max(seq),0) AS seq FROM jobs').get().seq;
+      }
     }else{
       if(item.route!=='split'||item.state!=='accepted'||!current.project)
         throw Error('Review only an accepted split on the original tracked file.');
@@ -960,6 +964,13 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
       if(item.commit&&sameBase(item,current)){
         item.commit=current.commit;
         item.approval={commit:current.commit,lines:current.lines,contacts:registrationKeys(db,item,true)};
+        // project() just proved the identical outside bytes, BOM, endings,
+        // HEAD mapping and metadata. Bind the exact two worktree versions.
+        if(Number.isSafeInteger(item.pendingProof?.acceptedThrough)&&!item.anchored&&!item.existing&&item.binding&&
+           item.mapping.every(m=>m.baseLine&&!m.changed)&&item.outside===current.outside)
+          item.approval.replacement={acceptedThrough:item.pendingProof.acceptedThrough,reviewedAt:now(),
+            from:original.version,to:current.version,
+            selection:item.selection,outside:item.outside};
       }
       delete item.pendingProof;
       item.state='reviewed';

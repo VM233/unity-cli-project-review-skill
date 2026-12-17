@@ -199,6 +199,10 @@ export function manifestIssue(roots,masks,scope,guard,changes=[],updates){
         change=actual===null?'removed':expected===null?'added':'modified';
       }catch{/* Preserve the failure without exposing local paths or contents. */}
       const item={index,side,metadata,change};
+      // A reviewed replacement may supply a two-hash proof instead of
+      // persisting a line inventory for every large shared C# file.
+      if(updates&&!metadata&&!rows&&!hashOnly&&change==='modified'&&/\.cs$/i.test(relative))
+        updates.set(index,{...guard.files[index],hash:digest(bytes)});
       if(!metadata&&rows){
         try{
           const after=change==='unverified'?null:lineHashes(bytes,budget);
@@ -222,14 +226,21 @@ export function manifestIssue(roots,masks,scope,guard,changes=[],updates){
 // A single modified source outside the opted-in set, any metadata drift,
 // an uncertain comparison or an exact side vetoes the whole proposal.
 // Derive the replacement and its review evidence from the very same reads.
-export function inputProposal(id,guard,changes,updates){
+export function inputProposal(id,guard,changes,updates,reviewed){
   if(!updates?.size||updates.size!==changes.length||changes.length>32)return;
   const next={...guard,files:guard.files.slice()},files=[];
   for(const {index,metadata,change,lines} of changes){
     const old=guard.files[index],fresh=updates.get(index);
-    if(metadata||change!=='modified'||!old.reviewChanges||!fresh||lines?.mode!=='ranges')return;
+    if(metadata||change!=='modified'||!fresh)return;
+    const file={side:old.side,path:old.path,from:old.hash,to:fresh.hash};
+    if(old.reviewChanges&&lines?.mode==='ranges')file.ranges=lines.ranges;
+    else{
+      const section=!old.rows&&reviewed?.(old,fresh.hash);
+      if(!section)return;
+      file.section=section;
+    }
     next.files[index]=fresh;
-    files.push({side:old.side,path:old.path,from:old.hash,to:fresh.hash,ranges:lines.ranges});
+    files.push(file);
   }
   const serialized=JSON.stringify(next);
   if(Buffer.byteLength(serialized)>inventoryBytes||Buffer.byteLength(JSON.stringify(files))>32768)return;

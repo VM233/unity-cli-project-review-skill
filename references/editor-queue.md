@@ -480,9 +480,12 @@ foreach ($report in $result.protectedChanges) {
 - `stage` 标明准入 `admission`、编译后开测前 `before-test`、提前归还 `release` 或收尾 `restore`。每次按当前仍持有的端完整核对保护清单。原文件和 `.meta` 分列。新增、删除、内容变化分别记作 `added`、`removed`、`modified`。读取失败、超限或链接不安全记作 `unverified`，同样拒绝通过。一次检查可能发现多处变化。早先已发现的冲突不会因后来恢复原文而消失。
 - 同一文件有多人改动时，可在该文件的清单项上加 `reviewLines=$true`，例如 `@{side='client'; path='Assets/Scripts/Example.cs'; reviewLines=$true}`。仅适用于登记时存在的 UTF-8 源文件。按字节计算逐行 SHA-256，含 BOM 和 LF 或 CRLF，末行无换行也保留差别。不保存源码。逐行摘要计入原有的 256 KiB 登记上限，建议只选需要合并复核的文件。超限时减少启用行号的项，保留原有的整文件保护清单。
 - `files[].lines.ranges` 用从 1 开始的 `oldStart`、`newStart` 和对应的行数 `oldCount`、`newCount` 表示登记版与发现冲突时的区间。某侧行数为零表示该行之前的插入点，也可能位于末尾后一行。`lines.mode=ranges` 按最长公共子序列对齐，重复行可能有多种对齐方式。整次核对最多使用 4194304 个对齐单元，超出时 `enclosing` 只给出包含所有变动的外层区间，中间可能有未改动的行。读取失败、文本格式不支持或新行摘要超限时显示 `unavailable`。未登记逐行摘要或只有元数据变动时没有行号。
-- 默认整文件保护。`reviewLines` 只帮助定位，即使本人关心的成员未变，同一保护文件变化仍为 `stale`。旧票不会自动重试。
-- 若希望在首次派工前核对同文件的并行改动，在 `--follow-latest` 清单中逐项写 `@{side='client'; path='Assets/Scripts/Example.cs'; reviewChanges=$true}`。仅限本轮重编端现存的 C# 文件，自动记录行摘要，计入原清单的 256 KiB 上限。未标记文件、增删文件、导入信息、精确端、固定同版的用例重试和已经派工的验证仍按原规则拦截。范围无法逐段对齐、超过 32 个变动文件或差异回执超过 32 KiB 时不提供原票确认。
-- 仅当所有差异都符合条件时，票进入 `waiting` 并让出 Editor。原申请人用 `status <id>` 或 `wait <id>` 查 `inputReview`。等待返回 `waitReason=input-review` 和退出码 3。逐项对照 `files` 中的新旧 SHA-256、行区间、Git 差异与调用方，确认本次验证能接受所有新内容后，在 `deadline` 之前执行 `confirm` 给出的 `review-inputs <id> <摘要> --verified`，随后用 `wait <id>` 继续。若不同意，取消本人未派工的票。不要仅凭行号互不相交确认。
+- 默认整文件保护。`reviewLines` 只帮助定位，单独启用时同一保护文件变化仍为 `stale`。旧票不会自动重试。
+- **已批准的 C# 等行替换可原票复核。** 在提交 `--follow-latest` 验证前，用 `files accept` 确认独立分段。保护清单仍列原文件，双端共用的文件要两端分别批准、分别列出。普通清单项无需保存逐行摘要。分段申请人在前方的编辑或迁移票内写完，运行 `files review`，保留登记和申请到复核结束。通过时只记录批准范围和替换前后的摘要，不保存源码。验证票原持有人需要再次确认才能采用。
+- 只有批准者、登记身份、源文件、元数据和整份替换前后版本都匹配，才在 `inputReview.files[].section` 给出申请 `id`、获批工作区行号 `selection` 和前票 `writerSeq`。行号表示允许替换的范围。复核已证明范围之外的内容不变，仍需检查相关调用者。已撤回或过期、补登记的既有变更、插入删除、未复核、旧版缺凭证、不能唯一关联到前方成功写票等情形均不适用。
+- 若监听端也变了，只有已经用 `--accept-listener` 或 `accept-listener` 指定监听依据且 `section.listenerSeq` 正是那张双端写票时可一起复核。监听仍固定在该票已核实的输入、程序集、原实例和场景，另一端照常编译。没有指定依据的精确端继续拦截。
+- 若希望在首次派工前核对同文件的并行改动，在 `--follow-latest` 清单中逐项写 `@{side='client'; path='Assets/Scripts/Example.cs'; reviewChanges=$true}`。仅限本轮重编端现存的 C# 文件，自动记录行摘要，计入原清单的 256 KiB 上限。其余没有分段凭证的文件、增删文件、导入信息、固定同版的用例重试和已经派工的验证仍按原规则拦截。范围无法逐段对齐、超过 32 个变动文件或差异回执超过 32 KiB 时不提供原票确认。
+- 仅当所有差异都符合条件时，票进入 `waiting` 并让出 Editor。原申请人用 `status <id>` 或 `wait <id>` 查 `inputReview`。等待返回 `waitReason=input-review` 和退出码 3。逐项对照 `files` 中的新旧 SHA-256、行区间或获批分段、Git 差异与调用方，确认本次验证能接受所有新内容后，在 `deadline` 之前执行 `confirm` 给出的 `review-inputs <id> <摘要> --verified`，随后用 `wait <id>` 继续。若不同意，取消本人未派工的票。不要仅凭行号互不相交确认。
 - 复核最多一次、最多 5 分钟，原排队期限更早时以原期限为准。确认会重读完整保护清单。仅在内容仍与复核摘要相符时更新本票对应的文件摘要，保留原序号、作用端和前置编译记录。重新准入时复查入口、监听、产品和版本，不打断已经开跑的工作。再次换版或超时仍会失效。已结束的票无法用此命令复活。
 - `compilerTickets` 列出受影响端的实际编译记录。`finish` 是本票绑定的最终编译，`prior-writer` 是提交时前方写票的编译，`verification` 是本验证票自己的编译，`same-editor` 是提交至发现冲突期间同端的其他编译。只列当时队列仍有记录的编译。各端 `phase` 是编译判定，整轮测试结论另查对应票。合批时 `patches` 列出编译票接纳的补丁票序号。
 - 按 `side` 对照差异和编译范围。编译记录无法证明文件作者。结合 `after.writersAtSubmit`、[文件登记](#跨票文件归属)与 Git 差异确认归属，再按合并后的版本重验。

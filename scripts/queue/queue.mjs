@@ -88,7 +88,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const row=db.mine(id),review=db.inputReview(id);
     if(!review?.confirm||review.digest!==args[0])throw Error('No matching pending input review. Inspect status again.');
     const {guard}=db.verification(id,true);
-    const {proposal}=checkProtected(row.mask,guard,'admission',id);
+    const {proposal}=checkProtected(row.mask,guard,'admission',id,db);
     if(!proposal||proposal.digest!==review.digest)
       throw Error('Protected files or metadata changed again. No consent recorded. Restore the inspected version or cancel and resubmit.');
     db.confirmInputs(id,row.pid,guard,proposal);
@@ -140,10 +140,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const redact=value=>String(value??'').replace(/("(?:jobAccessToken|job_access_token|buildJobAccessToken|cleanupToken|cleanup_token)"\s*:\s*")[^"]*/gi,'$1[redacted]');
   const messages=error=>redact(error?.message??error).slice(0,1200);
 
-  function checkProtected(mask,guard,stage,ticket){
+  function checkProtected(mask,guard,stage,ticket,db){
     const changes=[],updates=ticket?new Map():undefined;
     const conflict=manifestIssue(roots,masks,mask,guard,changes,updates);
-    const proposal=ticket&&conflict?inputProposal(ticket,guard,changes,updates):undefined;
+    const proposal=ticket&&conflict?inputProposal(ticket,guard,changes,updates,
+      (old,to)=>db.reviewedInput(ticket,old,to)):undefined;
     return {conflict,proposal,protectedReport:conflict?{changes,stage,observed:Date.now()}:undefined};
   }
 
@@ -844,14 +845,19 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             prerequisites,protectedReport:checkProtected(job.mask,protection,'admission').protectedReport},['checking']);
           return;
         }
+        const observedVersion=role=>admission?.perRoot.get(roots[role])?.version??compileStamp(role,true);
         adopted=0;
         if(protection){
-          const {conflict,protectedReport,proposal}=checkProtected(job.mask,protection,'admission',spec.latest?id:undefined);
+          const {conflict,protectedReport,proposal}=checkProtected(job.mask,protection,'admission',spec.latest?id:undefined,db);
           if(conflict){
             // An owner can approve one exact set of edits before dispatch.
             // Let other work run while waiting. Reacquire and repeat all
             // checks, including script, listener, products and loaded inputs.
-            if(proposal&&!spec.retryCases&&link?.allowed&&(link.allowed&spec.build)===link.allowed){
+            // A section review cannot rescue an unrelated listener build.
+            // Do not ask for consent when that exact build is already lost.
+            const viable=!proposal?.files.some(f=>f.section?.listenerSeq)||
+              (reusing?.choice&&observedVersion(reusing.side)===reusing.choice.version&&sameAssembly());
+            if(viable&&proposal&&!spec.retryCases&&link?.allowed&&(link.allowed&spec.build)===link.allowed){
               updateLimit();
               const until=db.pauseInputs(id,token,protection,proposal,limit);
               if(until){
@@ -883,7 +889,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               db.complete(id,'stale',{prerequisites,reason:role+' changed between manifest registration and finish #'+link.seq+'.'},['checking']);
               return;
             }
-            const actual=admission?.perRoot.get(roots[role])?.version??compileStamp(role,true);
+            const actual=observedVersion(role);
             // A nomination replaces only this side's required compile stamp.
             // It never widens the manifest, preparation or compilation mask.
             if(reusing?.choice&&role===reusing.side){
@@ -1890,7 +1896,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       console.log('Scopes: '+Object.keys(masks).join(', ')+' (default '+defaultScope+')\n'+
         'run|submit compile [scope] [--isolated] | probe [scope] | [verify <scope>] script <Tools file> [args...] '+Object.keys(actions).filter(k=>k!=='script').join(' ')+'\n'+
         'During your final compile or listener restoration, queue distinct tests separately. Each keeps its own position and checks.\n'+
-        'review-inputs <own ticket> <observed digest> --verified (only for reviewChanges C# files, inspect inputReview first)\n'+
+        'review-inputs <own ticket> <observed digest> --verified (reviewChanges or verified C# splits, inspect inputReview first)\n'+
         'review-entry <own ticket> <queued SHA256> <observed SHA256> --verified (inspect status first, keep position, then wait)\n'+
         'link-cases <own failed ticket> <role> <Assets/file.cs> <current owner> <cases...> --verified | link-cases <id> --remove <cases...> --verified\n'+
         'cases <own ticket id> [--load [reported keys...]] | run|submit verify <scope> --retry-cases <own failed id> script <file> [setup...] <retryKeys...> (same load only)\n'+
