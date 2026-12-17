@@ -643,13 +643,55 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(host.stage!=='stopped'||!Object.hasOwn(roots,host.side))throw Error('auto needs a settled borrowed listener.');
       return 3&~(1<<Object.keys(roots).indexOf(host.side));
     }
+    #activeJobs(){
+      return this.sql('SELECT id,seq,owner,mask,kind,state,requested,started FROM jobs WHERE finished IS NULL ORDER BY seq').all();
+    }
+    #verificationWriters(active,parent,overlap,host,build,eligible){
+      const writers=active.filter(p=>p.id!==parent.id&&(p.mask&overlap)&&['edit','migration','patch','write'].includes(p.kind))
+        .map(({seq,kind,mask})=>({seq,kind,mask:mask&overlap}));
+      // Publish only the matching role, never another ticket's scene.
+      // A plan identifies a candidate. Only a completed handoff proves it.
+      if(host&&eligible&&overlap===3&&[1,2].includes(build)){
+        const plans=this.sql(`SELECT j.seq,x.id AS exclusiveId FROM jobs j JOIN listener_plans p USING(id)
+          LEFT JOIN exclusive_migrations x USING(id)
+          WHERE j.finished IS NULL AND j.seq>? AND j.mask=3 AND j.kind='migration'
+            AND p.side=? AND p.scene=? AND p.binding=?`).all(parent.seq,host.side,host.scene,Queue.projectBinding);
+        for(const {seq,exclusiveId} of plans){
+          const w=writers.find(item=>item.seq===seq);
+          if(!w)continue;
+          w.plannedListener=host.side;
+          if(exclusiveId)w.exclusiveListener=true;
+        }
+      }
+      return writers;
+    }
+    // The plan is read-only. Assume maximum source coverage until the real
+    // reservation checks the manifest and takes a new FIFO snapshot.
+    previewVerification(spec){
+      if(!this.hasListenerChoices)return;
+      const active=this.#activeJobs();
+      const edits=active.filter(j=>j.owner===owner&&(j.mask&spec.mask)&&['edit','migration','write'].includes(j.kind));
+      const parent=edits[0];
+      if(edits.length!==1||parent.id!==spec.latest||!['edit','migration'].includes(parent.kind)||
+         (parent.state!=='held'&&!this.finalizing(parent)))return;
+      const mask=parent.mask&spec.mask,host=parent.kind==='migration'&&this.listener(parent.id);
+      if(spec.autoListener&&(mask!==3||parent.state!=='held'||host&&host.stage!=='stopped'))return;
+      const build=spec.autoListener?this.autoBuild(parent.id):spec.build;
+      return {id:parent.id,seq:parent.seq,mask,allowed:mask&build,
+        listener:host?{side:host.side,build,allowHost:spec.allowHost,reuse:spec.autoListener}:undefined,
+        writers:this.#verificationWriters(active,parent,mask,host,build,spec.allowHost)};
+    }
+    listenerSelectionOpen(row){
+      return ['queued','waiting'].includes(row.state)&&!row.started&&!row.requested&&
+        !this.window(row.id)&&!this.preparation(row.id)?.began;
+    }
     // One owner-approved exception to the listener's exact finish. The peer
     // still compiles under its original manifest. Resolve "latest" exactly
     // once from the original reservation, never from later queue activity.
     acceptListener(id,seq,who=owner){
       if(!this.db.isTransaction)return this.transaction(()=>this.acceptListener(id,seq,who));
       const row=this.mine(id,who),link=this.verification(id,true),host=link?.listener;
-      if(!['queued','waiting'].includes(row.state)||row.started||row.requested||this.window(id)||this.preparation(id)?.began)
+      if(!this.listenerSelectionOpen(row))
         throw Error('Choose a listener only while your verification is queued, before preparation or admission.');
       if(host?.choice)throw Error('Listener migration already selected for this verification.');
       const roles=Object.keys(roots);
@@ -675,16 +717,28 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(target.state==='succeeded'&&!this.listenerChoice(id,link).confirmed)
         throw Error('No matching verified listener build from migration #'+seq+'. Original verification unchanged.');
     }
+    // A candidate can end or be cancelled before the owner sees the prompt.
+    // Test the same restoration evidence without inserting a choice.
+    canSuggestListener(row,link,seq){
+      if(!this.listenerSelectionOpen(row))return false;
+      const target=this.#listenerRecord(link,false,
+        "SELECT id AS migration,seq,? AS binding FROM jobs WHERE seq=? AND kind='migration' AND mask=3",
+        [Queue.projectBinding,seq]);
+      return !!target&&(!terminal(target.state)||target.confirmed);
+    }
     listenerChoice(id,link,details=false){
+      return this.#listenerRecord(link,details,'SELECT migration,seq,binding FROM listener_choices WHERE id=?',[id]);
+    }
+    #listenerRecord(link,details,source,params){
       const selected=this.sql(`SELECT l.migration AS id,l.seq,j.state,
         CASE WHEN j.state='succeeded' AND j.code=0 AND j.finished IS NOT NULL AND j.kind='migration' AND j.mask=3
           AND original.stage='restored' AND h.stage='restored' AND original.side=h.side AND h.side=?
           AND h.editor_pid=original.editor_pid AND h.scene=original.scene AND l.binding=b.binding AND b.binding=?
           THEN 1 ELSE 0 END AS confirmed,h.editor_pid AS pid,h.scene,b.version,b.assemblies
-        FROM listener_choices l LEFT JOIN jobs j ON j.id=l.migration AND j.seq=l.seq
+        FROM (${source}) l LEFT JOIN jobs j ON j.id=l.migration AND j.seq=l.seq
         LEFT JOIN listener_handoffs original ON original.id=?
-        LEFT JOIN listener_handoffs h ON h.id=j.id LEFT JOIN listener_builds b ON b.id=j.id
-        WHERE l.id=?`).get(link.listener.side,Queue.projectBinding,link.id,id);
+        LEFT JOIN listener_handoffs h ON h.id=j.id LEFT JOIN listener_builds b ON b.id=j.id`)
+        .get(link.listener.side,Queue.projectBinding,...params,link.id);
       if(!selected)return;
       const {seq,state,confirmed,pid,scene,version,assemblies}=selected;
       return {id:selected.id,seq,state,confirmed:!!confirmed,...(details&&confirmed?{pid,scene,version,assemblies}:{})};
@@ -758,7 +812,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           if(parent.kind==='migration')this.#beginMigrationPass(finishWith,'final',who);
           else this.finishEdit(finishWith,true,who);
         }
-        const active=this.sql('SELECT id,seq,owner,mask,kind,state,requested,started FROM jobs WHERE finished IS NULL ORDER BY seq').all();
+        const active=this.#activeJobs();
         const edits=active.filter(job=>job.owner===who&&['edit','migration','write'].includes(job.kind)&&(job.mask&mask));
         if((latest||guard)&&(!latest||!followFinish||!guard?.files?.length||!guard.mask||!test||!build||
            edits.length!==1||edits[0].id!==latest||(guard.mask&mask&build&edits[0].mask)!==guard.mask))
@@ -855,22 +909,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
           if(host&&autoListener)this.sql('INSERT INTO verification_reuse(id) VALUES(?)').run(id);
           // Snapshot possible writers in the same transaction that reserves
           // the real queue position. A writer can still cancel or change nothing.
-          const writers=active.filter(p=>p.id!==parent.id&&(p.mask&overlap)&&['edit','migration','patch','write'].includes(p.kind))
-            .map(({seq,kind,mask})=>({seq,kind,mask:mask&overlap}));
-          // Publish only the matching role, never another ticket's scene.
-          // A plan identifies a candidate. Only a completed handoff proves it.
-          if(host&&allowHost&&overlap===3&&[1,2].includes(build)&&guard?.mask===build&&protectsPair(guard)){
-            const plans=this.sql(`SELECT j.seq,x.id AS exclusiveId FROM jobs j JOIN listener_plans p USING(id)
-              LEFT JOIN exclusive_migrations x USING(id)
-              WHERE j.finished IS NULL AND j.seq>? AND j.mask=3 AND j.kind='migration'
-                AND p.side=? AND p.scene=? AND p.binding=?`).all(parent.seq,host.side,host.scene,Queue.projectBinding);
-            for(const {seq,exclusiveId} of plans){
-              const w=writers.find(item=>item.seq===seq);
-              if(!w)continue;
-              w.plannedListener=host.side;
-              if(exclusiveId)w.exclusiveListener=true;
-            }
-          }
+          const writers=this.#verificationWriters(active,parent,overlap,host,build,
+            allowHost&&guard?.mask===build&&protectsPair(guard));
           if(writers.length||guard)this.sql('INSERT INTO verification_policies(id,writers,guard,allowed,files) VALUES(?,?,?,?,?)')
             .run(id,JSON.stringify(writers),guard?JSON.stringify(guard):null,guard?.mask??0,guard?.files.length??0);
         }

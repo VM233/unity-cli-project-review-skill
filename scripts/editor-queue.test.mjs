@@ -531,6 +531,10 @@ for(const scope of ['auto','both','left'])test('finish CLI keeps the paired mani
   const pause=runtime.pause;
   runtime.pause=async()=>{
     if(db.read(id).state!=='held')return pause();
+    if(scope==='left'){
+      const task=api.services.describe('edit',['both','--idle-listener','right',right.scene]);
+      db.create({...task,who:'other-pair',token,version:null});
+    }
     await api.main(['finish',id,'compile','--submit-verify',scope,'--follow-latest','script',relative],db);
     if(scope==='auto'){
       await assert.rejects(api.main(['submit','verify','auto','--follow-latest',id,'census','impact-stress'],db),error=>{
@@ -565,11 +569,27 @@ for(const scope of ['auto','both','left'])test('finish CLI keeps the paired mani
     assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
     assert.equal(spawner.mock.callCount(),scope==='auto'?3:1);
     const [launch,...siblings]=launches;
-    const {after}=logs[0];
+    assert.equal(db.blocker(db.read(launch.id)).id,other);
+    const {after,followLatest}=logs[0];
+    assert.equal(followLatest.latestEditors,after.latestEditors);
+    assert.equal(followLatest.exactEditors,after.exactEditors);
+    assert.equal(followLatest.preview,undefined);
+    if(scope==='left'){
+      assert.deepEqual(followLatest.exactWriters,[3]);
+      assert.equal(followLatest.exactFromSeq,1);
+      assert.match(followLatest.summary,/Only left can follow.*right listener.*#1.*#3.*entire test even if all protected paths match/);
+      assert.deepEqual(followLatest.selectListener,['accept-listener',launch.id,'3']);
+      assert.ok(warnings.join(' ').includes(followLatest.selectListener.join(' ')));
+      assert.ok(Object.keys(logs[0]).indexOf('followLatest')<Object.keys(logs[0]).indexOf('after'));
+      await api.main(followLatest.selectListener,db);
+      assert.equal(logs.at(-1).followLatest.exactFromSeq,3);
+      assert.equal(logs.at(-1).followLatest.selectListener,undefined);
+      assert.doesNotMatch(logs.at(-1).followLatest.summary,/not selected|invalidate/);
+      assert.equal(db.read(launch.id).seq,4);
+    }
     assert.equal(after.id,id);
     assert.equal(after.protectedFiles,2);
     assert.equal(after.latestEditors,scope==='both'?'both':'left');
-    assert.equal(db.blocker(db.read(launch.id)).id,other);
     assert.deepEqual(launch.request.args,[scope,'--follow-latest',id,'script',relative]);
     if(scope==='both'){
       assert.match(warnings.join(' '),/restores right in Play Mode/);
@@ -610,6 +630,89 @@ for(const scope of ['auto','both','left'])test('finish CLI keeps the paired mani
       assert.deepEqual(calls,[1,3,1,'impact-stress',1,'another-case']);
     }
   }finally{spawner.mock.restore();syncBuiltinESMExports();}
+});
+
+test('follow-latest plans use the active finish, never reserve a candidate or skip a later writer',async t=>{
+  const trial={file:'trial.mjs',test:true,verify:true,allowHost:()=>true};
+  const {api,db,runtime,id,spec,run}=listenerFixture(t,undefined,undefined,false,{trial});
+  const plans=[],pause=runtime.pause;
+  t.mock.method(console,'log',value=>plans.push(JSON.parse(value)));
+  t.mock.method(fs,'realpathSync',file=>file);
+  t.mock.getter(process,'stdin',()=>assert.fail('planning must not read a manifest'));
+  const plan=async(parent,scope,...args)=>{
+    const changes=()=>db.sql('SELECT total_changes() AS n').get().n;
+    const before=changes();
+    await api.main(['plan','verify',scope,'--follow-latest',parent,...args,'trial'],db);
+    assert.equal(changes(),before);
+    return plans.at(-1).followLatest;
+  };
+  const add=task=>db.create({...task,token,version:null,who:'another-'+task.kind});
+  runtime.pause=async()=>{
+    if(db.read(id).state!=='held')return pause();
+    const empty=await plan(id,'left','--accept-listener','latest');
+    assert.equal(empty.exactFromSeq,1);
+    assert.deepEqual(empty.exactWriters,[]);
+    const writer=add({...spec,exclusiveListener:true});
+    const unowned=await plan(writer,'left');
+    assert.equal(unowned.finishSeq,undefined);
+    assert.match(unowned.summary,/No matching active finish/);
+    for(const scope of ['left','auto']){
+      const a=await plan(id,scope);
+      assert.equal(a.preview,true);
+      assert.equal(a.assumesProtectedSources,true);
+      assert.deepEqual([a.latestEditors,a.exactEditors,a.exactFromSeq,a.listenerCandidateSeq],['left','right',1,3]);
+      assert.deepEqual(a.exactWriters,[3]);
+      assert.match(a.summary,/Only left can follow.*right listener.*#1.*#3.*invalidate.*--accept-listener latest/);
+      assert.equal(a.selectListener,undefined);
+      const b=await plan(id,scope,'--accept-listener','latest');
+      assert.equal(b.latestEditors,'left');
+      assert.equal(b.exactFromSeq,3);
+      assert.match(b.summary,/Requires verified restoration by #3/);
+      assert.doesNotMatch(JSON.stringify(b),/Listening.unity|another|not selected/);
+    }
+    const all=await plan(id,'both','--require-all');
+    assert.equal(all.latestEditors,'both');
+    assert.equal(all.exactEditors,undefined);
+    assert.match(all.summary,/leave Play/);
+    add({kind:'patch',mask:2});
+    const late=await plan(id,'left');
+    assert.deepEqual(late.exactWriters,[3,4]);
+    assert.equal(late.listenerCandidateSeq,undefined);
+    const blocked=await plan(id,'left','--accept-listener','latest');
+    assert.equal(blocked.blocked,true);
+    assert.match(blocked.summary,/Last right writer #4/);
+    await pause();
+    assert.deepEqual(await plan(id,'left'),late);
+  };
+  await run();
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.equal((await plan(id,'left')).finishSeq,undefined);
+});
+
+test('a queued follow-latest receipt withdraws the selection command on cancellation or preparation',async t=>{
+  const {api,db,id,spec,runtime,run}=listenerFixture(t);
+  const writer=db.create({...spec,who:'other-pair',token,version:null});
+  const guard={mask:1,versions:{left:stamp(),right:stamp()},files:['left','right'].map(side=>
+    ({side,path:'Assets/Retired.cs',hash:null,meta:null}))};
+  let child;
+  const pause=runtime.pause;
+  runtime.pause=async()=>{
+    if(db.read(id).state!=='held')return pause();
+    child=follow(db,{...followSpec,latest:id,finishWith:id,guard,trackPreparation:true});
+  };
+  await run();
+  const read=()=>api.info(db,db.read(child));
+  assert.deepEqual(read().followLatest.selectListener,['accept-listener',child,'3']);
+  db.sql("UPDATE test_preparations SET began=?,issues='[]' WHERE id=?").run(Date.now(),child);
+  assert.equal(read().followLatest.selectListener,undefined);
+  db.sql('UPDATE test_preparations SET began=NULL WHERE id=?').run(child);
+  db.cancel(writer,'other-pair');
+  const {after,followLatest}=read();
+  assert.equal(followLatest.listenerCandidateSeq,3);
+  assert.equal(followLatest.exactFromSeq,1);
+  assert.equal(followLatest.selectListener,undefined);
+  assert.doesNotMatch(after.warning,/accept-listener/);
+  assert.equal(db.verification(child).listener.choice,undefined);
 });
 
 test('auto is restricted to a paired listener-aware verification bound to finish',async t=>{
@@ -848,8 +951,15 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
     db.sql('UPDATE jobs SET owner=? WHERE id=?').run(writer,next);
     assert.equal(db.read(next).state,'succeeded',db.read(next).reason);
   }
-  if(mode==='after restore')await choose();
+  if(mode==='after restore'){
+    assert.deepEqual(api.info(db,db.read(child)).followLatest.selectListener,['accept-listener',child,String(seq)]);
+    await choose();
+  }
   if(mode==='missing late proof'){
+    const info=api.info(db,db.read(child));
+    assert.equal(info.followLatest.listenerCandidateSeq,seq);
+    assert.equal(info.followLatest.selectListener,undefined);
+    assert.doesNotMatch(info.after.warning,/accept-listener/);
     await assert.rejects(choose(),/Original verification unchanged/);
     assert.equal(db.verification(child).listener.choice,undefined);
   }
@@ -940,6 +1050,8 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
     assert.match(row.reason,/--follow-latest --accept-listener latest/);
     const info=api.info(db,row);
     assert.doesNotMatch(info.after.warning,/accept-listener <own verification id>/);
+    assert.equal(info.followLatest.selectListener,undefined);
+    assert.equal(api.info(db,{...row,owner:'other'}).followLatest,undefined);
     assert.deepEqual(info.inputChanges,{stage:'admission',categories:['sources'],count:null,changes:[],truncated:true,
       scope:{side:'right',reference:'finish',seq:db.read(id).seq,decision:'original-listener',compile:'left',
         latest:'left',manifestMatched:true,protectedFiles:1,candidateAtSubmit:seq}});

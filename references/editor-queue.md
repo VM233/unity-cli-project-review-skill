@@ -465,7 +465,7 @@ node $q --project $p wait $check.id
 - 已开始最终编译且尚未结束时，另行提交的写法为 `submit verify client --follow-latest $edit.id script Tools/Check.mjs`，同样从标准输入读清单。不能给已提交的精确验证改策略，也不能在编辑票结束后补登记。事后的磁盘内容无法证明前票编译时每个文件及其元数据的状态。
 - 登记时版本须符合前票成功编译的版本。保留原排队位置，到号后只允许普通项覆盖且本次明确重编的共同端采用更新输入。只复用监听或没有登记保护项的共同端仍须精确匹配。
 - 到号、编译后开测前、提前归还端及最终恢复时复查仍持有的端。同一次扫描可同时计算整票和单端摘要。对照前票编译的摘要只含项目输入，提前归还后保留端的测试摘要还含入口脚本。复用监听时从本轮双端程序集读取中单独核对监听端。各阶段和每次进入 Play 前都重新核对，不沿用上一阶段的读数。已登记文件或元数据冲突、旧入口重现、测试入口变化、复查时前置产物仍然过期都会阻止测试或使结果失效。清单外的依赖可能改变行为，仍需完整编译和实际测试。结果适用于本票采用的版本。
-- 看 `after.protectedFiles` 核对登记项数，`after.latestEditors` 是允许跟随的范围，`after.exactEditors` 是仍须精确匹配的共同端，`after.adoptedEditors` 记录到号时跟随了新输入的重编端。精确复用的监听端另看 `after.listenerDependency`。仅部分端可跟随时，提交即提示范围和这些精确端前面的潜在写票 `after.exactWriters`。仍以整票结果判断是否通过。
+- 计划、提交和本人状态回执先看 `followLatest.summary`。`latestEditors` 允许跟随新输入，`exactEditors` 必须精确匹配 `exactFromSeq` 的整端版本。`exactWriters` 列出排在验证之前、可能改变精确端输入的写票。即使保护清单逐项都匹配，整端换版也可能让整张验证失效。用 `after.protectedFiles` 核对登记项数，`after.adoptedEditors` 核对到号时实际跟随新输入的重编端，`after.listenerDependency` 核对监听来源。
 - 到号时保护项相符、整端版本却不符，原申请人的 `inputChanges.stage=admission` 会列出摘要差异类别和 `scope`。其中 `side` 是被拦下的端，`reference` 和 `seq` 指明绑定的原编译或选定迁移，`compile` 和 `latest` 分别是本次编译和允许跟随的范围。`decision` 说明精确绑定的原因，`protectedFiles` 只计该端，`manifestMatched` 表示整份保护清单已经比对相符。此处只持有整端摘要，`count=null`，无法定位清单之外的文件。`candidateAtSubmit` 仅指提交时未选的候选票，不能据此认定它改了文件。实际保护项冲突优先列入 `protectedChanges`。
 - 若测试用双端但只要求重编客户端，即便清单包含双端，服务端也不会自动跟随换版。若要求所有测试端都能跟随，使用 `finish $edit.id compile --submit-verify both --follow-latest --require-all script Tools/Check.mjs` 或 `submit verify both --follow-latest $edit.id --require-all script Tools/Check.mjs`，照常传入清单。任一端超出前票范围、未要求重编或缺少普通保护项，提交即拒绝。联合提交失败时原持票仍可编辑。该选项不扩大范围、不停止监听。需要保留已在 Play 的监听时，精确绑定原票或下节选定的一张恢复票。
 
@@ -473,12 +473,33 @@ node $q --project $p wait $check.id
 
 原票借用了监听，双端联测只重编对端时，可以改用两票之间一张双端票恢复的监听。支持普通迁移和带 `--idle-listener` 的双端独占更新。测试须允许复用空闲监听。初次提交即须用 `--follow-latest` 登记双端保护清单，每端至少一项普通源码保护。单独的 `hashOnly` 项不能代替它。
 
-- 保留监听并自动选定依据时，用 `finish <编辑票 id> compile --submit-verify client --follow-latest --accept-listener latest script Tools/Check.mjs`。从标准输入传入清单。此例假定服务端监听，客户端重编。联合提交也可选 `auto`。
+例如服务端借出了监听，客户端重编，两端共同验收。把路径和测试参数换成本轮实际值。先用本人持有的编辑票预览默认策略。计划不占位、不读标准输入，`preview=true` 时按每端都有普通保护项估算最大跟随范围。提交会重新检查实际清单和排在前面的写票。
+
+```powershell
+$testArgs = @('script', 'Tools/Check.mjs')
+$plan = node $q --project $p plan verify client --follow-latest $edit.id @testArgs | ConvertFrom-Json
+$plan.followLatest
+```
+
+默认只有客户端能跟随，服务端精确绑定原编辑票。若接受前方最后一张符合条件的双端写票恢复的监听，提交时显式选 `--accept-listener latest`。只允许特定票时把 `latest` 换成该票的序号。联合提交也可选 `auto` 决定编译端。
+
+```powershell
+$protected = @(
+    @{side='client'; path='Assets/Scripts/ClientExample.cs'}
+    @{side='server'; path='Assets/Scripts/ServerExample.cs'}
+)
+$check = ConvertTo-Json -InputObject $protected -Compress |
+    node $q --project $p finish $edit.id compile --submit-verify client --follow-latest --accept-listener latest @testArgs |
+    ConvertFrom-Json
+if ($LASTEXITCODE -or !$check.id -or $check.after.id -ne $edit.id) { throw '检查编辑票与验收票状态' }
+$check.followLatest
+```
+
 - `latest` 在登记验收票的同一事务里，取原票与验收票之间最后一张可能写入监听端的票。其计划必须是同一项目组、同一端和同一场景的双端借用。没有中间写者时保留原精确版本。最后一张没有匹配计划时立即拒绝，不跳过它选择更早的版本。联合提交失败时原写票保持可写。提交后再到的票不参与选择。
 - 查看 `after.writersAtSubmit` 中的 `plannedListener` 和 `exclusiveListener`。有符合条件的末张写票时，`after.listenerDependency.latestCandidateAtSubmit` 给出序号。它只表示提交时的候选。未选择时监听端仍精确绑定原票。选择后，`latestEditors` 仍只列实际重编端，`exactEditors` 中的监听端改为精确绑定选定票。
 
 - 联合提交时可用 `finish <编辑票 id> compile --submit-verify client --follow-latest --accept-listener <迁移序号> script Tools/Check.mjs`。也可选 `auto`。最终编译期间追加测试用 `submit verify client --follow-latest <编辑票 id> --accept-listener <迁移序号> script Tools/Check.mjs`。仍从标准输入传清单。
-- 已排队时，原申请人可在准备和准入前执行一次 `accept-listener <验收票 id> latest` 或把 `latest` 换成票号数字。选择仍以最初登记的写者为准。保留验收票、顺位、脚本和原保护清单。可提前指定。迁移已结束时，只有记录齐全才受理。已失效的验收票不能追认。
+- 已排队且未改选时，看本人回执的 `followLatest.listenerCandidateSeq`。这是提交时看到的候选。`followLatest.selectListener` 给出可用的命令参数，形如 `accept-listener <验收票 id> <候选序号>`。确认接受该版本后，原申请人可在准备和准入前执行一次，保留验收票、顺位、脚本和原保护清单。也可填 `latest`，只在最初登记的写者中选择。候选已取消、结束却缺少恢复证明或验收已开始准备时，不再提示执行。已失效的验收票不能追认。
 - `after.listenerDependency.migrationSeq` 和 `migrationState` 指明唯一依据，`assemblyProof` 在指定票结束后显示是否有匹配的证明。指定票必须完成双端最终编译和稳定复核，并在同项目、同 PID、同场景恢复原空闲监听。独占更新仍封住两端普通写入，选择它不授予写入或停止监听的权限。仅在有相应候选验收票时采集额外的程序集摘要。旧工具缺少证明时不能补认。
 - 到号后核对登记保护项、监听端的输入和 DLL、当前监听来源及空闲状态。对端照常重编，开测前再复核。忙碌时等待，不停止监听。指定迁移取消、恢复失败、证明缺失、监听退出或换版时不启动测试，也不改用其他票。需要双端重新编译时仍按上文使用 `--require-all`。
 

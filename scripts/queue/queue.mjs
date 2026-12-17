@@ -253,6 +253,55 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       ...(listenerDependency?{listenerDependency}:{}),warning};
   }
 
+  function verificationReceipt(db,row,link){
+    const mine=row.owner===owner;
+    const writer=listenerWriter(link);
+    const candidate=writer?.plannedListener&&writer.plannedListener===link.listener.side&&!link.listener.choice;
+    const offer=mine&&candidate&&db.canSuggestListener(row,link,writer.seq);
+    const after=verificationInfo(link,terminal(row.state)||!mine||candidate&&!offer);
+    return {after,followLatest:mine?followSummary(after,{ticket:offer?row.id:undefined}):undefined};
+  }
+
+  // Same projection for a read-only plan and the actual FIFO reservation.
+  // A selected migration pins one listener version. It never widens allowed.
+  function followSummary(after,{plan,ticket}={}){
+    if(!plan&&after?.mode!=='latest')return;
+    const preview=plan?{preview:true,assumesProtectedSources:true}:undefined;
+    if(!after){
+      const maxLatestEditors=plan.autoListener?undefined:scopeName(plan.build);
+      return {...preview,maxLatestEditors,summary:'No matching active finish for this owner. Plan with your held edit or active finish ID.'+
+        (maxLatestEditors&&plan.mask!==plan.build?' Only '+maxLatestEditors+' could follow with this compile scope.':'')};
+    }
+    const {latestEditors,exactEditors,exactWriters=[],listenerDependency:host}=after;
+    const candidate=host?.latestCandidateAtSubmit,requested=plan?.acceptListener;
+    const last=exactWriters.findLast(n=>n>after.seq);
+    const pick=requested==='latest'?candidate:requested;
+    const selected=host?.migrationSeq??pick;
+    if(plan){
+      const blocked=summary=>({...preview,finishSeq:after.seq,blocked:true,summary});
+      if(!latestEditors||plan.requireAll&&latestEditors!==scopeName(plan.mask))
+        return blocked('The requested compile and protected finish scopes do not overlap as required.');
+      if(requested&&(!host||!exactEditors))
+        return blocked('Listener selection needs a borrowed listener and compilation of its peer.');
+      if(requested==='latest'&&last&&!candidate)
+        return blocked('Last '+host.side+' writer #'+last+' has no matching listener plan.');
+      if(pick&&!after.writersAtSubmit.some(w=>w.seq===pick&&w.seq>after.seq&&w.kind==='migration'&&w.editors==='both'))
+        return blocked('Requested migration is outside the eligible writer list.');
+    }
+    const source=exactEditors?(selected??after.seq):undefined;
+    const risk=after.writersAtSubmit.filter(w=>exactWriters.includes(w.seq)&&(!selected||w.seq>selected));
+    const selectListener=ticket&&candidate&&!selected?['accept-listener',ticket,String(candidate)]:undefined;
+    const summary=(exactEditors?'Only '+latestEditors+' can follow. '+exactEditors+(host?' listener':'')+
+      ' must match #'+source+' exactly.':latestEditors+' can follow.')+
+      (risk.length?' Earlier writers '+risk.map(w=>'#'+w.seq+' ('+w.editors+')').join(', ')+' may change '+exactEditors+
+        ' inputs and invalidate the entire test even if all protected paths match.':'')+
+      (selected?' Requires verified restoration by #'+selected+'.':
+        candidate?' Candidate #'+candidate+' is not selected.'+(plan?' With protected sources on both sides, --accept-listener latest checks the last writer again at submission.':''):'')+
+      (after.listenerConflict?' Waiting for '+after.listenerConflict.side+' to leave Play is required.':'');
+    return {...preview,summary,finishSeq:after.seq,latestEditors,exactEditors,exactFromSeq:source,
+      exactWriters,listenerCandidateSeq:candidate,selectListener};
+  }
+
   // armTest is committed before the child may start. Once armed, missing
   // output is never proof that a script or native operation did not run.
   function testStage(row,report){
@@ -377,7 +426,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         ...(throughReview?['--through-review']:[])];
     }
     const releasedSections=!terminal(state)?releasedForMe(db):undefined;
-    print({id,state,waitReason,fileWatch,sectionWait,sectionRequests,fileOverlaps:ticket.fileOverlaps,releasedSections,...ticket});
+    print({id,state,followLatest:ticket.followLatest,waitReason,fileWatch,sectionWait,sectionRequests,fileOverlaps:ticket.fileOverlaps,releasedSections,...ticket});
     warnOverlaps(ticket.fileOverlaps);
     if(sectionRequests?.length&&waitReason!=='section-request')console.error(sectionReminder(sectionRequests));
   }
@@ -447,7 +496,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(row.reason)diagnostic.lastCheckReason=row.reason;
       diagnostic.reason='Waiting for #'+blocking.seq+' ('+blocking.kind+', '+blocking.state+').';
     }
-    const after=verificationInfo(link,terminal(row.state)),afterPatch=row.owner===owner?db.patchDependency(row.id):undefined;
+    const {after,followLatest}=verificationReceipt(db,row,link);
+    const afterPatch=row.owner===owner?db.patchDependency(row.id):undefined;
     if(details&&link&&row.state==='stale')after.listenerFailure=finishFailure(db,row,roles,owner,link);
     if(details&&row.owner===owner&&row.state==='queued'&&link&&!link.versions){
       const parent=db.read(link.id);
@@ -464,7 +514,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     const exclusiveListener=row.kind==='migration'&&db.exclusiveListener(row.id)||undefined;
     return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===owner,kind:row.kind,
-      editors:scopeName(row.mask),state:row.state,code:row.code,
+      editors:scopeName(row.mask),state:row.state,code:row.code,followLatest,
       // A filtered poll must see requests from both checkouts even when
       // another of our jobs appears earlier in the list.
       sectionRequests:row.owner===owner&&(details||ownRun(row))?inbox(db):undefined,
@@ -1727,8 +1777,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const follower=kind==='verify'&&spec.test&&!spec.afterPatch?
       db.create({...spec,token,version:input,followFinish:true,guard,finishWith,expectedFinish,trackPreparation}):undefined;
     if(follower){
-      const warning=verificationInfo(db.verification(follower))?.warning;
-      if(warning)console.error('Editor queue',follower,warning);
+      const {after,followLatest:follow}=verificationReceipt(db,db.read(follower),db.verification(follower));
+      if(follow?.exactEditors)console.error('Editor queue',follower,follow.summary,
+        follow.selectListener?'Optional before admission: '+follow.selectListener.join(' '):after.warning??'');
+      else if(after?.warning)console.error('Editor queue',follower,after.warning);
     }
     if(!follower)db.reap();
     if(spec.test&&!follower&&!spec.afterPatch&&!spec.retryCases){
@@ -1838,6 +1890,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       lastVersion=current;
       warnRisks(summary.playRisks,reported);
       warnPatchListeners(summary.patchListeners,reported);
+      const follow=summary.followLatest;
+      if(!raw&&follow?.selectListener&&!reported.has(follow.summary)){
+        reported.add(follow.summary);
+        console.error('Editor queue',id,follow.summary,'Optional before admission:',follow.selectListener.join(' '));
+      }
       if(!done||raw)warnNotices(summary.compileNotices,reported);
       warnStartups(summary.startupNotices,reported);
       warnTests(summary.testNotices,reported);
@@ -2026,6 +2083,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'run|submit verify <scope> --follow-latest <finish id> [--require-all] <test> (JSON array on stdin: side/path with optional sha256 and reviewLines, or absent. Extra hashOnly assets require sha256 or absent)\n'+
         'finish <held id> compile --submit-verify <scope> [--follow-latest [--require-all]] <test> (returns verification ticket immediately, manifest on stdin for --follow-latest)\n'+
         'finish <held id> compile --submit-verify auto [--follow-latest] <paired test> (reuse only the verified restored listener with exact inputs)\n'+
+        'plan verify <scope> --follow-latest <finish id> [--accept-listener latest] <test> (preview exact roles and earlier writers without reading a manifest)\n'+
         'With --follow-latest and protected sources on both Editors, add --accept-listener <migration seq|latest> before the test.\n'+
         'latest pins the last intervening listener writer at submission, including a paired exclusive update. With no intervening writer the original listener stays exact.\n'+
         'accept-listener <own queued verification id> <migration seq|latest> (same choice in place before admission, no change to order or protected files)\n'+
@@ -2084,8 +2142,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const prior=db=>retryScope(db,spec,binding);
       const retry=spec.retryCases?(store?prior(store):Queue.snapshot(prior)):undefined;
       if(spec.retryCases&&!retry?.keys)throw Error('Missing original case ticket.');
-      const risk=spec.playMask&&(store?query(store):Queue.snapshot(query));
-      print({kind:spec.kind,editors:scopeName(spec.mask),play:scopeName(spec.playMask),playRisks:risk?.length?risk:undefined,
+      const inspect=db=>({risk:spec.playMask&&query(db),link:spec.latest?db.previewVerification(spec):undefined});
+      const {risk,link}=store?inspect(store):spec.playMask||spec.latest?Queue.snapshot(inspect):{};
+      const followLatest=spec.latest?followSummary(verificationInfo(link),{plan:spec}):undefined;
+      print({kind:spec.kind,editors:scopeName(spec.mask),followLatest,play:scopeName(spec.playMask),playRisks:risk?.length?risk:undefined,
         caseRetry:retry,afterPatch:spec.afterPatch,acceptListener:spec.acceptListener,unlessRepeat:spec.unlessRepeat,
         compile:spec.autoListener?'auto':scopeName(spec.build)??'idle selected Editors',
         ...(spec.autoListener?{requiresPairedFinish:true}:{}),
