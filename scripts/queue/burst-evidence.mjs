@@ -1,6 +1,7 @@
 // C#'s up_to_date verdict says nothing about Burst direct calls. Bind to
 // the current Editor process and loaded domain, not the last queue ticket.
 import fs from 'node:fs';
+import {createHash} from 'node:crypto';
 import {startupTrace} from './test-context.mjs';
 import {exceptionReader,exceptionMessage} from './repeated-exceptions.mjs';
 import path from 'node:path';
@@ -130,10 +131,11 @@ export function editorPreflight(root,{side,pid},marker){
       });
       if(cursor.identity!==initial.identity||cursor.offset<initial.offset)continue;
       const report=inspect(root,initial,'before-test');
-      if(report)candidates.push({cursor,report});
+      if(report)candidates.push({cursor,report,initial});
     }catch{/* No trustworthy process/domain evidence for this file. */}
   }
-  const burst=candidates.length===1?candidates[0]:undefined;
+  const candidate=candidates.length===1?candidates[0]:undefined;
+  const burst=candidate&&{cursor:candidate.cursor,report:candidate.report};
   // A watch needs an unambiguous process and project. A long session can
   // outgrow the domain scan, but its explicit launch arguments still bind
   // the log. Such a header alone never certifies a clean Burst domain.
@@ -141,7 +143,9 @@ export function editorPreflight(root,{side,pid},marker){
   const domain=match&&burst?.cursor.name===match.name&&burst.cursor.identity===match.identity;
   const binding=match&&!match.conflict&&(domain||match.explicit)?match:undefined;
   if(domain&&binding)burst.cursor.waitFrom=burst.cursor.observedAt;
-  return {burst,binding:marker?binding:undefined};
+  const identity=domain&&binding?createHash('sha256').update(JSON.stringify(
+    [root,pid,candidate.initial.name,candidate.initial.identity,candidate.initial.offset,candidate.initial.hash])).digest('hex'):undefined;
+  return {burst,binding:marker?binding:undefined,domain:identity};
 }
 
 export function burstSince(root,cursor,onStartup){
@@ -153,8 +157,107 @@ export function burstMessage(report){
   const first=sites?.[0];
   if(!first)return side+' Burst evidence incomplete: '+report.reason;
   return [side,'Burst',first.code,first.method,first.nonBlittable&&
-    (first.nonBlittable+' ('+first.type+') is not blittable.'),stage==='before-test'?
+    (first.nonBlittable+' ('+first.type+') is not blittable.'),stage==='after-compile'?
+      'C# passed. Burst failed in the current Editor domain.':stage==='before-compile'?
+      'Same inputs and active domain as #'+report.confirmedBy+'. Compile and test not started.':stage==='before-test'?
       'Current Editor domain. Test not started.':'During test. Discard this run.'].filter(Boolean).join(' ');
+}
+
+// Only a matching process, the latest completed domain and one unambiguous
+// project log can implicate a compiler. No raw log, path or CLI secret is
+// used as a notice. A checkpoint's intermediate diagnostics stay private.
+const noticeLifetime=24*60*60*1000;
+const has=(db,table)=>!!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table);
+function remember(db,id,{domain,burst},guard){
+  if(!domain||!burst)return;
+  const {side,state,sites}=burst.report;
+  const failed=state==='observed';
+  const summary=failed?JSON.stringify(sites.map(({offset,...site})=>site)):null;
+  db.sql(`INSERT INTO burst_notices(side,id,observed,domain,summary,guard) VALUES(?,?,?,?,?,?)
+    ON CONFLICT(side) DO UPDATE SET id=excluded.id,observed=excluded.observed,domain=excluded.domain,
+    summary=excluded.summary,guard=excluded.guard`).run(side,id,Date.now(),domain,summary,
+      failed&&guard?JSON.stringify(guard):null);
+}
+
+export function afterCompileBurst(db,id,roots,editors,checkpoint=false){
+  let first;
+  for(const editor of editors){
+    if(!editor.stable||editor.playing!==false||editor.paused!==false||!Object.hasOwn(roots,editor.side))continue;
+    const check=editorPreflight(roots[editor.side],editor);
+    if(!check.domain)continue;
+    if(!checkpoint)remember(db,id,check);
+    const report={...check.burst.report,stage:'after-compile'};
+    if(report.state!=='observed')continue;
+    db.recordBurst(id,report);
+    first??=report;
+  }
+  return first&&burstMessage(first);
+}
+
+// inputRevision already hashes project metadata independently from the
+// runner. Never substitute an earlier test result or an ordinary file stamp.
+function testStamp(trace){
+  const valid=value=>typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
+  if(valid(trace?.metadata)&&valid(trace.sources))return trace.metadata+'.'+trace.sources;
+}
+
+export function noticeTestBurst(db,job,check,build,trace){
+  const version=testStamp(trace);
+  remember(db,job.id,check,version&&build?{mask:job.mask,build,version}:null);
+}
+
+// Re-read the original log before rejecting a duplicate. This cache can
+// only prevent dispatch. Neither a match nor a miss can authorize Play.
+export function repeatedBurst(db,job,roots,editors,build,trace){
+  const version=testStamp(trace);
+  if(!version||!build)return;
+  let first;
+  for(const editor of editors){
+    const prior=db.sql(`SELECT b.domain,b.guard,j.seq FROM burst_notices b JOIN jobs j ON j.id=b.id
+      WHERE b.side=? AND b.observed>? AND b.guard IS NOT NULL AND j.state='failed'`)
+      .get(editor.side,Date.now()-noticeLifetime);
+    if(!prior)continue;
+    const guard=JSON.parse(prior.guard);
+    if(guard.mask!==job.mask||guard.build!==build||guard.version!==version)continue;
+    const {domain,burst}=editorPreflight(roots[editor.side],editor);
+    if(!domain||domain!==prior.domain||burst.report.state!=='observed')continue;
+    const report={...burst.report,stage:'before-compile',confirmedBy:prior.seq};
+    db.recordBurst(job.id,report);
+    first??=report;
+  }
+  return first&&burstMessage(first);
+}
+
+// Resolve possible contacts by exact class/field type basename among live
+// C# registrations. A name match is neither authorship nor a write permit.
+export function burstNotices(db,sides,owner,now=Date.now()){
+  if(!has(db,'burst_evidence'))return [];
+  const current=has(db,'burst_notices'),claims=has(db,'file_claims'),items=[];
+  for(const side of sides){
+    const row=current&&db.sql(`SELECT j.seq,j.owner,b.observed,b.summary FROM burst_notices b
+      JOIN jobs j ON j.id=b.id WHERE b.side=? AND b.observed>?`).get(side,now-noticeLifetime);
+    // Old workers provide a tip for the writer only, never a replay guard.
+    const prior=!row&&db.sql(`SELECT j.seq,j.owner,j.finished AS observed,b.summary FROM burst_evidence b
+      JOIN jobs j ON j.id=b.id WHERE b.side=? AND j.finished>? AND j.kind<>'migration'
+      ORDER BY j.finished DESC,j.seq DESC LIMIT 1`).get(side,now-noticeLifetime);
+    if(!(row||prior)?.summary)continue;
+    const report=prior&&JSON.parse(prior.summary);
+    const sites=row?JSON.parse(row.summary):report.stage==='before-test'&&report.state==='observed'?
+      report.sites.map(({offset,...site})=>site):[];
+    if(!sites.length)continue;
+    const names=new Set();
+    for(const site of sites)for(const key of [site.method,site.nonBlittable]){
+      const type=key?.split(/[.+]/).at(-2);
+      if(type&&/^\w{1,128}$/.test(type))names.add(type.toLowerCase()+'.cs');
+    }
+    const candidates=claims&&names.size?db.sql(`SELECT path,owner FROM file_claims WHERE side=? AND expires>?
+      AND EXISTS (SELECT 1 FROM json_each(?) n WHERE substr(name,-length(n.value)-1)='/'||n.value)
+      ORDER BY owner=? DESC,name,owner LIMIT 32`).all(side,now,JSON.stringify([...names]),owner):[];
+    const {seq,observed,owner:reporter}=row||prior;
+    items.push({side,seq,observed,sites,candidates,legacy:!!prior,
+      reportedByMe:reporter===owner,mine:candidates.some(c=>c.owner===owner)});
+  }
+  return items;
 }
 
 // Read only at a safe case boundary, before any new dispatch. Never wrap a

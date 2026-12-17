@@ -346,6 +346,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS offline_starts(
           second INTEGER PRIMARY KEY,bytes INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS burst_notices(
+          side TEXT PRIMARY KEY,id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          observed INTEGER NOT NULL,domain TEXT NOT NULL,summary TEXT,guard TEXT
+        );
         CREATE TABLE IF NOT EXISTS burst_evidence(
           id TEXT REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,summary TEXT NOT NULL,PRIMARY KEY(id,side)
         );
@@ -1676,6 +1680,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // A new wait can start before the worker sees the request or the
       // writers finish. Do not present the previous pass as this one.
       this.sql('DELETE FROM compiler_diagnostics WHERE id=?').run(id);
+      this.sql('DELETE FROM burst_evidence WHERE id=?').run(id);
       this.sql('DELETE FROM migration_repairs WHERE id=?').run(id);
       for(const {side,timing,previous,phase} of this.sql(`SELECT side,timing,previous,phase FROM compiler_times
         JOIN editor_compilers USING(id,side) WHERE id=? AND timing IS NOT NULL`).all(id)){

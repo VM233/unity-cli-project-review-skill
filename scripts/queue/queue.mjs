@@ -31,7 +31,8 @@ import {inputTrace,inputChanges,beforeTestChanges} from './test-inputs.mjs';
 import {caseEvidence,waitReportStage,caseWaitSource,caseWaitReport} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems,caseDetails,testMemory} from './case-retry.mjs';
 import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,requestedListener,caseListener,warnRisks} from './test-notices.mjs';
-import {editorPreflight,burstSince,burstMessage,testBoundary as checkBoundary} from './burst-evidence.mjs';
+import {editorPreflight,burstSince,burstMessage,afterCompileBurst,noticeTestBurst,repeatedBurst,burstNotices,
+  testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
 import {compilerActivity,compilerActivityLabel,recentReloadPressure} from './compile-budget.mjs';
@@ -334,6 +335,19 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const result=compilerNotices(db,roots,roles.filter(role=>masks[role]&mask),owner);
     return result.length?result:undefined;
   }
+  function burstInbox(db,mask=masks[defaultScope]){
+    const list=burstNotices(db,roles.filter(s=>masks[s]&mask),owner);
+    return list.length?list:undefined;
+  }
+  function warnBurst(list,reported=new Set()){
+    for(const item of list??[]){
+      const key='burst#'+item.seq+'/'+item.side+'/'+item.observed+'/'+item.mine;
+      if(reported.has(key))continue;
+      reported.add(key);
+      console.error('Editor queue. Reported Burst errors. Check type names and current registrations before retrying.',
+        JSON.stringify(item));
+    }
+  }
   function testInbox(db,files){
     const found=testNotices(db,roles,owner).filter(n=>n.mine||n.ranByMe||
       files?.some(f=>n.files.some(hit=>hit.side===f.side&&hit.path.toLowerCase()===f.path.toLowerCase())));
@@ -562,6 +576,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         fileNotice(db,owner,roles.filter(role=>masks[role]&row.mask)):undefined,
       review:reviewView(db,row,roles,owner),
       compileNotices:includeNotices&&row.owner===owner?notices(db,row.mask):undefined,
+      burstNotices:includeNotices&&row.owner===owner?burstInbox(db,row.mask):undefined,
       testNotices:includeNotices&&row.owner===owner?testInbox(db):undefined,
       playRisks:ownTest&&includeNotices?risksFor(db,row,entry):undefined,
       patchListeners:row.kind==='patch'&&row.owner===owner&&!row.started&&!row.finished?
@@ -1385,7 +1400,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           repairRetry=undefined;
           const result=requireKnownCompile(await runtime.compile(job.mask,child,{...budget,retryPeer,requireManual}));
           outcome=result;
-          await awaitStable('Waiting for migration reload');
+          const verified=await awaitStable('Waiting for migration reload');
           const {changed:repaired,retries}=repairInputs?
             await finishRepairs(db,id,roots,masks,runtime,now,result.code):{changed:0};
           previousFinal=result.code===1?repairInputs:undefined;
@@ -1398,6 +1413,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             continue;
           }
           const output=redact(result.output);
+          const burstFailure=result.code===0&&afterCompileBurst(db,id,roots,verified,!final);
+          if(burstFailure){
+            // Before a borrowed listener is restarted, keep the original
+            // migration and invalidate only tests bound to this failed pass.
+            db.resumeMigration(id,token,{code:1,output,reason:burstFailure+' Repair and retry finish with compile.'});
+            deadline=holdDeadline(db,id);
+            continue;
+          }
           if(final&&result.code===0){
             let listenerBuild;
             if(handoff){
@@ -1438,6 +1461,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(spec.kind==='compile'&&!await collectPatches(before))return;
         const idleMask=before.reduce((mask,s)=>s.playing?mask&~masks[s.side]:mask,job.mask);
         const build=spec.build??(spec.test?idleMask:0);
+        const repeat=spec.test&&repeatedBurst(db,job,roots,before,build,admissionTrace);
+        if(repeat){
+          db.complete(id,'failed',{code:1,reason:repeat,errors:repeat});
+          return;
+        }
         const compilation=build?requireKnownCompile(await runtime.compile(build,child,budget)):null;
         outcome=compilation;
         if(!compilation?.code){
@@ -1527,7 +1555,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             for(const editor of before){
               const {side}=editor,root=roots[side];
               if(!root||!(masks[side]&job.mask))continue;
-              const {burst:result,binding:log}=editorPreflight(root,editor,spec.watch?.[side]);
+              const check=editorPreflight(root,editor,spec.watch?.[side]);
+              const {burst:result,binding:log}=check;
+              noticeTestBurst(db,job,check,build,shared.trace);
               if(log)bindings.set(side,log);
               db.recordBurst(id,result?.report??{side,stage:'before-test',state:'unavailable'});
               if(!result)continue;
@@ -1667,7 +1697,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(changes?.changes.some(c=>c.change==='script'))drift.push('test entry script');
         db.complete(id,'stale',{...outcome,pending,protectedReport,inputChanges:changes,code:1,reason:'Inputs changed while the Editor was in use ('+
           (drift.join(', ')||'compile')+'). Discard measurements.'});
-      }else db.complete(id,outcome.code===0?'succeeded':'failed',{...outcome,compiled:edited});
+      }else{
+        const verifyCompiler=spec.kind==='compile'||spec.kind==='edit'&&edited;
+        const failure=verifyCompiler&&outcome.code===0&&afterCompileBurst(db,id,roots,restored);
+        if(failure)db.complete(id,'failed',{...outcome,code:1,reason:failure});
+        else db.complete(id,outcome.code===0?'succeeded':'failed',{...outcome,compiled:edited});
+      }
     }catch(error){
       // A sibling can become uncertain while this Editor still has a
       // read-only call in flight. Drain it before leaving the worker.
@@ -1876,7 +1911,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     function blocked(row){
       const blockingHold=row?.state==='held'?heldView(db,row.id):undefined;
       return {state:'blocked',blockedBy:row?.id,blockingState:row?.state,blockingHold,blockingReview:reviewBlocker(db,row),
-        compileNotices:notices(db,mask),testNotices:testInbox(db),
+        compileNotices:notices(db,mask),burstNotices:burstInbox(db,mask),testNotices:testInbox(db),
         reason:(blockingHold?'Editor reserved by #'+blockingHold.seq+'. ':'Direct writes require a free source window. ')+
           'Use submit patch to queue independent source edits.'};
     }
@@ -1911,6 +1946,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const include=done||polls%10===1||Date.now()>=until;
       const summary=info(db,row,true,include);
       if(!include&&current!==lastVersion){
+        summary.burstNotices=burstInbox(db,row.mask);
         summary.testNotices=testInbox(db);
         summary.playRisks=risksFor(db,row,db.testEntry(id));
       }
@@ -1922,7 +1958,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         reported.add(follow.summary);
         console.error('Editor queue',id,follow.summary,'Optional before admission:',follow.selectListener.join(' '));
       }
-      if(!done||raw)warnNotices(summary.compileNotices,reported);
+      if(!done||raw){
+        warnNotices(summary.compileNotices,reported);
+        warnBurst(summary.burstNotices,reported);
+      }
       warnStartups(summary.startupNotices,reported);
       warnTests(summary.testNotices,reported);
       const shared=summary.fileOverlaps;
@@ -2135,6 +2174,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'errors <id> [<role> [--pass N] [--offset N] [--limit 1..512]] (read-only, owner only)\n'+
         'downstream <own migration id> <role> [--roslyn] (current official failure, offline advice only)\n'+
         'notices --tests [scope] (case failures and repeated Editor exceptions) | stack <own ticket id> <role>\n'+
+        'notices --burst [scope] (last observed Burst failures and possible file contacts)\n'+
         'notices [scope] (read-only C# failures) | files written <held id> <scope> [--independent] <Assets/file.cs...|->\n'+
         'files [check|claim|share|release <scope> [--tag <task>] <file...|->] (advisory, 24h, use - for JSON paths)\n'+
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
@@ -2309,6 +2349,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       };
       return printProgress(store,query,'Missing original case ticket.');
     }
+    if(action==='notices'&&id==='--burst'){
+      const scope=args[0]??defaultScope;
+      if(args.length>1||!Object.hasOwn(masks,scope))throw Error('Use notices --burst [scope].');
+      return printProgress(store,db=>burstInbox(db,masks[scope])??[]);
+    }
     if(action==='notices'&&id==='--tests'){
       const scope=args[0]??defaultScope;
       if(args.length>1||!Object.hasOwn(masks,scope))throw Error('Use notices --tests [scope].');
@@ -2335,10 +2380,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             const inbox=testInbox(db)?.filter(n=>n.mine)??[];
             const issues=files?[]:inbox.filter(n=>n.state==='running'&&n.kind!=='case');
             const linked=inbox.filter(n=>n.kind==='case');
+            const burst=burstInbox(db)?.filter(n=>n.mine)??[];
+            if(burst.length)view.burstNotices=burst;
             const keys=linked.map(n=>JSON.stringify([n.seq,n.key,n.linkedAt]));
             // Existing contacts remain visible but must not wake every new wait.
             const fresh=previousLinks&&keys.some(key=>!previousLinks.has(key));
-            previousLinks=new Set(keys);
+            const burstKeys=burst.map(n=>'burst/'+n.seq+'/'+n.side+'/'+n.observed);
+            const newBurst=previousLinks&&burstKeys.some(key=>!previousLinks.has(key));
+            previousLinks=new Set([...keys,...burstKeys]);
+            if(!view.waitReason&&newBurst)view.waitReason='burst-compile';
             if(issues.length||linked.length)view.testNotices=[...issues,...linked];
             if((!view.waitReason||view.waitReason==='idle')&&(issues.length||fresh))
               view.waitReason=issues.length?'source-exception':'case-contact';
@@ -2506,6 +2556,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const relevant=notices(db)?.filter(n=>n.mine||affected?.some(f=>f.side===n.side&&
           n.errors.some(e=>e.path.toLowerCase()===f.path.toLowerCase())));
         if(relevant?.length)result.compileNotices=relevant;
+        const bursts=burstInbox(db)?.filter(n=>n.mine||n.reportedByMe||affected?.some(f=>f.side===n.side&&
+          n.candidates.some(c=>c.path.toLowerCase()===f.path.toLowerCase())));
+        if(bursts?.length)result.burstNotices=bursts;
         result.testNotices=testInbox(db,affected);
         printCoordination(db,result);
         return result.conflicts?.length?3:0;
@@ -2697,6 +2750,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           warnPatchListeners(detail?.patchListeners);
           if(detail){printTicket(db,detail);break;}
           warnNotices(notices(db)?.filter(n=>n.mine||n.compiledByMe));
+          const bursts=burstInbox(db)?.filter(n=>n.mine||n.reportedByMe);
+          warnBurst(bursts);
           warnStartups(recentStartups(db,roles,masks));
           const progress=testProgressSnapshot(db);
           const shared=overlapsForMe(db);
@@ -2711,6 +2766,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const released=releasedForMe(db);
           if(target&&released)target.releasedSections=released;
           if(inbox&&target)target.testNotices=inbox;
+          if(bursts?.length&&target)target.burstNotices=bursts;
           const reported=new Set();
           for(const item of rows)if(item.mine&&!terminal(item.state)){
             const row=db.read(item.id);

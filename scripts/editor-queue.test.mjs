@@ -7461,6 +7461,137 @@ test('editor handoff carries the last verified saved state to the child, never t
 });
 
 
+test('current Burst failure returns the migration before listener restoration and isolates the repair',async t=>{
+  const {api,db,id,other,calls,runtime,root,run,right}=listenerFixture(t);
+  const log=editorLog(t,'Editor.log',burstHeader);
+  const path='Assets/Ecs/Input.cs';
+  db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)').run('left',path.toLowerCase(),path,'writer','task',null,Date.now()+60000);
+  let passes=0,successor;
+  const pause=runtime.pause;
+  runtime.pause=async()=>{
+    if(db.read(id).state==='ready')return pause();
+    const row=db.read(id);
+    assert.equal(row.state,'held');
+    assert.equal(right.playing,false);
+    assert.equal(db.listener(id).stage,'stopped');
+    assert.deepEqual(calls,['stop']);
+    assert.equal(db.claim(other,token),false);
+    assert.ok(++passes<=3,'repair must settle');
+    if(passes>1){
+      const detail=api.info(db,row);
+      assert.equal(row.code,1);
+      assert.match(row.reason,/Burst BC1063 Example.Apply/);
+      assert.equal(detail.burst[0].stage,'after-compile');
+      assert.equal(detail.burst[0].sites.length,2);
+      assert.doesNotMatch(JSON.stringify(detail),/private-text/);
+      if(passes===2)assert.equal(detail.burstNotices,undefined,'private checkpoint');
+      else{
+        assert.equal(detail.burstNotices[0].reportedByMe,true);
+        assert.deepEqual(detail.burstNotices[0].candidates.map(c=>c.owner),['writer']);
+        assert.equal(db.read(successor).state,'stale');
+        assert.equal(db.read(successor).started,null);
+        const write=db.create({kind:'write',mask:1,token,who:'writer',version:null});
+        assert.ok(write);
+        db.releaseWrite(write,'writer');
+      }
+    }
+    db.requestMigration(id,passes===1?'checkpoint':'final');
+    if(passes===2)successor=follow(db);
+    assert.equal(db.burst(id),undefined);
+  };
+  runtime.compile=async()=>{
+    if(passes===1)log.append(domainLog(root,burstLine+burstLine.replace('Apply','Next')));
+    if(passes===3)log.append(domainLog(root));
+    return {code:0,output:passes===2?'up_to_date':'completed'};
+  };
+  await run();
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.equal(passes,3);
+  assert.equal(db.burst(id),undefined);
+  assert.equal(api.info(db,db.read(id)).burstNotices,undefined);
+  assert.deepEqual(calls,['stop','play']);
+  assert.equal(db.listener(id).stage,'restored');
+  assert.equal(db.claim(other,token),true);
+});
+
+for(const mode of ['same','source','configuration','PID','new domain','changed log','ambiguous','different scope','unknown stamp','expired'])
+test('an earlier Burst failure can reject only a verified duplicate before compile: '+mode,async t=>{
+  const {api,db,runtime,create,root}=fixture(t);
+  const log=editorLog(t,'EditorCli.log',burstHeader+domainLog(root,burstLine));
+  const calls=[],path='Assets/Example.cs';
+  db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)').run('project',path.toLowerCase(),path,api.owner,'task',null,Date.now()+60000);
+  let input=stamp();
+  runtime.revision=(spec,shared)=>{
+    if(shared?.trace&&input){
+      const [metadata,sources]=input.split('.');
+      Object.assign(shared.trace,{metadata,sources});
+    }
+    return input??stamp();
+  };
+  runtime.compile=async()=>{calls.push('compile');return {code:0,output:'up_to_date'};};
+  runtime.execute=async()=>{calls.push('play');return {code:0};};
+  const check=async(build=1)=>{
+    const id=create('script');
+    await api.work(db,id,token,{kind:'script',mask:1,test:true,build},runtime);
+    return api.info(db,db.read(id));
+  };
+  const before=await check();
+  assert.equal(before.state,'failed',before.reason);
+  assert.equal(before.burstNotices[0].mine,true);
+  assert.equal(before.burstNotices[0].candidates[0].path,path);
+  assert.deepEqual(calls,['compile']);
+  if(mode==='source')input=stamp('a','d');
+  if(mode==='configuration')input=stamp('e','b');
+  if(mode==='unknown stamp')input=null;
+  if(mode==='expired')db.sql('UPDATE burst_notices SET observed=0').run();
+  if(mode==='new domain')log.append(domainLog(root));
+  if(mode==='changed log')log.rotate();
+  if(mode==='ambiguous')log.add('Editor.log',burstHeader+domainLog(root,burstLine));
+  if(mode==='PID')runtime.inspectEditors=async()=>[{...ready,pid:94}];
+  const after=await check(mode==='different scope'?0:1);
+  if(mode==='same'){
+    assert.deepEqual(calls,['compile']);
+    assert.equal(after.state,'failed');
+    assert.equal(after.testStage,'not-armed');
+    assert.equal(after.burst[0].stage,'before-compile');
+    assert.equal(after.burst[0].confirmedBy,before.seq);
+    assert.match(after.reason,/Compile and test not started/);
+    assert.equal(db.compilers(after.id).length,0);
+    assert.doesNotMatch(JSON.stringify(after.burstNotices),/private-text|offset|domain|guard/);
+  }else if(mode==='new domain'||mode==='PID'||mode==='ambiguous'){
+    assert.deepEqual(calls,['compile','compile','play']);
+    assert.equal(after.state,'succeeded',after.reason);
+    if(mode==='new domain')assert.equal(after.burstNotices,undefined);
+  }else{
+    assert.deepEqual(calls,mode==='different scope'?['compile']:['compile','compile']);
+    assert.equal(after.burst[0].stage,'before-test');
+    assert.equal(after.state,'failed');
+  }
+});
+
+test('legacy Burst notices remain diagnostic and use only current type name registrations',async t=>{
+  const {db,api,create}=fixture(t),id=create('script');
+  const claim=(file,until)=>db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)')
+    .run('project',file.toLowerCase(),file,api.owner,'task',null,until);
+  claim('Assets/UnrelatedExample.cs',Date.now()+30000);
+  claim('Assets/Expired/Example.cs',Date.now()-1);
+  claim('Assets/Input.cs',Date.now()+30000);
+  db.register(id,token);db.claim(id,token);db.start(id,token,stamp());
+  db.recordBurst(id,{side:'project',state:'observed',stage:'before-test',
+    sites:[{code:'BC1063',method:'Example.Apply',nonBlittable:'Input.Enabled',offset:123,type:'bool'}]});
+  db.complete(id,'failed');
+  db.db.exec('DROP TABLE burst_notices; PRAGMA query_only=ON');
+  const out=[];
+  t.mock.method(console,'log',value=>out.push(JSON.parse(value)));
+  assert.equal(await api.main(['notices','--burst'],db),0);
+  const [legacy]=out[0];
+  assert.equal(legacy.legacy,true);
+  assert.equal(legacy.mine,true);
+  assert.deepEqual(legacy.candidates.map(c=>c.path),['Assets/Input.cs']);
+  assert.equal(legacy.sites[0].offset,undefined);
+  await assert.rejects(api.main(['notices','--burst','wrong'],db),/scope/);
+});
+
 for(const sample of ['current','clean','partial','wrong-pid','wrong-root','unrelated'])
 test('an up-to-date C# result does not certify Burst, '+sample,async t=>{
   const {db,api,runtime,root,create}=fixture(t);

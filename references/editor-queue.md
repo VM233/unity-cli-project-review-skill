@@ -699,6 +699,9 @@ node $queue submit verify client --retry-cases $ticket script $review.entry $fre
 
 C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复稳定、实际派工前按所占端检查当前加载域。仅读取项目 `Logs/Editor.log` 或 `Logs/EditorCli.log`，从开头 512 KiB 核对进程，从末尾 16 MiB 内最近一次程序集重载核对完成标志和项目 Pipeline 路径。只有唯一匹配时才采用。本人详细回执的 `burst` 按端给出阶段、计数及最先出现的至多 8 个不同诊断位置，含错误码、可识别的方法、字段、类型和日志字节偏移。
 
+- `after-compile` 在 C# 编译通过、原实例恢复稳定后检查当前域。普通编译和独占编辑的编译收尾遇到明确错误时返回 `failed`。迁移在恢复借用的监听前检查，遇到明确错误时原票回到 `held`，本轮后继验证作废。核对所有端的 `burst` 和登记，再用原票修复、`finish <id> compile`。检查点的诊断只给持票人。已修复的源码仍需正式编译，重试会清除原票上一轮的诊断。
+- `notices --burst [scope]` 只读查看各端最近一次报告的错误和当前文件登记。按方法所属类型及字段所属类型匹配同名 C# 文件，`candidates` 只是可能的联系人。本人可在 `status`、`wait`、`files check` 的 `burstNotices` 查阅，登记人的 `files watch` 和 `reviews watch --mine` 遇到新增匹配会提示 `burst-compile`。有效期最多 24 小时，后续可靠的加载域检查、历史清理或登记变化会更新提示。旧回执 `legacy=true` 仅供排查。
+- `before-compile` 只拒绝已知重复的失败。前次测试完成编译、在派工前被 Burst 拦下后，下一票若有相同的占用范围、编译范围和项目输入摘要，且重新读到原实例、原日志、同一加载域仍有明确错误，则直接失败，`confirmedBy` 指向前一张验证票的序号。入口、前置产物和保护清单照常检查。换版、换域或证据不足时照常编译。独立编译、写票和修复重试不走这条捷径。
 - `before-test` 命中明确的 Burst 编译错误时保留 C# 结果，票为 `failed`，脚本保持 `not-armed`。较早加载域的错误不沿用。缺少可靠日志时标为 `unavailable`，不据此判定 Burst 通过或失败。
 - 已绑定日志时，通用 CLI 客户端在发起新 Play 前检查增量。一个 Play 内连续跑多项的 Node 脚本，在上一项原生任务已终结、下一项开始前调用 `editorQueue.testBoundary()`，放在单项捕获之外。遇到 `burst_compile_error` 退出余下用例，仍在 `finally` 按原票收尾。不要将检查放在轮询、退出或恢复操作里。未接入该调用的脚本在同一次 Play 内不会自动逐项中止。
 - 队列在提前归还该端或整票恢复时独立核对 `during-test` 区间，每端最多 64 MiB。命中错误或已绑定的证据轮转、截断、超限时，脚本即使返回零也不能通过。版本漂移和原生结果不明仍分别保留 `stale` 和 `review`。没有观察到日志错误不能替代实际运行验收。
