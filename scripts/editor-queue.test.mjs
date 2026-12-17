@@ -8770,6 +8770,84 @@ const waitLine='[ForcedWait] Example.Prepare waited for capture admission (initi
   'elapsedMs=207.8686, ticks=2078686, frequency=10000000, request=7, detail=12, resource=0, thread=1';
 const waitSpec={kind:'script',mask:1,test:true,watch:{project:'[ForcedWait]'},args:['run-'+'3'.repeat(32),'tag','one','two']};
 
+const joinedWait=ms=>'[ForcedWait] Group worker 0 completing preparation range waited for unsignalled wait handle, '+
+  'elapsedMs='+ms+', ticks='+Math.round(ms*10000)+', frequency=10000000, request=2, detail=6, resource=42, thread=22643';
+
+test('named capture preserves every complete owner wait, distinct from script failure and Burst outcome',async t=>{
+  const {db,api,root,runtime,create}=fixture(t,true,{actions:{capture:{file:'Capture.mjs',test:true}}});
+  const id=create('capture'),first=joinedWait(201.4372),last=joinedWait(218.9909);
+  const before=burstHeader+domainLog(root)+joinedWait(345)+'\n[Forced';
+  const log=editorLog(t,'Editor.log',before);
+  const skip=joinedWait(306).slice(7)+'\r\nprefix '+waitLine+'\n'+last+' private-text\n';
+  runtime.execute=async(_,ticket,proof,child,budget)=>{
+    log.append(skip+first+'\r\n');
+    api.testBoundary(JSON.stringify(budget.guard));
+    assert.equal(api.info(db,db.read(id)).editorWaits,undefined);
+    log.append('2026-02-09T10:15:00Z '+last+'\n'+joinedWait(299));
+    return {code:1,errors:'Error: '+first+'\r\n    at capture (private-text)\r\n'};
+  };
+  await api.work(db,id,token,{kind:'capture',test:true,mask:3},runtime);
+  const row=db.read(id),view=api.info(db,row);
+  assert.equal(row.state,'failed');
+  assert.equal(row.reason,'');
+  assert.match(view.reason,/^Script error \[ForcedWait\] Group worker 0 .*201.4372/);
+  assert.equal(view.scriptWait.source,'stderr-tail');
+  assert.equal(view.scriptWait.side,undefined);
+  assert.equal(view.scriptWait.thread,'22643');
+  assert.equal(view.testMemory.admitted.at,row.started);
+  assert.ok(view.testMemory.armed.at<=view.testMemory.scriptExit.at);
+  assert.equal(view.testMemory.released.at,row.finished);
+  assert.equal(view.testMemory.nextAdmission,undefined);
+  assert.equal(view.burst.find(r=>r.side==='left').state,'clear');
+  assert.equal(view.editorWaits.length,1);
+  const [report]=view.editorWaits;
+  assert.equal(report.side,'left');
+  assert.equal(report.file,'Editor.log');
+  assert.equal(report.count,2);
+  assert.equal(report.maxElapsedMs,218.9909);
+  assert.equal(report.samples[0].offset,Buffer.byteLength(before+skip));
+  assert.deepEqual(report.samples.map(w=>[w.elapsedMs,w.request,w.detail,w.thread]),[
+    [201.4372,'2','6','22643'],[218.9909,'2','6','22643']]);
+  assert.doesNotMatch(JSON.stringify(view),/private-text/);
+  for(const other of [api.info(db,{...row,owner:'other'}),api.info(db,row,false)]){
+    assert.equal(other.editorWaits,undefined);
+    assert.equal(other.testMemory,undefined);
+    assert.equal(other.scriptWait,undefined);
+    assert.doesNotMatch(JSON.stringify(other),/22643|Group worker/);
+  }
+  const stack='\n    at run (private-text)\n';
+  for(const text of ['quoted Error: '+first+stack,'Error: '+first,'Error: '+last+' private-text'+stack,
+    'Error: '+first+stack+'Error: '+last+stack,'Error: '+first.replace('Group worker','private/path worker')+stack,
+    'Error: '+first+stack+' '.repeat(32768)]){
+    db.sql('UPDATE jobs SET errors=? WHERE id=?').run(text,id);
+    assert.equal(api.info(db,row).scriptWait,undefined);
+  }
+  db.sql("DELETE FROM queue_memory WHERE phase IN ('armed','released')").run();
+  assert.equal(api.info(db,row).testMemory.armed,null);
+  db.db.exec('DROP TABLE queue_memory; PRAGMA query_only=ON');
+  assert.equal(api.info(db,row).testMemory,undefined);
+});
+
+test('wait detail stays bounded across workers and keeps the maximum after the preview',async t=>{
+  const {db,api,root,runtime,create}=fixture(t),id=create('script');
+  const log=editorLog(t,'EditorCli.log',burstHeader+domainLog(root));
+  runtime.execute=async()=>{
+    log.append('x'.repeat(65530)+'\n'+waitLine+'\n'+Array.from({length:32},(_,i)=>joinedWait(201+i)+'\n').join('')+burstLine);
+    return {code:0};
+  };
+  await api.work(db,id,token,{kind:'script',test:true,mask:1},runtime);
+  const view=api.info(db,db.read(id));
+  assert.equal(view.state,'failed');
+  assert.match(view.reason,/Burst BC1063/);
+  assert.equal(view.scriptWait,undefined);
+  const [report]=view.editorWaits;
+  assert.equal(report.samples.length,8);
+  assert.equal(report.samples[0].thread,'1');
+  assert.equal(report.count,33);
+  assert.equal(report.maxElapsedMs,232);
+  assert.equal(view.burst[0].waits,undefined);
+});
+
 test('script wait survives stderr truncation, log gap and a later cleanup exception without changing the verdict',async t=>{
   const {db,api,runtime}=fixture(t),spec=waitSpec;
   const id=db.create({...spec,token,version:null});
@@ -8891,6 +8969,8 @@ test('marker watch binds only the current Editor log: '+mode,async t=>{
   const view=api.info(db,db.read(id)),[proof]=view.evidence;
   const unbound=['ambiguous','wrong pid','wrong project','wrong argument','unproven'].includes(mode);
   const clear=['clean','partial'].includes(mode);
+  if(unbound||clear||['silent','rotation','long session'].includes(mode))assert.equal(view.editorWaits,undefined);
+  else assert.equal(view.editorWaits[0].count,1);
   assert.equal(proof.file,unbound?null:name);
   assert.equal(proof.state,clear?'clear':unbound||['silent','rotation'].includes(mode)?'incomplete':'observed');
   assert.equal(view.state,clear?'succeeded':'failed',view.reason);
@@ -8904,7 +8984,7 @@ test('marker watch binds only the current Editor log: '+mode,async t=>{
 });
 
 for(const wait of [true,false])test('early release seals the CLI log watch at handoff: '+wait,async t=>{
-  const {db,runtime,id,projects,release,run}=pairedTail(t,{right:'[ForcedWait]'});
+  const {db,runtime,id,projects,release,run,api}=pairedTail(t,{right:'[ForcedWait]'});
   const log=editorLog(t,'EditorCli.log',burstHeader.replace('Upm-4','Upm-5')+domainLog(projects.right));
   runtime.execute=async(_spec,_id,_proof,child)=>{
     child(process.pid);
@@ -8918,6 +8998,9 @@ for(const wait of [true,false])test('early release seals the CLI log watch at ha
   assert.equal(evidence.length,1);
   assert.equal(evidence[0].file,'EditorCli.log');
   assert.equal(evidence[0].matches,wait?1:0);
+  const captured=api.info(db,db.read(id)).editorWaits;
+  assert.equal(captured?.[0].count,wait?1:undefined);
+  if(wait)assert.equal(captured[0].side,'right');
   assert.equal(db.read(id).state,wait?'failed':'succeeded',db.read(id).reason);
 });
 

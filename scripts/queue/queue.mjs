@@ -29,7 +29,7 @@ import {startEvidence,finishEvidence,scriptWaitMonitor,scriptWaitDiagnostic} fro
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {inputTrace,inputChanges,beforeTestChanges} from './test-inputs.mjs';
 import {caseEvidence,waitReportStage,caseWaitSource,caseWaitReport} from './case-stack.mjs';
-import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems,caseDetails} from './case-retry.mjs';
+import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems,caseDetails,testMemory} from './case-retry.mjs';
 import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,requestedListener,caseListener,warnRisks} from './test-notices.mjs';
 import {editorPreflight,burstSince,burstMessage,testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
@@ -502,6 +502,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     // single-ticket view needs a separate, anonymous blocker projection.
     const blockingCompilation=details&&['running','finishing'].includes(blocking?.state)?
       compilerActivity(blocking.seq,db.compilers(blocking.id,false)):undefined;
+    // Same bounded read, independent diagnostics. A clean Burst verdict
+    // says nothing about runtime waits. Both details stay owner-only.
+    const burst=details&&row.owner===owner?db.burst(row.id):undefined;
+    const editorWaits=burst?.filter(r=>r.waits).map(({side,file,waits})=>({side,file,...waits}));
     const diagnostic=testDiagnostics(db,row,roots,ownTest,!!entry);
     if(ownTest)scriptWaitDiagnostic(db,row,entry,report,diagnostic);
     if(blocking&&(row.state==='waiting'&&!window||row.state==='queued'&&!row.reason)){
@@ -567,7 +571,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       repeatedExceptions:entry?exceptions(db,row.id):undefined,
       errorPreview:details?errorPreview(row,compilers,row.requested==='final'&&row.mask===3&&!exclusiveListener):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
-      burst:details&&row.owner===owner?db.burst(row.id):undefined,
+      burst:burst?.map(({waits,...result})=>result),editorWaits:editorWaits?.length?editorWaits:undefined,
+      testMemory:entry&&(terminal(row.state)||row.state==='review')?testMemory(db,row.id):undefined,
       restoration:entry?.restoration,
       initialEditors:entry?.initialEditors,startupNotices:confirmedStartups(entry?.startupNotices)??prior,
       loaded:window?.loaded??null,pendingSources:window?.pending===1?true:row.finished?false:null,

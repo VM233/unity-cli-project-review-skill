@@ -1541,7 +1541,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         .run(plan?JSON.stringify(plan):null,id,digest(token),process.pid);
       if(!result.changes)throw Error('Lost test before dispatch.');
       if(entry)this.sql('INSERT INTO test_entries VALUES(?,?)').run(id,JSON.stringify(entry));
-      if(entry?.casePlan)this.sampleMemory(id,'armed');
+      if(entry)this.sampleMemory(id,'armed');
     }
     testReport(id,internal=false){
       const row=this.sql('SELECT script_code,evidence,plan,released FROM test_reports WHERE id=?').get(id);
@@ -1913,7 +1913,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
         advanceAdmissions(this,current,state,end);
         this.sql(`UPDATE jobs SET state=?,reason=?,code=?,finished=?,output=?,errors=? WHERE id=?`)
           .run(state,reason.slice(0,1200),code,end,(output??'').slice(-65536),(errors??'').slice(-32768),id);
-        if(end&&current.state==='running'&&current.kind==='script'&&
+        // Named test actions also report their script exit. Never infer a
+        // release time for an interrupted runner or manual review.
+        if(end&&current.state==='running'&&
            this.sql("SELECT 1 FROM queue_memory WHERE id=? AND phase='scriptExit'").get(id))this.sampleMemory(id,'released',end);
         if(current.state==='review')endReviewWait(this,id);
         if(state==='review')this.sql('INSERT OR REPLACE INTO review_events(id,entered) VALUES(?,?)').run(id,Date.now());

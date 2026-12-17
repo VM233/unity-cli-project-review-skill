@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import {startupTrace} from './test-context.mjs';
 import {exceptionReader,exceptionMessage} from './repeated-exceptions.mjs';
 import path from 'node:path';
-import {boundary,withLog,readLogDelta,startEvidence} from './test-evidence.mjs';
+import {boundary,withLog,readLogDelta,startEvidence,forcedWait} from './test-evidence.mjs';
 
 const limit=16*1024*1024,chunk=128*1024;
 const begin='Begin MonoManager ReloadAssembly';
@@ -36,13 +36,13 @@ function logArguments(header,root,name){
   return {explicit:project&&log};
 }
 
-function latestDomain(root,side,pid,name,matches){
+function latestDomain(root,side,pid,name,matches,marker){
   return withLog(root,name,(fd,end,identity)=>{
     const header=bytes(fd,0,Math.min(end,512*1024));
     const info=/^##utp:\{"type":"ProjectInfo",[^\r\n]{0,256}?"processId":(\d+),/m.exec(header);
     const upm=/^\[Package Manager\] Connected to IPC stream "Upm-(\d+)"/m.exec(header);
     if(!(info||upm)||info&&+info[1]!==pid||upm&&+upm[1]!==pid)return;
-    if(matches)matches.push({name,identity,offset:end,...boundary(fd,end),...logArguments(header,root,name)});
+    matches.push({name,identity,...logArguments(header,root,name),...(marker?{offset:end,...boundary(fd,end)}:{})});
     const lower=Math.max(0,end-limit);
     for(let at=end;at>lower;){
       const start=Math.max(lower,at-chunk);
@@ -73,12 +73,24 @@ export function burstSite(line){
 function inspect(root,start,stage,onStartup){
   const {side,name}=start;
   const trace=onStartup&&startupTrace(root,side,start.observedAt??start.offset);
-  let count=0,began=false,completed=false,project=false;
+  let count=0,began=false,completed=false,project=false,waits;
+  // Only the final owner read (or an early release) observes waits. Never
+  // copy a replayed partial line from the Burst cursor into this interval.
+  const waitFrom=onStartup&&stage==='during-test'?start.waitFrom:undefined;
   const sites=[];
   const descriptor=Buffer.from(path.join(root,'Library','Pipeline','.unity-pipeline-port')).toString('latin1');
-  const delta=readLogDelta(root,start,(message,offset)=>{
+  const delta=readLogDelta(root,start,(message,offset,_raw,complete)=>{
     const line=message.trimEnd();
     trace?.line(line,offset);
+    if(waitFrom!==undefined&&offset>=waitFrom&&complete&&line.startsWith('[ForcedWait] ')){
+      const event=forcedWait(line,true);
+      if(event){
+        waits??={count:0,maxElapsedMs:0,samples:[]};
+        waits.count++;
+        waits.maxElapsedMs=Math.max(waits.maxElapsedMs,event.elapsedMs);
+        if(waits.samples.length<8)waits.samples.push({offset,...event});
+      }
+    }
     if(line===begin){
       if(stage==='before-test'){sites.length=0;count=0;}
       began=true;completed=false;project=false;
@@ -96,15 +108,15 @@ function inspect(root,start,stage,onStartup){
   if(delta.state!=='clear'&&delta.reason!=='No new Editor log bytes.')
     return {side,file:name,stage,state:'incomplete',reason:delta.reason};
   if(trace?.result()&&delta.state==='clear')onStartup(trace.result());
-  return {side,file:name,stage,state:count?'observed':'clear',count,sites};
+  return {side,file:name,stage,state:count?'observed':'clear',count,sites,...(waits?{waits}:{})};
 }
 
 export function editorPreflight(root,{side,pid},marker){
   if(!Number.isSafeInteger(pid)||pid<1)return {};
-  const candidates=[],matches=marker?[]:undefined;
+  const candidates=[],matches=[];
   for(const name of ['Editor.log','EditorCli.log']){
     try{
-      const initial=latestDomain(root,side,pid,name,matches);
+      const initial=latestDomain(root,side,pid,name,matches,marker);
       if(!initial)continue;
       // Start the incremental read before the preflight ends. There is
       // no unobserved gap if a lazy compile logs another error now.
@@ -125,10 +137,11 @@ export function editorPreflight(root,{side,pid},marker){
   // A watch needs an unambiguous process and project. A long session can
   // outgrow the domain scan, but its explicit launch arguments still bind
   // the log. Such a header alone never certifies a clean Burst domain.
-  const match=matches?.length===1?matches[0]:undefined;
+  const match=matches.length===1?matches[0]:undefined;
   const domain=match&&burst?.cursor.name===match.name&&burst.cursor.identity===match.identity;
   const binding=match&&!match.conflict&&(domain||match.explicit)?match:undefined;
-  return {burst,binding};
+  if(domain&&binding)burst.cursor.waitFrom=burst.cursor.observedAt;
+  return {burst,binding:marker?binding:undefined};
 }
 
 export function burstSince(root,cursor,onStartup){

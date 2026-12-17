@@ -252,17 +252,24 @@ function ticketTiming(row,cases,retained,scopeName){
 
 // Report actual sample points only. The next retained Editor grant can
 // be an earlier waiter, and a released peer may already be doing other work.
+const toMiB=bytes=>bytes==null?null:Math.floor(bytes/MiB);
+const point=s=>s?{at:s.observed,availableMiB:toMiB(s.available)}:null;
 function caseMemory(db,id,cases,scopeName){
-  const mib=bytes=>bytes==null?null:Math.floor(bytes/MiB);
-  const point=s=>s?{at:s.observed,availableMiB:mib(s.available)}:null;
   const sampled=cases.filter(c=>c.available!=null),rss=cases.flatMap(c=>c.rss==null?[]:[c.rss]);
   const result={caseSamples:sampled.length,belowMiB:minimumFree/MiB,
     lowSamples:sampled.filter(c=>c.available<minimumFree).length,
-    minimumCaseMiB:sampled.length?mib(Math.min(...sampled.map(c=>c.available))):null,
-    peakRunnerRssMiB:rss.length?mib(Math.max(...rss)):null,lastCase:point(cases.at(-1))};
-  if(!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='queue_memory'").get())return result;
+    minimumCaseMiB:sampled.length?toMiB(Math.min(...sampled.map(c=>c.available))):null,
+    peakRunnerRssMiB:rss.length?toMiB(Math.max(...rss)):null,lastCase:point(cases.at(-1))};
+  return {...result,...testMemory(db,id,scopeName)};
+}
+
+export function testMemory(db,id,scopeName){
+  if(!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='queue_memory'").get())return;
+  const result={};
   const points=new Map(db.sql('SELECT rowid,* FROM queue_memory WHERE id=?').all(id).map(p=>[p.phase,p]));
+  if(!points.size)return;
   for(const phase of ['admitted','armed','scriptExit','released'])result[phase]=point(points.get(phase));
+  if(!scopeName)return result;
   const end=points.get('released');
   if(end){
     const next=db.sql(`SELECT j.seq,j.kind,j.created,m.mask,m.observed,m.available

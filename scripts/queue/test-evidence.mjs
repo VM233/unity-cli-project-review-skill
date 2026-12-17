@@ -51,10 +51,10 @@ export function readLogDelta(root,start,onLine,limit=64*1024*1024,headBytes=192)
       // Bound each line independently of the total delta. Ignore a line
       // already in progress at admission and matches inside stack traces.
       let position=offset,lineOffset=offset,head='',skip=partial;
-      const line=()=>{
+      const line=(terminated=true)=>{
         // Keep indentation for hierarchical summaries after the optional timestamp.
         const body=head.replace(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.\dZ:+-]*\s/,'');
-        if(!skip)onLine(body.trimStart(),lineOffset,body);
+        if(!skip)onLine(body.trimStart(),lineOffset,body,terminated&&head.length<headBytes);
         head='';skip=false;
       };
       while(position<end){
@@ -69,7 +69,7 @@ export function readLogDelta(root,start,onLine,limit=64*1024*1024,headBytes=192)
         }
         position+=n;
       }
-      if(head)line();
+      if(head)line(false);
       if(fs.fstatSync(fd).size<end||boundary(fd,offset).hash!==hash)
         return incomplete('Editor log changed during readback.');
       return {side,marker,state:'clear',offset,end};
@@ -89,8 +89,10 @@ export function finishEvidence(root,start){
 // Same grammar as the case rollup. An unstructured script needs an entire
 // matching line: a quoted log fragment in a warning is not a case failure.
 export function forcedWait(error,whole=false){
-  const hit=/\[ForcedWait\] ([a-zA-Z_][\w.+<>/-]{0,159})(?: \([\w. -]{1,96}:\d{1,8}\))? waited for ([\w -]{1,100})(?: \((?:initially [\w -]{1,160}|mixed initial owners; detail is the [A-Za-z_][\w.]{0,95} bit mask)\))?, elapsedMs=(\d{1,12}(?:\.\d{1,9})?), ticks=\d+, frequency=\d+, request=(-?\d+), detail=(-?\d+), resource=(-?\d+), thread=(\d+)/.exec(error.slice(0,4096));
+  const hit=/\[ForcedWait\] ([a-zA-Z_][\w.+<>/ -]{0,159}?)(?: \([\w. -]{1,96}:\d{1,8}\))? waited for ([\w -]{1,100})(?: \((?:initially [\w -]{1,160}|mixed initial owners; detail is the [A-Za-z_][\w.]{0,95} bit mask)\))?, elapsedMs=(\d{1,12}(?:\.\d{1,9})?), ticks=\d+, frequency=\d+, request=(-?\d+), detail=(-?\d+), resource=(-?\d+), thread=(\d+)/.exec(error.slice(0,4096));
   if(!hit||whole&&(hit[0]!==error||hit.slice(4).some(n=>n.length>21)))return;
+  // A worker site may include a team name, ordinal and activity.
+  if(hit[1].includes(' ')&&(!/^[\w.+<>-]+(?: [\w.+<>-]+)*$/.test(hit[1])||hit[1].includes(' waited for ')))return;
   // Keep only stable fields. The initial owners say nothing about how
   // long each reader held a resource or when the consumer next ran.
   const mixed=hit[0].includes(' (mixed initial owners;');
@@ -162,9 +164,24 @@ function retainedWait(db,id,evidence){
   if(found)return {...found.wait,source:'stderr-tail'};
 }
 
+// A standalone Node action can throw the native marker directly, without
+// an individual case key. A retained exception is not proof of which side
+// logged it or how many waits occurred during the run.
+function thrownWait(db,id){
+  const errors=db.result(id)?.errors;
+  if(!errors?.includes('Error: [ForcedWait] '))return;
+  const tail=errors.split(/\r?\n/);
+  if(errors.length>=32768)tail.shift();
+  const index=tail.findIndex(line=>line.startsWith('Error: [ForcedWait] '));
+  if(index<0||!/^ {4}at \S/.test(tail[index+1]??'')||tail.slice(index+1).some(line=>line.startsWith('Error: ')))return;
+  const wait=forcedWait(tail[index].slice(7),true);
+  if(wait)return {...wait,source:'stderr-tail'};
+}
+
 export function scriptWaitDiagnostic(db,row,entry,report,diagnostic){
   if(!entry||entry.casePlan||row.state!=='failed'||!report.scriptExitCode||report.scriptExitCode===75)return;
-  const wait=entry.firstScriptWait??retainedWait(db,row.id,report.evidence);
+  const wait=entry.firstScriptWait??retainedWait(db,row.id,report.evidence)??
+    (!diagnostic.reason&&thrownWait(db,row.id));
   if(!wait)return;
   const {side,key,stage,site,operation,elapsedMs,request,detail,resource,thread,source}=wait;
   const label=source==='stderr-tail'?'Retained':'First';
@@ -172,7 +189,8 @@ export function scriptWaitDiagnostic(db,row,entry,report,diagnostic){
   const other=gap?.reason?diagnostic.reason?.replace(side+' '+gap.marker+' '+gap.reason,
     side+' '+(gap.file===null?'log':gap.file??'Editor.log')+' check incomplete. '+gap.reason):diagnostic.reason;
   diagnostic.scriptWait=wait;
-  diagnostic.reason=label+' script [ForcedWait] '+side+' '+key+(stage?' / '+stage:'')+' '+site+
+  const origin=side?label+' script [ForcedWait] '+side+' '+key+(stage?' / '+stage:''):'Script error [ForcedWait]';
+  diagnostic.reason=origin+' '+site+
     ' waited for '+operation+', elapsedMs='+elapsedMs+', request='+request+', detail='+detail+
     ', resource='+resource+', thread='+thread+'.'+(other?' '+other:'');
 }
