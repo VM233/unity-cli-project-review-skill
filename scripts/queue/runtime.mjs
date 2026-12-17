@@ -7,7 +7,7 @@ import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createUnityCliClient,UnityCliError} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
-import {MiB,availableBytes,minimumFree,recoveredFree,waitForHeadroom,memoryReason} from './compile-budget.mjs';
+import {MiB,availableBytes,minimumFree,recoveredFree,waitForHeadroom,memoryReason,reloadReason} from './compile-budget.mjs';
 import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait} from './compiler-timing.mjs';
 import {listenerIssue,outsidePlay,idlePlay,patchAdvice} from './listener.mjs';
 import {alive} from './store.mjs';
@@ -773,9 +773,9 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(requireManual||manual(target)){
         const failure=await prepareBaseline();
         if(failure)return failure;
+        if(prior)sampled=now();
       }
       if(gate){
-        sampled=now();
         report('waiting',null,'Waiting for compiler admission after early preflight.');
         const admitted=await gate;
         if(prior)preflightTiming={overlapMs:Math.max(0,Math.min(sampled,admitted)-started),expired:false};
@@ -793,7 +793,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           await waitForHeadroom(lane(peer.settled.promise),recovered);
           free=freeNow();
         }
-        let overlap=false;
+        let overlap=false,reloadWait;
         for(;;){
           let waited=false;
           if(peer&&!peer.done&&(first||reason)){
@@ -814,13 +814,25 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
             }
           }
           if(first&&unknown()||peer?.done&&peer.issue)return skip(side);
-          // Headroom can drop again after three good samples. Check age
-          // after the last wait, then reapply the launch guard to any reread.
-          // Only one additional wait is possible, for the peer to settle.
-          if(!preflightTiming||preflightTiming.expired&&!waited)break;
+          // A drained compiler can still be replacing assemblies. Share
+          // only the existing pre-probe pause, never a status response.
+          const retry=side===retryPeer&&prior?.manual===true&&validPid(expectedPid);
+          if(peer?.reloading&&!retry&&free<(reloadWait?recoveredFree:minimumFree)){
+            const from=now();
+            report('waiting',null,reloadReason+' '+mib(free)+' MiB available. Waiting for '+peer.side+
+              ' to start probing or 5 GiB across three 2-second samples.');
+            await waitForHeadroom(peer.reloading,recovered);
+            free=freeNow();
+            minimum=Math.min(minimum,free);
+            reloadWait={ms:(reloadWait?.ms??0)+Math.max(0,now()-from),end:peer.reloading?'headroom':'probe'};
+            if(peer.reloading&&free<recoveredFree)continue;
+            waited=true;
+          }
+          // A dip during a baseline reread must meet the same guard.
+          if(!prior||!waited&&(!preflightTiming||preflightTiming.expired))break;
           const age=now()-sampled;
           if(age>=0&&age<=5000)break;
-          preflightTiming.expired=true;
+          if(preflightTiming)preflightTiming.expired=true;
           report('preparing',null,'Refreshing the early manual baseline before dispatch.');
           const failure=await prepareBaseline(true);
           if(failure)return failure;
@@ -829,6 +841,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         }
         admission={mode:!peer?'first':peer.done||overlap?'serial':reason?'recovered':'parallel',
           ...(overlap?{duringPeerConfirmation:true}:{}),
+          ...(reloadWait?{reloadWait}:{}),
           ...(preflightTiming?{preflight:preflightTiming}:{}),
           peer:peer?.side,reason:reason||undefined,availableMiB:mib(initial),minimumMiB:mib(Math.min(minimum,free)),
           ...(peer?{dispatchMiB:mib(free),samples}:{}),sinceAdmissionMs:Math.max(0,now()-admittedAt)};
@@ -890,13 +903,17 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         if(observed.reason)throw Error(side+' '+observed.reason);
         return observed;
       }:undefined;
-      onCompiled?.(side,{record:trace.inspect,domain,statusResult:trace.statusResult,recheck:trace.recheck,watchMemory:trace.watchMemory,
+      const pause=onCompiled?.(side,{record:trace.inspect,domain,statusResult:trace.statusResult,recheck:trace.recheck,watchMemory:trace.watchMemory,
         observedReload:trace.observedReload,
         upToDate:passed&&validPid(expectedPid)&&data.status==='up_to_date'&&data.compilationFailed!==true,
         confirmedEditor:passed&&validPid(expectedPid)&&confirmedEditor?.pid===expectedPid&&
           confirmedEditor.side===side&&confirmedEditor.playing===false?confirmedEditor:undefined,
         reloadDeadline:domain?trace.reloadDeadline:undefined,
         pipelineStopped:passed&&!postReload&&data.status==='completed'?trace.pipelineStopped:undefined});
+      if(run===firstLaunch&&pause&&domain&&prior.manual===true&&validPid(expectedPid)){
+        run.reloading=pause;
+        pause.then(()=>{run.reloading=null;});
+      }
       return {side,reply,postReload};
     }
     async function attempt(root,first){

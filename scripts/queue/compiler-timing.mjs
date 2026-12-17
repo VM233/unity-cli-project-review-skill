@@ -65,6 +65,7 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     admission?'launch='+admission.mode+' initial='+admission.availableMiB+'MiB'+
       (admission.peer?' dispatch='+admission.dispatchMiB+'MiB':'')+
       (admission.duringPeerConfirmation?' during-peer-confirmation':'')+
+      (admission.reloadWait?' reload-wait='+seconds(admission.reloadWait.ms)+'/'+admission.reloadWait.end:'')+
       (admission.preflight?' preflight-overlap='+seconds(admission.preflight.overlapMs)+
         (admission.preflight.expired?' baseline-refreshed':''):'')+
       (admission.sinceAdmissionMs!=null?' to-launch='+seconds(admission.sinceAdmissionMs):''):'',
@@ -115,14 +116,19 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
     waiting.delete(side);
     const session=openStatus?.(observer);
     const stop=observer.watchMemory?.();
-    const task=poll(side,observer,session).finally(()=>{
+    const initial={};
+    const task=poll(side,observer,session,initial).finally(()=>{
+      initial.pause?.resolve();
       stop?.();
       session?.close();
     }).catch(error=>{failure??=error;});
     active.add(task);
     task.then(()=>active.delete(task));
+    // Only a reload already holding the first probe can reserve headroom.
+    // Never expose a pending status response as a compiler dependency.
+    return initial.pause?.promise;
   }
-  async function poll(side,observer,session){
+  async function poll(side,observer,session,initial){
     const {record,domain,confirmedEditor}=observer;
     // A peer which hasn't started its final read yet will necessarily
     // trigger a later joint check. The new-domain proof can settle this
@@ -145,6 +151,7 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
       }
       const hold=at<until&&observer.pipelineStopped?.();
       if(hold){
+        initial.pause??=Promise.withResolvers();
         if(paused!==hold){
           paused=hold;
           record?.(hold);
@@ -155,6 +162,7 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
         continue;
       }
       paused=false;
+      initial.pause?.resolve();
       record?.('status');
       const began=++order;
       function refreshPeers(){

@@ -883,7 +883,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       function onCompiled(side,observer){
         checks??=checkEditors('Waiting after compilation. ');
-        checks.start(side,spec.kind==='migration'?observer:{...observer,reloadDeadline:undefined});
+        return checks.start(side,spec.kind==='migration'?observer:{...observer,reloadDeadline:undefined});
       }
       // Freeze each side's public comparison before its first failure
       // replaces the bulletin. Later passes must not compare with themselves.

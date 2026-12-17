@@ -4854,6 +4854,80 @@ test('a suspended first preflight does not delay the ready peer and cannot start
   assert.deepEqual(launched,['right','left']);
 });
 
+// A successful CLI can leave the first Editor updating assemblies. Hold
+// both the reload and then its first status reply independently.
+for(const mode of ['resume','recovery','dip','baseline lost','quiet','no signal','failed','retry peer'])
+test('low-memory paired reload admission: '+mode,async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  const {api,db,id,next,runtime,projects,run}=harness(t);
+  const log=editorLog(t,'EditorCli.log','previous\n');
+  const reload=Promise.withResolvers(),status=Promise.withResolvers(),calls=[];
+  const reads=[0,0],held=['resume','recovery','dip','baseline lost','quiet'].includes(mode);
+  let now=1000,free=2342*MiB,probes=0,firstPausedAt,launchedAt;
+  const editors=[{...ready,side:'left',pid:process.pid},{...ready,side:'right',pid:5}];
+  runtime.now=()=>now;
+  runtime.pause=async ms=>{firstPausedAt??=now;await reload.promise;now+=ms;};
+  runtime.inspectEditors=async(mask,observe)=>{
+    if(observe&&mask===1){probes++;await status.promise;}
+    return editors.filter((_,i)=>mask&(1<<i));
+  };
+  runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,manual:()=>true,
+    resources:{...enough,get free(){return free;}},retryPeer:mode==='retry peer'?'right':undefined,
+    readRefresh:async mask=>{
+      const n=++reads[mask-1];
+      if(mode==='baseline lost'&&mask===2&&n>1)throw Error('Lost baseline');
+      return [{...state,side:mask===1?'left':'right',domains:n,compilations:n+1}];
+    },
+    launch(_,args){
+      const left=args.includes(projects.left);
+      calls.push(left?'left':'right');
+      if(!left)launchedAt=now;
+      if(left&&mode!=='no signal')log.append('[11/12  0s] CopyFiles Library/ScriptAssemblies/Example.dll\n'+
+        '*** Tundra build success (140.51 seconds), 2 items updated, 12 evaluated\n');
+      return fakeProcess(left?100:101,left&&mode==='failed'?bad:
+        {...good,data:{...good.data,status:left?'completed':'up_to_date'}});
+    }});
+  const work=run();
+  try{
+    await flush();
+    assert.deepEqual(calls,held?['left']:['left','right']);
+    assert.equal(db.claim(next,token),false);
+    if(held){
+      assert.equal(probes,0);
+      assert.equal(api.info(db,db.read(next)).blockingCompilation.steps.find(s=>s.side==='right').waitingFor,'memory-or-reload');
+      assert.equal(db.compilers(id)[1].pid,null);
+    }
+    if(mode==='recovery'||mode==='dip'){
+      free=recoveredFree;
+      now+=4000;t.mock.timers.tick(4000);await flush();
+      assert.deepEqual(calls,['left']);
+      now+=2000;t.mock.timers.tick(2000);
+      if(mode==='dip')free=512*MiB;
+      await flush();
+      assert.deepEqual(calls,mode==='dip'?['left']:['left','right']);
+      assert.equal(probes,0);
+    }
+    if(mode!=='quiet')log.append('Domain Reload Profiling: 25000ms\n');
+    now+=mode==='quiet'?40000:12000;
+    reload.resolve();await flush();
+    assert.equal(probes,1);
+    assert.deepEqual(calls,mode==='baseline lost'?['left']:['left','right']);
+    assert.equal(db.claim(next,token),false);
+    if(mode!=='baseline lost'){
+      const admission=db.compilers(id)[1].timing.admission;
+      if(held){
+        assert.equal(reads[1],2);
+        assert.equal(admission.reloadWait.ms,launchedAt-firstPausedAt);
+        if(mode==='recovery')assert.equal(admission.reloadWait.ms,6000);
+        assert.equal(admission.reloadWait.end,mode==='recovery'?'headroom':'probe');
+        assert.match(compilerDurations({admission}),/reload-wait=/);
+      }else assert.equal(admission.reloadWait,undefined);
+    }
+  }finally{now+=200000;reload.resolve();status.resolve();await work;}
+  assert.equal(db.read(id).state,mode==='baseline lost'?'review':mode==='failed'?'failed':'succeeded',db.read(id).reason);
+  assert.equal(db.claim(next,token),mode!=='baseline lost');
+});
+
 test('a resource dip between sampling and actual dispatch preserves serialization',async t=>{
   t.mock.timers.enable({apis:['setInterval']});
   let reads=0;

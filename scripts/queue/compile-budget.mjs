@@ -4,6 +4,7 @@ export const MiB=1024**2;
 export const minimumFree=4096*MiB;
 export const recoveredFree=minimumFree+1024*MiB;
 export const memoryReason='Less than 4 GiB available. Recheck for 5 GiB across three 2-second samples.';
+export const reloadReason='Low memory during domain reload.';
 export const availableBytes=()=>Math.min(os.freemem(),process.availableMemory());
 
 // Live display only. Never turn a historical admission reason or a low
@@ -16,7 +17,8 @@ export function compilerActivity(seq,compilers){
     const active=['waiting','preparing','compiling','confirming'].includes(phase);
     if(!active&&!step)continue;
     steps.push({side,phase:active?phase:peer?'rechecking':'verifying',step,
-      ...(phase==='waiting'&&reason?.includes(memoryReason)?{waitingFor:'memory-or-peer'}:{})});
+      ...(phase==='waiting'&&reason?.startsWith(reloadReason)?{waitingFor:'memory-or-reload'}:
+        phase==='waiting'&&reason?.includes(memoryReason)?{waitingFor:'memory-or-peer'}:{})});
   }
   if(!steps.length)return;
   let freePhysicalMiB;
