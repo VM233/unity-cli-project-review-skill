@@ -940,7 +940,7 @@ node $q --project $p resume-migration $ticket --verified
 
 要在另一端仍在编译或重载时先整理补丁，可在原票上执行 `checkpoint <id> --until-errors` 或 `finish <id> compile --until-errors`。已经提交过该轮编译时，只用 `wait <id> --until-errors`。用 `--submit-verify` 预排测试的对话也可对验证票执行 `wait <验证票 id> --until-errors`，或直接按 `after.errorWait` 续等。
 
-- 本轮任一端的编译进程已退出，回执明确失败且有可定位的错误时，本次等待返回 3 和 `waitReason=compiler-errors`。无需等该端通过空闲复核。迁移票看 `errorPreview`，仍在排队的本人验证票看 `after.errorPreview`。普通等待验证票时也按端、按轮提示一次。历史失败不会触发新一轮的提醒。原票若已经归还或回到 `held`，按实际结果处理。
+- 本轮任一端的编译进程已退出，回执明确失败且有可定位的错误、可辨认的 IL 后处理异常或明确的未重编回执时，本次等待返回 3 和 `waitReason=compiler-errors`。无需等该端通过空闲复核。迁移票看 `errorPreview`，仍在排队的本人验证票看 `after.errorPreview`。普通等待验证票时也按端、按轮提示一次。历史失败不会触发新一轮的提醒。原票若已经归还或回到 `held`，按实际结果处理。
 - `failures` 按端列出当前轮次、`editorCheck` 和预览中的最多 32 个不同的 Assets 源码位置。`previewLimited=true` 表示预览未覆盖全部位置。执行 `command` 中带轮次的 `errors` 命令分页核对，按下文的 `complete` 判断是否齐全。
 - `readOnly=true` 只供在可导入目录外整理补丁。`pass` 是编译轮次。不要把它当作修复令牌。按 `resume` 继续等待原迁移票，重复使用 `--until-errors` 会再次返回当前错误。检查点必须等 `held`。双端最终编译时可用 [`--until-repair` 查看本端许可](#双端最终编译期间提前修复失败端)，有 `needs-root` 时先自行核实私有范围。只有 `open` 许可中的 `pass` 和 `paths` 才能交给 `repair`。两种等待选项同时使用时，已有的修复许可或候选先返回。
 
@@ -952,7 +952,11 @@ node $q --project $p resume-migration $ticket --verified
 | `errors <id> <role>` | 该端最近一次失败的首页。即使后来成功也能查，`current=false` 表示已换轮。 |
 | `errors <id> <role> --pass 1 --offset 128 --limit 128` | 指定端的第 1 次编译，从第 129 条读取。按返回的 `pass` 固定轮次，继续传 `nextOffset`，直到它为 `null`。每页 1–512 条。 |
 
-`reported` 是 CLI 报告总数，缺失为 `null`。`received` 是 CLI 实收条数，`located` 是解析到的安全相对路径位置数，`available` 是可分页取回数。仅在 `complete=true` 时才能按本轮总数确认位置取齐。无位置的错误、仅有外层失败、上游明确标记截断（`upstreamTruncated=true`）或本地截断都不能判全。每端每轮最多 8192 条，位置 JSON 最多 1 MiB，压缩后最多 128 KiB，触及容量而舍弃条目时 `capped=true`。仅保留位置，不另外保存报错正文或日志。
+`reported` 是 CLI 报告总数，缺失为 `null`。`received` 是 CLI 实收条数，`located` 是解析到的安全相对路径位置数，`available` 是可分页取回数。仅在 `complete=true` 时才能按本轮总数确认位置取齐。无位置的错误、仅有外层失败、上游明确标记截断（`upstreamTruncated=true`）或本地截断都不能判全。每端每轮最多 8192 条，位置 JSON 最多 1 MiB，压缩后最多 128 KiB，触及容量而舍弃条目时 `capped=true`。仅保留位置与有限的标识，不另外保存报错正文或日志。
+
+编译器没有提供 C# 行号时，检查同端同轮的 `locations.ilPostProcessing` 或 `errors` 输出。队列只采用同一条诊断里彼此吻合的 Bee 程序集名、正在运行的后处理器与异常，最多列 8 条，超出时标记 `morePostprocessors`。有堆栈时，`firstFrame` 是首帧，`processorFrame` 是首个同命名空间帧。这些信息只供排查，不代表已经定位到源码，也不会开放提前写入。
+
+若 Unity 明确回答仍有编译错误且本次没有重编，`notRecompiled=true`。先用 `historyCommand` 查看原票历史。`errors` 在同端连续未重编前有保留的失败轮次时给出 `previousFailure.command`，遇到成功轮次或历史缺口即停止回溯。旧轮次不能证明当前输入仍有相同问题。原持票人等到 `held` 后核对并修正输入，再按正常流程执行最终编译。没有新的编译终态和双端恢复证据时不放行验证。
 
 `source=cli` 取自编译回复，`envelope` 来自外层失败。若 CLI 只返回部分条目，队列只在对应项目的 `Temp/pipeline_recompile_status.json` 本轮已更新、读前后稳定、明确失败、总数一致，且 CLI 已返回的每条原文均与前缀逐条一致时才补齐，标记 `source=pipeline`。该文件会被下次编译覆盖。若仍缺项，趁换轮前核对本轮状态文件及对应端 `Logs/Editor.log` 同一次编译段。多段可能重复，不能把跨轮日志合并为本轮回执。错误位置只帮助定位，不能替代写票、提前修复许可或后续程序集的真实编译。
 

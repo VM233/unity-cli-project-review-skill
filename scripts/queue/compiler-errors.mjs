@@ -1,4 +1,4 @@
-// Persist only compiler locations, never a second copy of messages or logs.
+// Persist only compiler locations and bounded identifiers, never a second copy of messages or logs.
 // Neither this history nor the Pipeline fallback grants a write/repair permit.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -66,13 +66,40 @@ function recoverPrefix(root,before,data,reported){
   }catch{/* Do not turn missing diagnostics into an uncertain compile. */}
 }
 
+// An IL postprocessor can fail without a C# site. Keep only identifiers
+// from one compiler diagnostic. Never infer an assembly from neighboring
+// log lines, a previous run, or another Editor's Pipeline status file.
+function postprocessorFailure(text){
+  if(typeof text!=='string'||text.length>65536||!text.includes('ILPostProcessor has thrown an exception:'))return;
+  const lines=text.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
+  const headers=lines.filter(line=>line.startsWith('Processing assembly '));
+  if(headers.length!==1)return;
+  const assembly=/^Processing assembly Library\/Bee\/artifacts\/[A-Za-z0-9_.-]{1,128}\/([A-Za-z0-9_][A-Za-z0-9_.-]{0,126}\.dll), with \d+ defines and \d+ references$/.exec(headers[0])?.[1];
+  const i=lines.findIndex(line=>line.includes(': ILPostProcessor has thrown an exception:'));
+  if(!assembly||i<2||lines.indexOf(headers[0])>=i-1)return;
+  const match=/^([A-Za-z_][\w.]{1,159}): ILPostProcessor has thrown an exception: ([A-Za-z_][\w.]{0,139}Exception)(?=:|$)/.exec(lines[i]);
+  if(!match||lines[i-1]!=='running '+match[1])return;
+  const [,processor,exception]=match;
+  const prefix=processor.slice(0,processor.lastIndexOf('.')+1);
+  let firstFrame,processorFrame;
+  for(const line of lines.slice(i+1,i+17)){
+    const frame=/^at ([A-Za-z_][\w.+]{1,199})\(/.exec(line)?.[1];
+    if(!frame)break;
+    firstFrame??=frame;
+    if(prefix&&frame.startsWith(prefix)){processorFrame=frame;break;}
+  }
+  return {assembly,processor,exception,firstFrame,processorFrame};
+}
+
 export function collectCompilerErrors(root,reply,before,prior){
   const data=reply.data,count=data?.summary?.errors;
   const reported=Number.isSafeInteger(count)&&count>=0?count:null;
   const inner=Array.isArray(data?.errors)&&data.errors.length>0;
   const cli=inner?data.errors:Array.isArray(reply.errors)?reply.errors:[];
   const pipeline=recoverPrefix(root,before,data,reported);
-  const entries=pipeline??cli,rows=[];
+  const entries=pipeline??cli,rows=[],processors=[];
+  const notRecompiled=data==null&&reply.success!==true&&cli.length===1&&cli[0]?.code==='COMMAND_FAILED'&&
+    typeof cli[0].message==='string'&&cli[0].message.includes('Scripts still have compile errors; nothing was recompiled.');
   const short=[reply,data,data?.summary].some(v=>v?.truncated===true||v?.errorsTruncated===true||v?.hasMore===true);
   let located=0,mapped=0,size=2,capped=false;
   // Keep the page and byte limits unchanged. Each public site needs only
@@ -100,6 +127,10 @@ export function collectCompilerErrors(root,reply,before,prior){
     if(structured)add(structured);
     else{
       const text=typeof item==='string'?item:typeof item?.raw==='string'?item.raw:item?.message;
+      if(data?.failed===true&&data.status==='completed'&&reported>0&&processors.length<=8){
+        const failure=postprocessorFailure(text);
+        if(failure)processors.push(failure);
+      }
       if(typeof text==='string')for(const line of text.matchAll(/[^\r\n]+/g))
         add(parseCompilerSite(root,line[0].slice(0,640),true));
     }
@@ -119,10 +150,13 @@ export function collectCompilerErrors(root,reply,before,prior){
     matched,notInNotice:rows.length-matched,firstOffsets:[...first.values()].filter(index=>index<rows.length)};
   return {records,summary:{
     ...(priorNotice?{priorNotice}:{}),
+    ...(processors.length?{ilPostProcessing:processors.slice(0,8)}:{}),
+    ...(processors.length>8?{morePostprocessors:true}:{}),
+    ...(notRecompiled?{notRecompiled:true}:{}),
     source:pipeline?'pipeline':inner?'cli':'envelope',reported,received:cli.length,
     located,available:rows.length,capped,
     ...(short?{upstreamTruncated:true}:{}),
-    complete:inner&&!short&&reported>0&&reported===mapped&&entries.length===reported&&!capped
+    complete:inner&&!processors.length&&!short&&reported>0&&reported===mapped&&entries.length===reported&&!capped
   }};
 }
 
@@ -133,6 +167,7 @@ export function recordCompilerErrors(db,id,side,{summary,records}){
     1+COALESCE(json_extract(t.previous,'$.totals.passes'),0) AS pass
     FROM jobs j LEFT JOIN compiler_times t ON j.id=t.id AND t.side=? WHERE j.id=?`).get(side,id);
   const info={side,pass,stage,...summary,command:'errors '+id+' '+side+' --pass '+pass};
+  if(summary.notRecompiled)info.historyCommand='errors '+id;
   db.sql('INSERT INTO compiler_error_sets VALUES(?,?,?,?,?)').run(id,side,pass,JSON.stringify(info),records);
   db.sql(`DELETE FROM compiler_error_sets WHERE id=? AND side=? AND pass IN
     (SELECT pass FROM compiler_error_sets WHERE id=? AND side=? ORDER BY pass DESC LIMIT -1 OFFSET 4)`).run(id,side,id,side);
@@ -159,6 +194,13 @@ export function errorReceipt(db,id,[side,...args]){
   if(!side)return {...identity,sets,reason:sets.length?undefined:'No recorded errors. Earlier workers kept only the current preview.'};
   const set=sets.find(s=>s.side===side&&(!opts.pass||s.pass===opts.pass));
   if(!set)throw Error('No retained errors for that Editor/pass. List retained sets with errors '+id+'.');
+  if(set.notRecompiled){
+    // A previous pass is a navigation hint only. Never carry locations
+    // or restart instructions across a skipped run or a successful pass.
+    let previous=set;
+    while(previous?.notRecompiled)previous=sets.find(s=>s.side===side&&s.pass===previous.pass-1);
+    if(previous)set.previousFailure={pass:previous.pass,command:previous.command};
+  }
   const {offset=0,limit=pageSize}=opts;
   if(offset>set.available)throw Error('Offset exceeds available locations.');
   const {records}=db.sql('SELECT records FROM compiler_error_sets WHERE id=? AND side=? AND pass=?').get(id,side,set.pass);

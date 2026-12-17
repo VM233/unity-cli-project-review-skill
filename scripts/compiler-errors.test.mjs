@@ -42,6 +42,65 @@ test('private locations preserve compiler order and repeated sites without addit
   assert.equal(compilerSites(root,{messages:Array.from({length:79},(_,i)=>at(i))}).length,32);
 });
 
+const ilFailure=(name='World')=>[
+  'Processing assembly Library/Bee/artifacts/123EDbg.dag/'+name+'.dll, with 9 defines and 10 references',
+  'processors: Example.Emit, Test.IL',
+  'running Example.Emit',
+  'Example.Emit: ILPostProcessor has thrown an exception: System.NullReferenceException: private text',
+  '   at Other.Importer.ImportType(Type type)',
+  '   at Example.System.AddStaticForwarders(Type type)',
+  '   at Example.NotForStorage.Inner(String args)'
+].join('\r\n');
+const skipped={success:false,data:null,errors:[{code:'COMMAND_FAILED',
+  message:'Command Execution Failed. Scripts still have compile errors; nothing was recompiled. Read them with the console get command.'}]};
+
+test('retain per-assembly IL failures and navigate consecutive skipped commands without adopting stale results',t=>{
+  const {db,id,pass,read}=setup(t);
+  pass('checkpoint',failure([at(9)]));
+  pass('final',failure([{raw:ilFailure('Example.Core')},ilFailure('Example.Voxels')]));
+  const result=read('one');
+  assert.deepEqual(result.ilPostProcessing.map(r=>r.assembly),['Example.Core.dll','Example.Voxels.dll']);
+  assert.deepEqual(result.ilPostProcessing[0],{assembly:'Example.Core.dll',processor:'Example.Emit',
+    exception:'System.NullReferenceException',firstFrame:'Other.Importer.ImportType',processorFrame:'Example.System.AddStaticForwarders'});
+  assert.equal(result.complete,false);
+  assert.deepEqual(result.items,[]);
+  assert.doesNotMatch(JSON.stringify(result),/private text|String args|NotForStorage|Library|defines/);
+  assert.equal(db.compilers(id,false)[0].diagnostics,undefined);
+  pass('final',skipped);
+  pass('final',skipped);
+  const missed=read('one');
+  assert.equal(missed.notRecompiled,true);
+  assert.equal(missed.historyCommand,'errors '+id);
+  assert.deepEqual(missed.previousFailure,{pass:2,command:'errors '+id+' one --pass 2'});
+  assert.equal(missed.ilPostProcessing,undefined);
+  assert.equal(missed.complete,false);
+  assert.equal(read('one','--pass','2').current,false);
+  pass('final');
+  pass('final',skipped);
+  assert.equal(read('one').previousFailure,undefined);
+  assert.equal(read('one','--pass','3').previousFailure?.pass,2);
+  pass('final',skipped);
+  assert.equal(read('one','--pass','3').previousFailure,undefined);
+});
+
+test('IL evidence requires one matching assembly and processor per error and never implies full C# coverage',()=>{
+  const sample=ilFailure();
+  const set=errors=>collectCompilerErrors(root,failure(errors)).summary;
+  for(const raw of [ilFailure('../Foreign'),sample+'\n'+sample,sample.slice(sample.indexOf('running')),
+    sample.replace('running Example.Emit','running Another.Processor'),sample.replace('Example.Emit:','Foreign.Emit:'),
+    sample.replace('System.NullReferenceException','not an exception'),sample+'x'.repeat(65536)]){
+    assert.equal(set([raw]).ilPostProcessing,undefined);
+  }
+  assert.equal(set(sample.split('\r\n')).ilPostProcessing,undefined);
+  assert.equal(collectCompilerErrors(root,{errors:[sample]}).summary.ilPostProcessing,undefined);
+  assert.equal(collectCompilerErrors(root,{...skipped,errors:[{...skipped.errors[0],code:'CLI_TIMEOUT'}]}).summary.notRecompiled,undefined);
+  const mixed=set([at(4),...Array.from({length:10},(_,i)=>ilFailure('Lib'+i))]);
+  assert.equal(mixed.ilPostProcessing.length,8);
+  assert.equal(mixed.morePostprocessors,true);
+  assert.equal(mixed.available,1);
+  assert.equal(mixed.complete,false);
+});
+
 test('incomplete, invalid, wrapper and multiline diagnostics never imply all callers are known',()=>{
   const mixed=[at(1)+'\r\n'+at(2),null,at(9).replace('Runtime','..'),at(8).replace('Runtime','aux'),
     'D:/foreign/'+at(9),at(5).replace('Runtime','X\u202e'),at(4).replace('Runtime','X:stream'),

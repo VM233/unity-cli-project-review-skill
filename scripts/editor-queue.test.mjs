@@ -11295,6 +11295,37 @@ test('direct writers report exact C# files only during their own hold, including
   assert.equal(db.sql('SELECT COUNT(*) AS n FROM source_receipts WHERE side=?').get('right').n,0);
 });
 
+test('location-free compiler failures surface to the writer before peer recovery without granting a repair',async t=>{
+  const {api,db,create}=fixture(t,true);
+  const {deflateRawSync}=await import('node:zlib');
+  const id=create('migration');
+  db.sql("UPDATE jobs SET state='held',pid=? WHERE id=?").run(process.pid,id);
+  const results=[];
+  t.mock.method(console,'log',line=>results.push(JSON.parse(line)));
+  t.mock.method(console,'error',()=>{});
+  const processor={processor:'Example.Emit',assembly:'Core.dll',exception:'System.NullReferenceException'};
+  for(const error of [{ilPostProcessing:[processor]},{notRecompiled:true}]){
+    db.requestMigration(id,'final');
+    db.child(id,null,{side:'right',phase:'failed',diagnostics:{messages:[]},
+      locations:{summary:{reported:error.notRecompiled?null:1,available:0,complete:false,...error},records:deflateRawSync('[]')},
+      timing:{cliStartedAt:1,cliExitedAt:2}});
+    assert.equal(await api.main(['wait',id,'1','--until-errors'],db),3);
+    const ticket=results.pop();
+    assert.equal(ticket.waitReason,'compiler-errors');
+    assert.ok(ticket.errorPreview.readOnly);
+    const [failure]=ticket.errorPreview.failures;
+    assert.deepEqual(failure.sites,[]);
+    assert.deepEqual(failure.ilPostProcessing,error.ilPostProcessing);
+    assert.equal(failure.notRecompiled,error.notRecompiled);
+    assert.equal(failure.downstreamCommand,undefined);
+    if(error.notRecompiled)assert.equal(failure.historyCommand,'errors '+id);
+    assert.equal(api.info(db,{...db.read(id),owner:'peer'}).errorPreview,undefined);
+    assert.equal(db.read(id).state,'finishing');
+    assert.ok(!ticket.repairs?.some(r=>r.state==='open'));
+    db.resumeMigration(id,token,{code:1,output:'',reason:'test'});
+  }
+});
+
 for(const stage of ['checkpoint','final','followed']){
   test('read-only migration diagnostics before either Editor verifies: '+stage,async t=>{
     const {api,db,projects,id,runtime,run,calls,other}=patchFixture(t,true);

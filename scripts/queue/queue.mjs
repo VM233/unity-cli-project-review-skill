@@ -493,11 +493,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const failures=[];
     for(const {side,phase,pid,editorCheck,diagnostics} of compilers){
       const set=diagnostics?.locations;
-      if(pid||phase!=='failed'||set?.stage!==row.requested||set.side!==side||!set.available)continue;
+      if(pid||phase!=='failed'||set?.stage!==row.requested||set.side!==side||
+         !(set.available||set.ilPostProcessing?.length||set.notRecompiled))continue;
       const sites=compilerSites(roots[side],diagnostics);
       failures.push({side,editorCheck,pass:set.pass,reported:set.reported,available:set.available,
         locationsComplete:set.complete,previewLimited:sites.length<set.available||!set.complete,command:set.command,sites,
-        downstreamCommand:'downstream '+row.id+' '+side});
+        ...(set.ilPostProcessing?{ilPostProcessing:set.ilPostProcessing,morePostprocessors:set.morePostprocessors}:{}),
+        ...(set.notRecompiled?{notRecompiled:true,historyCommand:set.historyCommand}:{}),
+        ...(set.available?{downstreamCommand:'downstream '+row.id+' '+side}:{})});
     }
     if(failures.length)return {id:row.id,seq:row.seq,stage:row.requested,readOnly:true,failures,
       resume:['wait',row.id,...(canRepair?['--until-repair']:[])]};
@@ -2067,7 +2070,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const key='parent-error:'+failure.side+':'+failure.pass;
         if(reported.has(key))continue;
         reported.add(key);
-        console.error('Editor queue',summary.after.id,'read-only compiler locations. Prepare offline only.',
+        console.error('Editor queue',summary.after.id,'read-only compiler diagnostics. Prepare offline only.',
           JSON.stringify(failure));
       }
       for(const r of repairs??[]){
@@ -2329,7 +2332,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const read=db=>errorReceipt(db,id,args);
       const result=store?read(store):Queue.snapshot(read);
       if(Array.isArray(result))throw Error('No recorded queue history.');
-      if(result.current&&['held','finishing'].includes(result.state)&&['checkpoint','final'].includes(result.stage))
+      if(result.current&&result.available&&['held','finishing'].includes(result.state)&&['checkpoint','final'].includes(result.stage))
         result.downstreamCommand='downstream '+id+' '+result.side;
       print(result);
       return 0;
