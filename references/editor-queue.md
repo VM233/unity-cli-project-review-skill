@@ -500,6 +500,10 @@ const prior = editorQueue.startupNotices()
 
 - 若能从脚本共用的参数解析得到本次完整选择，在 `caseScopes` 返回值中加入 `caseKeys`，例如固定两项的脚本可返回 `caseKeys:['movement','reconnect']`。按本次调用选择填写 1 到 128 个不重复名称，复验时也只列本次选择。不能确定时省略。联系人表只用于匹配归属。登记完整选择后，`cases` 的 `coverage` 核对预期数、漏项和额外项。有差异时即使脚本以 0 退出也不能通过，禁止按局部结果缩小复验。
 - 在上一项原生任务已终结时调用 `editorQueue.reportCase(key, passed, {stage})`，每项一次。第三个参数可省略。传入布尔判定，保留完整业务回执和整票失败退出码。单项断言失败后，前置条件仍满足的独立用例可继续。本人按原票查看 `caseResults`。未声明的名称默认仅供本人查看。不会向其他登记者提供原始参数、堆栈、错误消息与运行目录。
+- 在 C# 分项捕获处保留首个异常的 `error.ToString()`，例如在已有的 `catch` 中用 `if (!report.ContainsKey("firstException")) report["firstException"] = error.ToString();`。原有失败清单和取消语义照常保留。只保存 `error.Message` 会丢掉调用栈。
+- 通用入口为 `editorQueue.reportCase(key, false, {stage, side: "client", firstException: data.firstException})`，单端可省略 `side`。也可沿用现有的文件回执。紧邻的 `nativeJob` 返回 `passed=false` 和绝对 `reportPath` 时，队列可读取该端 `Logs/Verification/<本票 run-id>/…/<key>.json`，包括直接放在运行目录的文件。用例须在 `caseKeys` 或 `caseSources` 中，报告须在本次调用期间新建、无链接、不超过 1 MiB 且确认失败。支持顶层 `firstException`、`error`、`failure` 和 `failures` 中的异常文本。下一次原生调用、用例上报或 `testBoundary` 会清掉前一条线索。
+- 原申请人用 `status <id>` 的 `caseResults[].firstException` 或 `cases <id>` 的 `firstExceptions` 看首个异常的项目调用链。每项最多保留 12 个可定位的 C# 栈帧，只存类型、方法、相对路径及行号。无可用项目帧时标明 `no-project-frames`。缺失回执、旧票和读取失败时提示 `not-captured`。没有堆栈不能推定根因，诊断不改变判定。
+- 匹配到 `caseSources` 及其指定阶段时，除原关联外也向首帧所在文件的当前有效登记者提示 `firstFrame`。只提供该端的相对路径和行号。原票、阶段、角色或用例无法核对时不向其他登记者发布栈帧。持票用 `reviews watch --mine`，只持有文件登记用 `files watch`。等待期间新增的匹配会返回 `case-contact`，已有提示可查 `notices --tests`，不会反复打断等待。
 - [匿名进度](#持票进度与长时间等待)复用现有 `reportCase` 终态。能登记 `caseKeys` 时无需另报总数。若到运行时才能确定本次选择，可在首次 `reportCase(key, passed, {stage, total})` 带上总数，或在原有安全边界调用 `editorQueue.testBoundary({total})`。总数按本次实际选择计入自动追加的依赖项。此数字仅供展示，不能替代完整用例清单、判定或复验依据。无效或冲突的 `reportCase` 总数提示会被忽略。
 - 不使用分项回执的测试可在原生任务结束后的安全边界调用 `editorQueue.testBoundary({completed, total})`。总数为固定正整数，完成数为不超过总数的非负整数，只在增加时记录进展。使用分项回执的测试由队列计数，不得手填完成数。无参数的 `testBoundary()` 仍只做原有安全检查。
 - `running` 是暂报，`review` 待核验，`stale` 的结果不用于提示。后续同一脚本和用例已完成的通过结果可清掉该项失败提示，其他用例和其他失败阶段不会代清。历史提示在 24 小时内且票仍保留时可见。旧进程没有上报的记录不从其他对话的输出推断。

@@ -83,7 +83,7 @@ export function recordBoundary(db,id,token,{total,completed}){
   });
 }
 
-export function recordCase(db,id,token,key,passed,stage,total){
+export function recordCase(db,id,token,key,passed,stage,total,evidence){
   if(!label(key)||typeof passed!=='boolean'||!id||!token)throw Error('Expected an owned case name and boolean verdict.');
   const sample=reportSample();
   db.transaction(()=>{
@@ -100,6 +100,10 @@ export function recordCase(db,id,token,key,passed,stage,total){
       'SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM test_cases WHERE id=?)<128')
       .run(id,plan.entry,key,+passed,JSON.stringify(files),observed,id);
     if(!added.changes)throw Error('Duplicate case or case limit exceeded.');
+    // The case is authoritative. Recheck the active role after reading
+    // the optional report, including any handoff of a paired Editor.
+    if(!passed&&evidence&&(row.mask&evidence.mask))
+      db.sql('INSERT INTO test_case_stacks VALUES(?,?,?)').run(id,key,JSON.stringify(evidence.stack));
     // Invalid or conflicting optional hints never discard a real verdict.
     if(!plan.keys&&!entry.caseProgress&&Number.isSafeInteger(total)&&total>0&&total<=128)
       saveProgress(db,id,{total});
@@ -110,9 +114,12 @@ export function recordCase(db,id,token,key,passed,stage,total){
   });
 }
 
-export function caseResults(db,id){
-  const rows=db.sql('SELECT name,passed FROM test_cases WHERE id=? ORDER BY rowid').all(id);
-  return rows.length?rows.map(r=>({key:r.name,passed:!!r.passed})):undefined;
+export function caseResults(db,id,details=false){
+  const include=details&&has(db,'test_case_stacks');
+  const rows=db.sql('SELECT c.name,c.passed'+(include?',s.evidence':'')+' FROM test_cases c '+
+    (include?'LEFT JOIN test_case_stacks s USING(id,name) ':'')+'WHERE c.id=? ORDER BY c.rowid').all(id);
+  return rows.length?rows.map(r=>({key:r.name,passed:!!r.passed,
+    ...(r.evidence?{firstException:JSON.parse(r.evidence)}:{})})):undefined;
 }
 
 export function recordException(db,id,report,mask){
@@ -236,22 +243,43 @@ export function warnRisks(risks,reported=new Set()){
 export function testNotices(db,sides,who,now=Date.now()){
   if(!has(db,'test_cases')||!has(db,'test_exceptions'))return [];
   const since=now-86400000,seen=new Set(),output=[],cache=new Map();
+  function owners(side,path){
+    const key=side+'/'+path.toLowerCase();
+    if(!cache.has(key))cache.set(key,contacts(db,side,path,now).map(c=>c.owner));
+    return cache.get(key);
+  }
   function publish(row,files,detail){
-    const affected=[];
+    const affected=[],ranByMe=row.owner===who;
     for(const {side,path} of files){
-      if(!sides.includes(side))continue;
-      const name=path.toLowerCase(),key=side+'/'+name;
-      if(!cache.has(key))cache.set(key,contacts(db,side,path,now).map(c=>c.owner));
-      affected.push({side,path,contacts:cache.get(key)});
+      if(sides.includes(side))affected.push({side,path,contacts:owners(side,path)});
     }
     if(!affected.length)return;
-    const mine=affected.some(f=>f.contacts.includes(who)),ranByMe=row.owner===who;
+    // Only a public, stage-matched case can route a location. An actual
+    // frame may point beyond the fixture to a claimed dependency. Never
+    // disclose its path to unrelated observers or publish the full stack.
+    if(detail.kind==='case'&&affected.some(f=>f.side===row.frameSide)){
+      if(row.framePath){
+        const claims=owners(row.frameSide,row.framePath);
+        if(ranByMe||claims.includes(who)){
+          const {frameSide:side,framePath:path,frameLine:line}=row;
+          detail.firstFrame={side,path,line};
+          if(claims.length&&!affected.some(f=>f.side===side&&f.path.toLowerCase()===path.toLowerCase()))
+            affected.push({side,path,contacts:claims});
+        }
+      }else if(ranByMe||affected.some(f=>f.contacts.includes(who)))detail.stackMissing='no-project-frames';
+    }
+    const mine=affected.some(f=>f.contacts.includes(who));
+    if(detail.kind==='case'&&!row.frameSide&&(ranByMe||mine))detail.stackMissing='not-captured';
     if(detail.kind==='first-exception'&&!mine&&!ranByMe)return;
     output.push({seq:row.seq,state:row.state,ranByMe,mine,...detail,files:affected});
   }
-  for(const row of db.sql("SELECT j.seq,j.owner,j.state,c.* FROM test_cases c JOIN jobs j USING(id) "+
-    "WHERE c.observed>? AND c.files<>'[]' AND j.state IN ('running','failed','succeeded','review') "+
-    'ORDER BY c.observed DESC,j.seq DESC').all(since)){
+  const stacks=has(db,'test_case_stacks');
+  for(const row of db.sql(`SELECT j.seq,j.owner,j.state,c.*${stacks?`,
+    json_extract(s.evidence,'$.side') AS frameSide,json_extract(s.evidence,'$.frames[0].path') AS framePath,
+    json_extract(s.evidence,'$.frames[0].line') AS frameLine`:''}
+    FROM test_cases c JOIN jobs j USING(id) ${stacks?'LEFT JOIN test_case_stacks s USING(id,name)':''}
+    WHERE c.observed>? AND c.files<>'[]' AND j.state IN ('running','failed','succeeded','review')
+    ORDER BY c.observed DESC,j.seq DESC`).all(since)){
     const key=JSON.stringify([row.entry,row.name]);
     if(seen.has(key))continue;
     if(row.passed&&row.state!=='succeeded'&&row.state!=='failed')continue;

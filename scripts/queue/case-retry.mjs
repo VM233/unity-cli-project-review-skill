@@ -147,6 +147,11 @@ export function caseReview(db,id,binding,history=false){
     passed:rows.length-failed.length,failed,remaining:summary?.remaining};
   const coverage=caseCoverage(entry.casePlan,rows);
   if(coverage)view.coverage=coverage;
+  if(history&&failed.length){
+    const traces=caseResults(db,id,true).filter(r=>r.firstException)
+      .map(({key,firstException})=>({key,...firstException}));
+    if(traces.length)view.firstExceptions=traces;
+  }
   if(history&&result&&!summary)view.partial=partialReport(db,row,entry,rows,result);
   if(row.state==='stale')view.blocked='Inputs changed. Discard all measurements, including passed cases.';
   else if(row.state!=='failed')view.blocked='Requires a finished failed ticket.';

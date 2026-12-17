@@ -25,6 +25,7 @@ import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,f
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {inputTrace,inputChanges} from './test-inputs.mjs';
+import {caseEvidence} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems} from './case-retry.mjs';
 import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
 import {burstPreflight,burstSince,burstMessage,testBoundary as checkBoundary} from './burst-evidence.mjs';
@@ -58,7 +59,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const home=process.env.LOCALAPPDATA||os.homedir();
   const key=process.platform==='win32'?primary.toLowerCase():primary;
   const folder=directory??path.join(home,'VMUnityAutomation','EditorQueue',digest(key));
-  const {Queue,nativeJob,nativePending}=createStore(folder,masks[defaultScope],roots);
+  const {Queue,nativeJob:dispatchNative,nativePending}=createStore(folder,masks[defaultScope],roots);
+  const {nativeJob,take:takeEvidence,clear:clearEvidence}=caseEvidence(dispatchNative,roots,masks);
   const services=createRuntime({roots,masks,names,primary,actions,defaultScope,inspectHost});
   const binding=Queue.projectBinding;
   const preparation=testPreparation(prepareTest,roots,masks,actions);
@@ -214,6 +216,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     return found.length?found:undefined;
   }
   function testBoundary(input,store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF){
+    clearEvidence();
     if(!input||typeof input!=='object')return checkBoundary(input);
     checkBoundary();
     if(!id||!token)throw Error('Test progress requires an active test ticket.');
@@ -221,9 +224,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     try{recordBoundary(db,id,token,input);}
     finally{if(!store)db.close();}
   }
-  function reportCase(key,passed,{stage,total}={},store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF){
+  function reportCase(key,passed,{stage,total,side,firstException}={},store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF){
     const db=store??new Queue();
-    try{recordCase(db,id,token,key,passed,stage,total);}
+    try{
+      const evidence=takeEvidence(db,id,token,key,passed,side,firstException);
+      recordCase(db,id,token,key,passed,stage,total,evidence);
+    }
     finally{if(!store)db.close();}
   }
   function patchHints(db,mask){
@@ -302,7 +308,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       playRisks:ownTest&&includeNotices?risksFor(db,row,entry):undefined,
       patchListeners:row.kind==='patch'&&row.owner===owner&&!row.started&&!row.finished?
         patchHints(db,row.mask):undefined,
-      caseResults:entry?.casePlan?caseResults(db,row.id):undefined,
+      caseResults:entry?.casePlan?caseResults(db,row.id,true):undefined,
       caseRetry:entry?.retry,caseReview:entry?.casePlan&&['failed','stale','review'].includes(row.state)?['cases',row.id]:undefined,
       repeatedExceptions:entry?exceptions(db,row.id):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
@@ -1819,12 +1825,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       let previousLinks;
       for(;;){
         const read=db=>{
-          if(files)return watchFiles(db,roles,owner);
-          if(ticket==='--mine'){
-            const view=watchMine(db,roles,owner);
+          if(files||ticket==='--mine'){
+            const view=files?watchFiles(db,roles,owner):watchMine(db,roles,owner);
+            if(files&&view.waitReason==='idle')return view;
             const inbox=testInbox(db)?.filter(n=>n.mine)??[];
-            const issues=inbox.filter(n=>n.state==='running'&&n.kind!=='case');
-            const linked=inbox.filter(n=>n.association==='runner-reviewed');
+            const issues=files?[]:inbox.filter(n=>n.state==='running'&&n.kind!=='case');
+            const linked=inbox.filter(n=>n.kind==='case');
             const keys=linked.map(n=>JSON.stringify([n.seq,n.key,n.linkedAt]));
             // Existing contacts remain visible but must not wake every new wait.
             const fresh=previousLinks&&keys.some(key=>!previousLinks.has(key));

@@ -6419,6 +6419,153 @@ for(const cause of ['owner','scope','path','tag','claim','replacement','stage','
   });
 }
 
+function caseStackFixture(t){
+  const {api,db,projects}=fixture(t,true),run='run-'+'1'.repeat(32);
+  const id=db.create({kind:'script',mask:3,token,version:null,args:[run]});
+  const source='Assets/Editor/Cases.cs',dependency='Assets/Runtime/Geometry.cs';
+  const plan=casePlan('Suite.mjs',{beam:{stage:'check',sources:{left:[source]}},
+    next:{sources:{left:[source]}}},projects,{left:1,right:2},3);
+  assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,'revision'));
+  db.armTest(id,token,null,{casePlan:plan,binding:api.Queue.projectBinding});
+  const claim=(side,file,owner)=>db.sql('INSERT INTO file_claims(side,name,path,owner,tag,expires) VALUES(?,?,?,?,?,?)')
+    .run(side,file.toLowerCase(),file,owner,'test',Date.now()+60000);
+  claim('left',source,'fixture');
+  claim('left',dependency,'writer');
+  claim('right',dependency,'other');
+  const report=(key='beam',extras={},passed=false)=>api.reportCase(key,passed,{stage:'check',...extras},db,id,token);
+  const inbox=who=>testNotices(db,['left','right'],who);
+  const results=()=>api.info(db,db.read(id)).caseResults;
+  const stack='System.IndexOutOfRangeException: private detail at Assets/Fake.cs:7\r\n'+
+    '  at Simulation.Body.Measure (int privateArgument) [0x004] in '+path.join(projects.left,dependency)+':81 \r\n'+
+    '  at Checks.Suite.Bend () in Assets/Editor/Cases.cs:line 22\r\n'+
+    '  at Unity.Internal.Method () in Packages/Something/File.cs:90\r\n'+
+    '  at Elsewhere.Other () in '+path.join(projects.right,dependency)+':1';
+  return {api,db,projects,run,id,claim,source,dependency,stack,report,inbox,results};
+}
+
+test('case stack keeps only the first project trace and routes its origin to live claims',async t=>{
+  const {api,db,id,dependency,stack,report,inbox,results}=caseStackFixture(t);
+  const detail={side:'left',firstException:stack};
+  assert.throws(()=>api.reportCase('beam',false,detail,db,id,'wrong'),/settled case/);
+  db.native(id,token,true);
+  assert.throws(()=>report('beam',detail),/settled case/);
+  db.native(id,token,false);
+  const log=[];
+  t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
+  db.sql("UPDATE file_claims SET owner=? WHERE owner='writer'").run(api.owner);
+  const waiting=api.main(['reviews','watch','--mine','3'],db);
+  const watching=api.main(['files','watch','3'],db);
+  report('beam',detail);
+  assert.throws(()=>report('beam',{...detail,firstException:'changed'}),/Duplicate/);
+  report('next',detail,true);
+  assert.deepEqual(await Promise.all([waiting,watching]),[3,3]);
+  assert.deepEqual(log.map(value=>value.waitReason),['case-contact','case-contact']);
+  const origin={side:'left',path:dependency,line:81};
+  assert.deepEqual(log.at(-1).testNotices[0].firstFrame,origin);
+  await api.main(['reviews','watch','--mine','0'],db);
+  assert.equal(log.at(-1).waitReason,'timeout');
+  assert.equal(log.at(-1).testNotices[0].mine,true);
+  const captured=results()[0].firstException;
+  assert.deepEqual(captured,{side:'left',type:'System.IndexOutOfRangeException',frames:[
+    {path:dependency,line:81,method:'Simulation.Body.Measure'},
+    {path:'Assets/Editor/Cases.cs',line:22,method:'Checks.Suite.Bend'}]});
+  assert.deepEqual(results()[1],{key:'next',passed:true});
+  await api.main(['cases',id],db);
+  assert.deepEqual(log.at(-1).firstExceptions,[{key:'beam',...captured}]);
+  assert.equal(api.info(db,{...db.read(id),owner:'another'}).caseResults,undefined);
+  db.sql("UPDATE file_claims SET owner='new' WHERE owner=?").run(api.owner);
+  const [notice]=inbox('new');
+  assert.equal(notice.mine,true);
+  assert.deepEqual(notice.firstFrame,origin);
+  assert.equal(inbox('fixture')[0].firstFrame,undefined);
+  assert.equal(inbox('other')[0].mine,false);
+  assert.doesNotMatch(JSON.stringify(inbox('other')),/Geometry|Simulation|IndexOutOfRange/);
+  assert.doesNotMatch(JSON.stringify(notice),/Simulation|IndexOutOfRange|Bend|private/);
+  assert.doesNotMatch(JSON.stringify(results()),/Fake|private|Packages|Elsewhere|second-project|single-project/);
+  db.sql("UPDATE file_claims SET expires=0 WHERE owner='new'").run();
+  assert.equal(inbox('new')[0].mine,false);
+  assert.equal(inbox('new')[0].firstFrame,undefined);
+});
+
+test('case stack respects phase, side, unregistered cases, retained roles and legacy readers',t=>{
+  const {api,db,id,report,stack,results,inbox}=caseStackFixture(t);
+  const detail={side:'left',firstException:stack};
+  report('beam',{...detail,stage:'another'});
+  report('unregistered',detail);
+  assert.equal(results()[0].firstException.frames.length,2);
+  assert.deepEqual(inbox('writer'),[]);
+  report('next',{...detail,side:'right'});
+  assert.equal(inbox('other')[0].mine,false);
+  assert.equal(inbox('other')[0].firstFrame,undefined);
+  db.sql('UPDATE jobs SET mask=2 WHERE id=?').run(id);
+  report('released',detail);
+  assert.equal(results().at(-1).firstException,undefined);
+  db.db.exec('DROP TABLE test_case_stacks; PRAGMA query_only=ON');
+  assert.equal(api.info(db,db.read(id)).caseResults.length,4);
+  assert.equal(inbox('fixture')[0].stackMissing,'not-captured');
+});
+
+for(const mode of ['receipt','wrapped','message only','large','late write','old','short','replaced','linked','foreign',
+  'different run','different case','other ticket','different result','malformed','passing report','passing case',
+  'subsequent call','boundary','unsettled','no dispatch','unbound case'])
+test('case stack reads only the matching failed native receipt: '+mode,async t=>{
+  const {api,db,id,run,projects,stack,report,results,inbox}=caseStackFixture(t);
+  const owner=mode==='foreign'?path.resolve('foreign'):projects.left;
+  const file=path.join(owner,'Logs','Verification',mode==='different run'?'run-'+'2'.repeat(32):run,
+    'report',mode==='different case'?'next.json':mode==='unbound case'?'unknown.json':'beam.json');
+  const body=Buffer.from(mode==='malformed'?'{broken':JSON.stringify({passed:mode==='passing report',
+    failures:[mode==='message only'?'bending Index was outside the bounds':'bending '+stack,{error:'private'}]}));
+  const fd=79797;
+  let reads=0,closed=0,original;
+  const mock=(obj,fn,needle,replacement)=>{
+    const real=obj[fn];
+    t.mock.method(obj,fn,(arg,...args)=>arg===needle?replacement(...args):real(arg,...args));
+  };
+  mock(fs.realpathSync,'native',file,()=>file);
+  mock(fs,'lstatSync',file,()=>original);
+  mock(fs,'openSync',file,()=>fd);
+  mock(fs,'fstatSync',fd,()=>reads&&mode==='replaced'?{...original,ino:11n}:original);
+  mock(fs,'closeSync',fd,()=>closed++);
+  mock(fs,'readSync',fd,buffer=>{
+    assert.equal(db.db.isTransaction,false);
+    reads++;
+    return body.copy(buffer)-(mode==='short'?1:0);
+  });
+  const dispatch=async()=>{
+    const now=BigInt(Date.now());
+    original={size:mode==='large'?1048577n:BigInt(body.length),nlink:mode==='linked'?2n:1n,isFile:()=>true,
+      dev:10n,ino:9n,birthtimeMs:mode==='old'?0n:now,mtimeMs:mode==='late write'?now+60000n:now};
+    const result={passed:mode==='different result',reportPath:file};
+    return mode==='wrapped'?{toolName:'fixture',result}:result;
+  };
+  if(mode==='other ticket')db.sql('UPDATE job_runs SET run=? WHERE id=?').run('another',id);
+  if(mode==='unsettled'){
+    await assert.rejects(api.nativeJob(async()=>{throw Error('missing receipt');},db,id,token),/missing receipt/);
+    assert.equal(db.read(id).requested,'native');
+    assert.throws(()=>report(),/settled case/);
+    assert.equal(reads,0);
+    return;
+  }
+  if(mode!=='no dispatch')await api.nativeJob(dispatch,db,id,token);
+  if(mode==='subsequent call')await api.nativeJob(async()=>true,db,id,token);
+  if(mode==='boundary')api.testBoundary(undefined,db,id,token);
+  report(mode==='unbound case'?'unknown':'beam',{},mode==='passing case');
+  const [first]=results();
+  assert.equal(first.passed,mode==='passing case');
+  if(['receipt','wrapped'].includes(mode)){
+    assert.equal(first.firstException.frames.length,2);
+    assert.equal(inbox('writer')[0].firstFrame.line,81);
+  }else if(mode==='message only'){
+    assert.equal(first.firstException.missing,'no-project-frames');
+    assert.equal(inbox('fixture')[0].stackMissing,'no-project-frames');
+    assert.equal(inbox('writer')[0].mine,false);
+  }else assert.equal(first.firstException,undefined);
+  assert.equal(reads,['receipt','wrapped','message only','malformed','passing report','short','replaced'].includes(mode)?1:0);
+  assert.equal(closed,reads);
+  report('next');
+  assert.equal(results()[1].firstException,undefined);
+});
+
 test('registered failures reach current contacts while independent cases continue and keep their own verdicts',async t=>{
   const {api,db,create,runtime,root}=fixture(t);
   const source='Assets/Scripts/Fixture.cs';
