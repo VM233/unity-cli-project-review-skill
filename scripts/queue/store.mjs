@@ -1021,15 +1021,19 @@ export function createStore(directory,allMask,roots={}){
       return mask;
     }
     sealAfterInspection(id,token){
-      // A preparation child can arrive during a read-only Editor probe.
+      // Both a preparation child and the original test can become eligible
+      // during a read-only probe. Never wait for a builder that hasn't returned.
       // Yield only before the first seal, never during an offer or dispatch.
       return this.transaction(()=>{
         const row=this.read(id);
         if(row.state!=='checking'||this.window(id)||!this.ownsWorker(id,token))return false;
         const prior=this.#pendingBlocker(row);
-        if(prior?.inheritedSeq&&row.started===null&&row.child===null&&row.requested===null){
+        const returned=prior?.state==='queued'&&this.preparation(prior.id)?.phase==='returned';
+        if((prior?.inheritedSeq||returned)&&row.started===null&&row.child===null&&row.requested===null){
+          // An empty reason lets status follow the live blocker as multiple
+          // tests return from the same build, possibly in reverse order.
           this.sql("UPDATE jobs SET state='queued',reason=? WHERE id=?")
-            .run('Waiting for preparation #'+prior.seq+' of test #'+prior.inheritedSeq+'.',id);
+            .run(returned?'':'Waiting for preparation #'+prior.seq+' of test #'+prior.inheritedSeq+'.',id);
           return 'queued';
         }
         return this.seal(id,token);

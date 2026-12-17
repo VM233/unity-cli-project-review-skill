@@ -10174,6 +10174,76 @@ test('preparation order rechecks the first seal when a builder arrives inside a 
   assert.equal(dispatched,1);
 });
 
+test('preparation order restores returned tests before a later read-only probe can seal',async t=>{
+  const {api,db,id,add,sub,runtime}=preparationOrderFixture(t);
+  const shared=add({kind:'script',mask:3,test:true,trackPreparation:true});
+  assert.ok(db.claim(shared,token)&&db.seal(shared,token));
+  assert.ok(db.beginPreparation(shared,token,3,[{side:'left',product:'Renderer',reason:'inputs-changed'}]));
+  assert.ok(preparationProgress(db,shared,'waiting','Renderer'));
+  assert.ok(preparationProgress(db,id,'publishing','Renderer'));
+  const publisher=sub({kind:'edit',offer:true});
+  assert.ok(db.claim(publisher,token)&&db.sealAfterInspection(publisher,token)&&db.start(publisher,token,null));
+  const spec={kind:'compile',mask:3};
+  db.complete(publisher,'succeeded',{code:0},['held']);
+  const later=add(spec,false),probe=runtime.inspectEditors,execute=runtime.execute;
+  let checks=0,dispatches=0;
+  runtime.inspectEditors=async(...args)=>{
+    if(!checks++){
+      assert.equal(db.read(later).state,'checking');
+      assert.ok(db.endPreparation(shared,token)); // the cache waiter returned first
+      assert.ok(db.endPreparation(id,token));
+      assert.equal(db.claim(id,token),false);
+    }
+    return probe(...args);
+  };
+  runtime.pause=async()=>{
+    assert.equal(db.read(later).state,'queued');
+    assert.equal(db.window(later),undefined);
+    assert.equal(db.read(later).started,null);
+    assert.equal(dispatches,0);
+    for(const earlier of [id,shared]){
+      assert.equal(db.blocker(db.read(later)).id,earlier);
+      assert.ok(db.claim(earlier,token)&&db.sealAfterInspection(earlier,token)&&db.start(earlier,token,null));
+      assert.equal(db.claim(later,token),false);
+      db.complete(earlier,'succeeded',{code:0});
+    }
+  };
+  runtime.execute=async(...args)=>{
+    assert.equal(db.read(shared).state,'succeeded');
+    assert.ok(checks>=2);
+    dispatches++;
+    return execute(...args);
+  };
+  await api.work(db,later,token,spec,runtime);
+  assert.equal(db.read(later).state,'succeeded',db.read(later).reason);
+  assert.equal(dispatches,1);
+});
+
+for(const stage of ['offline','peer-busy','cancelled','entry-review','sealed','parked'])
+test('preparation order preserves the available turn for '+stage,t=>{
+  const {db,id,add}=preparationOrderFixture(t);
+  if(stage==='peer-busy'){
+    const peer=add({mask:2,who:'peer'});
+    assert.ok(db.claim(peer,token)&&db.start(peer,token,null));
+  }
+  const later=add({mask:1});
+  assert.ok(db.claim(later,token));
+  if(stage==='sealed')assert.ok(db.sealAfterInspection(later,token));
+  if(stage!=='offline')assert.ok(db.endPreparation(id,token));
+  if(stage==='cancelled')db.cancel(id);
+  if(stage==='entry-review')assert.ok(db.pauseEntry(id,token,null,'Tools/Test.mjs','d'.repeat(64),Date.now()+10000));
+  if(stage==='parked'){
+    // The pair was checked, but external Play still blocks it.
+    assert.ok(db.park(later,token,'Pending CLI'));
+    assert.ok(db.claim(id,token)&&db.park(id,token,'External Play'));
+    assert.ok(db.claim(later,token));
+  }
+  if(stage!=='sealed')assert.equal(db.sealAfterInspection(later,token),true);
+  assert.ok(db.window(later));
+  assert.ok(db.start(later,token,null));
+  assert.equal(db.claim(id,token),false);
+});
+
 for(const stage of ['sealed','ready','review'])test('preparation order respects existing '+stage+' ownership',t=>{
   const {db,add,sub}=preparationOrderFixture(t);
   const other=add({kind:'migration',mask:3,who:'other'});
