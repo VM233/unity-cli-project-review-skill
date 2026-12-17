@@ -713,6 +713,78 @@ test('group watch surfaces the current inbox across a run of tickets: '+mode,asy
   assert.equal(db.read(next).state,'queued');
 });
 
+test('each active owner sees pending sections while polling a single run or a filtered list',async t=>{
+  const {db,api,id,next,advance}=fixture(t);
+  const {ask,output,errors}=sectionInbox(t,db);
+  // An older ticket may be waiting on one side while a later test runs.
+  // Filtering the JSON to the later ticket must not hide our inbox.
+  db.sql("UPDATE jobs SET kind='script',state='waiting',mask=1 WHERE id=?").run(id);
+  const run=db.create({kind:'script',mask:2,token,who:owner,test:true,version:null});
+  assert.ok(db.register(run,token));
+  assert.ok(db.register(next,token));
+  db.sql("UPDATE jobs SET state='running' WHERE id=?").run(run);
+  db.armTest(run,token,null,{casePlan:{entry:'Tools/Private.mjs',keys:['private-a','private-b'],cases:{}}});
+  db.sql("UPDATE jobs SET state='running' WHERE id=?").run(next);
+  const list=async(...args)=>{
+    assert.equal(await api.main(args,db),0);
+    return output.pop();
+  };
+  const own=rows=>rows.find(r=>r.id===run);
+  const check=(row,ms)=>{
+    assert.equal(row.id,run);
+    assert.deepEqual(row.sectionRequests.map(r=>r.side),roles);
+    for(const r of row.sectionRequests){
+      assert.equal(r.pendingMs,ms);
+      assert.equal(r.longPending,ms>=300000?true:undefined);
+      assert.deepEqual(r.inspect,['files','check',r.side,source]);
+      assert.equal(r.selection,'78,237,244');
+    }
+  };
+  assert.equal(own(db.list()).sectionRequests,undefined);
+  ask();
+  advance(771000);
+  const writes=()=>db.sql('SELECT total_changes() AS n').get().n;
+  const before=writes(),calls=t.mock.method(db,'sql');
+  const scans=()=>calls.mock.calls.filter(c=>c.arguments[0].includes('JOIN file_claims c USING(side,name)')).length;
+  for(const poll of [()=>db.list(),()=>list('status'),()=>list('status','--recent'),()=>list('list')]){
+    const count=scans(),rows=await poll();
+    assert.equal(scans()-count,1);
+    check(own(rows),771000);
+    assert.ok(rows.filter(r=>!(r.mine??(r.owner===owner))).every(r=>!r.sectionRequests));
+    assert.equal(rows.filter(r=>r.sectionRequests).length,1);
+  }
+  errors.length=0;
+  const polled=await list('list'),compact=own(polled);
+  assert.equal(compact.mine,true);
+  assert.equal(polled.find(r=>r.id===next).mine,false);
+  assert.equal(compact.testProgress.completed,0);
+  assert.equal(compact.testProgress.total,2);
+  assert.doesNotMatch(JSON.stringify(compact),/private-|Private\.mjs|compiler|workerPid/);
+  assert.deepEqual(errors,[]);
+  check(api.info(db,db.read(run),false),771000);
+  check(await list('status',run),771000);
+  assert.equal((await list('status',next)).sectionRequests,undefined);
+  assert.equal(writes(),before);
+  db.sql("UPDATE jobs SET state='finishing',kind='edit' WHERE id=?").run(id);
+  advance(5000);
+  const count=scans(),pair=await list('status');
+  assert.equal(scans()-count,1);
+  check(own(pair),776000);
+  assert.deepEqual(pair.find(r=>r.id===id).sectionRequests,own(pair).sectionRequests);
+  db.sql("UPDATE file_sections SET body=json_set(body,'$.state','accepted') WHERE id=?").run('ask-one');
+  assert.deepEqual(own(await list('list')).sectionRequests.map(r=>r.id),['ask-two']);
+  advance(500000);
+  assert.equal(own(await list('status')).sectionRequests,undefined);
+  assert.equal(own(db.list()).sectionRequests,undefined);
+  assert.equal(db.read(run).state,'running');
+  assert.equal(db.read(id).state,'finishing');
+  db.sql("UPDATE jobs SET pid=NULL,started=1 WHERE id=?").run(run);
+  const changes=writes();
+  assert.equal(own(await list('list')).state,'running');
+  assert.equal(writes(),changes);
+  await assert.rejects(api.main(['list','unknown'],db),/Use list/);
+});
+
 test('file watch stays available without any owned ticket and detects an owner handoff request',async t=>{
   const {db,api,advance}=fixture(t,'another');
   const log=[];

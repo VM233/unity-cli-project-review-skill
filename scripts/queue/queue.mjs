@@ -60,7 +60,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const home=process.env.LOCALAPPDATA||os.homedir();
   const key=process.platform==='win32'?primary.toLowerCase():primary;
   const folder=directory??path.join(home,'VMUnityAutomation','EditorQueue',digest(key));
-  const {Queue,nativeJob:dispatchNative,nativePending}=createStore(folder,masks[defaultScope],roots);
+  const {Queue,nativeJob:dispatchNative,nativePending}=createStore(folder,masks[defaultScope],roots,presentJobs);
   Queue.listenerRecoveryEnabled=typeof inspectFailedHost==='function';
   const {nativeJob,take:takeEvidence,clear:clearEvidence}=caseEvidence(dispatchNative,roots,masks);
   const services=createRuntime({roots,masks,names,primary,actions,defaultScope,inspectHost});
@@ -251,6 +251,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   function requestsForMe(db,mask=masks[defaultScope]){
     return pendingSections(db,owner,roles.filter(role=>masks[role]&mask));
   }
+  function ownRun(row){
+    return row.owner===owner&&row.finished==null&&(row.state==='running'||row.state==='finishing');
+  }
+  function presentJobs(db,rows){
+    const active=rows.filter(ownRun);
+    if(!active.length)return;
+    const requests=requestsForMe(db);
+    if(requests)for(const row of active)row.sectionRequests=requests;
+  }
   // Re-read the caller's entire inbox after any slow Git work. A request
   // may concern the other project or a previous batch. Keep it before the
   // potentially large file/repository listing, without changing exit codes.
@@ -343,7 +352,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(failures.length)return {id:row.id,seq:row.seq,stage:row.requested,readOnly:true,failures,
       resume:['wait',row.id,...(canRepair?['--until-repair']:[])]};
   }
-  function info(db,row,details=true,includeNotices=details,progress){
+  function info(db,row,details=true,includeNotices=details,progress,inbox=requestsForMe){
     const blocking=terminal(row.state)?null:db.blocker(row);
     if(row.state==='running'||blocking?.state==='running')progress??=testProgressSnapshot(db);
     const window=db.window(row.id),link=db.verification(row.id),report=db.testReport(row.id);
@@ -381,6 +390,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const exclusiveListener=row.kind==='migration'&&db.exclusiveListener(row.id)||undefined;
     return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===owner,kind:row.kind,
       editors:scopeName(row.mask),state:row.state,code:row.code,
+      // A filtered poll must see requests from both checkouts even when
+      // another of our jobs appears earlier in the list.
+      sectionRequests:row.owner===owner&&(details||ownRun(row))?inbox(db):undefined,
       ...diagnostic,
       queuedAt:row.created,startedAt:row.started,finishedAt:row.finished,version:row.version,
       expiresAt:row.state==='ready'?Number(row.requested):undefined,
@@ -402,9 +414,6 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         db.protectedChanges(row.id):undefined,
       fileNotice:details&&row.owner===owner&&['ready','held'].includes(row.state)?
         fileNotice(db,owner,roles.filter(role=>masks[role]&row.mask)):undefined,
-      // A conversation can answer a request on the other checkout while
-      // waiting for the current Editor. Never make the job depend on an answer.
-      sectionRequests:details&&row.owner===owner?requestsForMe(db):undefined,
       review:reviewView(db,row,roles,owner),
       compileNotices:includeNotices&&row.owner===owner?notices(db,row.mask):undefined,
       testNotices:includeNotices&&row.owner===owner?testInbox(db):undefined,
@@ -1802,6 +1811,20 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
 
   async function main([action,id,...args],store){
+    if(action==='list'){
+      if(id!==undefined)throw Error('Use list for active tickets or status <id> for one ticket.');
+      // A read-only poll can outlast any worker. No reap, creation of an
+      // absent database, compiler payloads or reminder on a second stream.
+      const read=db=>{
+        const rows=db.list().filter(row=>row.finished==null);
+        const progress=rows.some(row=>row.state==='running')?testProgressSnapshot(db):new Map();
+        return rows.map(({id,seq,kind,state,mask,owner:who,sectionRequests})=>({
+          id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,testProgress:progress.get(id)
+        }));
+      };
+      print(store?read(store):Queue.snapshot(read));
+      return 0;
+    }
     if(!action||action==='help'){
       console.log('Scopes: '+Object.keys(masks).join(', ')+' (default '+defaultScope+')\n'+
         'run|submit compile [scope] [--isolated] | probe [scope] | [verify <scope>] script <Tools file> [args...] '+Object.keys(actions).filter(k=>k!=='script').join(' ')+'\n'+
@@ -1852,7 +1875,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'plan patch [scope] (read-only local listener history, no patch body or Editor probe)\n'+
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
-        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] [--until-errors] | finish <id> [compile [--until-request] [--until-errors] [--until-repair]] | refresh [scope] | manual [scope] | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] | cancel <id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
+        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] [--until-errors] | finish <id> [compile [--until-request] [--until-errors] [--until-repair]] | refresh [scope] | manual [scope] | list | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] | cancel <id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
       return 0;
     }
     if(action==='memory'&&(!id||id==='status')&&!args.length){
@@ -2315,7 +2338,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         case 'status':{
           const detail=id&&id!=='--recent'?info(db,db.read(id)):undefined;
           const requests=detail?.mine?detail.sectionRequests:requestsForMe(db);
-          if(requests)console.error('Review incoming file requests with files pending.',JSON.stringify(requests));
+          if(requests&&!detail?.mine)console.error(sectionReminder(requests));
           const inbox=detail?.testNotices??testInbox(db);
           warnTests(inbox);
           warnRisks(detail?.playRisks);
@@ -2324,12 +2347,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           warnNotices(notices(db)?.filter(n=>n.mine||n.compiledByMe));
           warnStartups(recentStartups(db,roles,masks));
           const progress=testProgressSnapshot(db);
-          const rows=db.list().filter(row=>id==='--recent'?row.owner===owner:!row.finished)
-            .map(row=>info(db,row,false,false,progress));
-          // Keep the array contract. Attach the current inbox once, only to
-          // our own ticket. Never put personal requests on another owner's row.
+          const rows=db.jobRows().filter(row=>id==='--recent'?row.owner===owner:!row.finished)
+            .map(row=>info(db,row,false,false,progress,()=>requests));
+          // A single fallback covers waiting, held and historical lists
+          // without copying the private inbox onto every queued job.
           const target=rows.find(r=>r.mine&&!terminal(r.state))??rows.findLast(r=>r.mine);
-          if(requests&&target)target.sectionRequests=requests;
+          if(requests&&target&&!rows.some(r=>r.sectionRequests))target.sectionRequests=requests;
           const released=releasedForMe(db);
           if(target&&released)target.releasedSections=released;
           if(inbox&&target)target.testNotices=inbox;

@@ -28,7 +28,7 @@ export function listenerWriter(link){
     return link.writers?.findLast(w=>w.seq>link.seq&&(w.mask&~host.build));
 }
 
-export function createStore(directory,allMask,roots={}){
+export function createStore(directory,allMask,roots={},presentJobs){
   const protectsPair=guard=>Object.keys(roots).every(side=>
     guard?.versions?.[side]&&guard.files.some(f=>f.side===side&&!f.hashOnly));
   function databasePath(readOnly=false){
@@ -360,7 +360,14 @@ export function createStore(directory,allMask,roots={}){
       try{const result=fn();this.db.exec('COMMIT');return result;}
       catch(error){this.db.exec('ROLLBACK');throw error;}
     }
+    // Only public polling needs the caller's live file inbox. Admission
+    // must never depend on reading file agreements or blocker projections.
     list(){
+      const rows=this.jobRows();
+      presentJobs?.(this,rows);
+      return rows;
+    }
+    jobRows(){
       return this.sql(`SELECT ${fields} FROM jobs ORDER BY seq`).all();
     }
     read(id){
@@ -567,7 +574,7 @@ export function createStore(directory,allMask,roots={}){
         ['checking_restore','restoring','restored'].includes(this.listener(row.id)?.stage);
     }
     verificationParent(mask,who=owner){
-      const edits=this.list().filter(r=>r.finished===null&&r.owner===who&&(r.mask&mask)&&
+      const edits=this.jobRows().filter(r=>r.finished===null&&r.owner===who&&(r.mask&mask)&&
         ['edit','migration','write'].includes(r.kind));
       if(edits.length===1&&this.finalizing(edits[0]))return edits[0];
     }
