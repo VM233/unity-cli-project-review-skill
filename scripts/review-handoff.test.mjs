@@ -785,6 +785,61 @@ test('each active owner sees pending sections while polling a single run or a fi
   await assert.rejects(api.main(['list','unknown'],db),/Use list/);
 });
 
+test('whole-file registration overlap wakes a live waiter without approving a split or changing the ticket',async t=>{
+  const {db,api,id,next,advance}=fixture(t);
+  const {output,errors}=sectionInbox(t,db);
+  const insert=db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)');
+  const expires=Date.now()+60000;
+  db.sql("UPDATE jobs SET state='finishing',requested='final' WHERE id=?").run(id);
+  const before=db.read(id);
+  for(const who of [owner,'worker'])for(const path of ['Docs/Board.md','Tools/Runner.mjs'])
+    insert.run('one',path.toLowerCase(),path,who,'direct',expires);
+  assert.equal(await api.main(['files','overlaps'],db),0);
+  assert.deepEqual(output.pop(),[]);
+  await assert.rejects(api.main(['files','overlaps','other'],db),/Use files overlaps/);
+  for(const args of [['files','watch','3'],['wait',id,'3','--until-request'],['reviews','watch',id,'3'],
+      ['reviews','watch','--mine','3']]){
+    const waiting=api.main(args,db);
+    assert.equal(output.length,0);
+    assert.equal(db.db.isTransaction,false);
+    for(const side of roles)insert.run(side,name,source,'worker','same-method',expires);
+    assert.equal(await waiting,3);
+    const view=output.pop();
+    assert.equal(view.waitReason,'file-overlap');
+    assert.equal(view.fileOverlaps.withoutSections,2);
+    assert.deepEqual(view.fileOverlaps.files.map(f=>f.side),roles);
+    assert.ok(view.fileOverlaps.files.every(f=>f.others[0].tag==='same-method'&&!f.sections.length));
+    assert.ok(!view.sectionRequests?.length);
+    db.sql('DELETE FROM file_claims WHERE owner=? AND name=?').run('worker',name);
+  }
+  for(const side of roles)insert.run(side,name,source,'worker','same-method',expires);
+  const changes=()=>db.sql('SELECT total_changes() AS n').get().n;
+  const writes=changes();
+  assert.equal(await api.main(['files','watch','0'],db),3);
+  const overlap=output.pop();
+  assert.equal(overlap.waitReason,'timeout');
+  assert.equal(await api.main(['files','pending'],db),0);
+  assert.deepEqual(output.pop(),[]);
+  assert.equal(await api.main(['files','overlaps'],db),0);
+  assert.deepEqual(output.pop(),overlap.fileOverlaps.files);
+  for(const command of [['status',id],['status'],['list']]){
+    assert.equal(await api.main(command,db),0);
+    const rows=[output.pop()].flat();
+    assert.deepEqual(rows.find(r=>r.id===id).fileOverlaps,overlap.fileOverlaps);
+    assert.ok(!rows.find(r=>r.id===next)?.fileOverlaps);
+  }
+  assert.equal(await api.main(['status',next],db),0);
+  assert.equal(output.pop().fileOverlaps,undefined);
+  assert.ok(errors.some(msg=>msg.includes('files overlaps')));
+  assert.doesNotMatch(errors.join(' '),/same-method|S\.cs/);
+  assert.equal(changes(),writes);
+  assert.deepEqual(db.read(id),before);
+  db.sql('UPDATE file_claims SET expires=expires+1 WHERE owner=?').run('worker');
+  assert.equal(api.info(db,db.read(id)).fileOverlaps.version,overlap.fileOverlaps.version);
+  advance(60002);
+  assert.equal(api.info(db,db.read(id)).fileOverlaps,undefined);
+});
+
 test('file watch stays available without any owned ticket and detects an owner handoff request',async t=>{
   const {db,api,advance}=fixture(t,'another');
   const log=[];

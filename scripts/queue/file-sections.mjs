@@ -255,6 +255,53 @@ export function sectionList(db,who,now=Date.now(),targets){
   return sectionViews(db,who,now,rows,targets);
 }
 
+// Whole-file sharing creates no section request. Surface both contacts
+// independently of approval, without opening a checkout or renewing a claim.
+export function fileOverlaps(db,who,sides,full=false,now=Date.now()){
+  if(!table(db,'file_claims'))return;
+  const baselines=table(db,'claim_baselines');
+  const rows=db.sql(`SELECT m.side,m.name,m.path,m.tag AS mine,o.owner,o.tag,o.seq
+    ${baselines?',b.observed':''}
+    FROM file_claims m JOIN file_claims o ON o.side=m.side AND o.name=m.name AND o.owner<>m.owner
+    ${baselines?'LEFT JOIN claim_baselines b ON b.side=o.side AND b.name=o.name AND b.owner=o.owner':''}
+    WHERE m.owner=? AND m.expires>? AND o.expires>? ORDER BY m.side,m.name,o.owner`).all(who,now,now);
+  const byFile=new Map();
+  for(const {side,name,path,mine,...other} of rows){
+    if(!sides.includes(side)||directPath(path))continue;
+    const slot=side+'/'+name;
+    if(!byFile.has(slot))byFile.set(slot,{side,path,tag:mine,others:[],sections:[]});
+    byFile.get(slot).others.push(other);
+  }
+  if(!byFile.size)return;
+  const files=[...byFile.values()];
+  const plans=table(db,'file_sections')?db.sql(`SELECT s.side,s.name,s.body FROM file_sections s
+    JOIN file_claims m USING(side,name) WHERE m.owner=? AND m.expires>? AND s.expires>?
+      AND EXISTS(SELECT 1 FROM file_claims o WHERE o.side=s.side AND o.name=s.name
+        AND o.owner<>m.owner AND o.expires>?) ORDER BY s.rowid`).all(who,now,now,now):[];
+  const visible=plans.filter(s=>byFile.has(s.side+'/'+s.name));
+  for(const item of sectionViews(db,who,now,visible)){
+    const file=byFile.get(item.side+'/'+key(item.path));
+    const {id,requester,selection,route,state}=item;
+    file.sections.push({id,requester,selection,route,state,
+      first:state==='reviewed'&&route==='split'?requester:undefined});
+  }
+  for(const file of files){
+    const one=file.sections.length===1&&file.sections[0];
+    file.inspect=['files','check',file.side,file.path];
+    if(one?.first&&file.others.length===1){
+      // Preview only. Re-evaluate all live contacts and the two objects
+      // before ever offering a different publication order.
+      try{separateItem(db,who,one.id,now);one.preview=['files','separate',one.id];}
+      catch{} // Older or incomplete agreements have no owner-first proof.
+    }
+  }
+  const count=files.length,shown=full?files:files.slice(0,12);
+  return {count,withoutSections:files.filter(file=>!file.sections.length).length,
+    version:digest(files),files:shown,omitted:count-shown.length,
+    advice:'Shared registration does not approve edits. Coordinate overlapping changes before writing. '+
+      'Inspect files overlaps and review independent sections before staging.'};
+}
+
 // Optional coordination notes are private to the original requester. Neither
 // a note nor its absence is an approval, a claim or a publication dependency.
 const closureLifetime=86400000;

@@ -18,7 +18,7 @@ import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,ret
 import {toolActivity,warnToolActivity,warnToolPlans} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
-import {checkPendingFiles,closedSections,incomingSections,inspectLines,linePreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
+import {checkPendingFiles,closedSections,fileOverlaps,incomingSections,inspectLines,linePreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,testProgressSnapshot,testProgressMessage} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
@@ -251,14 +251,21 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   function requestsForMe(db,mask=masks[defaultScope]){
     return pendingSections(db,owner,roles.filter(role=>masks[role]&mask));
   }
+  const overlapsForMe=db=>fileOverlaps(db,owner,roles);
+  function warnOverlaps(view){
+    if(view)console.error('Shared file registrations on '+view.count+' path(s), '+view.withoutSections+
+      ' without sections. Coordinate before editing or staging. Inspect with files overlaps.');
+  }
   function ownRun(row){
     return row.owner===owner&&row.finished==null&&(row.state==='running'||row.state==='finishing');
   }
   function presentJobs(db,rows){
-    const active=rows.filter(ownRun);
-    if(!active.length)return;
-    const requests=requestsForMe(db);
+    const mine=rows.filter(row=>row.owner===owner&&row.finished==null);
+    if(!mine.length)return;
+    const active=mine.filter(ownRun);
+    const requests=active.length&&requestsForMe(db),overlaps=overlapsForMe(db);
     if(requests)for(const row of active)row.sectionRequests=requests;
+    if(overlaps)for(const row of active.length?active:mine.slice(0,1))row.fileOverlaps=overlaps;
   }
   // Re-read the caller's entire inbox after any slow Git work. A request
   // may concern the other project or a previous batch. Keep it before the
@@ -267,7 +274,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(result?.route==='direct'||Array.isArray(result))return print(result);
     let inbox;
     try{
-      const read=db=>({sectionRequests:requestsForMe(db),
+      const read=db=>({sectionRequests:requestsForMe(db),fileOverlaps:overlapsForMe(db),
         fileWatch:watchesFiles(db,owner,roles,Date.now())?['files','watch']:undefined});
       inbox=store.snapshot?store.snapshot(read):read(store);
     }catch{console.error('Could not read the file inbox. Inspect with files pending.');}
@@ -277,6 +284,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(review?.unavailable||review?.unconfirmed)
       console.error('Some registered paths could not be confirmed. Recheck with files retained.');
     print({...inbox,...result});
+    warnOverlaps(inbox?.fileOverlaps);
     if(inbox?.sectionRequests)console.error(sectionReminder(inbox.sectionRequests));
   }
   function releasedForMe(db,targets){
@@ -303,7 +311,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         ...(throughReview?['--through-review']:[])];
     }
     const releasedSections=!terminal(state)?releasedForMe(db):undefined;
-    print({id,state,waitReason,fileWatch,sectionWait,sectionRequests,releasedSections,...ticket});
+    print({id,state,waitReason,fileWatch,sectionWait,sectionRequests,fileOverlaps:ticket.fileOverlaps,releasedSections,...ticket});
+    warnOverlaps(ticket.fileOverlaps);
     if(sectionRequests?.length&&waitReason!=='section-request')console.error(sectionReminder(sectionRequests));
   }
   // Do not hold a database snapshot across terminal I/O or append private
@@ -352,7 +361,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(failures.length)return {id:row.id,seq:row.seq,stage:row.requested,readOnly:true,failures,
       resume:['wait',row.id,...(canRepair?['--until-repair']:[])]};
   }
-  function info(db,row,details=true,includeNotices=details,progress,inbox=requestsForMe){
+  function info(db,row,details=true,includeNotices=details,progress,inbox=requestsForMe,overlaps=overlapsForMe){
     const blocking=terminal(row.state)?null:db.blocker(row);
     if(row.state==='running'||blocking?.state==='running')progress??=testProgressSnapshot(db);
     const window=db.window(row.id),link=db.verification(row.id),report=db.testReport(row.id);
@@ -393,6 +402,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       // A filtered poll must see requests from both checkouts even when
       // another of our jobs appears earlier in the list.
       sectionRequests:row.owner===owner&&(details||ownRun(row))?inbox(db):undefined,
+      fileOverlaps:row.owner===owner&&(details||ownRun(row))?overlaps(db):undefined,
       ...diagnostic,
       queuedAt:row.created,startedAt:row.started,finishedAt:row.finished,version:row.version,
       expiresAt:row.state==='ready'?Number(row.requested):undefined,
@@ -1655,7 +1665,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(!Number.isInteger(seconds)||seconds<0||seconds>86400)throw Error('Wait seconds must be in 0..86400.');
     const until=Date.now()+seconds*1000;
     const reported=new Set(),reminders=new Map();
-    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion;
+    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap;
     for(;;){
       if(polls++%10===0)db.reap();
       const row=db.mine(id),done=terminal(row.state)||['review','held','ready'].includes(row.state);
@@ -1672,6 +1682,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(!done||raw)warnNotices(summary.compileNotices,reported);
       warnStartups(summary.startupNotices,reported);
       warnTests(summary.testNotices,reported);
+      const shared=summary.fileOverlaps;
+      const newOverlap=shared&&lastOverlap!==undefined&&lastOverlap!==shared.version;
+      if(shared&&lastOverlap!==shared.version&&(!done||raw))warnOverlaps(shared);
+      lastOverlap=shared?.version??null;
       for(const request of done&&raw?[]:summary.sectionRequests??[]){
         const notice=JSON.stringify([request.revision,request.waitingBehindYou,request.longPending]);
         const prior=reminders.get(request.id);
@@ -1727,8 +1741,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         printTicket(db,{...summary,waitReason:'compiler-errors'},{untilRepair,throughReview});
         return 3;
       }
-      if(untilRequest&&summary.sectionRequests?.length){
-        printTicket(db,{...summary,waitReason:'section-request'},{untilRepair,untilErrors,throughReview});
+      if(untilRequest&&(summary.sectionRequests?.length||newOverlap)){
+        const waitReason=summary.sectionRequests?.length?'section-request':'file-overlap';
+        printTicket(db,{...summary,waitReason},{untilRepair,untilErrors,throughReview});
         return 3;
       }
       const review=summary.blockingReview;
@@ -1814,8 +1829,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const read=db=>{
         const rows=db.list().filter(row=>row.finished==null);
         const progress=rows.some(row=>row.state==='running')?testProgressSnapshot(db):new Map();
-        return rows.map(({id,seq,kind,state,mask,owner:who,sectionRequests})=>({
-          id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,testProgress:progress.get(id)
+        return rows.map(({id,seq,kind,state,mask,owner:who,sectionRequests,fileOverlaps})=>({
+          id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,testProgress:progress.get(id)
         }));
       };
       print(store?read(store):Queue.snapshot(read));
@@ -1853,7 +1868,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'notices [scope] (read-only C# failures) | files written <held id> <scope> [--independent] <Assets/file.cs...|->\n'+
         'files [check|claim|share|release <scope> [--tag <task>] <file...|->] (advisory, 24h, use - for JSON paths)\n'+
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
-        'files pending | files watch [seconds] (read-only incoming section requests, even with no active ticket)\n'+
+        'files pending | files overlaps | files watch [seconds] (read-only incoming requests and shared registrations)\n'+
         'files impact <role> <Tools/file...> (read-only script dependencies before saving, no Git or Editor calls)\n'+
         'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
         'files claim <role> --tag <task> --lines <selection> <file> [--existing] (request a split only, awaits owners)\n'+
@@ -1920,6 +1935,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(action==='files'&&id==='closed'){
       if(args.length>1||args.length&&!/^[a-f0-9-]{36}$/.test(args[0]))throw Error('Use files closed [section id].');
       const read=db=>closedSections(db,owner,Date.now(),undefined,args[0]);
+      print(store?read(store):Queue.snapshot(read));
+      return 0;
+    }
+    if(action==='files'&&id==='overlaps'){
+      if(args.length)throw Error('Use files overlaps.');
+      const read=db=>fileOverlaps(db,owner,roles,true)?.files??[];
       print(store?read(store):Queue.snapshot(read));
       return 0;
     }
@@ -2009,7 +2030,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if((!files&&!ticket)||args.length>(files?1:2)||!/^\d+$/.test(seconds)||Number(seconds)>86400)
         throw Error(files?'Use files watch [seconds in 0..86400].':'Use reviews watch <own ticket>|--mine [seconds in 0..86400].');
       const until=clockMs()+Number(seconds)*1000;
-      let previousLinks;
+      let previousLinks,lastOverlap;
       for(;;){
         const read=db=>{
           if(files||ticket==='--mine'){
@@ -2037,12 +2058,22 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             after:failure?{listenerFailure:failure}:undefined,
             expiresAt:row.state==='ready'?Number(row.requested):undefined,sectionRequests,waitReason};
         };
-        const current=store?read(store):Queue.snapshot(read);
+        const poll=db=>{
+          const view=read(db);
+          const shared=overlapsForMe(db);
+          if(shared)view.fileOverlaps=shared;
+          if(!view.waitReason&&!view.review&&!terminal(view.state)&&shared&&lastOverlap!==undefined&&lastOverlap!==shared.version)
+            view.waitReason='file-overlap';
+          return view;
+        };
+        const current=store?poll(store):Queue.snapshot(poll);
         if(Array.isArray(current)){
           if(files){print({waitReason:'idle',sectionRequests:[]});return 0;}
           if(ticket==='--mine'){print({waitReason:'idle',tickets:[]});return 0;}
           throw Error('No recorded queue history.');
         }
+        if(lastOverlap===undefined)warnOverlaps(current.fileOverlaps);
+        lastOverlap=current.fileOverlaps?.version??null;
         if(current.waitReason){print(current);return current.waitReason==='idle'?0:3;}
         if(current.review||terminal(current.state)){print(current);return current.review?3:0;}
         const ms=until-clockMs();
@@ -2107,6 +2138,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(['progress','publish','submit','begin','finish','checkpoint','take','files'].includes(action)){
         const requests=requestsForMe(db);
         if(requests)console.error('Incoming file requests. Inspect with files pending.',JSON.stringify(requests));
+        if(!['files','publish'].includes(action))warnOverlaps(overlapsForMe(db));
       }
       if(action==='progress'){
         if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
@@ -2343,12 +2375,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           warnNotices(notices(db)?.filter(n=>n.mine||n.compiledByMe));
           warnStartups(recentStartups(db,roles,masks));
           const progress=testProgressSnapshot(db);
+          const shared=overlapsForMe(db);
+          warnOverlaps(shared);
           const rows=db.jobRows().filter(row=>id==='--recent'?row.owner===owner:!row.finished)
-            .map(row=>info(db,row,false,false,progress,()=>requests));
+            .map(row=>info(db,row,false,false,progress,()=>requests,()=>shared));
           // A single fallback covers waiting, held and historical lists
           // without copying the private inbox onto every queued job.
           const target=rows.find(r=>r.mine&&!terminal(r.state))??rows.findLast(r=>r.mine);
           if(requests&&target&&!rows.some(r=>r.sectionRequests))target.sectionRequests=requests;
+          if(shared&&target&&!rows.some(r=>r.fileOverlaps))target.fileOverlaps=shared;
           const released=releasedForMe(db);
           if(target&&released)target.releasedSections=released;
           if(inbox&&target)target.testNotices=inbox;

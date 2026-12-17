@@ -6,7 +6,7 @@ import {lineChanges} from './queue/verification-inputs.mjs';
 import {fileCommand} from './queue/file-claims.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import {closedSections,releasedSections,checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
+import {closedSections,fileOverlaps,releasedSections,checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
 import {publicationCommand} from './queue/publication.mjs';
 
 const side='project',roots={project:'local'},file='Assets/Surface/Example.shader';
@@ -933,6 +933,33 @@ async function separateFixture(t,anchored){
   const entry=to=>({path:file,kind:'M',from:source.base,to,mode:source.mode,fromMode:source.mode});
   return {...f,id,receipt,repo,remainder,combined,publish,entry};
 }
+
+test('parallel whole-file contacts see a verified section and owner-first preview without inheriting approvals',async t=>{
+  const {db,id,files}=await separateFixture(t,false);
+  await files(mover,'share');
+  const read=who=>fileOverlaps(db,who,[side]);
+  assert.equal(read('third'),undefined);
+  const claims=db.sql('SELECT * FROM file_claims').all();
+  const original=db.sql('SELECT * FROM file_sections').all();
+  for(const who of [existing,mover]){
+    const view=read(who);
+    assert.equal(view.withoutSections,0);
+    assert.equal(view.count,1);
+    const [row]=view.files,[section]=row.sections;
+    assert.equal(row.others[0].owner,who===existing?mover:existing);
+    assert.equal(section.state,'reviewed');
+    assert.equal(section.first,mover);
+    assert.deepEqual(section.preview,['files','separate',id]);
+    assert.doesNotMatch(JSON.stringify(view),/approval|contacts|new color|unrelated uncommitted/);
+  }
+  assert.deepEqual(db.sql('SELECT * FROM file_claims').all(),claims);
+  assert.deepEqual(db.sql('SELECT * FROM file_sections').all(),original);
+  await files('third','share');
+  const [stale]=read(existing).files[0].sections;
+  assert.equal(stale.state,'recheck-owners');
+  assert.equal(stale.first,undefined);
+  assert.equal(stale.preview,undefined);
+});
 
 // Reconstruct a shifted owner-only base with the same three replacements
 // or two insertions. Neither the original approval nor working gaps move.
