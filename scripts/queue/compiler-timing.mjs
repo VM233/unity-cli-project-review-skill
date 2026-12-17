@@ -9,6 +9,21 @@ export const clockMs=()=>Math.round(performance.timeOrigin+performance.now());
 const probeSteps=['status','vm_auto_editor_state','vm_pt_queue_refresh_state','recompile_status'];
 const deferredSteps=['assembly_updated','reload_announced','pipeline_stopped','domain_finalizing'];
 
+// Ordered observations of one reload. These intervals divide the wall
+// clock after CLI exit. Engine timers (Tundra, domain, import) overlap them.
+// Only subdivide the tail if the final *successful* read followed refresh.
+function reloadTimeline(timing){
+  const {cliExitedAt:exit,verifiedAt:end,reloadSamples:s,reachableAt,idleAt}=timing;
+  const marks=[exit,s?.stoppedAt,s?.serverAt,s?.domainAt,s?.refreshAt,end];
+  if(!marks.every((t,i)=>Number.isSafeInteger(t)&&(!i||t>=marks[i-1])))return;
+  const view={exitToRestartMs:s.serverAt-exit,restartToDomainMs:s.domainAt-s.serverAt,
+    domainToRefreshMs:s.refreshAt-s.domainAt,refreshToVerifiedMs:end-s.refreshAt};
+  if(Number.isSafeInteger(reachableAt)&&Number.isSafeInteger(idleAt)&&
+     s.refreshAt<=reachableAt&&reachableAt<=idleAt&&idleAt<=end)
+    view.afterRefresh={toReachableMs:reachableAt-s.refreshAt,toIdleMs:idleAt-reachableAt,finalCheckMs:end-idleAt};
+  return view;
+}
+
 // Project durations at read time. Never rewrite a worker's clock, accumulate
 // a polling interval twice, or keep aging an interrupted worker in review.
 export function timingView(timing,live,now=Date.now()){
@@ -47,6 +62,8 @@ export function timingView(timing,live,now=Date.now()){
     const sum=steps=>steps.reduce((ms,k)=>ms+elapsed(k),0);
     const probeMs=sum(probeSteps),deferredMs=sum(deferredSteps),retryMs=view.retryElapsedMs;
     view.recovery={probeMs,deferredMs,retryMs,otherMs:Math.max(0,view.postCliElapsedMs-probeMs-deferredMs-retryMs)};
+    const timeline=reloadTimeline(timing);
+    if(timeline)view.reloadTimeline=timeline;
     const seen=timing.reloadSamples,progress=timing.reloadProgress;
     const pending=timing.statusBreakdown?.results?.STATUS_PIPELINE_LOAD_PENDING;
     // Also classify old receipts at read time. Do not charge a review's
@@ -96,7 +113,7 @@ export function passTotals(previous,current){
 
 export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
   assemblyWaitMs,announcedWaitMs,pipelineWaitMs,finalizingWaitMs,statusBreakdown,afterReloadStatus,shellRenewal,postCliMemory,
-  probes,editorStateQueries,editorStateResults,recovery,reloadProgress,pendingPipeline,
+  probes,editorStateQueries,editorStateResults,recovery,reloadProgress,reloadTimeline,worker,pendingPipeline,
   reusedReloadCheck,peerCheck,admission,incremental,physicalMemory,engine,editorReadMs,refreshReadMs,compilerStatusMs}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
   return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
@@ -121,8 +138,12 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     reloadProgress?.loadPendingPauses?'load-pending-pauses='+reloadProgress.loadPendingPauses:'',
     reloadProgress?.discardedProbeMs?'discarded-probe='+seconds(reloadProgress.discardedProbeMs):'',
     recovery?.afterRefreshProbeMs!=null?'probe-after-refresh>='+seconds(Math.floor(recovery.afterRefreshProbeMs/100)*100):'',
+    reloadTimeline?'refresh-to-verified='+seconds(reloadTimeline.refreshToVerifiedMs):'',
+    reloadTimeline?.afterRefresh?'refresh-to-status='+seconds(reloadTimeline.afterRefresh.toReachableMs):'',
+    worker?.recovery?'queue-cpu='+worker.recovery.cpuMs+'ms rss-peak='+worker.recovery.peakRssMiB+'MiB':'',
     statusBreakdown?'status-shells='+statusBreakdown.shellStarts+' reused='+statusBreakdown.shellReuses:'',
     afterReloadStatus?'post-reload-unavailable='+seconds(Object.values(afterReloadStatus).reduce((sum,r)=>sum+r.totalMs,0)):'',
+    shellRenewal?.atBoundary?'shell-renewed-at-reload':'',
     shellRenewal?'next-shell='+(shellRenewal.outcome?shellRenewal.outcome+'@'+seconds(shellRenewal.ms):'pending'):'',
     postCliMemory?'after-cli-min='+postCliMemory.minimumMiB+'MiB':'',
     physicalMemory?.samples?'physical-min='+physicalMemory.minimumMiB+'MiB@'+physicalMemory.minimumStep:'',
@@ -360,7 +381,7 @@ function watchReload(root,starts,now,originalAlive,observe){
   // A listener can reopen in InitializeOnLoad, well before Unity finishes
   // restoring objects. Normally probe on restart. A critical-memory
   // reservation may cover that first probe, never an in-flight response.
-  let retryAt,loadPendingPauses=0;
+  let retryAt,loadPendingPauses=0,missAtBoundary=false;
   function response(outcome,unavailable,ms){
     if(done)return;
     if(!restarted){
@@ -392,7 +413,7 @@ function watchReload(root,starts,now,originalAlive,observe){
     if(reason)observe({discardedReads:++discarded,before:next,lastBarrier:reason});
     return reason;
   }
-  return {response,poll:guard,reloadDeadline,expectDomain};
+  return {response,poll:guard,reloadDeadline,expectDomain,missAtBoundary:()=>missAtBoundary};
   function resume(reason){
     if(reason==='reloaded'||reason==='server_start')restarted=true;
     done=true;
@@ -430,9 +451,10 @@ function watchReload(root,starts,now,originalAlive,observe){
       let sample=cache.get(start.name);
       if(!sample||sample.offset!==tail.offset||sample.hash!==tail.hash){
         let announced=false,began=false,stage=-1,started=false,ended;
-        let copied=false,built=false,builds=0;
-        const delta=readLogDelta(root,start,line=>{
+        let copied=false,built=false,builds=0,profiles=0;
+        const delta=readLogDelta(root,start,(line,_offset,_raw,complete)=>{
           line=line.trimEnd();
+          if(started&&complete&&/^Domain Reload Profiling:\s*\d+ms$/.test(line))profiles++;
           if(buildUntil!=null&&!announced&&!began){
             if(/^\[\s*\d+\/\d+\s+\d+(?:\.\d+)?s\] CopyFiles Library[\\/]ScriptAssemblies[\\/][^\\/]+\.dll$/.test(line))
               copied=true;
@@ -465,14 +487,27 @@ function watchReload(root,starts,now,originalAlive,observe){
           }
         },512*1024);
         if(delta.state!=='clear'||delta.end!==tail.offset)return resume('incomplete');
-        sample={name:start.name,offset:tail.offset,hash:tail.hash,stage,ended,started,announced,built};
+        sample={name:start.name,offset:tail.offset,hash:tail.hash,stage,ended,started,announced,built,profiles};
         cache.set(start.name,sample);
       }
       if(sample.ended&&(!milestone||sample.ended!=='reloaded')){
         // Keep only the observed boundary of this exact stop/restart.
         // It cannot prove readiness or move the polling deadline.
-        if(sample.ended==='reloaded'&&restarted&&activeLog===sample.name&&sample.started)
+        if(sample.ended==='reloaded'&&restarted&&activeLog===sample.name&&sample.started){
+          // An unanswered discovery can span the final domain reset.
+          // Only the very first scan following that structured miss
+          // qualifies. A pause for finalization consumes the miss below.
+          if(miss==='STATUS_ALL_UNREACHABLE'&&buildUntil!=null&&sample.profiles===1&&!tail.partial&&!active){
+            try{
+              missAtBoundary=originalAlive()&&starts.every(s=>{
+                if(s===start)return true;
+                const other=startEvidence(root,s.side,undefined,s.name);
+                return s.missing?!!other.missing:other.identity===s.identity&&other.offset===s.offset&&other.hash===s.hash;
+              });
+            }catch{missAtBoundary=false;}
+          }
           observe({reloadedAt:now()});
+        }
         return resume(sample.ended);
       }
       if(sample.stage<0&&!sample.announced&&!sample.built)continue;
@@ -717,15 +752,40 @@ function sampleReload(root,logs,originalAlive,timing,now){
   };
 }
 
+// The Node coordinator can serve both Editors at once. Its CPU and
+// resident memory describe overlapping process intervals, never child
+// processes or per-Editor allocations. Reuse the existing physical timer.
+function workerSampler(timing){
+  let next=-Infinity,baseline;
+  return (step,at)=>{
+    if(!step||step.startsWith('peer.'))return;
+    const compiling=step==='recompile',exit=compiling&&timing.cliExitedAt!=null;
+    if(at<next&&!exit&&timing.verifiedAt==null)return;
+    next=at+2000;
+    try{
+      const {user,system}=process.cpuUsage(),cpu=user+system,rss=process.memoryUsage.rss();
+      if(![cpu,rss].every(v=>Number.isSafeInteger(v)&&v>=0))return;
+      const period=compiling?'compile':'recovery',worker=timing.worker??={};
+      const row=worker[period]??={samples:0,peakRssMiB:0};
+      row.samples++;
+      row.peakRssMiB=Math.max(row.peakRssMiB,Math.ceil(rss/MiB));
+      baseline??=cpu;
+      if(cpu>=baseline)row.cpuMs=Math.round((cpu-baseline)/1000);
+      if(exit)baseline=cpu;
+    }catch{/* Diagnostics cannot block a read or change admission. */}
+  };
+}
+
 // Diagnostics only. Observe physical free memory without subtracting reservations
 // or changing the launch budget. A tick never issues a command or writes SQLite.
 // Split observations at recovery, read failures, idle gaps and delayed timers.
 function physicalSamples(timing,now){
-  const intervalMs=2000,belowMiB=minimumFree/MiB;
+  const intervalMs=2000,belowMiB=minimumFree/MiB,worker=workerSampler(timing);
   const data=timing.physicalMemory={intervalMs,belowMiB,samples:0,lowSamples:0,stepMinimumMiB:{},lowWindows:[]};
   let window;
   function sample(step,at){
     if(!step)return;
+    worker(step,at);
     let free;
     try{free=Math.floor(os.freemem()/MiB);}catch{/* diagnostic unavailable */}
     if(!Number.isSafeInteger(free)||free<0||!Number.isFinite(at)){
@@ -827,6 +887,8 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
       timing.editorStateQueries=(timing.editorStateQueries??0)+1;
     }
     if(step==='status'){
+      delete timing.reachableAt;
+      delete timing.idleAt;
       timing.firstProbeAt??=at;
       timing.exitToProbeMs=timing.firstProbeAt-timing.cliExitedAt;
       timing.probes=(timing.probes??0)+1;
@@ -936,8 +998,17 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
       sampleProgress=sampleReload(root,logs,originalAlive,timing,now);
     },
     observedReload:()=>timing.reloadProgress?.reloadedAt!=null,
-    editorResult:(outcome,ms)=>sampleDuration(timing.editorStateResults??={},outcome,ms),
+    renewAtBoundary(ms){
+      if(timing.shellRenewal||!reload.missAtBoundary())return false;
+      timing.shellRenewal={retiredAt:now(),trigger:'STATUS_ALL_UNREACHABLE',triggerMs:ms,atBoundary:true};
+      return true;
+    },
+    editorResult(outcome,ms){
+      if(outcome==='idle')timing.idleAt=now();
+      sampleDuration(timing.editorStateResults??={},outcome,ms);
+    },
     statusResult(outcome,ms,fresh,rechecking,unavailable,renew){
+      if(outcome==='reachable')timing.reachableAt=now();
       sampleMemory();
       if(renew)timing.shellRenewal={retiredAt:now(),trigger:outcome,triggerMs:ms};
       else if(fresh&&timing.shellRenewal&&!timing.shellRenewal.outcome)
