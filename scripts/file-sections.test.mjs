@@ -905,6 +905,61 @@ test('released split cannot retain a lock or outrun a new claimant while history
   assert.equal(db.sql('SELECT owner FROM file_claims').get().owner,'other');
 });
 
+for(const mode of ['two owners','only requester changes'])test('read-only requester-first preview: '+mode,async t=>{
+  const f=await fixture(t),{files,ask,source,db,stage,publish}=f;
+  const owners=[existing];
+  if(mode==='two owners'){
+    await files('canopy','share');
+    owners.push('canopy');
+  }else source.bytes=head;
+  Object.assign(source,{binding:'a'.repeat(64),commit:'1'.repeat(40)});
+  const {id}=await ask(mover,'propose',side,file,owners.length>1?'4,6':'3,5','--tag','path');
+  await ask(existing,'accept',id);
+  if(owners.length>1){
+    await assert.rejects(ask(mover,'separate',id),/approval/);
+    await ask('canopy','accept',id);
+  }
+  source.bytes=Buffer.from(source.bytes.toString().replaceAll('old path','new path'));
+  const reviewed=await ask(mover,'review',id);
+  assert.equal(reviewed.expected,expected);
+  const snapshot=()=>JSON.stringify(db.sql('SELECT * FROM file_sections').all());
+  const before=snapshot();
+  await assert.rejects(ask('unrelated','separate',id),/approval/);
+  for(const who of [mover,...owners]){
+    const preview=await ask(who,'separate',id);
+    assert.equal(preview.step,'requester-first');
+    assert.deepEqual(preview.first,{owner:mover,from:blob(head),to:expected});
+    assert.deepEqual([...preview.after].sort(),[...owners].sort());
+    assert.equal(preview.second,undefined);
+    assert.deepEqual(preview.publish,who===mover?['--reviewed-shared']:undefined);
+    assert.doesNotMatch(JSON.stringify(preview),/new color|new path/);
+  }
+  const {id:lock,sectionOrder}=await publish('begin',side);
+  assert.deepEqual(sectionOrder.first[0].preview,['files','separate',id]);
+  if(owners.length>1){
+    stage(blob(edited));
+    assert.ok((await publish('check',lock,'--reviewed-shared')).conflicts.length);
+    await assert.rejects(publish('check',lock,'--separate',id,'--reviewed-shared'),/Multiple original file owners/);
+  }
+  stage(expected);
+  const {conflicts,review}=await publish('check',lock,'--reviewed-shared');
+  assert.deepEqual(conflicts,[]);
+  f.commit();
+  assert.equal((await publish('verify',lock,review,'--reviewed-shared')).verified,true);
+  await publish('release',lock);
+  assert.equal(snapshot(),before);
+  source.meta='different';
+  await assert.rejects(ask(mover,'separate',id),/since review/);
+  source.meta='a';
+  const bytes=source.bytes;
+  source.bytes=Buffer.concat([bytes,Buffer.from('independent change\n')]);
+  await assert.rejects(ask(mover,'separate',id),/since review/);
+  source.bytes=bytes;
+  source.refresh=async()=>({...source,bytes:Buffer.from('race')});
+  await assert.rejects(ask(mover,'separate',id),/changed during/);
+  assert.equal(snapshot(),before);
+});
+
 async function separateFixture(t,anchored){
   const f=await (anchored?anchorFixture(t):fixture(t));
   const {db,source,ask}=f;

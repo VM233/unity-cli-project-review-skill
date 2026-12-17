@@ -36,7 +36,7 @@ export function publicationOrder(db,who,{submodule}={}){
     .map(({id,side,path,requester,owners})=>({id,side,path,
       phase:submodule?(path.startsWith(submodule+'/')?'module':'parent'):undefined,
       first:requester,then:owners.map(c=>c.owner),
-      ...(owners.length===1&&[requester,owners[0].owner].includes(who)?{preview:['files','separate',id]}:{})}));
+      ...(owners.length&&(requester===who||owners.some(o=>o.owner===who))?{preview:['files','separate',id]}:{})}));
   if(!edges.length)return {};
   const reachable=new Map(edges.map(e=>[e.first,new Set()]));
   for(const {first,then} of edges)for(const next of then)
@@ -54,7 +54,7 @@ export function publicationOrder(db,who,{submodule}={}){
   const first=edges.filter(e=>e.first===who),after=edges.filter(e=>e.then.includes(who));
   if(!cycles.length&&!first.length&&!after.length)return {};
   return {sectionOrder:{cycles,first,after,
-    advice:'Default order. For an independent owner-first commit inspect files separate <section id> before staging. '+(submodule?
+    advice:'Default order. Inspect files separate <section id> before staging. With multiple original owners, only the reviewed requester goes first. '+(submodule?
       'Check module changes first, then coordinate the exact pin and its consumers. ':'')+
       'Release clean indexes before waiting for another owner. Recheck HEAD and outstanding sections before continuing.'}};
 }

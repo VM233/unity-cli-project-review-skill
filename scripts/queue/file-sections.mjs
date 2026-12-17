@@ -288,10 +288,10 @@ export function fileOverlaps(db,who,sides,full=false,now=Date.now()){
   for(const file of files){
     const one=file.sections.length===1&&file.sections[0];
     file.inspect=['files','check',file.side,file.path];
-    if(one?.first&&file.others.length===1){
+    if(one?.first){
       // Preview only. Re-evaluate all live contacts and the two objects
       // before ever offering a different publication order.
-      try{separateItem(db,who,one.id,now);one.preview=['files','separate',one.id];}
+      try{separateItem(db,who,one.id,now,true);one.preview=['files','separate',one.id];}
       catch{} // Older or incomplete agreements have no owner-first proof.
     }
   }
@@ -650,14 +650,17 @@ async function recheckSections(db,roots,who,ids,read,now){
 // The file owner may publish the exact remainder before the requester.
 // Both participants keep their original agreement. No rewritten proposal,
 // Git object or source text is stored by the queue.
-function separateItem(db,who,id,at=Date.now()){
+function separateItem(db,who,id,at=Date.now(),preview=false){
   const record=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
   const item=record&&JSON.parse(record.body);
   if(!item||item.id!==id||item.state!=='reviewed'||item.route!=='split'||directPath(item.path)||
      !item.binding||!oid(item.commit)||!oid(item.base)||!oid(item.expected)||!item.approval?.lines||
-     item.owners.length!==1||item.accepted.length!==1||item.accepted[0]!==item.owners[0].owner||
-     who!==item.requester&&who!==item.owners[0].owner)
-    throw Error('Requires a current reviewed split between the requester and one original file owner.');
+     !item.owners.length||item.accepted.length!==item.owners.length||
+     !item.owners.every(o=>item.accepted.includes(o.owner))||
+     who!==item.requester&&!item.owners.some(o=>o.owner===who))
+    throw Error('Requires a current reviewed split and approval by every original file owner.');
+  if(!preview&&item.owners.length!==1)
+    throw Error('Multiple original file owners. Only the requester may publish the approved object first. Check files separate '+id+' before staging. Do not use --separate.');
   renewedOwners(db,item,at,item.approval.contacts);
   if(db.sql('SELECT 1 FROM file_sections WHERE side=? AND name=? AND expires>? AND id<>?')
     .get(item.side,key(item.path),at,id))
@@ -701,6 +704,15 @@ async function separateProjection(roots,item,current,read,locked){
     throw Error('Cannot reproduce the reviewed selection on the original file.');
   const {remainder,combined}=ownerObjects(original,current.bytes,before);
   const middle=blob(remainder,base.length),last=blob(combined,base.length);
+  // No one owns the combined remainder of multiple owners. Prove the
+  // original requester-only target without granting an alternate order.
+  if(!locked&&item.expected!==base&&(item.owners.length>1||middle===base&&last===item.expected)){
+    if(current.base!==base)throw Error('Original file changed. Recheck the remaining edits with all owners.');
+    const fresh=await (current.refresh?current.refresh(true):read(roots[side],file));
+    if(fresh.base!==base||fresh.mode!==mode||fresh.binding!==item.binding||fresh.meta!==item.meta||
+       sha(fresh.bytes)!==item.version)throw Error('File or metadata changed during requester-first preview.');
+    return {first:{owner:item.requester,from:base,to:item.expected},step:'requester-first'};
+  }
   if(new Set([base,middle,last,item.expected]).size!==4)
     throw Error('No distinct pair of changes. Use the original reviewed publication order.');
   // A second forward projection must reproduce every final byte including
@@ -747,13 +759,21 @@ async function recheckSeparate(db,roots,who,item,snapshot,read,now){
 }
 
 export async function separateSection(db,roots,who,id,lock,read=observe){
-  const item=separateItem(db,who,id),{side,path:file,mode,selection}=item;
+  const inspect=()=>separateItem(db,who,id,Date.now(),!lock);
+  const item=inspect(),{side,path:file,mode,selection}=item;
   const nested=!!lock?.submodule&&file.startsWith(lock.submodule+'/');
   const locked=lock?.base.find(b=>b.side===side&&b.nested===nested)?.head;
   if(lock&&!oid(locked))throw Error('Missing the reserved base for this section.');
   const current=await read(roots[side],file,locked);
   const {first,second,step}=await separateProjection(roots,item,current,read,locked);
-  if(digest(separateItem(db,who,id))!==digest(item))throw Error('Section changed during inspection.');
+  if(digest(inspect())!==digest(item))throw Error('Section changed during inspection.');
+  if(step==='requester-first'){
+    if(lock||!sectionOwnersMatch(db,item,Date.now()))throw Error('Recheck the current registrations before staging.');
+    return {id,side,path:file,selection,mode,commit:current.commit,step,first,
+      after:item.owners.map(o=>o.owner),...(who===item.requester?{publish:['--reviewed-shared']}:{}),
+      advice:'Only the requester stages first.to on first.from using the normal reviewed order. '+
+        'Do not use --separate. After verification and closure, recheck all remaining edits with their owners.'};
+  }
   const target=step==='owner'?first:step==='requester'?second:null;
   return {id,side,path:file,selection,mode,commit:current.commit,agreement:digest(item),first,second,step,
     ...(target?.owner===who?{publish:['--separate',id,'--reviewed-shared']}:{})};
