@@ -100,8 +100,9 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(requireAll)tail.shift();
       let acceptListener;
       if(latest&&!requireAll&&tail[0]==='--accept-listener'){
-        if(!/^[1-9]\d{0,14}$/.test(tail[1]??''))throw Error('Use --accept-listener <earlier migration sequence>.');
-        acceptListener=Number(tail[1]);
+        const value=tail[1];
+        if(value!=='latest'&&!/^[1-9]\d{0,14}$/.test(value??''))throw Error('Use --accept-listener <earlier migration sequence|latest>.');
+        acceptListener=value==='latest'?value:Number(value);
         tail.splice(0,2);
       }
       const [operation,...args]=tail;

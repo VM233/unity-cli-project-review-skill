@@ -643,7 +643,7 @@ test('Play notices require a declared action role and an existing failure for op
   assert.equal(db.list().length,0);
 });
 
-test('listener selection requires explicit follow-latest, a paired listener-aware test and a sequence',t=>{
+test('listener selection requires explicit follow-latest, a paired listener-aware test and a sequence or latest',t=>{
   const trial={file:'trial.mjs',verify:true,test:true,allowHost:()=>true};
   const {api}=fixture(t,true,{inspectHost:async()=>true,actions:{
     trial,local:{...trial,scope:'left'},edit:{...trial,allowHost:()=>false}}});
@@ -653,6 +653,7 @@ test('listener selection requires explicit follow-latest, a paired listener-awar
   for(const scope of ['auto','left']){
     const selected=parse(scope,'--follow-latest',id,flag,'42','trial','sample');
     assert.equal(selected.acceptListener,42);
+    assert.equal(parse(scope,'--follow-latest',id,flag,'latest','trial').acceptListener,'latest');
     assert.deepEqual(selected.args,['sample']);
   }
   for(const arg of ['0','-1','#2','1.0','00','1e2','1234567890123456'])
@@ -665,15 +666,20 @@ test('listener selection requires explicit follow-latest, a paired listener-awar
 for(const mode of ['explicit','auto','during wait','after restore','unchanged policy','no proof','unverified peer',
   'protected','metadata','third revision','old revision','different scene','different pid','origin','edit','busy',
   'assembly','entry assembly','entry origin','entry manual','cancelled','parked','invalid selection','binding',
-  'history','missing late proof','old worker'])
+  'history','missing late proof','old worker','latest','auto latest','exclusive latest','explicit exclusive','choose latest',
+  'exclusive cancelled','exclusive metadata','exclusive DLL','exclusive no proof','lost selection'])
 test('nominated listener migration keeps FIFO, two-sided protection and one exact build: '+mode,async t=>{
   const files=new Map(),{api,db,id,other,run,spec,right,runtime,projects,calls}=listenerFixture(t,undefined,files);
-  const writer='another',next=db.create({...spec,token,version:null,who:writer}),seq=db.read(next).seq;
+  const exclusive=mode.includes('exclusive');
+  const job=exclusive?api.services.describe('edit',['both','--idle-listener','right',right.scene]):spec;
+  const writer='another',next=db.create({...job,token,version:null,who:writer}),seq=db.read(next).seq;
   const original=stamp(),revision=stamp('a','c'),newer=stamp('a','d');
   const guard={mask:1,versions:{left:original,right:original},files:['left','right'].map(side=>
     ({side,path:'Assets/Retired.cs',hash:null,meta:null}))};
-  const early=!['during wait','after restore','unchanged policy','invalid selection','missing late proof'].includes(mode);
-  const request={...followSpec,latest:id,...(mode==='auto'?{autoListener:true}:{}),...(early?{acceptListener:seq}:{})};
+  const early=!['during wait','after restore','unchanged policy','invalid selection','missing late proof','choose latest'].includes(mode);
+  const automatic=mode.includes('latest')||mode==='lost selection'||exclusive&&mode!=='explicit exclusive';
+  const request={...followSpec,latest:id,...(mode==='auto'||mode==='auto latest'?{autoListener:true}:{}),
+    ...(early?{acceptListener:automatic?'latest':seq}:{})};
   let child,position,drift=false;
   const output=[];
   t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
@@ -712,6 +718,11 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
     position=db.read(child).seq;
     const after=api.info(db,db.read(child)).after;
     assert.equal(after.listenerDependency.version,early?'migration':'exact');
+    assert.equal(after.listenerDependency.latestCandidateAtSubmit,seq);
+    const writerInfo=after.writersAtSubmit.find(w=>w.seq===seq);
+    assert.equal(writerInfo.plannedListener,'right');
+    assert.equal(writerInfo.exclusiveListener,exclusive);
+    if(!early)assert.ok(after.warning.includes('accept-listener <own verification id> '+seq));
     if(early)assert.equal(after.listenerDependency.migrationSeq,seq);
     else assert.match(after.warning,/accept-listener/);
   };
@@ -741,21 +752,25 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
     return;
   }
   if(mode==='during wait')await choose();
-  if(mode==='cancelled')db.cancel(next,writer);
+  if(mode==='choose latest')await api.main(['accept-listener',child,'latest'],db);
+  if(mode.endsWith('cancelled'))db.cancel(next,writer);
   else{
     if(mode==='different pid')right.pid++;
     if(mode==='different scene')right.scene='Assets/Another.unity';
-    const second={...spec,listener:{...spec.listener,scene:right.scene}};
+    const second={...job,listener:{...job.listener,scene:right.scene}};
     if(['old worker','missing late proof'].includes(mode))db.captureListener=()=>{};
     // Stand in for the other worker's process-local identity only while it
     // runs the migration. All enrollment and admission use distinct owners.
     db.sql('UPDATE jobs SET owner=? WHERE id=?').run(api.owner,next);
     await api.work(db,next,token,second,{...runtime,
       revision:item=>item.kind==='migration'?null:revision,
-      assemblies:()=>{if(mode==='no proof')throw Error('unreadable DLL');return 'c'.repeat(64);},
+      assemblies:()=>{if(mode.endsWith('no proof'))throw Error('unreadable DLL');return 'c'.repeat(64);},
       pause:async()=>{
         if(db.read(next).state==='ready')db.take(next);
-        else if(db.read(next).state==='held')db.requestMigration(next,'final');
+        else if(db.read(next).state==='held'){
+          if(exclusive)assert.equal(db.sharedMask(),0);
+          db.requestMigration(next,'final');
+        }
         else assert.fail('Unexpected second wait: '+db.read(next).reason);
       },
       listenerClient:()=>({
@@ -792,12 +807,13 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
   assert.equal(db.read(child).seq,position);
   assert.deepEqual(db.verification(child,true).guard,guard);
   assert.equal(db.verification(child).versions.right,original);
-  if(mode==='protected'||mode==='metadata')files.set(path.join(projects.right,'Assets','Retired.cs'+(mode==='metadata'?'.meta':'')),'new');
+  if(mode==='lost selection')db.sql('DELETE FROM listener_choices WHERE id=?').run(child);
+  if(mode==='protected'||mode.endsWith('metadata'))files.set(path.join(projects.right,'Assets','Retired.cs'+(mode.endsWith('metadata')?'.meta':'')),'new');
   if(mode==='origin')db.sql('DELETE FROM listener_origins').run();
   if(mode==='binding')db.sql("UPDATE listener_builds SET binding='another pair'").run();
   if(mode==='edit')right.playing=right.idleHost=false;
   if(mode==='busy')right.idleHost=false;
-  if(mode==='assembly')drift=true;
+  if(mode==='assembly'||mode==='exclusive DLL')drift=true;
   const builds=[];
   let tests=0,inspections=0;
   await api.work(db,child,token,request,{...runtime,
@@ -825,13 +841,15 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
       return {code:0};
     }
   });
-  const ok=['explicit','auto','during wait','after restore','history'].includes(mode),row=db.read(child);
-  if(['cancelled','no proof','old worker','unverified peer','binding','different scene','different pid'].includes(mode))
+  const ok=['explicit','auto','during wait','after restore','history','latest','auto latest','exclusive latest',
+    'explicit exclusive','choose latest'].includes(mode),row=db.read(child);
+  if(['cancelled','no proof','old worker','unverified peer','binding','different scene','different pid',
+    'exclusive no proof','exclusive cancelled','lost selection'].includes(mode))
     assert.equal(inspections,0);
   assert.equal(row.state,ok?'succeeded':mode==='busy'?'cancelled':'stale',row.reason);
   assert.deepEqual(builds,ok||mode.startsWith('entry ')?[1]:[]);
   assert.equal(tests,Number(ok));
-  assert.deepEqual(calls,mode==='cancelled'?['stop','play']:['stop','play','stop','play']);
+  assert.deepEqual(calls,mode.endsWith('cancelled')?['stop','play']:['stop','play','stop','play']);
   if(mode==='unchanged policy')assert.match(row.reason,/right inputs changed since finish/);
   if(ok){
     const {after}=api.info(db,row);
@@ -842,6 +860,58 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
     assert.equal(after.latestEditors,'left');
   }
 });
+
+for(const mode of ['none','last paired','later client only','different scene','wrong role','different checkout',
+  'no plan','last listener patch','no protected peer','earlier ticket cancelled','later ticket cancelled']){
+  test('latest listener snapshot and atomic finish: '+mode,async t=>{
+    const {api,db,id,other,run,spec,runtime}=listenerFixture(t);
+    const add=(who,task)=>db.create({...task,who,version:null,token});
+    const first=mode!=='none'&&add('first',spec);
+    const change={
+      'different scene':{...spec,listener:{...spec.listener,scene:'Assets/Other.unity'}},
+      'wrong role':{...spec,listener:{...spec.listener,side:'left'}},
+      'later client only':{kind:'edit',mask:1},
+      'last listener patch':{kind:'patch',mask:2},
+      'no plan':{kind:'migration',mask:3}
+    }[mode];
+    const last=first&&add('later',change??{...spec,exclusiveListener:true});
+    if(mode==='different checkout')db.sql("UPDATE listener_plans SET binding='changed' WHERE id=?").run(last);
+    const guard={mask:1,versions:{left:stamp(),right:stamp()},files:['left','right'].map(side=>
+      ({side,path:'Assets/Retired.cs',hash:null,meta:null}))};
+    if(mode==='no protected peer')guard.files[1].hashOnly=true;
+    const rejected=['different scene','wrong role','last listener patch','no plan','no protected peer','different checkout'].includes(mode);
+    let child;
+    const pause=runtime.pause;
+    runtime.pause=async()=>{
+      if(db.read(id).state!=='held')return pause();
+      const submit=()=>follow(db,{...followSpec,latest:id,finishWith:id,guard,acceptListener:'latest'});
+      if(rejected){
+        const before=db.list().map(j=>j.seq);
+        assert.throws(submit,mode==='no protected peer'?/protected source/:/Last right writer .*no matching paired listener plan/);
+        assert.deepEqual(db.list().map(j=>j.seq),before);
+        assert.equal(db.read(id).state,'held');
+        assert.equal(db.listener(id).stage,'stopped');
+        return pause();
+      }
+      child=submit();
+    };
+    await run();
+    assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+    if(rejected)return;
+    const desired=mode==='none'?undefined:mode==='later client only'?first:last;
+    if(mode==='earlier ticket cancelled')db.cancel(first,'first');
+    if(mode==='later ticket cancelled')db.cancel(last,'later');
+    add('behind',spec);
+    const link=db.verification(child,true);
+    assert.deepEqual(link.guard,guard);
+    assert.equal(link.listener.choice?.id,desired);
+    const dep=api.info(db,db.read(child)).after.listenerDependency;
+    assert.equal(dep.version,desired?'migration':'exact');
+    assert.equal(dep.latestCandidateAtSubmit,desired?db.read(desired).seq:undefined);
+    if(mode==='later ticket cancelled')assert.equal(dep.migrationState,'cancelled');
+    if(mode==='none')assert.equal(db.blocker(db.read(child)).id,other);
+  });
+}
 
 for(const mode of ['reuse','exact','no listener','idle again','missing proof','old worker','replaced','scene','origin',
   'external play','source drift','DLL drift','during compile','during paired read','lost listener DLL','caller changed','failure','wrong mask'])

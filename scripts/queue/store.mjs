@@ -20,7 +20,17 @@ export const alive=pid=>{
   catch(e){if(e.code==='ESRCH')return false;throw e;}
 };
 
+// Writers are snapshotted in FIFO order in the reservation transaction.
+// A later unqualified writer is a barrier, never a reason to search backwards.
+export function listenerWriter(link){
+  const host=link?.listener;
+  if(host?.allowHost&&link.mask===3&&link.allowed===host.build&&[1,2].includes(host.build))
+    return link.writers?.findLast(w=>w.seq>link.seq&&(w.mask&~host.build));
+}
+
 export function createStore(directory,allMask,roots={}){
+  const protectsPair=guard=>Object.keys(roots).every(side=>
+    guard?.versions?.[side]&&guard.files.some(f=>f.side===side&&!f.hashOnly));
   function databasePath(readOnly=false){
     const folder=directory;
     if(!readOnly)mkdirSync(folder,{recursive:true});
@@ -185,6 +195,10 @@ export function createStore(directory,allMask,roots={}){
         CREATE TABLE IF NOT EXISTS verification_reuse(
           id TEXT PRIMARY KEY REFERENCES verification_listeners(id) ON DELETE CASCADE,
           assemblies TEXT
+        );
+        CREATE TABLE IF NOT EXISTS listener_plans(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          side TEXT NOT NULL,scene TEXT NOT NULL,binding TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS listener_choices(
           id TEXT PRIMARY KEY REFERENCES verification_listeners(id) ON DELETE CASCADE,
@@ -549,8 +563,8 @@ export function createStore(directory,allMask,roots={}){
       return 3&~(1<<Object.keys(roots).indexOf(host.side));
     }
     // One owner-approved exception to the listener's exact finish. The peer
-    // still compiles under its original manifest. Do not infer a new target
-    // from queue order, an Editor PID, or the most recent successful job.
+    // still compiles under its original manifest. Resolve "latest" exactly
+    // once from the original reservation, never from later queue activity.
     acceptListener(id,seq,who=owner){
       if(!this.db.isTransaction)return this.transaction(()=>this.acceptListener(id,seq,who));
       const row=this.mine(id,who),link=this.verification(id,true),host=link?.listener;
@@ -560,13 +574,21 @@ export function createStore(directory,allMask,roots={}){
       const roles=Object.keys(roots);
       if(row.mask!==3||link?.mask!==3||!host?.allowHost||!roles.includes(host.side)||
          host.build!==(3&~(1<<roles.indexOf(host.side)))||link.allowed!==host.build||link.guard?.mask!==link.allowed||
-         !roles.every(side=>link.guard.versions[side]&&link.guard.files.some(f=>f.side===side&&!f.hashOnly)))
+         !protectsPair(link.guard))
         throw Error('Use --follow-latest with a protected source on both Editors and compile only the peer of the borrowed listener.');
+      if(seq==='latest'){
+        const last=listenerWriter(link);
+        if(!last)return; // No intervening writer. Keep the original exact listener.
+        if(last.plannedListener!==host.side)
+          throw Error('Last '+host.side+' writer #'+last.seq+' has no matching paired listener plan. '+
+            'No automatic selection. Keep the original exact listener or review the intervening writers.');
+        seq=last.seq;
+      }
       if(!Number.isSafeInteger(seq)||seq<=link.seq||seq>=row.seq||
          !link.writers?.some(w=>w.seq===seq&&w.mask===3&&w.kind==='migration'))
         throw Error('Select a paired migration listed between the original finish and this verification.');
       const target=this.sql("SELECT id,state FROM jobs WHERE seq=? AND kind='migration' AND mask=3").get(seq);
-      if(!target||this.exclusiveListener(target.id)||terminal(target.state)&&target.state!=='succeeded')
+      if(!target||terminal(target.state)&&target.state!=='succeeded')
         throw Error('Migration #'+seq+' is not an eligible paired migration.');
       this.sql('INSERT INTO listener_choices VALUES(?,?,?,?)').run(id,target.id,seq,Queue.projectBinding);
       if(target.state==='succeeded'&&!this.listenerChoice(id,link).confirmed)
@@ -595,7 +617,9 @@ export function createStore(directory,allMask,roots={}){
         JOIN jobs j USING(id) WHERE v.parent=? AND j.state='queued' AND v.versions IS NULL`).get(parent);
       // A queued owner can still select this build after restoration. Only
       // scan the listener if a protected successor exists in this interval.
-      const eligible=!this.exclusiveListener(parent)&&this.sql(`SELECT 1 FROM verification_links v
+      // A paired exclusive update uses the same final compile and listener
+      // handoff. Exclusivity only changes who may write before that compile.
+      const eligible=this.sql(`SELECT 1 FROM verification_links v
         JOIN verification_listeners l USING(id) JOIN verification_policies p USING(id) JOIN jobs j USING(id)
         JOIN jobs m ON m.id=? WHERE v.seq<m.seq AND m.seq<j.seq AND j.finished IS NULL AND v.mask=3
         AND p.allowed=l.build AND l.build IN (1,2) AND l.allow_host=1 AND l.side=?
@@ -613,7 +637,7 @@ export function createStore(directory,allMask,roots={}){
         AND id IN (SELECT id FROM verification_links WHERE parent=? AND versions IS NULL)`).run(hash,parent);
       if(paired)return {side:host.side,assemblies:hash};
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,listener,replaceEdit}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -705,6 +729,8 @@ export function createStore(directory,allMask,roots={}){
         if(kind==='patch'||kind==='compile'||test)this.sql('INSERT INTO admission_progress VALUES(?,0,?,NULL)').run(id,now);
         if(tool)this.sql('INSERT INTO job_tools VALUES(?,?,?)').run(id,tool,!test?'action':retryCases?'exact':'test');
         if(exclusiveListener)this.sql('INSERT INTO exclusive_migrations VALUES(?)').run(id);
+        if(kind==='migration'&&mask===3&&listener)
+          this.sql('INSERT INTO listener_plans VALUES(?,?,?,?)').run(id,listener.side,listener.scene,Queue.projectBinding);
         if(test&&playMask){
           if(!Number.isInteger(playMask)||playMask<1||playMask>mask||(playMask&mask)!==playMask)
             throw Error('Play notices require a subset of the registered test roles.');
@@ -727,6 +753,20 @@ export function createStore(directory,allMask,roots={}){
           // the real queue position. A writer can still cancel or change nothing.
           const writers=active.filter(p=>p.id!==parent.id&&(p.mask&overlap)&&['edit','migration','patch','write'].includes(p.kind))
             .map(({seq,kind,mask})=>({seq,kind,mask:mask&overlap}));
+          // Publish only the matching role, never another ticket's scene.
+          // A plan identifies a candidate. Only a completed handoff proves it.
+          if(host&&allowHost&&overlap===3&&[1,2].includes(build)&&guard?.mask===build&&protectsPair(guard)){
+            const plans=this.sql(`SELECT j.seq,x.id AS exclusiveId FROM jobs j JOIN listener_plans p USING(id)
+              LEFT JOIN exclusive_migrations x USING(id)
+              WHERE j.finished IS NULL AND j.seq>? AND j.mask=3 AND j.kind='migration'
+                AND p.side=? AND p.scene=? AND p.binding=?`).all(parent.seq,host.side,host.scene,Queue.projectBinding);
+            for(const {seq,exclusiveId} of plans){
+              const w=writers.find(item=>item.seq===seq);
+              if(!w)continue;
+              w.plannedListener=host.side;
+              if(exclusiveId)w.exclusiveListener=true;
+            }
+          }
           if(writers.length||guard)this.sql('INSERT INTO verification_policies(id,writers,guard,allowed,files) VALUES(?,?,?,?,?)')
             .run(id,JSON.stringify(writers),guard?JSON.stringify(guard):null,guard?.mask??0,guard?.files.length??0);
         }

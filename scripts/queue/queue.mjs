@@ -6,7 +6,7 @@ import {finished} from 'node:stream/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {createStore,owner,terminal,digest,alive} from './store.mjs';
+import {createStore,owner,terminal,digest,alive,listenerWriter} from './store.mjs';
 import {createRuntime} from './runtime.mjs';
 import {idleMemory} from './idle-memory.mjs';
 import {handoff} from './handoff.mjs';
@@ -150,7 +150,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
   function verificationInfo(link){
     if(!link)return;
-    const writersAtSubmit=(link.writers??[]).map(({seq,kind,mask})=>({seq,kind,editors:scopeName(mask)}));
+    const writersAtSubmit=(link.writers??[]).map(({seq,kind,mask,plannedListener,exclusiveListener})=>
+      ({seq,kind,editors:scopeName(mask),...(plannedListener?{plannedListener,exclusiveListener:!!exclusiveListener}:{})}));
     const risk=writersAtSubmit.map(p=>'#'+p.seq+' '+p.kind+' '+p.editors).join(', ');
     const exact=link.mask&~(link.allowed??0);
     const partial=!!link.allowed&&!!exact;
@@ -168,8 +169,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       'Verification waits until that listener leaves Play.'+(peer?
         ' If its compiled inputs are already correct, a new verify '+peer+' request can reuse a verified idle listener. '+
         'That keeps '+side+' exact and cannot follow newer inputs there. For a future paired finish, consider --submit-verify auto.':''):undefined;
+    const lastWriter=listenerWriter(link);
+    const candidate=side&&lastWriter?.plannedListener===side?lastWriter.seq:undefined;
     const listenerDependency=host&&host.allowHost&&(link.mask&masks[side])&&!(host.build&masks[side])?
       {side,mode:host.reuse?'auto':'explicit',version:choice?'migration':'exact',compileWhenPlaying:scopeName(host.build),
+        ...(candidate?{latestCandidateAtSubmit:candidate}:{}),
         ...(choice?{migrationSeq:choice.seq,migrationState:choice.state,
           assemblyProof:terminal(choice.state)?choice.confirmed:null}:
           host.reuse?{assemblyProof:link.versions?!!host.reuse.assemblies:null}:{})}:undefined;
@@ -177,8 +181,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const candidates=exactListener&&partial&&link.writers?.filter(w=>w.kind==='migration'&&w.mask===3&&w.seq>link.seq);
     const caution=choice?'Requires the verified '+side+' listener restored by migration #'+choice.seq+'.':
       exactListener&&restricted.length?'Earlier writers '+restricted.map(n=>'#'+n).join(', ')+
-      ' may invalidate the exact '+side+' listener inputs.'+(candidates?.length?
-        ' With protected sources on both sides, choose one restoring migration before admission using accept-listener <own verification id> <seq>.':''):undefined;
+      ' may invalidate the exact '+side+' listener inputs.'+(candidate?
+        ' To require the verified restoration from #'+candidate+' instead, use accept-listener <own verification id> '+
+        candidate+' before admission. For future submissions use --accept-listener latest.':
+        candidates?.length?' No matching last-writer plan for automatic selection. With protected sources on both sides, '+
+          'review the restoration before choosing accept-listener <own verification id> <seq>.':''):undefined;
     const warning=[listenerWarning,note,caution,partial&&!exactListener?'Exact only on '+scopeName(exact)+'. Changes there invalidate this verification'+
       (restricted.length?' (possible writers '+restricted.map(n=>'#'+n).join(', ')+')':'')+
       '. To follow all Editors, request the full compile scope, protect sources on each and use --require-all before the test.':null]
@@ -571,7 +578,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             return;
           }
           const choice=link?.listener?.choice;
-          if(spec.acceptListener&&spec.acceptListener!==choice?.seq){
+          const wanted=spec.acceptListener==='latest'?listenerWriter(link)?.seq:spec.acceptListener;
+          if(spec.acceptListener&&wanted!==choice?.seq){
             db.complete(id,'stale',{reason:'Missing or changed listener selection. Test not started.'},['checking']);
             return;
           }
@@ -1674,8 +1682,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'run|submit verify <scope> --follow-latest <finish id> [--require-all] <test> (JSON array on stdin: side/path with optional sha256 and reviewLines, or absent. Extra hashOnly assets require sha256 or absent)\n'+
         'finish <held id> compile --submit-verify <scope> [--follow-latest [--require-all]] <test> (returns verification ticket immediately, manifest on stdin for --follow-latest)\n'+
         'finish <held id> compile --submit-verify auto [--follow-latest] <paired test> (reuse only the verified restored listener with exact inputs)\n'+
-        'With --follow-latest and protected sources on both Editors, add --accept-listener <migration seq> before the test to bind the listener to one intervening paired migration.\n'+
-        'accept-listener <own queued verification id> <migration seq> (same choice in place before admission, no change to order or protected files)\n'+
+        'With --follow-latest and protected sources on both Editors, add --accept-listener <migration seq|latest> before the test.\n'+
+        'latest pins the last intervening listener writer at submission, including a paired exclusive update. With no intervening writer the original listener stays exact.\n'+
+        'accept-listener <own queued verification id> <migration seq|latest> (same choice in place before admission, no change to order or protected files)\n'+
         'plan [verify <scope>] <test action> [args...] (offline, includes registered scripts, no ticket)\n'+
         'publish status | scan|begin [scope] [--module <path>] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
         '  check/verify options: [--core <role> | --pin <commit> [--consumer <role> <path> | --no-consumer <role>]...] [--separate <section id>]... [--reviewed-shared]\n'+
@@ -2003,9 +2012,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return 0;
       }
       if(action==='accept-listener'){
-        if(!id||args.length!==1||!/^[1-9]\d{0,14}$/.test(args[0])||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
-          throw Error('Use accept-listener <own queued verification id> <migration seq> outside an Editor job.');
-        db.acceptListener(id,Number(args[0]));
+        const value=args[0];
+        if(!id||args.length!==1||(value!=='latest'&&!/^[1-9]\d{0,14}$/.test(value))||
+           process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+          throw Error('Use accept-listener <own queued verification id> <migration seq|latest> outside an Editor job.');
+        db.acceptListener(id,value==='latest'?value:Number(value));
         print(info(db,db.mine(id)));
         return 0;
       }
