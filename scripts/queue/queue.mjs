@@ -31,6 +31,7 @@ import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNot
 import {burstPreflight,burstSince,burstMessage,testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
+import {compilerActivity,compilerActivityLabel} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel} from './test-preparation.mjs';
 import {readManifest,captureManifest,manifestIssue,publicationGuard} from './verification-inputs.mjs';
@@ -270,6 +271,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const entry=ownTest&&db.testEntry(row.id);
     const prior=ownTest&&!terminal(row.state)&&!entry&&includeNotices?
       recentStartups(db,roles.filter(s=>masks[s]&row.mask),masks):undefined;
+    const compilers=db.compilers(row.id,details);
+    const compilation=['running','finishing'].includes(row.state)?compilerActivity(row.seq,compilers):undefined;
+    // The unfiltered listing already includes the active ticket. Only the
+    // single-ticket view needs a separate, anonymous blocker projection.
+    const blockingCompilation=details&&['running','finishing'].includes(blocking?.state)?
+      compilerActivity(blocking.seq,db.compilers(blocking.id,false)):undefined;
     const diagnostic=testDiagnostics(db,row,roots,ownTest,!!entry);
     if(ownTest)scriptWaitDiagnostic(db,row,entry,report,diagnostic);
     if(blocking&&(row.state==='waiting'&&!window||row.state==='queued'&&!row.reason)){
@@ -324,7 +331,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       initialEditors:entry?.initialEditors,startupNotices:confirmedStartups(entry?.startupNotices)??prior,
       loaded:window?.loaded??null,pendingSources:window?.pending===1?true:row.finished?false:null,
       workerReload:db.reloadInfo(row.id),
-      workerPid:row.pid,childPid:row.child,compilers:db.compilers(row.id,details),testStage:testStage(row,report),...report,
+      workerPid:row.pid,childPid:row.child,compilers,compilation,blockingCompilation,testStage:testStage(row,report),...report,
       ...(['compile','edit','patch'].includes(row.kind)?db.patchBatch(row.id):{}),
       listener:db.listener(row.id),nativePending:row.requested==='native',
       blockingSource:blocking?'ticket':playSource(row.reason),
@@ -1639,14 +1646,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         summary.afterPatch?'patch=#'+summary.afterPatch.seq+' '+(summary.afterPatch.state??'missing'):'',
         preparationLabel(summary.preparation),summary.blockedBy,holdMessage(summary.blockingHold),
         testProgressMessage(summary.seq,summary.testProgress),testProgressMessage(summary.blockedBySeq,summary.blockingTest),
+        compilerActivityLabel(summary.blockingCompilation),
         ...summary.compilers.map(c=>
         [c.side,c.phase,c.timing?.cliStatus,c.editorCheck&&'editor='+c.editorCheck,c.timing?.step,c.pid?'pid='+c.pid:'',c.reason,
           c.timing?.step&&c.timing.lastUnmet?'last unmet: '+c.timing.lastUnmet:'',
           c.timing?.peerCheck?.step,c.timing?.peerCheck?.step&&c.timing.peerCheck.lastUnmet?
             'last unmet: '+c.timing.peerCheck.lastUnmet:''].filter(Boolean).join(' '))].filter(Boolean).join(' ');
       const now=clockMs();
-      if(progress!==last||now>=nextTiming&&summary.compilers.some(c=>c.timing?.step||c.timing?.peerCheck?.step)){
+      const activity=summary.compilation??summary.blockingCompilation;
+      if(progress!==last||now>=nextTiming&&activity){
         const times=summary.compilers.filter(c=>c.timing).map(c=>c.side+' '+compilerDurations(c.timing));
+        if(activity?.freePhysicalMiB!=null)times.push('physical-free='+activity.freePhysicalMiB+'MiB');
         console.error('Editor queue',id,progress.trim(),...times);
         last=progress;
         nextTiming=now+15000;

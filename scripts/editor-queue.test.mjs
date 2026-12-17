@@ -4738,7 +4738,7 @@ test('one CLI deadline never detaches its sibling, starts a test, or silently re
 });
 
 test('resource pressure is reported and both known compiler verdicts are still obtained serially',async t=>{
-  const {db,id,left,right,run,projects,started}=harness(t,{resources:{...enough,free:1024}});
+  const {api,db,id,next,left,right,run,projects,started}=harness(t,{resources:{...enough,free:1024}});
   const roots=Object.values(projects);
   assert.match(serialReason(roots,{...enough,cpus:1}),/CPU/);
   assert.match(serialReason(roots,{...enough,serial:true}),/SERIAL/);
@@ -4748,9 +4748,13 @@ test('resource pressure is reported and both known compiler verdicts are still o
   const waiting=db.compilers(id)[1];
   assert.equal(waiting.phase,'waiting');
   assert.match(waiting.reason,/left.*4 GiB/);
+  const activity=()=>api.info(db,db.read(next)).blockingCompilation;
+  assert.equal(activity().steps.find(s=>s.side==='right').waitingFor,'memory-or-peer');
   left.resolve(bad);await flush();
   assert.deepEqual(started,['left','right']);
+  assert.equal(activity().steps.some(s=>s.waitingFor),false);
   right.resolve(good);await ticket;
+  assert.equal(activity(),undefined);
   assert.equal(db.read(id).state,'failed');
   assert.deepEqual(db.compilers(id).map(c=>c.phase),['failed','succeeded']);
 });
@@ -4863,6 +4867,74 @@ test('a resource dip between sampling and actual dispatch preserves serializatio
   assert.deepEqual(started,['left']);
   assert.equal(db.read(id).state,'review');
   right.resolve(good);
+});
+
+test('compiler activity shows only live steps and current physical memory to a queued owner',async t=>{
+  const {api,db,create}=fixture(t,true),id=create('compile','different-owner'),waiting=create('script');
+  assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,null));
+  db.register(waiting,token);
+  let free=548;
+  t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>free*MiB);
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  const timing={step:'domain_finalizing',stepSince:Date.now(),spentMs:{},cliStatus:'completed',
+    admission:{availableMiB:3239,reason:'private hint'},lastUnmet:'private path'};
+  const view=async()=>{
+    const before=db.sql('SELECT total_changes() AS n').get().n;
+    assert.equal(await api.main(['status',waiting],db),0);
+    const detail=output.pop();
+    assert.equal(db.sql('SELECT total_changes() AS n').get().n,before);
+    assert.doesNotMatch(JSON.stringify(detail.blockingCompilation??{}),/private|different-owner|pid|admission|3239/);
+    return detail.blockingCompilation;
+  };
+  db.child(id,null,{phase:'confirming',side:'left',timing});
+  db.child(id,null,{phase:'succeeded',side:'right',timing:{...timing,step:null,verifiedAt:Date.now()}});
+  const expected={seq:1,steps:[{side:'left',phase:'confirming',step:'domain_finalizing'}],freePhysicalMiB:548};
+  assert.deepEqual(await view(),expected);
+  assert.deepEqual(api.info(db,db.read(id)).compilation,expected);
+  assert.equal(await api.main(['wait',waiting,'0'],db),3);
+  assert.deepEqual(output.pop().blockingCompilation,expected);
+  free=6500;
+  db.child(id,null,{phase:'succeeded',side:'left',timing:{...timing,step:'status'}});
+  assert.deepEqual(await view(),{seq:1,steps:[{side:'left',phase:'verifying',step:'status'}],freePhysicalMiB:6500});
+  const extra=()=>db.admitOffline(1,3,768,16*1024*MiB);
+  assert.equal(extra().grant,0);
+  db.child(id,null,{phase:'succeeded',side:'left',timing:{...timing,step:null,verifiedAt:Date.now(),
+    peerCheck:{step:'status',stepSince:Date.now(),spentMs:{}}}});
+  assert.deepEqual((await view()).steps,[{side:'left',phase:'rechecking',step:'status'}]);
+  assert.equal(extra().grant,3);
+  db.child(id,null,{phase:'succeeded',side:'left',timing:{...timing,step:null,verifiedAt:Date.now()}});
+  assert.equal(await view(),undefined);
+  assert.equal(db.claim(waiting,token),false);
+});
+
+for(const status of ['completed','up_to_date'])test('offline expansion respects only a pending new domain: '+status,async t=>{
+  const {api,db,create,runtime}=fixture(t),id=create('compile'),next=create('script','other');
+  const entered=Promise.withResolvers(),resume=Promise.withResolvers();
+  const reply={...good,data:{...good.data,status}};
+  let baseline=true;
+  runtime.execute=(spec,id,token,child,budget)=>api.services.compile(spec.mask,child,{...budget,
+    manual:()=>true,launch:()=>fakeProcess(105,reply),
+    readRefresh:async()=>[baseline?state:{...state,domains:2,compilations:3}]});
+  runtime.inspectEditors=async(mask,observe)=>{
+    if(observe){baseline=false;entered.resolve();await resume.promise;}
+    return [ready];
+  };
+  const work=api.work(db,id,token,{kind:'compile',mask:1},runtime);
+  await entered.promise;
+  const expanding=()=>db.admitOffline(1,3,768,16*1024*MiB);
+  try{
+    const row=db.compilers(id)[0];
+    assert.equal(row.phase,'succeeded');
+    assert.equal(row.editorCheck,'pending');
+    const extra=expanding();
+    assert.equal(extra.grant,status==='completed'?0:3);
+    assert.equal(extra.editorBusy,status==='completed');
+    assert.equal(db.admitOffline(0,4,768,512*MiB).grant,1);
+    assert.equal(db.read(next).state,'queued');
+  }finally{resume.resolve();await work;}
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.equal(expanding().grant,3);
 });
 
 test('offline launches are counted only briefly, and live compiler demand limits additional workers',async t=>{

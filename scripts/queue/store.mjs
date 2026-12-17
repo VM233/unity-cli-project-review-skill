@@ -1233,12 +1233,19 @@ export function createStore(directory,allMask,roots={}){
       return this.sql('SELECT COALESCE(SUM(bytes),0) AS bytes FROM offline_starts WHERE second BETWEEN ? AND ?')
         .get(Math.floor(now/1000)-5,Math.floor(now/1000)).bytes;
     }
-    admitOffline(active,remaining,workerMiB,free=availableBytes()){
+    admitOffline(active,remaining,workerMiB,free){
       return this.transaction(()=>{
         const now=Date.now(),second=Math.floor(now/1000);
-        const busy=!!this.sql(`SELECT 1 FROM editor_compilers c JOIN jobs j ON j.id=c.id
-          WHERE j.finished IS NULL AND c.phase IN ('preparing','waiting','compiling','confirming') LIMIT 1`).get();
-        const decision=offlineGrant(active,remaining,workerMiB,free-this.pendingBytes(now),busy);
+        // A successful CLI can leave a large domain reload in flight. Keep
+        // the first offline lane, but defer expansion until verification.
+        // A later paired identity read cannot reopen this reservation.
+        const busy=!!this.sql(`SELECT 1 FROM jobs j WHERE j.finished IS NULL AND EXISTS(
+          SELECT 1 FROM editor_compilers c LEFT JOIN compiler_times t USING(id,side)
+          WHERE c.id=j.id AND (c.phase IN ('preparing','waiting','compiling','confirming') OR
+            (j.state IN ('running','finishing') AND c.phase='succeeded' AND
+             json_extract(t.timing,'$.cliStatus')='completed' AND json_extract(t.timing,'$.verifiedAt') IS NULL
+             AND json_extract(t.timing,'$.step') IS NOT NULL))) LIMIT 1`).get();
+        const decision=offlineGrant(active,remaining,workerMiB,(free??availableBytes())-this.pendingBytes(now),busy);
         if(decision.grant){
           this.sql('DELETE FROM offline_starts WHERE second NOT BETWEEN ? AND ?').run(second-5,second);
           this.sql(`INSERT INTO offline_starts(second,bytes) VALUES(?,?)

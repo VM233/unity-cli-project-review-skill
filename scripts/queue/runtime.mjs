@@ -7,7 +7,7 @@ import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createUnityCliClient,UnityCliError} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
-import {MiB,availableBytes,minimumFree,recoveredFree,waitForHeadroom} from './compile-budget.mjs';
+import {MiB,availableBytes,minimumFree,recoveredFree,waitForHeadroom,memoryReason} from './compile-budget.mjs';
 import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait} from './compiler-timing.mjs';
 import {listenerIssue,outsidePlay,idlePlay,patchAdvice} from './listener.mjs';
 import {alive} from './store.mjs';
@@ -16,7 +16,6 @@ import {collectCompilerErrors,pipelineStamp} from './compiler-errors.mjs';
 
 // A launch guard, not a measurement of Unity's peak RSS. The cap is always
 // one recompile per already owned Editor and at most two per paired ticket.
-const memoryReason='Less than 4 GiB available. Recheck for 5 GiB across three 2-second samples.';
 export function serialReason(roots,{serial=process.env.UNITY_QUEUE_SERIAL_COMPILE==='1',
   cpus=os.availableParallelism(),free=availableBytes()}={}){
   if(roots.length<2)return '';
