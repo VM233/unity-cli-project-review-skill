@@ -8721,7 +8721,7 @@ function pairedPlay(t){
     db.sql("UPDATE jobs SET owner='peer' WHERE id=?").run(id);
     return id;
   }
-  return {api,db,runtime,options,create,log,stack,warnings,messages,host,prior};
+  return {api,db,runtime,options,create,log,stack,warnings,messages,host,prior,projects};
 }
 
 for(const mode of ['first','prior stack','old stack','no boundary','other ticket','success','release','rotate','different stack','host in Edit'])
@@ -8773,6 +8773,108 @@ test('failed case pairs the first listener stack only within this owned boundary
     assert.equal(messages.at(-1).listenerExceptions[0].key,'network');
   }
 });
+
+for(const mode of ['recent','same','other load','other suffix','absent peer','different field','other line','unrelated error',
+  'no case','case passed','stale','review','expired','new writer','no listener','foreign binding','unknown signature',
+  'corroborated','other observation','observation only','changed host']){
+  test('an explicit failed case and paired Jobs rejections identify the shared load: '+mode,async t=>{
+    const {api,db,runtime,options,create,log,stack,host,messages,projects}=pairedPlay(t);
+    const first=create(),next=create();
+    const peer=log.add('Editor.log',burstHeader+domainLog(projects.left));
+    const local=projectStack(projects.left);
+    let tick;
+    t.mock.method(globalThis,'setInterval',fn=>{tick=fn;return {unref(){}};});
+    t.mock.method(globalThis,'clearInterval',()=>{tick=null;});
+    let reported=false;
+    runtime.execute=async(_spec,_id,_token,_child,budget)=>{
+      api.testBoundary(JSON.stringify(budget.guard),db,first,token);
+      const message=text=>mode==='unrelated error'?text.replace('uses unsafe Pointers','is rejected'):text;
+      log.append(message(stack));
+      if(mode!=='absent peer')peer.append(message(mode==='different field'?local.replace('Receiver','Buffer'):
+        mode==='other line'?local.replace(':93',':95'):local));
+      tick();
+      if(mode!=='no case')api.reportCase('private-case',mode==='case passed',{},db,first,token);
+      reported=true;
+      return {code:1};
+    };
+    await api.work(db,first,token,options,runtime);
+    const before=db.read(first),entry=db.testEntry(first);
+    assert.ok(reported,before.reason);
+    assert.equal(before.state,'failed',before.reason);
+    const own=api.info(db,before);
+    assert.equal(own.loadId,entry.signature.slice(0,16));
+    assert.equal(api.info(db,{...before,owner:'another'}).loadId,undefined);
+    if(mode==='same'){
+      await api.main(['cases',first],db);
+      assert.equal(messages.at(-1).loadId,own.loadId);
+    }else if(mode==='recent'){
+      db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)')
+        .run('right','assets/drop.cs','Assets/Drop.cs','writer','job',null,Date.now()+60000);
+      const watching=api.main(['reviews','watch','--mine','3'],db);
+      db.sql('UPDATE file_claims SET owner=?').run(api.owner);
+      assert.equal(await watching,3);
+      assert.equal(messages.at(-1).waitReason,'case-contact');
+      assert.equal(messages.at(-1).testNotices[0].kind,'paired-job-rejection');
+      await api.main(['files','watch','0'],db);
+      assert.equal(messages.at(-1).waitReason,'timeout');
+      assert.equal(messages.at(-1).testNotices[0].loadId,own.loadId);
+    }
+    db.sql("UPDATE jobs SET owner='another' WHERE id=?").run(first);
+    if(mode==='stale'||mode==='review')db.sql('UPDATE jobs SET state=? WHERE id=?').run(mode,first);
+    if(mode==='expired')db.sql('UPDATE jobs SET finished=0 WHERE id=?').run(first);
+    if(mode==='no listener')db.sql('DELETE FROM test_listener_requests WHERE id=?').run(first);
+    if(mode==='foreign binding')db.sql("UPDATE test_entries SET context=json_set(context,'$.binding','other')").run();
+    if(mode==='unknown signature')db.sql("UPDATE test_entries SET context=json_remove(context,'$.signature')").run();
+    if(mode==='other suffix')db.sql("UPDATE test_entries SET context=json_set(context,'$.signature',?)").run(
+      own.loadId+(entry.signature.slice(16)==='a'.repeat(48)?'b':'a').repeat(48));
+    if(mode==='new writer'){
+      const writer=create({kind:'edit',mask:1});
+      db.sql("UPDATE jobs SET state='succeeded',started=?,finished=? WHERE id=?").run(Date.now(),Date.now()+1,writer);
+    }
+    if(['corroborated','other observation','observation only'].includes(mode)){
+      const observation=create();
+      db.sql("UPDATE jobs SET state='failed',started=?,finished=? WHERE id=?").run(Date.now(),Date.now(),observation);
+      const signature=mode==='other observation'?'e'.repeat(64):entry.signature;
+      db.sql('INSERT INTO test_entries VALUES(?,?)').run(observation,JSON.stringify({...entry,signature}));
+      db.sql("INSERT INTO test_first_exceptions SELECT ?,side,summary FROM test_first_exceptions WHERE id=? AND side='right'")
+        .run(observation,first);
+    }
+    const visible=['recent','same','other load','other suffix','corroborated','other observation','observation only','changed host'].includes(mode);
+    const risks=api.info(db,db.read(next)).playRisks;
+    assert.equal(!!risks,visible);
+    if(!visible)return;
+    assert.equal(risks.length,1);
+    const [risk]=risks;
+    assert.equal(risk.loadId,own.loadId);
+    assert.equal(risk.signal,'paired-job-rejection');
+    assert.equal(risk.match,'recent');
+    assert.equal(risk.jobField,'Deliver.Receiver');
+    assert.deepEqual(risk.seenIn,[before.seq]);
+    assert.deepEqual(risk.alsoObservedIn,['corroborated','observation only'].includes(mode)?[3]:undefined);
+    assert.doesNotMatch(JSON.stringify(risk),/private-case|Private detail|input|sha256|identity|fixture|another/);
+    assert.ok(!JSON.stringify(risk).includes(entry.signature));
+    assert.equal(testNotices(db,['right'],'third').length,0);
+    db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)')
+      .run('left','assets/drop.cs','Assets/Drop.cs','writer','job',null,Date.now()+60000);
+    assert.equal(testNotices(db,['left'],'writer')[0].loadId,own.loadId);
+    assert.equal(testNotices(db,['right'],'writer').length,0);
+    for(const opts of [{...options,allowHost:false},{...options,mask:1},{...options,playMask:undefined}])
+      assert.equal(api.info(db,db.read(create(opts))).playRisks,undefined);
+    if(mode==='other load')runtime.assemblies=()=>stamp('f');
+    if(mode==='changed host')host.idleHost=host.playing=false;
+    let ran=false;
+    runtime.execute=async()=>{ran=true;return {code:0};};
+    const unlessRepeat=mode==='recent'?undefined:mode==='observation only'?3:before.seq;
+    await api.work(db,next,token,{...options,unlessRepeat},runtime);
+    const row=db.read(next),skip=['same','corroborated','other observation'].includes(mode);
+    assert.equal(row.state,skip?'stale':'succeeded',row.reason);
+    assert.equal(ran,!skip);
+    if(skip){
+      assert.match(row.reason,/paired-job-rejection Deliver.Receiver load [a-f0-9]{16}/);
+      assert.equal(db.testEntry(next),undefined);
+    }
+  });
+}
 
 for(const mode of ['warn','skip','other load','not listening','repaired','prior host missing','legacy'])
 test('a paired Play can see a prior listening peer without widening admission: '+mode,async t=>{

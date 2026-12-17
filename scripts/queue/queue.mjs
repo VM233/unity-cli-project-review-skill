@@ -30,7 +30,7 @@ import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './r
 import {inputTrace,inputChanges,beforeTestChanges} from './test-inputs.mjs';
 import {caseEvidence,waitReportStage,caseWaitSource,caseWaitReport} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems,caseDetails,testMemory} from './case-retry.mjs';
-import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,requestedListener,caseListener,warnRisks} from './test-notices.mjs';
+import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,requestedListener,caseListener,warnRisks,loadId} from './test-notices.mjs';
 import {editorPreflight,burstSince,burstMessage,afterCompileBurst,noticeTestBurst,repeatedBurst,burstNotices,
   testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
@@ -578,6 +578,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       compileNotices:includeNotices&&row.owner===owner?notices(db,row.mask):undefined,
       burstNotices:includeNotices&&row.owner===owner?burstInbox(db,row.mask):undefined,
       testNotices:includeNotices&&row.owner===owner?testInbox(db):undefined,
+      loadId:loadId(entry?.signature),
       playRisks:ownTest&&includeNotices?risksFor(db,row,entry):undefined,
       patchListeners:row.kind==='patch'&&row.owner===owner&&!row.started&&!row.finished?
         patchHints(db,row.mask):undefined,
@@ -1592,7 +1593,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               const same=playRisks(db,roles,masks,spec.playMask,id,entry,Date.now(),spec.allowHost?spec.mask:0)?.find(r=>r.seenIn.includes(spec.unlessRepeat));
               if(same){
                 db.complete(id,'stale',{code:1,reason:'Explicit --unless-repeat matched the same load as #'+spec.unlessRepeat+
-                  ' ('+same.side+' '+exceptionLocation(same)+', '+same.fingerprint+'). Test not started. Check the source or omit this option for a deliberate retry.'});
+                  ' ('+same.side+' '+exceptionLocation(same)+', '+same.fingerprint+
+                  (same.signal?' '+same.signal+' '+same.jobField:'')+(same.loadId?' load '+same.loadId:'')+
+                  '). Test not started. Check the source or omit this option for a deliberate retry.'});
                 return;
               }
             }
@@ -1757,7 +1760,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(target?.initialEditors)target.initialEditors=JSON.parse(target.initialEditors);
       if(!target?.signature||!playRisks(db,roles,masks,spec.playMask,null,target,Date.now(),spec.allowHost?spec.mask:0)
           ?.some(r=>r.seenIn.includes(spec.unlessRepeat)))
-        throw Error('--unless-repeat requires a recent failed ticket with verified load and repeated exceptions on the requested Play side. No submission.');
+        throw Error('--unless-repeat requires a recent failed ticket with a verified load and repeated exceptions or a confirmed paired Job rejection in this Play scope. No submission.');
     }
     if(spec.autoListener&&!finishWith){
       const parent=spec.latest??'<finish id>';
@@ -2344,6 +2347,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         throw Error('Use cases <own ticket id> [--load [reported keys...] | --wait-report <role> <run subfolder> <case>].');
       const query=db=>{
         const view=caseReview(db,id,binding,true);
+        view.loadId=loadId(db.testEntry(id)?.signature);
         if(args.length)view.load=caseLoad(db,id,binding,args.slice(1),scopeName,verificationInfo,view.partial);
         return view;
       };
@@ -2378,11 +2382,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             const view=files?watchFiles(db,roles,owner):watchMine(db,roles,owner);
             if(files&&view.waitReason==='idle')return view;
             const inbox=testInbox(db)?.filter(n=>n.mine)??[];
-            const issues=files?[]:inbox.filter(n=>n.state==='running'&&n.kind!=='case');
-            const linked=inbox.filter(n=>n.kind==='case');
+            const contact=n=>n.kind==='case'||n.kind==='paired-job-rejection';
+            const issues=files?[]:inbox.filter(n=>n.state==='running'&&!contact(n));
+            const linked=inbox.filter(contact);
             const burst=burstInbox(db)?.filter(n=>n.mine)??[];
             if(burst.length)view.burstNotices=burst;
-            const keys=linked.map(n=>JSON.stringify([n.seq,n.key,n.linkedAt]));
+            const keys=linked.map(n=>JSON.stringify([n.seq,n.kind,n.key,n.linkedAt]));
             // Existing contacts remain visible but must not wake every new wait.
             const fresh=previousLinks&&keys.some(key=>!previousLinks.has(key));
             const burstKeys=burst.map(n=>'burst/'+n.seq+'/'+n.side+'/'+n.observed);

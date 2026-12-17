@@ -255,6 +255,68 @@ export function caseListener(roots,masks){
   return {begin,take};
 }
 
+// The short label is for comparison by people. Only full entry signatures
+// participate in matching, never a prefix, a case name or the Git revision.
+export function loadId(signature){
+  if(typeof signature==='string'&&/^[a-f0-9]{64}$/.test(signature))return signature.slice(0,16);
+}
+
+// A lost connection is insufficient. Require a failed, bounded case on
+// the listener plus independent, matching Unity Jobs rejections at both
+// project frames. Uncorroborated first stacks remain private to the run.
+function pairedJobFailures(db,now){
+  if(!db.constructor.projectBinding||!['test_case_listeners','test_cases','test_first_exceptions',
+      'test_entries','test_play_requests','test_listener_requests'].every(name=>has(db,name)))return [];
+  const since=now-86400000,items=[],seen=new Set();
+  const fields=['exception','method','jobField','path','line'];
+  const same=(a,b)=>fields.every(k=>a[k]===b[k]);
+  const observations=new Map();
+  const key=(row,site)=>JSON.stringify([row.signature,row.listener,row.play,site.side,...fields.map(k=>site[k])]);
+  const rows=db.sql(`SELECT j.seq,j.id,j.owner,j.state,j.finished,l.summary,a.summary AS host,b.summary AS peer,
+    p.mask AS play,r.mask AS listener,json_extract(t.context,'$.signature') AS signature,
+    json_extract(t.context,'$.initialEditors') AS editors
+    FROM test_case_listeners l JOIN test_cases c USING(id,name) JOIN jobs j USING(id)
+    JOIN test_entries t USING(id) JOIN test_play_requests p USING(id) JOIN test_listener_requests r USING(id)
+    JOIN test_first_exceptions a ON a.id=j.id AND a.side=json_extract(l.summary,'$.side')
+    JOIN test_first_exceptions b ON b.id=j.id AND b.side<>a.side
+    WHERE j.mask=3 AND j.state IN ('running','failed') AND (j.finished IS NULL OR j.finished>?)
+      AND c.passed=0 AND c.observed>? AND json_extract(l.summary,'$.jobField') IS NOT NULL
+      AND json_extract(t.context,'$.binding')=? AND p.mask IN (1,2) AND r.mask=3-p.mask
+    ORDER BY j.seq DESC,c.observed`).all(since,since,db.constructor.projectBinding);
+  if(!rows.length)return items;
+  // One pass over recent receipts, independent of how many cases failed.
+  for(const row of db.sql(`SELECT j.seq,a.summary,p.mask AS play,r.mask AS listener,
+      json_extract(t.context,'$.signature') AS signature
+    FROM test_first_exceptions a JOIN jobs j USING(id) JOIN test_entries t USING(id)
+    JOIN test_listener_requests r USING(id) JOIN test_play_requests p USING(id)
+    WHERE j.state='failed' AND j.mask=3 AND j.finished>? AND json_extract(a.summary,'$.jobField') IS NOT NULL
+      AND json_extract(t.context,'$.binding')=? ORDER BY j.seq DESC`).all(since,db.constructor.projectBinding)){
+    const name=key(row,JSON.parse(row.summary));
+    if(!observations.has(name))observations.set(name,[]);
+    const matches=observations.get(name);
+    if(matches.length<11)matches.push(row.seq);
+  }
+  for(const row of rows){
+    const site=JSON.parse(row.summary),peer=JSON.parse(row.peer),host=JSON.parse(row.host);
+    const editors=JSON.parse(row.editors),short=loadId(row.signature);
+    if(!short||!idleHost(editors,site.side)||editors?.[peer.side]?.playing!==false||
+       peer.side===site.side||site.side!==host.side||!same(site,host)||!same(site,peer)||
+       !/^(?:System\.)?InvalidOperationException$/.test(site.exception)||!validSource(site.path)||
+       !/^[A-Za-z_]\w{0,63}(?:\.[A-Za-z_]\w{0,63}){1,3}$/.test(site.jobField)||
+       !/^[A-Za-z_][\w.+$]{0,180}(?::[\w.$+]{1,64})?$/.test(site.method??'')||
+       !Number.isSafeInteger(site.line)||site.line<=0||!/^[a-f0-9]{20}$/.test(site.fingerprint)||
+       seen.has(row.id))continue;
+    seen.add(row.id);
+    // Other runners may have only a listener-side first frame. Report
+    // such tickets as supporting observations, never as skip targets.
+    const related=(observations.get(key(row,site))??[]).filter(seq=>seq!==row.seq).slice(0,10);
+    const detail={loadId:short,exception:site.exception,jobField:site.jobField,method:site.method,line:site.line,
+      fingerprint:site.fingerprint,...(related.length?{alsoObservedIn:related}:{})};
+    items.push({row,detail,side:site.side,other:peer.side,path:site.path});
+  }
+  return items;
+}
+
 // A request's registered Play roles can be narrower than its Editor or
 // compile scope. A recent stack in this role is a warning only. Only the
 // full entry signature can establish a match after compilation.
@@ -262,6 +324,17 @@ export function playRisks(db,roles,masks,mask,id,context,now=Date.now(),listener
   if(!mask||!has(db,'test_exceptions')||!has(db,'test_entries'))return;
   if(context&&!context.signature)return;
   const risks=new Map();
+  if(listeners&&roles.length===2){
+    for(const {row,detail,side,other,path} of pairedJobFailures(db,now)){
+      if(row.id===id||mask!==row.play||masks[other]!==mask||masks[side]!==row.listener||!(listeners&row.listener))continue;
+      if(context){
+        if(row.state!=='failed'||context.signature!==row.signature||!idleHost(context.initialEditors,side))continue;
+      }else if(row.finished&&db.sql("SELECT 1 FROM jobs WHERE (mask&3)<>0 AND started IS NOT NULL AND finished>? "+
+          "AND kind IN ('write','edit','patch','migration','open') LIMIT 1").get(row.finished))continue;
+      risks.set('paired/'+row.seq,{side,seq:row.seq,seenIn:[row.seq],state:row.state,match:context?'same-load':'recent',
+        signal:'paired-job-rejection',role:'listener',...detail,path,claims:contacts(db,side,path,now)});
+    }
+  }
   for(const side of roles){
     const listener=!(mask&masks[side]);
     if(listener&&(!(listeners&masks[side])||context&&!idleHost(context.initialEditors,side)))continue;
@@ -279,12 +352,12 @@ export function playRisks(db,roles,masks,mask,id,context,now=Date.now(),listener
         if(!source||source&masks[side]||!(source&mask)||!idleHost(JSON.parse(row.initialEditors),side))continue;
       }else if(source!==undefined&&!(source&masks[side]))continue;
       const report=JSON.parse(row.summary);
-      const key=side+'/'+report.sha256;
+      const key=side+'/'+report.sha256+'/'+(row.signature??'');
       const previous=risks.get(key);
       if(previous){previous.seenIn.push(row.seq);continue;}
       const claims=contacts(db,side,report.path,now);
       risks.set(key,{side,seq:row.seq,seenIn:[row.seq],state:row.state,match:context?'same-load':'recent',
-        ...exceptionDetail(report),path:report.path,claims,...(listener?{role:'listener'}:{})});
+        loadId:loadId(row.signature),...exceptionDetail(report),path:report.path,claims,...(listener?{role:'listener'}:{})});
     }
   }
   if(risks.size)return [...risks.values()];
@@ -292,7 +365,7 @@ export function playRisks(db,roles,masks,mask,id,context,now=Date.now(),listener
 
 export function warnRisks(risks,reported=new Set()){
   for(const r of risks??[]){
-    const key=JSON.stringify(['play',r.match,r.seq,r.side,r.claims]);
+    const key=JSON.stringify(['play',r.match,r.seq,r.side,r.signal,r.claims,r.alsoObservedIn]);
     if(reported.has(key))continue;
     reported.add(key);
     console.error('Editor queue Play risk. Check the source and its current contacts. '+
@@ -332,7 +405,7 @@ export function testNotices(db,sides,who,now=Date.now()){
     }
     const mine=affected.some(f=>f.contacts.includes(who));
     if(detail.kind==='case'&&!row.frameSide&&(ranByMe||mine))detail.stackMissing='not-captured';
-    if(detail.kind==='first-exception'&&!mine&&!ranByMe)return;
+    if((detail.kind==='first-exception'||detail.kind==='paired-job-rejection')&&!mine&&!ranByMe)return;
     output.push({seq:row.seq,state:row.state,ranByMe,mine,...detail,files:affected});
   }
   const stacks=has(db,'test_case_stacks');
@@ -384,6 +457,9 @@ export function testNotices(db,sides,who,now=Date.now()){
       const {side,path}=report;
       publish(row,[{side,path}],{kind:'first-exception',...exceptionDetail(report),observed:report.observed});
     }
+  }
+  for(const {row,detail,side,other,path} of pairedJobFailures(db,now)){
+    publish(row,[{side,path},{side:other,path}],{kind:'paired-job-rejection',...detail});
   }
   const repeated=new Map();
   for(const row of db.sql('SELECT j.seq,j.owner,j.state,e.summary FROM test_exceptions e JOIN jobs j USING(id) '+
