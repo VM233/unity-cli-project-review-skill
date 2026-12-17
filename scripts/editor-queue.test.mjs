@@ -932,7 +932,32 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
   assert.deepEqual(builds,ok||mode.startsWith('entry ')?[1]:[]);
   assert.equal(tests,Number(ok));
   assert.deepEqual(calls,mode.endsWith('cancelled')?['stop','play']:['stop','play','stop','play']);
-  if(mode==='unchanged policy')assert.match(row.reason,/right inputs changed since finish/);
+  if(mode==='unchanged policy'){
+    assert.match(row.reason,/right inputs changed since finish.*Protected manifest matched.*Original listener is exact/);
+    assert.ok(row.reason.includes('Candidate #'+seq+' was not selected'));
+    assert.match(row.reason,/--follow-latest --accept-listener latest/);
+    const info=api.info(db,row);
+    assert.doesNotMatch(info.after.warning,/accept-listener <own verification id>/);
+    assert.deepEqual(info.inputChanges,{stage:'admission',categories:['sources'],count:null,changes:[],truncated:true,
+      scope:{side:'right',reference:'finish',seq:db.read(id).seq,decision:'original-listener',compile:'left',
+        latest:'left',manifestMatched:true,protectedFiles:1,candidateAtSubmit:seq}});
+    assert.equal(info.protectedChanges,undefined);
+    assert.equal(info.entryChange,undefined);
+    assert.equal(api.info(db,row,false).inputChanges,undefined);
+    assert.equal(api.info(db,{...row,owner:'other'}).inputChanges,undefined);
+  }
+  if(mode==='third revision'){
+    const {scope}=api.info(db,row).inputChanges;
+    assert.equal(scope.decision,'selected-listener');
+    assert.equal(scope.seq,seq);
+    assert.equal(scope.candidateAtSubmit,undefined);
+  }
+  if(mode==='protected'||mode==='metadata'){
+    const info=api.info(db,row);
+    assert.equal(info.inputChanges,undefined);
+    assert.match(info.protectedChanges[0].files[0].path,/Retired\.cs/);
+    assert.doesNotMatch(row.reason,/manifest matched/i);
+  }
   if(ok){
     const {after}=api.info(db,row);
     assert.equal(after.listenerDependency.assemblyProof,true);
@@ -11052,6 +11077,10 @@ test('protected verification with an earlier migration: '+mode,async t=>{
   };
   await api.work(db,child,token,exact||mode==='no guard'?followSpec:spec,runtime);
   const row=db.read(child),info=api.info(db,row);
+  if(mode==='listener'||mode==='exact'){
+    assert.equal(info.inputChanges.scope.decision,mode==='listener'?'outside-compile':'exact-finish');
+    assert.equal(info.inputChanges.scope.manifestMatched,!exact);
+  }
   const accepted=mode==='independent'||mode==='combined';
   assert.equal(row.state,accepted?'succeeded':mode==='compile failed'?'failed':'stale',row.reason);
   if(mode==='during build'||mode==='during test'){
@@ -11520,6 +11549,24 @@ test('a paired test with one recompiled side reports its exact-only side and aff
   assert.equal(after.exactEditors,'right');
   assert.deepEqual(after.exactWriters,[db.read(before).seq]);
   assert.match(after.warning,/Exact only on right.*possible writers #3.*--require-all/);
+});
+
+test('a hash-only match on a compiled side preserves the admission refusal and both digest categories',async t=>{
+  const {api,db,projects,runtime,parent,first,spec,entries,versions}=guardedFollow(t);
+  const manifest=[...entries,{side:'right',path:'Assets/Deleted.shader',hashOnly:true,absent:true}];
+  const guard=captureManifest(projects,{left:1,right:2},3,3,manifest,side=>versions[side]);
+  const request={...spec,build:3},child=follow(db,{...request,guard});
+  db.cancel(first,'other');
+  db.complete(parent,'succeeded',{code:0,compiled:versions});
+  versions.right=stamp('e','c');
+  await api.work(db,child,token,request,runtime);
+  const row=db.read(child),info=api.info(db,row);
+  assert.equal(row.state,'stale',row.reason);
+  assert.match(row.reason,/No protected source on right.*hashOnly/);
+  assert.equal(info.inputChanges.scope.decision,'missing-protected-source');
+  assert.deepEqual(info.inputChanges.categories,['metadata','sources']);
+  assert.equal(info.protectedChanges,undefined);
+  assert.equal(row.started,null);
 });
 
 test('strict latest refuses partial compilation or protection before finish and accepts explicit full coverage',t=>{

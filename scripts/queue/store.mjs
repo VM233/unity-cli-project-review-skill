@@ -1797,7 +1797,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           .run(JSON.stringify(firstScriptWait),id);
         if(state==='stale'&&inputChanges){
           // Do not manufacture a test entry for a run rejected before armTest.
-          if(inputChanges.stage==='before-test')this.sql('INSERT INTO test_input_changes VALUES(?,?)')
+          if(inputChanges.stage==='admission'||inputChanges.stage==='before-test')this.sql('INSERT INTO test_input_changes VALUES(?,?)')
             .run(id,JSON.stringify(inputChanges));
           else this.sql("UPDATE test_entries SET context=json_set(context,'$.inputChanges',json(?)) WHERE id=?")
             .run(JSON.stringify(inputChanges),id);

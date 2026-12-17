@@ -446,6 +446,7 @@ node $q --project $p wait $check.id
 - 登记时版本须符合前票成功编译的版本。保留原排队位置，到号后只允许普通项覆盖且本次明确重编的共同端采用更新输入。只复用监听或没有登记保护项的共同端仍须精确匹配。
 - 到号、编译后开测前、提前归还端及最终恢复时复查仍持有的端。同一次扫描可同时计算整票和单端摘要。对照前票编译的摘要只含项目输入，提前归还后保留端的测试摘要还含入口脚本。复用监听时从本轮双端程序集读取中单独核对监听端。各阶段和每次进入 Play 前都重新核对，不沿用上一阶段的读数。已登记文件或元数据冲突、旧入口重现、测试入口变化、复查时前置产物仍然过期都会阻止测试或使结果失效。清单外的依赖可能改变行为，仍需完整编译和实际测试。结果适用于本票采用的版本。
 - 看 `after.protectedFiles` 核对登记项数，`after.latestEditors` 是允许跟随的范围，`after.exactEditors` 是仍须精确匹配的共同端，`after.adoptedEditors` 记录到号时跟随了新输入的重编端。精确复用的监听端另看 `after.listenerDependency`。仅部分端可跟随时，提交即提示范围和这些精确端前面的潜在写票 `after.exactWriters`。仍以整票结果判断是否通过。
+- 到号时保护项相符、整端版本却不符，原申请人的 `inputChanges.stage=admission` 会列出摘要差异类别和 `scope`。其中 `side` 是被拦下的端，`reference` 和 `seq` 指明绑定的原编译或选定迁移，`compile` 和 `latest` 分别是本次编译和允许跟随的范围。`decision` 说明精确绑定的原因，`protectedFiles` 只计该端，`manifestMatched` 表示整份保护清单已经比对相符。此处只持有整端摘要，`count=null`，无法定位清单之外的文件。`candidateAtSubmit` 仅指提交时未选的候选票，不能据此认定它改了文件。实际保护项冲突优先列入 `protectedChanges`。
 - 若测试用双端但只要求重编客户端，即便清单包含双端，服务端也不会自动跟随换版。若要求所有测试端都能跟随，使用 `finish $edit.id compile --submit-verify both --follow-latest --require-all script Tools/Check.mjs` 或 `submit verify both --follow-latest $edit.id --require-all script Tools/Check.mjs`，照常传入清单。任一端超出前票范围、未要求重编或缺少普通保护项，提交即拒绝。联合提交失败时原持票仍可编辑。该选项不扩大范围、不停止监听。需要保留已在 Play 的监听时，精确绑定原票或下节选定的一张恢复票。
 
 ### 指定恢复监听的迁移票

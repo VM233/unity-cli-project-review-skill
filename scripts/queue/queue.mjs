@@ -169,7 +169,39 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       preparationAdvice(spec)+' '+(follow?'To accept newer inputs, use '+follow:'')+
       'Only if another operation will make the exact inputs ready, add --queue-exact after the compile scope for one admission check.';
   }
-  function verificationInfo(link){
+  // Only reached after the manifest check. A changed whole-Editor stamp
+  // is independent of a protected file mismatch. Do not infer a writer
+  // or manufacture a path from a pair of digests.
+  function versionRefusal(link,side,build,actual,choice){
+    const mask=masks[side],host=link.listener;
+    const reference=choice?'migration':'finish',seq=choice?.seq??link.seq;
+    const expected=choice?.version??link.versions[side];
+    const categories=[];
+    if([expected,actual].every(value=>/^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(value))){
+      if(expected.slice(0,64)!==actual.slice(0,64))categories.push('metadata');
+      if(expected.slice(65)!==actual.slice(65))categories.push('sources');
+    }
+    if(!categories.length)categories.push('unclassified');
+    const protectedFiles=link.guard?.files.filter(f=>f.side===side).length??0;
+    const listener=host?.side===side&&host.allowHost&&!(host.build&mask);
+    const writer=listener&&!choice&&listenerWriter(link);
+    const candidate=writer?.plannedListener===side?writer.seq:undefined;
+    const decision=choice?'selected-listener':!link.allowed?'exact-finish':listener?'original-listener':
+      !(build&mask)?'outside-compile':!link.guard?.versions[side]?'missing-protected-source':'exact-policy';
+    const scope={side,reference,seq,decision,compile:scopeName(build),latest:scopeName(link.allowed),
+      protectedFiles,manifestMatched:!!link.guard,...(candidate?{candidateAtSubmit:candidate}:{})};
+    const reason=side+' inputs changed since '+reference+' #'+seq+'. Test not started. '+
+      (link.guard?'Protected manifest matched ('+protectedFiles+' on '+side+'). ':'')+
+      (choice?'Selected listener version is exact.':
+        !link.allowed?'Exact finish verification.':
+        listener?'Original listener is exact. Only '+scopeName(link.allowed)+' can follow.'+
+          (candidate?' Candidate #'+candidate+' was not selected. For a future finish use --follow-latest --accept-listener latest.':''):
+        !(build&mask)?'Compile scope is '+scopeName(build)+'. '+side+' is exact.':
+        !link.guard?.versions[side]?'No protected source on '+side+'. hashOnly cannot enable follow-latest.':
+        'Follow-latest policy keeps '+side+' exact.');
+    return {reason,inputChanges:{stage:'admission',categories,scope,count:null,changes:[],truncated:true}};
+  }
+  function verificationInfo(link,closed=false){
     if(!link)return;
     const writersAtSubmit=(link.writers??[]).map(({seq,kind,mask,plannedListener,exclusiveListener})=>
       ({seq,kind,editors:scopeName(mask),...(plannedListener?{plannedListener,exclusiveListener:!!exclusiveListener}:{})}));
@@ -201,7 +233,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const exactListener=listenerDependency&&exact===masks[side];
     const candidates=exactListener&&partial&&link.writers?.filter(w=>w.kind==='migration'&&w.mask===3&&w.seq>link.seq);
     const caution=choice?'Requires the verified '+side+' listener restored by migration #'+choice.seq+'.':
-      exactListener&&restricted.length?'Earlier writers '+restricted.map(n=>'#'+n).join(', ')+
+      !closed&&exactListener&&restricted.length?'Earlier writers '+restricted.map(n=>'#'+n).join(', ')+
       ' may invalidate the exact '+side+' listener inputs.'+(candidate?
         ' To require the verified restoration from #'+candidate+' instead, use accept-listener <own verification id> '+
         candidate+' before admission. For future submissions use --accept-listener latest.':
@@ -411,7 +443,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(row.reason)diagnostic.lastCheckReason=row.reason;
       diagnostic.reason='Waiting for #'+blocking.seq+' ('+blocking.kind+', '+blocking.state+').';
     }
-    const after=verificationInfo(link),afterPatch=row.owner===owner?db.patchDependency(row.id):undefined;
+    const after=verificationInfo(link,terminal(row.state)),afterPatch=row.owner===owner?db.patchDependency(row.id):undefined;
     if(details&&link&&row.state==='stale')after.listenerFailure=finishFailure(db,row,roles,owner,link);
     if(details&&row.owner===owner&&row.state==='queued'&&link&&!link.versions){
       const parent=db.read(link.id);
@@ -901,13 +933,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             // It never widens the manifest, preparation or compilation mask.
             if(reusing?.choice&&role===reusing.side){
               if(actual===reusing.choice.version)continue;
-              db.complete(id,'stale',{prerequisites,reason:role+' inputs changed since migration #'+
-                reusing.choice.seq+'. Test not started.'},['checking']);
+              db.complete(id,'stale',{prerequisites,...versionRefusal(link,role,spec.build,actual,reusing.choice)},['checking']);
               return;
             }
             if(actual===link.versions[role])continue;
             if(!(link.allowed&spec.build&mask)||!link.guard?.versions[role]){
-              db.complete(id,'stale',{prerequisites,reason:role+' inputs changed since finish #'+link.seq+'. Test not started.'},['checking']);
+              db.complete(id,'stale',{prerequisites,...versionRefusal(link,role,spec.build,actual)},['checking']);
               return;
             }
             adopted|=mask;
