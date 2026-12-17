@@ -31,7 +31,7 @@ import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNot
 import {editorPreflight,burstSince,burstMessage,testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
-import {compilerActivity,compilerActivityLabel} from './compile-budget.mjs';
+import {compilerActivity,compilerActivityLabel,recentReloadPressure} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel} from './test-preparation.mjs';
 import {readManifest,captureManifest,manifestIssue,publicationGuard} from './verification-inputs.mjs';
@@ -909,7 +909,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(!priors.has(side))priors.set(side,priorCompilerNotice(db,id,side));
         return priors.get(side);
       }
-      const budget={pendingBytes:()=>db.pendingBytes(),onCompiled,editors:before,priorNotice,now};
+      const budget={pendingBytes:()=>db.pendingBytes(),reloadPressure:()=>recentReloadPressure(db,roles,now()),
+        onCompiled,editors:before,priorNotice,now};
       let logs=[],plan;
       function requireKnownCompile(result){
         if(result.uncertain){

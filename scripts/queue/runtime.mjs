@@ -7,7 +7,7 @@ import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createUnityCliClient,UnityCliError} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
-import {MiB,availableBytes,minimumFree,recoveredFree,waitForHeadroom,memoryReason,reloadReason} from './compile-budget.mjs';
+import {MiB,availableBytes,minimumFree,memoryBudget,waitForHeadroom,memoryReason,reloadReason} from './compile-budget.mjs';
 import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait} from './compiler-timing.mjs';
 import {listenerIssue,outsidePlay,idlePlay,patchAdvice} from './listener.mjs';
 import {alive} from './store.mjs';
@@ -692,7 +692,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           errors:sample(data.errors,21000),warnings:sample(data.warnings,2400)}}};
     }));
   }
-  async function compile(mask,child,{launch=promisify(execFile),resources={},pendingBytes=()=>0,
+  async function compile(mask,child,{launch=promisify(execFile),resources={},pendingBytes=()=>0,reloadPressure,
     readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,onCompiled,editors,priorNotice,retryPeer,requireManual=false,now=clockMs}={}){
     const targets=selected(mask);
     function freeNow(){
@@ -709,6 +709,11 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     const initial=paired?freeNow():0;
     const sequential=paired?constraints(initial):'';
     const mib=n=>Math.floor(n/MiB);
+    // Keep independent preflights above the base floor. History can only
+    // defer a competing launch, never the first ready Editor or a verified retry.
+    const pressure=paired&&!retryPeer&&(!sequential||sequential===memoryReason)?reloadPressure?.():undefined;
+    const {parallel,recovery,reason:memoryWait}=memoryBudget(pressure);
+    const waitReason=sequential===memoryReason?memoryWait:sequential;
     // A retry still needs both official results. Only the memory lane
     // can end at a known compiler exit rather than a later read-only check.
     const confirming=paired&&retryPeer&&(!sequential||sequential===memoryReason)?Promise.withResolvers():null;
@@ -719,11 +724,14 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       Promise.withResolvers():null;
     let launchGate;
     let leader,firstLaunch,samples=0,minimum=initial;
-    function recovered(){
+    function sampleFree(){
       const bytes=freeNow();
       minimum=Math.min(minimum,bytes);
+      return bytes;
+    }
+    function recovered(){
       samples++;
-      return bytes>=recoveredFree;
+      return sampleFree()>=recovery;
     }
     const unknown=()=>leader&&(leader.status==='rejected'||leader.value.issue);
     function skip(side){
@@ -785,23 +793,31 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       let admission;
       if(paired){
         const peer=firstLaunch;
-        let reason=sequential,free=peer?freeNow():initial;
-        minimum=Math.min(minimum,free);
-        if(peer&&!peer.done&&!first&&free<minimumFree){
-          reason='Low memory after parallel preflight.';
-          report('waiting',null,reason+' '+mib(free)+' MiB available. Waiting for '+peer.side+'. '+memoryReason);
+        let reason=waitReason,free=peer?sampleFree():initial;
+        let overlap=false,reloadWait,waited=!!gate,baselineRefreshed=false;
+        if(peer&&!peer.done&&!first&&(free<parallel||initial<parallel)){
+          reason=pressure?memoryWait:'Low memory after parallel preflight.';
+          report('waiting',null,'After parallel preflight, '+mib(free)+' MiB available. Waiting for '+peer.side+'. '+memoryWait);
           await waitForHeadroom(lane(peer.settled.promise),recovered);
-          free=freeNow();
+          waited=true;
+          free=sampleFree();
         }
-        let overlap=false,reloadWait;
         for(;;){
-          let waited=false;
           if(peer&&!peer.done&&(first||reason)){
-            if(!peer.confirming&&(free<recoveredFree||constraints(free))){
-              report('waiting',null,'Headroom changed during preflight. Waiting for '+peer.side+'.');
-              await lane(peer.settled.promise);
-              waited=true;
-              free=freeNow();
+            if(!peer.confirming){
+              const limit=constraints(free);
+              if(limit&&limit!==memoryReason){
+                report('waiting',null,limit+' Waiting for '+peer.side+'.');
+                await lane(peer.settled.promise);
+                waited=true;
+                free=sampleFree();
+              }else if(free<recovery){
+                report('waiting',null,'Headroom changed during preflight. Waiting for '+peer.side+'. '+memoryWait);
+                await waitForHeadroom(lane(peer.settled.promise),recovered);
+                waited=true;
+                free=sampleFree();
+                continue;
+              }
             }
             if(!peer.done&&peer.confirming){
               const limit=constraints(free);
@@ -809,7 +825,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
               if(!overlap){
                 report('waiting',null,'Waiting for '+peer.side+' confirmation. Incremental check conditions not met.');
                 await peer.settled.promise;
-                free=freeNow();
+                waited=true;
+                free=sampleFree();
               }
             }
           }
@@ -817,29 +834,33 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           // A drained compiler can still be replacing assemblies. Share
           // only the existing pre-probe pause, never a status response.
           const retry=side===retryPeer&&prior?.manual===true&&validPid(expectedPid);
-          if(peer?.reloading&&!retry&&free<(reloadWait?recoveredFree:minimumFree)){
+          if(peer?.reloading&&!retry&&free<(reloadWait?recovery:parallel)){
             const from=now();
             report('waiting',null,reloadReason+' '+mib(free)+' MiB available. Waiting for '+peer.side+
-              ' to start probing or 5 GiB across three 2-second samples.');
+              ' to start probing or '+mib(recovery)+' MiB across three 2-second samples.');
             await waitForHeadroom(peer.reloading,recovered);
-            free=freeNow();
-            minimum=Math.min(minimum,free);
+            free=sampleFree();
             reloadWait={ms:(reloadWait?.ms??0)+Math.max(0,now()-from),end:peer.reloading?'headroom':'probe'};
-            if(peer.reloading&&free<recoveredFree)continue;
             waited=true;
+            if(peer.reloading&&free<recovery)continue;
           }
           // A dip during a baseline reread must meet the same guard.
-          if(!prior||!waited&&(!preflightTiming||preflightTiming.expired))break;
+          if(!prior||!waited)break;
           const age=now()-sampled;
           if(age>=0&&age<=5000)break;
           if(preflightTiming)preflightTiming.expired=true;
           report('preparing',null,'Refreshing the early manual baseline before dispatch.');
           const failure=await prepareBaseline(true);
           if(failure)return failure;
+          baselineRefreshed=true;
+          waited=false;
           sampled=now();
-          free=freeNow();
+          free=sampleFree();
         }
         admission={mode:!peer?'first':peer.done||overlap?'serial':reason?'recovered':'parallel',
+          parallelFloorMiB:mib(parallel),recoveryFloorMiB:mib(recovery),
+          ...(pressure?{reloadPressure:pressure}:{}),
+          ...(baselineRefreshed&&!preflightTiming?{baselineRefreshed}:{}),
           ...(overlap?{duringPeerConfirmation:true}:{}),
           ...(reloadWait?{reloadWait}:{}),
           ...(preflightTiming?{preflight:preflightTiming}:{}),
@@ -938,7 +959,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     let settled;
     if(sequential){
       const [first,next]=targets;
-      child(null,{side:nameOf(next),phase:'waiting',reason:'Waiting for '+nameOf(first)+'. '+sequential+' '+mib(initial)+' MiB at admission.'});
+      child(null,{side:nameOf(next),phase:'waiting',reason:'Waiting for '+nameOf(first)+'. '+waitReason+' '+mib(initial)+' MiB at admission.'});
       const firstDone=Promise.allSettled([attempt(first)]).then(([result])=>leader=result);
       if(sequential===memoryReason){
         const admission=waitForHeadroom(lane(firstDone),recovered);

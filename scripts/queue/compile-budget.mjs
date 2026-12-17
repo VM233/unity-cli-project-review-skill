@@ -7,6 +7,70 @@ export const memoryReason='Less than 4 GiB available. Recheck for 5 GiB across t
 export const reloadReason='Low memory during domain reload.';
 export const availableBytes=()=>Math.min(os.freemem(),process.availableMemory());
 
+const pressureLabel='Paired reload pressure';
+const lifetime=4*60*60*1000;
+const reserveMiB=(recoveredFree-minimumFree)/MiB;
+
+export function memoryBudget(pressure){
+  const parallel=Math.max(minimumFree,(pressure?.floorMiB??0)*MiB);
+  const recovery=Math.max(recoveredFree,parallel);
+  const reason=pressure?pressureLabel+' #'+pressure.seq+' ('+pressure.minimumMiB+' MiB low). Parallel floor '+
+    parallel/MiB+' MiB. Recheck for '+recovery/MiB+' MiB across three 2-second samples.':memoryReason;
+  return {parallel,recovery,reason};
+}
+
+// Use a common post-CLI low point, not the sum of two system-wide drops.
+// A slow status probe or a single low reading alone says nothing about overlap.
+function pairedLow(rows,field,now){
+  let pair;
+  try{pair=rows.map(row=>JSON.parse(row[field]));}catch{return;}
+  if(pair.some((t,i)=>!t||t.cliStatus!=='completed'||!(t.engine?.domainReloadMs>0)||
+    (field==='previous'?t.verifiedSuccess!==true:rows[i].phase!=='succeeded')||
+    ![t.cliStartedAt,t.cliExitedAt,t.verifiedAt].every(Number.isSafeInteger)||
+    t.cliStartedAt>=t.cliExitedAt||t.cliExitedAt>t.verifiedAt||t.verifiedAt>now||
+    (t.peerCheck&&!Number.isSafeInteger(t.peerCheck.verifiedAt))))return;
+  const first=pair.findIndex(t=>t.admission?.mode==='first');
+  if(first<0)return;
+  const leader=pair[first],other=pair[1-first],launch=other.admission;
+  if(!['parallel','recovered'].includes(launch?.mode)||launch.peer!==rows[first].side||
+    !Number.isSafeInteger(launch.dispatchMiB)||launch.dispatchMiB<minimumFree/MiB||
+    !Number.isSafeInteger(launch.availableMiB)||launch.availableMiB!==leader.admission.availableMiB||
+    other.cliStartedAt<leader.cliStartedAt||other.cliStartedAt>=leader.cliExitedAt)return;
+  const from=Math.max(leader.cliExitedAt,other.cliExitedAt),to=Math.min(leader.verifiedAt,other.verifiedAt);
+  const expiresAt=to+lifetime;
+  if(expiresAt<=now)return;
+  const lows=pair.map(t=>t.physicalMemory);
+  if(lows.some(m=>m?.belowMiB!==minimumFree/MiB||!Number.isSafeInteger(m.minimumMiB)||
+    m.minimumMiB<0||m.minimumMiB>=reserveMiB||!Number.isSafeInteger(m.minimumAt)||
+    m.minimumAt<from||m.minimumAt>to||!Number.isSafeInteger(m.samples)||m.samples<3||
+    !Number.isSafeInteger(m.lowSamples)||m.lowSamples>m.samples||m.lowSamples*2<m.samples)||
+    Math.abs(lows[0].minimumAt-lows[1].minimumAt)>4000)return;
+  const minimumMiB=Math.min(...lows.map(m=>m.minimumMiB));
+  const dropMiB=launch.dispatchMiB-minimumMiB;
+  return {seq:rows[0].seq,pass:field,dispatchMiB:launch.dispatchMiB,minimumMiB,dropMiB,
+    floorMiB:Math.min(2*minimumFree/MiB,dropMiB+reserveMiB),expiresAt};
+}
+
+// One bounded read of this queue's terminal pairs. No new state or polling.
+export function recentReloadPressure(db,roles,now=Date.now()){
+  const rows=db.sql(`SELECT j.seq,c.side,c.phase,t.timing,t.previous FROM (
+      SELECT j.id,j.seq FROM jobs j JOIN compiler_times t USING(id)
+      WHERE j.mask=3 AND j.state='succeeded' AND j.finished BETWEEN ? AND ?
+      GROUP BY j.id HAVING count(*)=2 ORDER BY j.finished DESC,j.seq DESC LIMIT 8
+    ) j JOIN compiler_times t USING(id) JOIN editor_compilers c USING(id,side)
+    ORDER BY j.seq DESC,c.side`).all(now-lifetime,now);
+  let best;
+  for(let i=0;i+1<rows.length;i+=2){
+    const pair=rows.slice(i,i+2);
+    if(!pair.every(row=>roles.includes(row.side)))continue;
+    for(const field of ['timing','previous']){
+      const sample=pairedLow(pair,field,now);
+      if(sample&&(!best||sample.floorMiB>best.floorMiB))best=sample;
+    }
+  }
+  return best;
+}
+
 // Live display only. Never turn a historical admission reason or a low
 // physical memory sample into a new dependency on the peer.
 export function compilerActivity(seq,compilers){
@@ -18,7 +82,7 @@ export function compilerActivity(seq,compilers){
     if(!active&&!step)continue;
     steps.push({side,phase:active?phase:peer?'rechecking':'verifying',step,
       ...(phase==='waiting'&&reason?.startsWith(reloadReason)?{waitingFor:'memory-or-reload'}:
-        phase==='waiting'&&reason?.includes(memoryReason)?{waitingFor:'memory-or-peer'}:{})});
+        phase==='waiting'&&(reason?.includes(memoryReason)||reason?.includes(pressureLabel))?{waitingFor:'memory-or-peer'}:{})});
   }
   if(!steps.length)return;
   let freePhysicalMiB;
@@ -26,16 +90,18 @@ export function compilerActivity(seq,compilers){
     const free=os.freemem();
     if(Number.isFinite(free)&&free>=0)freePhysicalMiB=Math.floor(free/MiB);
   }catch{/* Displaying a step does not require a memory reading. */}
-  return {seq,steps,freePhysicalMiB};
+  const recovery=steps.some(step=>step.waitingFor)&&compilers.find(c=>c.timing?.admission)?.timing.admission.recoveryFloorMiB;
+  return {seq,steps,freePhysicalMiB,...(Number.isSafeInteger(recovery)?{recoveryFloorMiB:recovery}:{})};
 }
 
 export function compilerActivityLabel(activity){
   if(activity)return '#'+activity.seq+' '+activity.steps.map(({side,phase,step,waitingFor})=>
-    [side,phase,waitingFor,step].filter(Boolean).join(' ')).join(', ');
+    [side,phase,waitingFor,step].filter(Boolean).join(' ')).join(', ')+
+    (activity.recoveryFloorMiB?' recovery-floor='+activity.recoveryFloorMiB+'MiB':'');
 }
 
 // Only low memory is reversible. A missed sample is not evidence of sustained
-// recovery. One timer and one completion handler per pair, never a promise
+// recovery. One timer and one completion handler per wait, never a promise
 // race on each tick retaining a chain of callbacks on the slow compiler.
 export function waitForHeadroom(first,check){
   return new Promise(resolve=>{

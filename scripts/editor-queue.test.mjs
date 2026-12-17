@@ -11,7 +11,7 @@ import {createRuntime,serialReason} from './queue/runtime.mjs';
 import {reserveRecovery,failedListenerMessage} from './queue/listener-recovery.mjs';
 import {timingView,compilerDurations} from './queue/compiler-timing.mjs';
 import {testPreparation} from './queue/test-preparation.mjs';
-import {MiB,minimumFree,recoveredFree} from './queue/compile-budget.mjs';
+import {MiB,minimumFree,recoveredFree,recentReloadPressure} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
 import {fileCommand,patchConflicts} from './queue/file-claims.mjs';
 import {warnToolPlans} from './queue/tool-activity.mjs';
@@ -4809,6 +4809,153 @@ test('one unregistered project selects its own Editor and no sibling',async t=>{
   assert.throws(()=>standalone('relative'));
 });
 
+function recordReloadPair(db,now,{previous=false,change=()=>{}}={}){
+  const id=db.create({kind:'compile',mask:3,token,who:'history',version:null});
+  db.sql("UPDATE jobs SET state='succeeded',finished=? WHERE id=?").run(now-100,id);
+  for(const side of ['left','right']){
+    const second=side==='right';
+    const t={cliStartedAt:now-163000+(second?41:0),cliExitedAt:now-(second?89000:122000),
+      verifiedAt:now-(second?500:20000),cliStatus:'completed',engine:{domainReloadMs:second?29757:39549},
+      admission:{availableMiB:5325,...(second?{mode:'parallel',peer:'left',dispatchMiB:5318}:{mode:'first'})},
+      physicalMemory:{samples:93,lowSamples:83,belowMiB:4096,minimumMiB:second?416:380,minimumAt:now-(second?70542:68281)}};
+    if(previous)t.verifiedSuccess=true;
+    change(t,side);
+    db.sql("INSERT INTO editor_compilers(id,side,phase,reason) VALUES(?,?,'succeeded','')").run(id,side);
+    db.sql('INSERT INTO compiler_times(id,side,timing,previous) VALUES(?,?,?,?)')
+      .run(id,side,previous?'{}':JSON.stringify(t),previous?JSON.stringify(t):null);
+  }
+  return db.read(id).seq;
+}
+
+test('reload pressure uses verified concurrent pairs, local roles, bounded history and no future evidence',t=>{
+  const {db}=fixture(t,true),now=Date.now(),roles=['left','right'];
+  const prior=recordReloadPair(db,now-60000,{previous:true,change(t,side){
+    if(side==='right')t.admission.dispatchMiB=4960;
+    else t.physicalMemory.minimumMiB=398;
+  }});
+  const latest=recordReloadPair(db,now);
+  const before=recentReloadPressure(db,roles,now-10000);
+  assert.equal(before.seq,prior);
+  assert.equal(before.floorMiB,5586);
+  assert.equal(before.pass,'previous');
+  const current=recentReloadPressure(db,roles,now);
+  assert.deepEqual(current,{seq:latest,pass:'timing',dispatchMiB:5318,minimumMiB:380,dropMiB:4938,
+    floorMiB:5962,expiresAt:now-20000+4*3600000});
+  assert.equal(recentReloadPressure(db,['one','two'],now),undefined);
+  assert.equal(recentReloadPressure(db,roles,current.expiresAt),undefined);
+  for(let i=0;i<8;i++)recordReloadPair(db,now,{change:t=>t.physicalMemory.minimumMiB=2725});
+  assert.equal(recentReloadPressure(db,roles,now),undefined);
+});
+
+test('reload pressure ignores non-overlap, a single low, incomplete and mismatched passes',t=>{
+  const {db}=fixture(t,true),now=Date.now();
+  for(const change of [
+    t=>t.verifiedSuccess=false,t=>t.cliStatus='up_to_date',t=>delete t.engine,
+    t=>t.physicalMemory.minimumAt=now-92000,t=>t.physicalMemory.minimumAt=now-35000,
+    t=>t.physicalMemory.minimumMiB=1640,t=>t.physicalMemory.lowSamples=1,
+    t=>t.admission.peer='right',t=>t.admission.mode='serial',t=>t.peerCheck={},
+    t=>t.cliStartedAt=now-100000,t=>delete t.verifiedAt
+  ]){
+    recordReloadPair(db,now,{previous:true,change:(stamp,side)=>{if(side==='right')change(stamp);}});
+    assert.equal(recentReloadPressure(db,['left','right'],now),undefined,String(change));
+  }
+});
+
+for(const end of ['headroom','drain','uncertain','ample','base shortage'])
+test('reload pressure gates just the competing compiler through real queue admission: '+end,async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  let reads=0,free=end==='ample'?6000:end==='base shortage'?3500:5318;
+  const resources={...enough,get free(){return (reads++===0&&free===5318?5325:free)*MiB;}};
+  const {api,db,id,next,run,started,left,right}=harness(t,{resources});
+  const seq=recordReloadPair(db,Date.now());
+  const work=run();await flush();
+  const ample=end==='ample',recovered=end==='headroom'||end==='base shortage';
+  assert.deepEqual(started,ample?['left','right']:['left']);
+  if(!ample){
+    assert.match(db.compilers(id)[1].reason,new RegExp('pressure #'+seq+'.*5962 MiB'));
+    const activity=api.info(db,db.read(next)).blockingCompilation;
+    assert.equal(activity.steps.find(s=>s.side==='right').waitingFor,'memory-or-peer');
+    assert.equal(activity.recoveryFloorMiB,5962);
+    assert.doesNotMatch(JSON.stringify(activity),/reloadPressure|minimumMiB|expiresAt/);
+    if(recovered){
+      for(const sample of [5962,5962,5961,5962,5962]){
+        free=sample;t.mock.timers.tick(2000);await flush();
+        assert.deepEqual(started,['left']);
+      }
+      t.mock.timers.tick(2000);await flush();
+      assert.deepEqual(started,['left','right']);
+      assert.equal(db.compilers(id)[1].timing.admission.samples,6);
+    }
+  }
+  if(end==='uncertain')left.reject(Object.assign(Error('no reply'),{killed:true}));
+  else left.resolve(good);
+  await flush();right.resolve(good);await work;
+  if(end==='uncertain'){
+    assert.deepEqual(started,['left']);
+    assert.equal(db.read(id).state,'review');
+  }else{
+    assert.deepEqual(started,['left','right']);
+    assert.equal(db.read(id).state,'succeeded');
+    const {admission}=db.compilers(id)[1].timing;
+    assert.equal(admission.mode,ample?'parallel':recovered?'recovered':'serial');
+    assert.equal(admission.parallelFloorMiB,5962);
+    assert.equal(admission.recoveryFloorMiB,5962);
+    assert.equal(admission.reloadPressure.seq,seq);
+    assert.match(compilerDurations({admission}),/parallel-floor=5962MiB pressure=#\d+ low=380MiB/);
+  }
+});
+
+test('reload pressure keeps independent preflight and rechecks a stale baseline and new dip before dispatch',async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  const {api,db,projects}=fixture(t,true),probe=Promise.withResolvers(),compiler=Promise.withResolvers();
+  const calls=[],reports=[];
+  let now=Date.now(),free=5318,reads=0;
+  recordReloadPair(db,now);
+  const work=api.services.compile(3,(_pid,report)=>reports.push(report),{
+    reloadPressure:()=>recentReloadPressure(db,['left','right'],now),now:()=>now,
+    resources:{...enough,get free(){return free*MiB;}},manual:()=>true,
+    readRefresh:async mask=>{
+      if(mask===1){
+        reads++;
+        if(reads===1)await probe.promise;
+        if(reads===2)free=5318;
+      }
+      return [{...state,side:mask===1?'left':'right'}];
+    },
+    launch(_,args){
+      const left=args.includes(projects.left);
+      calls.push(left?'left':'right');
+      return fakeProcess(left?111:112,left?good:compiler.promise);
+    }
+  });
+  await flush();
+  assert.deepEqual(calls,['right']);
+  probe.resolve();await flush();
+  assert.deepEqual(calls,['right']);
+  free=6000;now+=6000;t.mock.timers.tick(6000);await flush();
+  assert.equal(reads,2);
+  assert.deepEqual(calls,['right']);
+  free=6000;now+=6000;t.mock.timers.tick(6000);await flush();
+  assert.deepEqual(calls,['right','left']);
+  assert.equal(reads,3);
+  assert.equal(reports.find(r=>r.side==='left'&&r.timing).timing.admission.baselineRefreshed,true);
+  compiler.resolve(good);
+  assert.equal((await work).code,0);
+});
+
+test('reload pressure history is not read for single, hard serial or verified peer checks',async t=>{
+  const {api}=fixture(t,true);
+  let reads=0;
+  for(const [mask,serial,retryPeer] of [[1,false],[3,true],[3,false,'right']]){
+    const result=await api.services.compile(mask,()=>{},{
+      resources:{...enough,serial},retryPeer,reloadPressure:()=>{reads++;},
+      launch:()=>fakeProcess(111,good)
+    });
+    assert.equal(result.code,0);
+  }
+  assert.equal(reads,0);
+});
+
 test('memory recovery starts the waiting compiler without waiting for the first process, ignoring transient spikes',async t=>{
   t.mock.timers.enable({apis:['setInterval']});
   const resources={...enough,free:minimumFree-1};
@@ -4896,14 +5043,16 @@ test('a suspended first preflight does not delay the ready peer and cannot start
 
 // A successful CLI can leave the first Editor updating assemblies. Hold
 // both the reload and then its first status reply independently.
-for(const mode of ['resume','recovery','dip','baseline lost','quiet','no signal','failed','retry peer'])
+for(const mode of ['resume','recovery','dip','baseline lost','quiet','no signal','failed','retry peer','reload pressure'])
 test('low-memory paired reload admission: '+mode,async t=>{
   t.mock.timers.enable({apis:['setInterval']});
   const {api,db,id,next,runtime,projects,run}=harness(t);
   const log=editorLog(t,'EditorCli.log','previous\n');
   const reload=Promise.withResolvers(),status=Promise.withResolvers(),calls=[];
-  const reads=[0,0],held=['resume','recovery','dip','baseline lost','quiet'].includes(mode);
-  let now=1000,free=2342*MiB,probes=0,firstPausedAt,launchedAt;
+  const pressure=mode==='reload pressure';
+  const reads=[0,0],held=pressure||['resume','recovery','dip','baseline lost','quiet'].includes(mode);
+  let now=pressure?Date.now():1000,free=(pressure?5318:2342)*MiB,probes=0,firstPausedAt,launchedAt;
+  if(pressure)recordReloadPair(db,now);
   const editors=[{...ready,side:'left',pid:process.pid},{...ready,side:'right',pid:5}];
   runtime.now=()=>now;
   runtime.pause=async ms=>{firstPausedAt??=now;await reload.promise;now+=ms;};
@@ -4934,7 +5083,9 @@ test('low-memory paired reload admission: '+mode,async t=>{
     assert.equal(db.claim(next,token),false);
     if(held){
       assert.equal(probes,0);
-      assert.equal(api.info(db,db.read(next)).blockingCompilation.steps.find(s=>s.side==='right').waitingFor,'memory-or-reload');
+      const activity=api.info(db,db.read(next)).blockingCompilation;
+      assert.equal(activity.steps.find(s=>s.side==='right').waitingFor,'memory-or-reload');
+      assert.equal(activity.recoveryFloorMiB,pressure?5962:5120);
       assert.equal(db.compilers(id)[1].pid,null);
     }
     if(mode==='recovery'||mode==='dip'){

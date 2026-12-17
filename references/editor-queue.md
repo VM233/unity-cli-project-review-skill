@@ -625,11 +625,17 @@ C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复
 
 当一张票已经同时占有两个 Editor，且两端都要求编译时，普通编译、测试前编译、独占写入收尾和迁移都分别派发两条官方命令。先完成的一端立即记录结果，两个结果按登记顺序返回。只有所有必要编译通过并确认 Editor 稳定，才能启动测试或交还执行权。每端独立计时，普通编译错误仍收集另一端的诊断。编译命令超时、断连或工作进程中断时保留原票供核查，禁止重放。恢复会同时核对工作进程、测试脚本与两端编译进程。
 
-项目目录嵌套、Library、Library/Bee 或 Temp 使用目录链接、可用逻辑处理器不足 2 或设置 `UNITY_QUEUE_SERIAL_COMPILE=1` 时全程串行。仅因可用内存低于 4 GiB 而串行时，每 2 秒复查，连续 3 次达到 5 GiB 后重新评估派工条件。预检后余量不足则继续等首端。首端先返回就立即处理，无须等齐样本。首端结果不明时不再派发等待端。初次准入允许并行时，两端各自预检。先就绪的一端可先编译，另一端在派发前重新检查内存。此时若跌至 4 GiB 以下，采用同样的恢复门槛。双端回执 `compilers[].timing.admission` 保留派发模式、初始可用 MiB、最低采样值和准入至派发耗时，后发端另有当时余量和复查样本数。采样值已扣除同组近期离线启动估算量。最低值仅覆盖派发前的采样点，不能代表整轮最低内存。首端退出后立即独立复核该端，后发端的派工还要考虑正在进行的域重载。
+项目目录嵌套、Library、Library/Bee 或 Temp 使用目录链接、可用逻辑处理器不足 2 或设置 `UNITY_QUEUE_SERIAL_COMPILE=1` 时全程串行。默认并行门槛为 4 GiB。准入时达到门槛的两端各自预检，先就绪的一端先编译。若准入或预检后余量不足，后发端每 2 秒复查，连续 3 次达到恢复门槛后再核对派工条件。首端先返回就立即处理，无须等齐样本。首端结果不明时不再派发等待端。
 
-若首端已成功编译，手动刷新和原实例已核对，且程序集更新或重载信号正在推迟首个状态查询，后发端余量不足 4 GiB 时显示 `waitingFor=memory-or-reload`。沿用上述 5 GiB 连续 3 次的恢复条件，也可在首端结束这段有界等待、开始第一次正式查询时继续派工，无需等待查询返回。超过 5 秒的手动刷新基线须重读，重新派工前复查内存。首端失败、没有重载信号或后发端符合下文的同票未变端增量检查条件时不增加这段等待。用 `admission.reloadWait.ms` 查看实际等候时间，`end` 为 `headroom` 或 `probe`。`wait` 同步显示 `reload-wait`。这会错开部分重载与后端编译，可能增加整票时间，不能保证内存峰值。
+同组双端近期并行重载时若曾严重缺内存，队列会暂时提高第二端的并行门槛。每次双端编译准入只读最近 4 小时内最多 8 张成功的双端编译票，检查各票最后一轮和保留的前一轮。只采纳两条编译命令有重叠、两端都已成功核验且都有域重载耗时的记录。两端各有至少 3 个物理内存样本，至少一半低于 4 GiB。两端最低值都须低于 1 GiB，时刻相差不超过 4 秒，并且都在两条命令退出后、任一端首次核验完成前。
 
-`status <id>` 查看本票 `compilation` 或直接挡住本票的 `blockingCompilation`。`seq` 为实际执行票号，`steps` 只列仍在工作的端。等待端的 `waitingFor=memory-or-peer` 表示等待内存恢复或首端让出编译机会。后续的 `confirming` 核对矛盾的编译回执，`verifying` 核对首次稳定状态，`rechecking` 表示此前已稳定、正在与对端共同复核。`freePhysicalMiB` 和 `wait` 的 `physical-free` 是查询时的物理余量，未扣预留，供排查用。派工时的 `admission.reason` 只解释当时的决策，不能据此断定仍在等内存。
+用第二端派发时的可用余量减去两端记录中较低的系统余量，再留 1 GiB。取合格记录中的最高门槛，限制在 4 至 8 GiB。恢复门槛取 5 GiB 与并行门槛中的较大值。记录从较早核验完成时起最多有效 4 小时。没有合格记录时恢复默认值。单端、强制串行及同票未改端增量复查沿用原规则。这个估算受其他进程影响，无法由此推算 Unity 独占内存。
+
+双端回执 `compilers[].timing.admission` 记录派发模式、初始余量、最低值、派发耗时及本轮并行和恢复门槛 `parallelFloorMiB`、`recoveryFloorMiB`。后发端另有派发余量和复查样本数。余量已扣同组近期离线启动估算量，最低值仅覆盖派发前的采样点。若采用历史记录，`reloadPressure` 给出票号、轮次、第二端派发余量、系统最低值、估算降幅及到期时刻。`wait` 显示 `parallel-floor` 和对应的 `pressure`。等待后重读基线可见 `baselineRefreshed` 或下文的 `preflight.expired`。
+
+若首端已成功编译，手动刷新和原实例已核对，且程序集更新或重载信号正在推迟首个状态查询，后发端余量低于本轮并行门槛时显示 `waitingFor=memory-or-reload`。沿用本轮恢复门槛连续 3 次的条件，也可在首端结束这段有界等待、开始第一次正式查询时继续派工，无需等待查询返回。超过 5 秒的手动刷新基线须重读，重新派工前复查内存。首端失败、没有重载信号或后发端符合下文的同票未变端增量检查条件时不增加这段等待。用 `admission.reloadWait.ms` 查看实际等候时间，`end` 为 `headroom` 或 `probe`。`wait` 同步显示 `reload-wait`。这会错开部分重载与后端编译，可能增加整票时间，不能保证内存峰值。
+
+`status <id>` 查看本票 `compilation` 或直接挡住本票的 `blockingCompilation`。`seq` 为实际执行票号，`steps` 只列仍在工作的端。等待端的 `waitingFor=memory-or-peer` 表示等待内存恢复或首端让出编译机会。两种内存等待期间，有派发回执时可从 `recoveryFloorMiB` 或 `wait` 的 `recovery-floor` 查看恢复门槛。后续的 `confirming` 核对矛盾的编译回执，`verifying` 核对首次稳定状态，`rechecking` 表示此前已稳定、正在与对端共同复核。`freePhysicalMiB` 和 `wait` 的 `physical-free` 是查询时的物理余量，未扣预留，供排查用。派工时的 `admission.reason` 只解释当时的决策，不能据此断定仍在等内存。
 
 仅因低内存串行时，两端已绑定原实例，首端编译进程正常退出且回报 `completed`、零错误，但仍有 `compilationFailed=true` 待核实，首端确认原实例空闲进入新域核验时，后发端即可并行读取手动刷新基线。这里只提前读取计数，编译仍等原准入条件。计数读完后等候超过 5 秒则在派发前重读，重读后再核对内存。后发端 `timing.admission.preflight.overlapMs` 是读取与等待准入重叠的时间，包含可能的读取重试，不能当作整票节省的时间。`expired=true` 表示已重读。提前读取不代替原实例、实际编译、新域和最终恢复检查。
 
@@ -805,7 +811,7 @@ node $q --project $p resume-migration $ticket --verified
 - 刷新计数的 `confirmed` 表示观察到新域和恰好一次编译，`previous_domain` 表示仍在旧域，`unexpected_count` 表示出现意外的编译次数。未应答与超时按实际错误分组。计数读取失败后，原空闲状态不能用于交还。双端检查时，首次计数丢失后重新确认原实例和空闲状态，再让已就绪对端的最终复查与本端下一次计数读取重叠。持续失败时不逐轮唤醒对端。重查耗时已计入 `spentMs`，含引擎响应和 CLI 通信，不能全归入工具开销。
 - 开测前可复用本票最后一次联合复核中，编译端确认新域并核实手动刷新的计数。仅限同一实例、稳定且未暂停的 Edit 状态，读数距采用不超过一次探测间隔。其他端单独读取。复查替换旧读数，应答丢失后重新核实原实例并读取所有所占端。退出时始终重新读取。进程身份、Editor 空闲状态和新域计数仍分别核验。
 - `cliMs` 记录编译命令耗时。从该命令退出起，`exitToResultMs` 量到形成分端判定，`exitToProbeMs` 量到第一次查询，`exitToStableMs` 量到首次观察到空闲，`exitToVerifiedMs` 量到该端首次通过稳定检查。矛盾回执先查询后判定，另记 `confirmationMs`。首次空闲时域计数仍可能未变。`spentMs` 按步骤累计已结束区间，`status` 和 `vm_auto_editor_state` 包含 CLI 通信及引擎应答时间。迁移的 `previousTiming` 保留同端上一轮计时。
-- `timing.physicalMemory` 在编译启动、步骤结束及活动期间约每 2 秒采样，随下一次常规状态回执写入。低于 `belowMiB`（当前 4096 MiB）的连续样本归入 `lowWindows`，记录首末采样时刻和该段最低点。可用内存恢复、读数失败或间隔超过 3 秒时分段。最多保留前四段和最后四段，省略数看 `omittedWindows`，全程最低点仍保留。单点无法证明持续时长，采样可能漏过短暂低点。与 `postCliMemory` 的采样口径不同，均不改变派工或复核条件。
+- `timing.physicalMemory` 在编译启动、步骤结束及活动期间约每 2 秒采样，随下一次常规状态回执写入。低于 `belowMiB`（当前 4096 MiB）的连续样本归入 `lowWindows`，记录首末采样时刻和该段最低点。可用内存恢复、读数失败或间隔超过 3 秒时分段。最多保留前四段和最后四段，省略数看 `omittedWindows`，全程最低点仍保留。单点无法证明持续时长，采样可能漏过短暂低点。与 `postCliMemory` 的采样口径不同。只有满足[双端并行重载条件](#排序和开销)的历史记录才会影响后续双端准入，当前编译的复核条件保持不变。
 - `timing.engine` 只读该项目 `Logs/Editor.log` 和 `Logs/EditorCli.log` 从派工前到该端稳定检查之间的增量，每文件最多 64 MiB。记录唯一可辨的 Tundra 构建、域重载和强制重载刷新耗时。域重载明细中的 `finalizeReloadMs` 表示收尾耗时，`initializeOnLoadMs` 表示其中处理 InitializeOnLoad 特性的耗时，`awakeInstancesMs` 表示其中唤醒还原对象的耗时。重复的耗时项为 null，缺失、轮转或多份日志均有记录时不推算。`tundraReports` 统计本段匹配到的构建结果行数，不能单凭行数认定发生了重复编译。
 - `engine.refresh` 仅取唯一一次强制域重载刷新紧随的缩进摘要。总导入数和实际导入数看 `imports`、`actualImports`，脚本编译、过期资源导入和后处理耗时分别看 `compileScriptsMs`、`importOutOfDateAssetsMs`、`postProcessAllAssetsMs`。等待摘要的 `import-stage` 即使在 `actual-imports=0` 时也可能很长。阶段计时可能相互包含，内存低点与等待重叠只能帮助定位时段。
 - `disposedExecResponses` 统计同区间 `/api/exec` 响应已释放的异常行。其中在域重载停服后、服务重启或重载结束前，下一行明确指向 `System.Net.HttpListenerResponse` 的次数另记为 `disposedWhileStopped`。这些计数无法确定请求归属。刷新可能包含域重载，构建也可能已计入 CLI，不能把它们相加或倒推队列空耗。日志计时不改变编译判定，脚本的 `watch` 仍单独验收。
