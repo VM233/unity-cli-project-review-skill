@@ -47,7 +47,7 @@ export function sourceHint(report,index){
   return {...report,generatedPath:report.path,path:candidate};
 }
 
-export function exceptionReader(root,start,onFirst){
+export function exceptionReader(root,start,onFirst,hashFirst=false){
   const {name,side,identity}=start;
   const prefix=path.join(root,'Assets').replaceAll('\\','/')+'/';
   const project=prefix.slice(0,-'Assets/'.length);
@@ -102,6 +102,7 @@ export function exceptionReader(root,start,onFirst){
       if(!first&&onFirst){
         const {exception,path,line,method,jobField,burst,generatedLine}=site;
         first={side,exception,path,line,method,jobField,burst,generatedLine,count:1};
+        if(hashFirst)first.sha256=sha(bytes(fd,site.offset,end-site.offset));
         onFirst(first);
       }
       return;

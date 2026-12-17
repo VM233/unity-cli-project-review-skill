@@ -84,10 +84,10 @@ export function recordBoundary(db,id,token,{total,completed}){
   });
 }
 
-export function recordCase(db,id,token,key,passed,stage,total,evidence,polls){
+export function recordCase(db,id,token,key,passed,stage,total,evidence,polls,listener){
   if(!label(key)||typeof passed!=='boolean'||!id||!token)throw Error('Expected an owned case name and boolean verdict.');
   const sample=reportSample();
-  db.transaction(()=>{
+  return db.transaction(()=>{
     const row=db.read(id);
     const entry=db.testEntry(id),plan=entry?.casePlan;
     if(!plan||!db.owns(id,token,row.mask)||row.requested!=null||db.testReport(id).scriptExitCode!==null)
@@ -113,15 +113,23 @@ export function recordCase(db,id,token,key,passed,stage,total,evidence,polls){
       json_group_array(json_array(seq,kind,mask,state,requested='preparing'))
       FROM jobs WHERE finished IS NULL AND id<>?`)
       .run(id,key,...sample,db.pendingBytes(observed),id);
+    if(!passed&&listener&&(row.mask&listener.mask)&&requestedListener(db,id)===listener.mask&&
+       idleHost(entry.initialEditors,listener.summary.side)){
+      db.sql('INSERT INTO test_case_listeners VALUES(?,?,?)').run(id,key,JSON.stringify(listener.summary));
+      return listener.summary;
+    }
   });
 }
 
 export function caseResults(db,id,details=false){
   const include=details&&has(db,'test_case_stacks');
-  const rows=db.sql('SELECT c.name,c.passed'+(include?',s.evidence':'')+' FROM test_cases c '+
-    (include?'LEFT JOIN test_case_stacks s USING(id,name) ':'')+'WHERE c.id=? ORDER BY c.rowid').all(id);
+  const listener=details&&has(db,'test_case_listeners');
+  const rows=db.sql('SELECT c.name,c.passed'+(include?',s.evidence':'')+(listener?',l.summary':'')+' FROM test_cases c '+
+    (include?'LEFT JOIN test_case_stacks s USING(id,name) ':'')+
+    (listener?'LEFT JOIN test_case_listeners l USING(id,name) ':'')+'WHERE c.id=? ORDER BY c.rowid').all(id);
   return rows.length?rows.map(r=>({key:r.name,passed:!!r.passed,
-    ...(r.evidence?{firstException:JSON.parse(r.evidence)}:{})})):undefined;
+    ...(r.evidence?{firstException:JSON.parse(r.evidence)}:{}),
+    ...(r.summary?{listenerException:JSON.parse(r.summary)}:{})})):undefined;
 }
 
 export function recordException(db,id,report,mask){
@@ -199,16 +207,66 @@ export function requestedPlay(db,id){
   return has(db,'test_play_requests')?db.sql('SELECT mask FROM test_play_requests WHERE id=?').get(id)?.mask:undefined;
 }
 
+export function requestedListener(db,id){
+  return has(db,'test_listener_requests')?db.sql('SELECT mask FROM test_listener_requests WHERE id=?').get(id)?.mask:undefined;
+}
+
+function idleHost(editors,side){
+  const s=editors?.[side];
+  return s?.playing===true&&s.idleHost===true&&s.stable===true&&s.dirty===false&&s.paused===false&&
+    Number.isSafeInteger(s.pid)&&s.pid>0&&!!s.scene;
+}
+
+// Only an explicit case boundary can start an interval. Consume it once,
+// even on success or a missing receipt. Never infer an interval from the
+// background monitor's polling time, or read logs during a DB transaction.
+export function caseListener(roots,masks){
+  let cursors=[];
+  function begin(id){
+    const pending=[];
+    cursors=pending;
+    return (ticket,root,cursor)=>{
+      if(id&&ticket===id&&pending.length<2&&Object.hasOwn(roots,cursor.side)&&roots[cursor.side]===root)
+        pending.push({id,root,cursor});
+    };
+  }
+  function take(db,id,token,passed){
+    const pending=cursors;
+    cursors=[];
+    if(passed||!pending.length)return;
+    try{
+      const mask=requestedListener(db,id);
+      if(!mask||!db.owns(id,token,mask))return;
+      const editor=db.testEntry(id)?.initialEditors;
+      const selected=pending.filter(p=>p.id===id&&masks[p.cursor.side]===mask&&idleHost(editor,p.cursor.side));
+      if(selected.length!==1)return;
+      const [{root,cursor}]=selected;
+      let first;
+      exceptionReader(root,cursor,found=>{first=found;},true)(512*1024);
+      if(!first||!validSource(first.path))return;
+      const seenIn=db.sql(`SELECT j.seq FROM test_exceptions e JOIN jobs j USING(id)
+        WHERE e.side=? AND j.state='failed' AND j.finished>? AND j.finished<=(SELECT started FROM jobs WHERE id=?)
+          AND json_extract(e.summary,'$.sha256')=? ORDER BY j.seq DESC LIMIT 10`)
+        .all(first.side,Date.now()-86400000,id,first.sha256).map(r=>r.seq);
+      const summary={side:first.side,path:first.path,...exceptionDetail(first),seenIn};
+      return {mask,summary};
+    }catch{/* Optional corroboration can never suppress a case verdict. */}
+  }
+  return {begin,take};
+}
+
 // A request's registered Play roles can be narrower than its Editor or
 // compile scope. A recent stack in this role is a warning only. Only the
 // full entry signature can establish a match after compilation.
-export function playRisks(db,roles,masks,mask,id,context,now=Date.now()){
+export function playRisks(db,roles,masks,mask,id,context,now=Date.now(),listeners=0){
   if(!mask||!has(db,'test_exceptions')||!has(db,'test_entries'))return;
   if(context&&!context.signature)return;
   const risks=new Map();
   for(const side of roles){
-    if(!(mask&masks[side]))continue;
-    const rows=db.sql("SELECT j.id,j.seq,j.state,e.summary,json_extract(t.context,'$.signature') AS signature "+
+    const listener=!(mask&masks[side]);
+    if(listener&&(!(listeners&masks[side])||context&&!idleHost(context.initialEditors,side)))continue;
+    const rows=db.sql("SELECT j.id,j.seq,j.state,e.summary,json_extract(t.context,'$.signature') AS signature,"+
+      "json_extract(t.context,'$.initialEditors') AS initialEditors "+
       "FROM test_exceptions e JOIN jobs j USING(id) JOIN test_entries t USING(id) "+
       "WHERE e.side=? AND e.id<>? AND j.state IN ('running','failed') AND (j.finished IS NULL OR j.finished>?) "+
       "AND (? IS NOT NULL OR NOT EXISTS (SELECT 1 FROM jobs w WHERE (w.mask&?)<>0 AND w.started IS NOT NULL "+
@@ -217,14 +275,16 @@ export function playRisks(db,roles,masks,mask,id,context,now=Date.now()){
     for(const row of rows){
       if(context&&(row.state!=='failed'||context.signature!==row.signature))continue;
       const source=requestedPlay(db,row.id);
-      if(source!==undefined&&!(source&masks[side]))continue;
+      if(listener){
+        if(!source||source&masks[side]||!(source&mask)||!idleHost(JSON.parse(row.initialEditors),side))continue;
+      }else if(source!==undefined&&!(source&masks[side]))continue;
       const report=JSON.parse(row.summary);
       const key=side+'/'+report.sha256;
       const previous=risks.get(key);
       if(previous){previous.seenIn.push(row.seq);continue;}
       const claims=contacts(db,side,report.path,now);
       risks.set(key,{side,seq:row.seq,seenIn:[row.seq],state:row.state,match:context?'same-load':'recent',
-        ...exceptionDetail(report),path:report.path,claims});
+        ...exceptionDetail(report),path:report.path,claims,...(listener?{role:'listener'}:{})});
     }
   }
   if(risks.size)return [...risks.values()];
@@ -325,10 +385,22 @@ export function testNotices(db,sides,who,now=Date.now()){
       publish(row,[{side,path}],{kind:'first-exception',...exceptionDetail(report),observed:report.observed});
     }
   }
+  const repeated=new Map();
   for(const row of db.sql('SELECT j.seq,j.owner,j.state,e.summary FROM test_exceptions e JOIN jobs j USING(id) '+
     "WHERE (j.finished IS NULL OR j.finished>?) AND j.state<>'stale' ORDER BY j.seq DESC").all(since)){
     const report=JSON.parse(row.summary);
+    const previous=output.length;
     publish(row,[{side:report.side,path:report.path}],{kind:'exception',...exceptionDetail(report)});
+    if(output.length===previous||!report.sha256||!['failed','running'].includes(row.state))continue;
+    const key=report.side+'/'+report.sha256;
+    if(!repeated.has(key))repeated.set(key,[]);
+    repeated.get(key).push(output.at(-1));
+  }
+  // These are matching stack bytes, not a same-load verdict. Retain
+  // each ticket and its own contacts and counts in the original order.
+  for(const group of repeated.values())if(group.length>1){
+    const recent=group.slice(0,10).map(r=>r.seq);
+    for(const notice of group)notice.sameStackIn=recent.filter(n=>n!==notice.seq);
   }
   return output;
 }

@@ -366,6 +366,13 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS test_play_requests(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,mask INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS test_listener_requests(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,mask INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS test_case_listeners(
+          id TEXT NOT NULL,name TEXT NOT NULL,summary TEXT NOT NULL,PRIMARY KEY(id,name),
+          FOREIGN KEY(id,name) REFERENCES test_cases(id,name) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS test_first_exceptions(
           id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,summary TEXT NOT NULL,
           PRIMARY KEY(id,side)
@@ -802,6 +809,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
           if(!Number.isInteger(playMask)||playMask<1||playMask>mask||(playMask&mask)!==playMask)
             throw Error('Play notices require a subset of the registered test roles.');
           this.sql('INSERT INTO test_play_requests VALUES(?,?)').run(id,playMask);
+          // A paired test can depend on an existing host without starting
+          // Play there. Keep this advisory role out of the action mask.
+          if(allowHost&&mask===3&&playMask!==mask)
+            this.sql('INSERT INTO test_listener_requests VALUES(?,?)').run(id,mask&~playMask);
         }
         if(trackPreparation&&test)this.sql('INSERT INTO test_preparations(id) VALUES(?)').run(id);
         if(preparingFor){

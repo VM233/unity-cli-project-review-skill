@@ -7670,6 +7670,128 @@ test('Burst job evidence stays inside the owning ticket and project: '+mode,asyn
 const projectStack=root=>'InvalidOperationException: Deliver.Receiver uses unsafe Pointers which is not allowed. Private detail\r\n'+
   '  at Demo.Render.OnUpdate (string input) [0x00139] in '+path.join(root,'Assets/Drop.cs')+':93 \r\n\r\n';
 
+function pairedPlay(t){
+  const {api,db,runtime,projects}=fixture(t,true);
+  const options={kind:'script',mask:3,test:true,allowHost:true,playMask:1,
+    casePlan:{entry:'Test.mjs',cases:{}}};
+  const create=(spec=options)=>db.create({...spec,token,version:null});
+  const log=editorLog(t,'EditorCli.log',burstHeader.replace('Upm-4','Upm-5')+domainLog(projects.right));
+  const host={...ready,side:'right',scene:'Assets/Server.unity',pid:5,playing:true,idleHost:true,dirty:false};
+  runtime.inspectEditors=async()=>[{...ready,side:'left',scene:'Assets/Main.unity',dirty:false},host];
+  runtime.revision=(_,shared)=>{
+    if(shared)shared.metadata='c'.repeat(64);
+    return stamp();
+  };
+  const stack=projectStack(projects.right);
+  const warnings=[],messages=[];
+  t.mock.method(console,'error',(...s)=>warnings.push(s.join(' ')));
+  t.mock.method(console,'log',s=>messages.push(JSON.parse(s)));
+  async function prior(){
+    const id=create();
+    await api.work(db,id,token,options,{...runtime,execute:async()=>{
+      log.append(stack.repeat(3));
+      return {code:0};
+    }});
+    assert.equal(db.read(id).state,'failed',db.read(id).reason);
+    assert.ok(db.testEntry(id)?.signature);
+    assert.equal(api.info(db,db.read(id)).repeatedExceptions[0].side,'right');
+    db.sql("UPDATE jobs SET owner='peer' WHERE id=?").run(id);
+    return id;
+  }
+  return {api,db,runtime,options,create,log,stack,warnings,messages,host,prior};
+}
+
+for(const mode of ['first','prior stack','old stack','no boundary','other ticket','success','release','rotate','different stack','host in Edit'])
+test('failed case pairs the first listener stack only within this owned boundary: '+mode,async t=>{
+  const {api,db,runtime,options,create,log,stack,warnings,messages,host,prior}=pairedPlay(t);
+  if(['prior stack','different stack'].includes(mode))await prior();
+  if(mode==='host in Edit')host.playing=host.idleHost=false;
+  const id=create(),report=(key,passed)=>api.reportCase(key,passed,{},db,id,token);
+  const match=['first','prior stack','different stack'].includes(mode);
+  let settled=false;
+  runtime.execute=async(_spec,_id,_token,_child,budget)=>{
+    const text=JSON.stringify(budget.guard);
+    if(mode==='old stack')log.append(stack);
+    if(mode!=='no boundary')api.testBoundary(text,db,mode==='other ticket'?'other':id,token);
+    if(mode==='rotate')log.rotate();
+    if(mode!=='old stack')log.append(mode==='different stack'?stack.replace('Private detail','other detail'):stack);
+    if(mode==='release')db.sql('UPDATE jobs SET mask=1 WHERE id=?').run(id);
+    report('network',mode==='success');
+    if(mode==='release')db.sql('UPDATE jobs SET mask=3 WHERE id=?').run(id);
+    report('no-second-boundary',false);
+    const results=api.info(db,db.read(id)).caseResults;
+    assert.equal(results[0].passed,mode==='success');
+    const issue=results[0].listenerException;
+    assert.equal(!!issue,match);
+    assert.equal(results[1].listenerException,undefined);
+    assert.equal(api.info(db,{...db.read(id),owner:'unrelated'}).caseResults,undefined);
+    if(issue){
+      assert.equal(issue.side,'right');
+      assert.equal(issue.path,'Assets/Drop.cs');
+      assert.equal(issue.line,93);
+      assert.equal(issue.method,'Demo.Render.OnUpdate');
+      assert.equal(issue.count,1);
+      assert.deepEqual(issue.seenIn,mode==='prior stack'?[1]:[]);
+      assert.equal(warnings.length,1);
+      assert.match(warnings[0],/failed case network/);
+      assert.doesNotMatch(JSON.stringify([results,warnings]),/Private detail|other detail|input|sha256|identity|fixture/);
+    }
+    settled=true;
+    return {code:1};
+  };
+  await api.work(db,id,token,options,runtime);
+  const row=db.read(id);
+  assert.ok(settled,row.reason);
+  assert.equal(row.state,'failed',row.reason);
+  assert.equal(db.sql('SELECT count(*) AS n FROM test_case_listeners WHERE id=?').get(id).n,Number(match));
+  assert.equal(api.info(db,row).repeatedExceptions,undefined);
+  if(match){
+    await api.main(['cases',id],db);
+    assert.equal(messages.at(-1).listenerExceptions[0].key,'network');
+  }
+});
+
+for(const mode of ['warn','skip','other load','not listening','repaired','prior host missing','legacy'])
+test('a paired Play can see a prior listening peer without widening admission: '+mode,async t=>{
+  const {api,db,runtime,options,create,host,prior}=pairedPlay(t);
+  const first=await prior(),second=await prior();
+  const history=testNotices(db,['right'],api.owner);
+  assert.deepEqual(history.map(r=>r.sameStackIn),[[1],[2]]);
+  assert.deepEqual(testNotices(db,['left'],api.owner),[]);
+  const id=create();
+  if(mode==='legacy')db.sql('DELETE FROM test_listener_requests WHERE id IN (?,?)').run(first,second);
+  if(mode==='prior host missing')db.sql("UPDATE test_entries SET context=json_remove(context,'$.initialEditors')").run();
+  if(mode==='repaired'){
+    const edit=create({kind:'edit',mask:2});
+    db.sql('UPDATE jobs SET state=\'succeeded\',started=?,finished=? WHERE id=?').run(Date.now(),Date.now()+1,edit);
+  }
+  const [risk]=api.info(db,db.read(id)).playRisks??[];
+  const recent=!['prior host missing','repaired'].includes(mode);
+  assert.equal(!!risk,recent);
+  if(risk){
+    assert.equal(risk.role,'listener');
+    assert.equal(risk.side,'right');
+    assert.equal(risk.match,'recent');
+    assert.deepEqual(risk.seenIn,[2,1]);
+    assert.doesNotMatch(JSON.stringify(risk),/peer|input|Private|sha256|fixture/);
+  }
+  for(const spec of [{...options,allowHost:false},{...options,mask:1},{...options,playMask:undefined}])
+    assert.equal(api.info(db,db.read(create(spec))).playRisks,undefined);
+  if(mode==='other load'||mode==='repaired')runtime.assemblies=()=>stamp('f');
+  if(mode==='not listening')host.idleHost=host.playing=false;
+  let ran=false;
+  runtime.execute=async()=>{
+    ran=true;
+    assert.equal(!!api.info(db,db.read(id)).playRisks,mode==='warn');
+    return {code:0};
+  };
+  const avoid=mode==='skip'||mode==='legacy';
+  await api.work(db,id,token,{...options,unlessRepeat:mode==='warn'?undefined:1},runtime);
+  assert.equal(db.read(id).state,avoid?'stale':'succeeded',db.read(id).reason);
+  assert.equal(ran,!avoid);
+  if(avoid)assert.match(db.read(id).reason,/same load as #1 .*Test not started/);
+});
+
 for(const repeat of [false,true])test('first project stack reaches only its runner and live source contacts before a verdict: '+repeat,async t=>{
   const {api,db,runtime,root}=fixture(t);
   const spec={kind:'script',mask:1,test:true,playMask:1};

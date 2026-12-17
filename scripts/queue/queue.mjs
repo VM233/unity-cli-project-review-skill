@@ -27,7 +27,7 @@ import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './r
 import {inputTrace,inputChanges} from './test-inputs.mjs';
 import {caseEvidence,waitReportStage} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems} from './case-retry.mjs';
-import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
+import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,requestedListener,caseListener,warnRisks} from './test-notices.mjs';
 import {editorPreflight,burstSince,burstMessage,testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
@@ -242,15 +242,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       files?.some(f=>n.files.some(hit=>hit.side===f.side&&hit.path.toLowerCase()===f.path.toLowerCase())));
     return found.length?found:undefined;
   }
+  const listenerCases=caseListener(roots,masks);
   function testBoundary(input,store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF){
     clearEvidence();
+    const observe=listenerCases.begin(id);
     polls.begin();
     if(!input||typeof input!=='object'){
-      const result=checkBoundary(input);
+      const result=checkBoundary(input,observe);
       polls.begin(id);
       return result;
     }
-    checkBoundary();
+    checkBoundary(undefined,observe);
     if(!id||!token)throw Error('Test progress requires an active test ticket.');
     const db=store??new Queue();
     try{recordBoundary(db,id,token,input);polls.begin(id);}
@@ -260,7 +262,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const db=store??new Queue();
     try{
       const evidence=takeEvidence(db,id,token,key,passed,side,firstException);
-      recordCase(db,id,token,key,passed,stage,total,evidence,polls.take(id,passed));
+      const listener=listenerCases.take(db,id,token,passed);
+      const peer=recordCase(db,id,token,key,passed,stage,total,evidence,polls.take(id,passed),listener);
+      if(peer)console.error('Editor queue. First listener exception during failed case '+key+'. Check both reports.',JSON.stringify(peer));
     }
     finally{if(!store)db.close();}
   }
@@ -269,7 +273,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
   function risksFor(db,row,context){
     if(row.owner!==owner||terminal(row.state))return;
-    return playRisks(db,roles,masks,(requestedPlay(db,row.id)??0)&row.mask,row.id,context);
+    const play=(requestedPlay(db,row.id)??0)&row.mask;
+    if(play)return playRisks(db,roles,masks,play,row.id,context,Date.now(),(requestedListener(db,row.id)??0)&row.mask);
   }
   function requestsForMe(db,mask=masks[defaultScope]){
     return pendingSections(db,owner,roles.filter(role=>masks[role]&mask));
@@ -1395,7 +1400,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               }
             }
             if(spec.unlessRepeat){
-              const same=playRisks(db,roles,masks,spec.playMask,id,entry)?.find(r=>r.seenIn.includes(spec.unlessRepeat));
+              const same=playRisks(db,roles,masks,spec.playMask,id,entry,Date.now(),spec.allowHost?spec.mask:0)?.find(r=>r.seenIn.includes(spec.unlessRepeat));
               if(same){
                 db.complete(id,'stale',{code:1,reason:'Explicit --unless-repeat matched the same load as #'+spec.unlessRepeat+
                   ' ('+same.side+' '+exceptionLocation(same)+', '+same.fingerprint+'). Test not started. Check the source or omit this option for a deliberate retry.'});
@@ -1549,9 +1554,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       retryScope(db,spec,binding);
     }
     if(spec.unlessRepeat){
-      const target=db.sql("SELECT json_extract(context,'$.signature') AS signature FROM test_entries JOIN jobs USING(id) "+
+      const target=db.sql("SELECT json_extract(context,'$.signature') AS signature,json_extract(context,'$.initialEditors') AS initialEditors "+
+        "FROM test_entries JOIN jobs USING(id) "+
         "WHERE seq=? AND state='failed' AND finished>?").get(spec.unlessRepeat,Date.now()-86400000);
-      if(!target?.signature||!playRisks(db,roles,masks,spec.playMask,null,target)?.some(r=>r.seenIn.includes(spec.unlessRepeat)))
+      if(target?.initialEditors)target.initialEditors=JSON.parse(target.initialEditors);
+      if(!target?.signature||!playRisks(db,roles,masks,spec.playMask,null,target,Date.now(),spec.allowHost?spec.mask:0)
+          ?.some(r=>r.seenIn.includes(spec.unlessRepeat)))
         throw Error('--unless-repeat requires a recent failed ticket with verified load and repeated exceptions on the requested Play side. No submission.');
     }
     if(spec.autoListener&&!finishWith){
@@ -1961,7 +1969,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return 0;
       }
       if(!spec.test)throw Error('Use plan [verify <scope>] script <Tools file> [args...] or a registered test.');
-      const query=db=>playRisks(db,roles,masks,spec.playMask);
+      const query=db=>playRisks(db,roles,masks,spec.playMask,null,null,Date.now(),spec.allowHost?spec.mask:0);
       const prior=db=>retryScope(db,spec,binding);
       const retry=spec.retryCases?(store?prior(store):Queue.snapshot(prior)):undefined;
       if(spec.retryCases&&!retry?.keys)throw Error('Missing original case ticket.');

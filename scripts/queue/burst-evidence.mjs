@@ -151,7 +151,7 @@ export function burstMessage(report){
 // offset. Never reuse the first one's failure for its successor.
 let activeTicket;
 const progress=new Map();
-export function testBoundary(text=process.env.UNITY_QUEUE_TEST_INPUTS){
+export function testBoundary(text=process.env.UNITY_QUEUE_TEST_INPUTS,atBoundary){
   if(!text)return;
   const {burst=[]}=JSON.parse(text);
   for(const {root,cursor,ticket} of burst){
@@ -175,7 +175,9 @@ export function testBoundary(text=process.env.UNITY_QUEUE_TEST_INPUTS){
       progress.set(key,{error});
       throw error;
     }
-    if(!tail.missing&&tail.identity===cursor.identity&&tail.offset>=from.offset&&!tail.partial)
+    if(!tail.missing&&tail.identity===cursor.identity&&tail.offset>=from.offset&&!tail.partial){
       progress.set(key,{cursor:tail,poll});
+      atBoundary?.(ticket,root,tail);
+    }
   }
 }

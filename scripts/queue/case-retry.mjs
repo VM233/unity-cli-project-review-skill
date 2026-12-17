@@ -149,7 +149,10 @@ export function caseReview(db,id,binding,history=false){
   const coverage=caseCoverage(entry.casePlan,rows);
   if(coverage)view.coverage=coverage;
   if(history&&failed.length){
-    const traces=caseResults(db,id,true).filter(r=>r.firstException)
+    const details=caseResults(db,id,true);
+    const listeners=details.filter(r=>r.listenerException).map(({key,listenerException})=>({key,...listenerException}));
+    if(listeners.length)view.listenerExceptions=listeners;
+    const traces=details.filter(r=>r.firstException)
       .map(({key,firstException})=>({key,...firstException}));
     if(traces.length)view.firstExceptions=traces;
   }
