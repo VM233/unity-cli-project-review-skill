@@ -38,7 +38,7 @@ function firstStack(text,root,side){
 
 // A second, unrelated ticket may have the same case name. Accept only a
 // fresh regular file in this native operation's interval and registered run.
-function readReport(db,id,key,root,{file,start,end}){
+function failedReport(db,id,key,root,{file,start,end}){
   if(typeof file!=='string'||file.length>1024||!path.isAbsolute(file))return;
   const relative=path.relative(root,file);
   const [logs,folder,run,...parts]=relative.split(path.sep);
@@ -60,13 +60,32 @@ function readReport(db,id,key,root,{file,start,end}){
     if(fs.readSync(fd,bytes,0,bytes.length,0)!==bytes.length||!same())return;
     const doc=JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,''));
     if(doc?.passed!==false)return;
-    const failures=Array.isArray(doc.failures)?doc.failures.slice(0,128):[];
-    for(const error of [doc.firstException,doc.error,doc.failure,...failures]){
-      const text=typeof error==='string'?error:error?.firstException??error?.error??error?.stackTrace;
-      if(typeof text==='string'&&text.includes('\n'))return text;
-    }
-    return ''; // A message-only report cannot recover the original exception.
+    return doc;
   }finally{fs.closeSync(fd);}
+}
+
+function readReport(db,id,key,root,report){
+  const doc=failedReport(db,id,key,root,report);
+  if(!doc)return;
+  const failures=Array.isArray(doc.failures)?doc.failures.slice(0,128):[];
+  for(const error of [doc.firstException,doc.error,doc.failure,...failures]){
+    const text=typeof error==='string'?error:error?.firstException??error?.error??error?.stackTrace;
+    if(typeof text==='string'&&text.includes('\n'))return text;
+  }
+  return ''; // A message-only report cannot recover the original exception.
+}
+
+// A tagged run may identify the stage more precisely than the script.
+// Never follow output paths or search siblings for a similar failure.
+export function waitReportStage(db,id,root,args,{wait,text},start,end){
+  const [run,tag,...keys]=args;
+  if(!/^run-[a-f0-9]{32}$/.test(run)||!/^[-\w]{1,64}$/.test(tag)||
+     !keys.includes(wait.key)||new Set(keys).size!==keys.length)return;
+  try{
+    const file=path.join(root,'Logs','Verification',run,tag+'-'+wait.key,'report.json');
+    const doc=failedReport(db,id,'report',root,{file,start,end});
+    if(doc?.forcedWait===text&&typeof doc.stage==='string'&&/^[\w-][\w.-]{0,79}$/.test(doc.stage))return doc.stage;
+  }catch{/* An unavailable report cannot displace the script observation. */}
 }
 
 export function caseEvidence(dispatch,roots,masks){

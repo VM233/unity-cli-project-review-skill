@@ -1,5 +1,5 @@
-// Observe only an opted-in Editor's log delta. No retention of log text and
-// no assumption that a process exit code describes what the Editor reported.
+// Observe opted-in Editor log deltas independently of script diagnostics.
+// A process exit code alone cannot establish what the Editor reported.
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
@@ -75,5 +75,74 @@ export function finishEvidence(root,start){
   const result=readLogDelta(root,start,message=>{
     if(message.startsWith(marker)&&(!message[marker.length]||/\s/.test(message[marker.length])))matches++;
   });
-  return result.state==='clear'?{...result,state:matches?'observed':'clear',matches}:result;
+  return {...result,file:start.name??'Editor.log',...(result.state==='clear'?{state:matches?'observed':'clear',matches}:{})};
+}
+
+// Same grammar as the case rollup. An unstructured script needs an entire
+// matching line: a quoted log fragment in a warning is not a case failure.
+export function forcedWait(error,whole=false){
+  const hit=/\[ForcedWait\] ([a-zA-Z_][\w.+<>/-]{0,159})(?: \([\w. -]{1,96}:\d{1,8}\))? waited for ([\w -]{1,100})(?: \(initially [\w -]{1,160}\))?, elapsedMs=(\d{1,12}(?:\.\d{1,9})?), ticks=\d+, frequency=\d+, request=(-?\d+), detail=(-?\d+), resource=(-?\d+), thread=(\d+)/.exec(error.slice(0,4096));
+  if(!hit||whole&&(hit[0]!==error||hit.slice(4).some(n=>n.length>21)))return;
+  return {site:hit[1],operation:hit[2],elapsedMs:Number(hit[3]),request:hit[4],detail:hit[5],resource:hit[6],
+    ...(whole?{thread:hit[7]}:{})};
+}
+
+const waitKey=/^[A-Za-z0-9_][\w.-]{0,79}$/;
+
+// Observe stderr before the normal tail limit. Drop oversized lines as a
+// unit, even across chunks. Keep the exact marker only until report matching.
+export function scriptWaitMonitor({test,watch,args,casePlan}){
+  if(!test||casePlan||!args?.length)return;
+  const sides=Object.keys(watch??{}).filter(s=>watch[s]==='[ForcedWait]');
+  if(sides.length!==1)return;
+  const parts=/^run-[a-f0-9]{32}$/.test(args[0])?args.slice(2):args;
+  const keys=new Set(parts.filter(k=>typeof k==='string'&&waitKey.test(k)));
+  let line='',skip=false,first;
+  function accept(){
+    const at=line.indexOf(' '),key=line.slice(0,at);
+    if(skip||at<1||!keys.has(key))return;
+    const text=line.slice(at+1).replace(/\r$/,'');
+    const wait=forcedWait(text,true);
+    if(wait)first={text,wait:{side:sides[0],key,...wait}};
+  }
+  function write(data){
+    for(let from=0;!first&&from<data.length;){
+      const next=data.indexOf('\n',from),end=next<0?data.length:next;
+      if(line.length+end-from>1024)skip=true;
+      if(!skip)line+=data.slice(from,end);
+      if(next<0)break;
+      accept();
+      line='';skip=false;from=end+1;
+    }
+  }
+  return {write,finish(){if(!first)accept();return first;}};
+}
+
+// For older receipts only: match a complete retained line to a start on the
+// same ticket. A clipped tail cannot prove that this was the first failure.
+function retainedWait(db,id,evidence){
+  const watches=evidence.filter(e=>e.marker==='[ForcedWait]');
+  if(watches.length!==1||watches[0].file)return;
+  const {output,errors}=db.result(id);
+  const tail=(text='',limit)=>text.length<limit?text:text.slice((text.indexOf('\n')+1)||text.length);
+  const args=tail(output??'',65536).split(/\r?\n/).filter(l=>l.startsWith('Start ')).map(l=>l.slice(6));
+  const monitor=scriptWaitMonitor({test:true,watch:{[watches[0].side]:'[ForcedWait]'},args});
+  monitor?.write(tail(errors??'',32768));
+  const found=monitor?.finish();
+  if(found)return {...found.wait,source:'stderr-tail'};
+}
+
+export function scriptWaitDiagnostic(db,row,entry,report,diagnostic){
+  if(!entry||entry.casePlan||row.state!=='failed'||!report.scriptExitCode||report.scriptExitCode===75)return;
+  const wait=entry.firstScriptWait??retainedWait(db,row.id,report.evidence);
+  if(!wait)return;
+  const {side,key,stage,site,operation,elapsedMs,request,detail,resource,thread,source}=wait;
+  const label=source==='stderr-tail'?'Retained':'First';
+  const gap=report.evidence.find(e=>e.side===side&&e.marker==='[ForcedWait]'&&e.state==='incomplete');
+  const other=gap?.reason?diagnostic.reason?.replace(side+' '+gap.marker+' '+gap.reason,
+    side+' '+(gap.file??'Editor.log')+' check incomplete. '+gap.reason):diagnostic.reason;
+  diagnostic.scriptWait=wait;
+  diagnostic.reason=label+' script [ForcedWait] '+side+' '+key+(stage?' / '+stage:'')+' '+site+
+    ' waited for '+operation+', elapsedMs='+elapsedMs+', request='+request+', detail='+detail+
+    ', resource='+resource+', thread='+thread+'.'+(other?' '+other:'');
 }

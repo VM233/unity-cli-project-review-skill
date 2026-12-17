@@ -1,6 +1,7 @@
 // An owner can ask for a smaller, separate run. Never convert evidence
 // from a different load (or an interrupted suite) into a passing result.
 import {caseResults} from './test-notices.mjs';
+import {forcedWait} from './test-evidence.mjs';
 import {MiB,minimumFree} from './compile-budget.mjs';
 import {validSource} from './repeated-exceptions.mjs';
 
@@ -30,10 +31,8 @@ export function caseWaits(summary,rows,errors){
   for(const {key,passed,error:message} of summary?.reports??rows){
     const error=summary?message:lines.find(line=>line.startsWith(key+' ')&&line.includes('[ForcedWait]'));
     if(passed||typeof error!=='string')continue;
-    // Extract bounded identifiers and counters only. No raw error strings,
-    // objects, stacks or arguments from another case in the rollup.
-    const hit=/\[ForcedWait\] ([a-zA-Z_][\w.+<>/-]{0,159})(?: \([\w. -]{1,96}:\d{1,8}\))? waited for ([\w -]{1,100})(?: \(initially [\w -]{1,160}\))?, elapsedMs=(\d{1,12}(?:\.\d{1,9})?), ticks=\d+, frequency=\d+, request=(-?\d+), detail=(-?\d+), resource=(-?\d+), thread=\d+/.exec(error.slice(0,4096));
-    if(hit)waits.push({key,site:hit[1],operation:hit[2],elapsedMs:Number(hit[3]),request:hit[4],detail:hit[5],resource:hit[6]});
+    const wait=forcedWait(error);
+    if(wait)waits.push({key,...wait});
   }
   return waits;
 }

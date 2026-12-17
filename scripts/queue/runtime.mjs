@@ -965,7 +965,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         output+=data;
         if(output.length>65536){output=output.slice(-65536);truncated=true;}
       });
-      task.stderr.setEncoding('utf8').on('data',data=>{errors=(errors+data).slice(-32768);});
+      task.stderr.setEncoding('utf8').on('data',data=>{
+        budget?.onScriptError?.(data);
+        errors=(errors+data).slice(-32768);
+      });
       task.once('close',(code,signal)=>{
         try{child(null);}catch(error){reject(error);return;}
         if(signal||code===null){

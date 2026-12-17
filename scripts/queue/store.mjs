@@ -1512,7 +1512,7 @@ export function createStore(directory,allMask,roots={}){
       const row=this.sql('SELECT stage,issues FROM test_prerequisites WHERE id=?').get(id);
       if(row)return {stage:row.stage,issues:JSON.parse(row.issues)};
     }
-    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,reviewOwner,reviewCheck}={},from=['running','finishing']){
+    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,firstScriptWait,reviewOwner,reviewCheck}={},from=['running','finishing']){
       if(!terminal(state)&&state!=='review')throw Error('Invalid outcome.');
       const commit=()=>{
         const current=this.read(id);
@@ -1522,6 +1522,8 @@ export function createStore(directory,allMask,roots={}){
         if(current.requested==='preparing')this.sql(
           'UPDATE test_preparations SET ended=?,phase=? WHERE id=? AND ended IS NULL').run(Date.now(),state,id);
         this.recordChanges(current,protectedReport);
+        if(state==='failed'&&firstScriptWait)this.sql("UPDATE test_entries SET context=json_set(context,'$.firstScriptWait',json(?)) WHERE id=?")
+          .run(JSON.stringify(firstScriptWait),id);
         if(state==='stale'&&inputChanges)this.sql("UPDATE test_entries SET context=json_set(context,'$.inputChanges',json(?)) WHERE id=?")
           .run(JSON.stringify(inputChanges),id);
         if(state==='stale'&&entryChange)this.sql('INSERT INTO test_entry_changes VALUES(?,?,?)')

@@ -22,10 +22,10 @@ import {checkPendingFiles,inspectLines,linePreview,sectionCommand,sectionList} f
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,testProgressSnapshot,testProgressMessage} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
-import {startEvidence,finishEvidence} from './test-evidence.mjs';
+import {startEvidence,finishEvidence,scriptWaitMonitor,scriptWaitDiagnostic} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {inputTrace,inputChanges} from './test-inputs.mjs';
-import {caseEvidence} from './case-stack.mjs';
+import {caseEvidence,waitReportStage} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems} from './case-retry.mjs';
 import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,warnRisks} from './test-notices.mjs';
 import {burstPreflight,burstSince,burstMessage,testBoundary as checkBoundary} from './burst-evidence.mjs';
@@ -271,6 +271,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const prior=ownTest&&!terminal(row.state)&&!entry&&includeNotices?
       recentStartups(db,roles.filter(s=>masks[s]&row.mask),masks):undefined;
     const diagnostic=testDiagnostics(db,row,roots,ownTest,!!entry);
+    if(ownTest)scriptWaitDiagnostic(db,row,entry,report,diagnostic);
     if(blocking&&(row.state==='waiting'&&!window||row.state==='queued'&&!row.reason)){
       if(row.reason)diagnostic.lastCheckReason=row.reason;
       diagnostic.reason='Waiting for #'+blocking.seq+' ('+blocking.kind+', '+blocking.state+').';
@@ -1231,11 +1232,19 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             db.armTest(id,token,plan,{...entry,binding,casePlan:spec.casePlan,retry,entrySha256:baseline.entry});
           }
           monitor=watchExceptions(db,id,burst,masks,shared?.sourceNames);
+          const waits=scriptWaitMonitor(spec),scriptStart=Date.now();
+          if(waits)budget.onScriptError=waits.write;
           try{outcome=await runtime.execute(spec,id,token,child,budget);}
           finally{monitor?.stop();}
           if(outcome.interrupted||outcome.code==null)throw Error('Test process interrupted. Inspect its original receipts.');
           if(spec.test){
+            const scriptEnd=Date.now();
             db.recordTest(id,outcome.code);
+            const first=outcome.code&&outcome.code!==75&&waits?.finish();
+            if(first){
+              const stage=waitReportStage(db,id,roots[first.wait.side],spec.args,first,scriptStart,scriptEnd);
+              outcome.firstScriptWait={...first.wait,stage,source:stage?'stderr+report':'stderr'};
+            }
             const row=db.read(id);
             if(row.requested==='releasing')throw Error('Test script exited during Editor release.');
             if(row.mask!==job.mask){

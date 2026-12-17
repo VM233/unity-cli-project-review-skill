@@ -7,7 +7,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {setImmediate as flush} from 'node:timers/promises';
 import {standalone,bind,createEditorQueue} from './editor-queue.mjs';
-import {serialReason} from './queue/runtime.mjs';
+import {createRuntime,serialReason} from './queue/runtime.mjs';
 import {reserveRecovery} from './queue/listener-recovery.mjs';
 import {timingView,compilerDurations} from './queue/compiler-timing.mjs';
 import {testPreparation} from './queue/test-preparation.mjs';
@@ -6766,16 +6766,7 @@ test('case stack respects phase, side, unregistered cases, retained roles and le
   assert.equal(inbox('fixture')[0].stackMissing,'not-captured');
 });
 
-for(const mode of ['receipt','wrapped','message only','large','late write','old','short','replaced','linked','foreign',
-  'different run','different case','other ticket','different result','malformed','passing report','passing case',
-  'subsequent call','boundary','unsettled','no dispatch','unbound case'])
-test('case stack reads only the matching failed native receipt: '+mode,async t=>{
-  const {api,db,id,run,projects,stack,report,results,inbox}=caseStackFixture(t);
-  const owner=mode==='foreign'?path.resolve('foreign'):projects.left;
-  const file=path.join(owner,'Logs','Verification',mode==='different run'?'run-'+'2'.repeat(32):run,
-    'report',mode==='different case'?'next.json':mode==='unbound case'?'unknown.json':'beam.json');
-  const body=Buffer.from(mode==='malformed'?'{broken':JSON.stringify({passed:mode==='passing report',
-    failures:[mode==='message only'?'bending Index was outside the bounds':'bending '+stack,{error:'private'}]}));
+function mockFailedReport(t,db,file,body,mode){
   const fd=79797;
   let reads=0,closed=0,original;
   const mock=(obj,fn,needle,replacement)=>{
@@ -6792,10 +6783,27 @@ test('case stack reads only the matching failed native receipt: '+mode,async t=>
     reads++;
     return body.copy(buffer)-(mode==='short'?1:0);
   });
-  const dispatch=async()=>{
+  function publish(){
     const now=BigInt(Date.now());
     original={size:mode==='large'?1048577n:BigInt(body.length),nlink:mode==='linked'?2n:1n,isFile:()=>true,
       dev:10n,ino:9n,birthtimeMs:mode==='old'?0n:now,mtimeMs:mode==='late write'?now+60000n:now};
+  }
+  return {publish,get reads(){return reads;},get closed(){return closed;}};
+}
+
+for(const mode of ['receipt','wrapped','message only','large','late write','old','short','replaced','linked','foreign',
+  'different run','different case','other ticket','different result','malformed','passing report','passing case',
+  'subsequent call','boundary','unsettled','no dispatch','unbound case'])
+test('case stack reads only the matching failed native receipt: '+mode,async t=>{
+  const {api,db,id,run,projects,stack,report,results,inbox}=caseStackFixture(t);
+  const owner=mode==='foreign'?path.resolve('foreign'):projects.left;
+  const file=path.join(owner,'Logs','Verification',mode==='different run'?'run-'+'2'.repeat(32):run,
+    'report',mode==='different case'?'next.json':mode==='unbound case'?'unknown.json':'beam.json');
+  const body=Buffer.from(mode==='malformed'?'{broken':JSON.stringify({passed:mode==='passing report',
+    failures:[mode==='message only'?'bending Index was outside the bounds':'bending '+stack,{error:'private'}]}));
+  const receipt=mockFailedReport(t,db,file,body,mode);
+  const dispatch=async()=>{
+    receipt.publish();
     const result={passed:mode==='different result',reportPath:file};
     return mode==='wrapped'?{toolName:'fixture',result}:result;
   };
@@ -6804,7 +6812,7 @@ test('case stack reads only the matching failed native receipt: '+mode,async t=>
     await assert.rejects(api.nativeJob(async()=>{throw Error('missing receipt');},db,id,token),/missing receipt/);
     assert.equal(db.read(id).requested,'native');
     assert.throws(()=>report(),/settled case/);
-    assert.equal(reads,0);
+    assert.equal(receipt.reads,0);
     return;
   }
   if(mode!=='no dispatch')await api.nativeJob(dispatch,db,id,token);
@@ -6821,8 +6829,8 @@ test('case stack reads only the matching failed native receipt: '+mode,async t=>
     assert.equal(inbox('fixture')[0].stackMissing,'no-project-frames');
     assert.equal(inbox('writer')[0].mine,false);
   }else assert.equal(first.firstException,undefined);
-  assert.equal(reads,['receipt','wrapped','message only','malformed','passing report','short','replaced'].includes(mode)?1:0);
-  assert.equal(closed,reads);
+  assert.equal(receipt.reads,['receipt','wrapped','message only','malformed','passing report','short','replaced'].includes(mode)?1:0);
+  assert.equal(receipt.closed,receipt.reads);
   report('next');
   assert.equal(results()[1].firstException,undefined);
 });
@@ -7224,6 +7232,104 @@ test('a released Editor seals the original interval without charging the next jo
   await run();
   assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
   assert.equal(db.burst(id).find(b=>b.side==='right').state,'clear');
+});
+
+const waitLine='[ForcedWait] Example.Prepare waited for capture admission (initially preparing a bank and at preparation limit), '+
+  'elapsedMs=207.8686, ticks=2078686, frequency=10000000, request=7, detail=12, resource=0, thread=1';
+const waitSpec={kind:'script',mask:1,test:true,watch:{project:'[ForcedWait]'},args:['run-'+'3'.repeat(32),'tag','one','two']};
+
+test('script wait survives stderr truncation, log gap and a later cleanup exception without changing the verdict',async t=>{
+  const {db,api,runtime}=fixture(t),spec=waitSpec;
+  const id=db.create({...spec,token,version:null});
+  editorLog(t,'Editor.log','preexisting\n');
+  const proc=createRuntime({primary:process.cwd()});
+  runtime.execute=async(_,ticket,proof,child,budget)=>{
+    db.recordStartup(id,{phase:'runtime',side:'project',exception:'NullReferenceException',offset:8,
+      origin:{path:'Assets/Cleanup.cs',line:12,method:'Cleanup.Stop'},entry:{method:'Runner.Start'}});
+    // Pipe the real child through the runtime. No Unity command, file or project writes.
+    const code='console.log("Start one\\nStart two");console.error("two '+waitLine+'");'+
+      'console.error("x".repeat(66000));console.error("one '+waitLine+'");process.exitCode=1';
+    return proc.execute({...spec,file:'-e',args:[code]},ticket,proof,child,{onScriptError:budget.onScriptError});
+  };
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id),info=api.info(db,row);
+  assert.equal(row.state,'failed',row.reason);
+  assert.equal(info.scriptExitCode,1);
+  assert.equal(info.evidence[0].state,'incomplete');
+  assert.equal(info.evidence[0].file,'Editor.log');
+  assert.match(row.reason,/^project runtime: NullReferenceException/);
+  assert.doesNotMatch(db.result(id).errors,/two \[ForcedWait\]/);
+  assert.deepEqual(info.scriptWait,{side:'project',key:'two',source:'stderr',site:'Example.Prepare',
+    operation:'capture admission',elapsedMs:207.8686,request:'7',detail:'12',resource:'0',thread:'1'});
+  assert.match(info.reason,/^First script \[ForcedWait\] project two .*NullReferenceException.*Editor\.log check incomplete/);
+  assert.equal(info.runtimeEvidence[0].origin.method,'Cleanup.Stop');
+  for(const other of [api.info(db,{...row,owner:'other'}),api.info(db,row,false)]){
+    assert.equal(other.scriptWait,undefined);
+    assert.equal(other.reason,row.reason);
+  }
+});
+
+for(const mode of ['matched','old','other ticket','changed','other case','passing report','malformed','invalid stage','linked'])
+test('script wait uses only a matching fresh failed stage: '+mode,async t=>{
+  const {db,api,runtime,root}=fixture(t);
+  const spec=waitSpec,[run]=spec.args;
+  const id=db.create({...spec,token,version:null});
+  if(mode==='other ticket')db.sql('UPDATE job_runs SET run=? WHERE id=?').run('another',id);
+  const file=path.join(root,'Logs','Verification',run,mode==='other case'?'tag-one':'tag-two','report.json');
+  const body=Buffer.from(mode==='malformed'?'{broken':JSON.stringify({stage:mode==='invalid stage'?'secret/data':'two-part',
+    forcedWait:mode==='changed'?waitLine.replace('detail=12','detail=42'):waitLine,passed:mode==='passing report',
+    failure:'private cleanup details'}));
+  const report=mockFailedReport(t,db,file,body,mode);
+  runtime.execute=async(_,ticket,proof,child,budget)=>{
+    report.publish();
+    const lines='Start one\nStart two\n';
+    const errors='tag '+waitLine+'\nother '+waitLine+'\nwarning: two '+waitLine+'\none '+waitLine+' trailing\n'+
+      'X'.repeat(4000)+'two '+waitLine+'\ntwo '+waitLine+'\r\none '+waitLine;
+    for(let i=0;i<errors.length;i+=5)budget.onScriptError(errors.slice(i,i+5));
+    return {code:1,output:lines,errors};
+  };
+  await api.work(db,id,token,spec,runtime);
+  const info=api.info(db,db.read(id));
+  assert.equal(info.state,'failed',info.reason);
+  assert.equal(info.scriptWait.key,'two');
+  assert.equal(info.scriptWait.stage,mode==='matched'?'two-part':undefined);
+  assert.equal(info.scriptWait.source,mode==='matched'?'stderr+report':'stderr');
+  assert.doesNotMatch(JSON.stringify(info),/private cleanup|secret\/data/);
+  assert.equal(report.reads,['matched','changed','invalid stage','passing report','malformed'].includes(mode)?1:0);
+  assert.equal(report.closed,report.reads);
+});
+
+for(const [code,expected] of [[0,'succeeded'],[75,'review'],[1,'stale']])
+test('script wait never overrides '+expected,async t=>{
+  const {db,api,runtime,create}=fixture(t),id=create('script');
+  const log=editorLog(t,'Editor.log','start\n');
+  runtime.execute=async(_,ticket,proof,child,budget)=>{
+    budget.onScriptError('two '+waitLine);
+    log.append('exit\n');
+    return {code,stale:expected==='stale',output:'Start two\n',errors:'two '+waitLine};
+  };
+  await api.work(db,id,token,waitSpec,runtime);
+  const info=api.info(db,db.read(id));
+  assert.equal(info.state,expected,info.reason);
+  assert.equal(info.scriptWait,undefined);
+  assert.equal(db.testEntry(id).firstScriptWait,undefined);
+});
+
+test('script wait legacy display needs an announced case and a complete retained error line on the same ticket',async t=>{
+  const {db,api,runtime,create}=fixture(t),id=create('script');
+  runtime.execute=async()=>({code:1,output:'Start one\nStart two\n',errors:'two '+waitLine+'\n'});
+  await api.work(db,id,token,waitSpec,runtime);
+  const row=db.read(id),view=()=>api.info(db,db.read(id));
+  assert.equal(view().scriptWait,undefined);
+  db.recordTest(id,1,[{side:'project',marker:'[ForcedWait]',state:'incomplete',reason:'No new Editor log bytes.'}]);
+  assert.equal(view().scriptWait.source,'stderr-tail');
+  assert.match(view().reason,/^Retained script \[ForcedWait\] project two/);
+  assert.equal(db.read(id).reason,row.reason);
+  assert.equal(db.testEntry(id).firstScriptWait,undefined);
+  db.sql('UPDATE jobs SET errors=? WHERE id=?').run(('two '+waitLine+'\n').padEnd(32768,'x'),id);
+  assert.equal(view().scriptWait,undefined);
+  db.sql('UPDATE jobs SET errors=? WHERE id=?').run('unknown '+waitLine,id);
+  assert.equal(view().scriptWait,undefined);
 });
 
 for(const sample of ['four','clean','rotate','truncate','absent'])test('script exit and fresh Editor log evidence remain distinct: '+sample,async t=>{
