@@ -17,6 +17,9 @@ const stamp=(runtime,mask,omitSources)=>runtime.revision({kind:'compile',mask,te
 // to verify a single replacement. Advertise batch support on the open
 // offer itself. Claiming the offer replaces the marker with the manifest.
 const batchMarker='{"batch":true}';
+// Negotiate automatic continuation with the worker that actually granted
+// this pass. Earlier workers can apply a batch but cannot chain the compile.
+const retryMarker='{"batch":true,"recompile":true}';
 
 function locations(root,dir,diagnostics){
   if(!(diagnostics?.errors>0))return [];
@@ -52,7 +55,7 @@ export function offerRepair(db,id,token,roots,dirs,inputs,editor){
   db.sql(`INSERT OR IGNORE INTO migration_repairs(id,side,pass,editor_pid,stamp,paths,state,guard)
     SELECT id,?,?,?,?,?,?,? FROM jobs WHERE id=? AND pid=? AND proof=? AND kind='migration'
       AND state='finishing' AND requested='final' AND mask=3 AND child IS NULL`)
-    .run(side,randomUUID(),pid,inputs[side],JSON.stringify(files),dirs?'open':'needs-root',batchMarker,id,process.pid,digest(token));
+    .run(side,randomUUID(),pid,inputs[side],JSON.stringify(files),dirs?'open':'needs-root',retryMarker,id,process.pid,digest(token));
 }
 
 // Only the owning conversation can narrow its current candidate to an
@@ -85,30 +88,35 @@ export function repairWaitReason(records){
 }
 
 export function repairInfo(db,row){
-  const records=db.sql('SELECT side,pass,paths,state,pid,guard=? AS batch FROM migration_repairs WHERE id=?')
-    .all(batchMarker,row.id);
+  const records=db.sql(`SELECT side,pass,paths,state,pid,guard IN (?,?) AS batch,guard=? AS canRetry,
+    CASE WHEN state IN ('writing','applied') THEN json_extract(guard,'$.recompile') END AS requested
+    FROM migration_repairs WHERE id=?`).all(batchMarker,retryMarker,retryMarker,row.id);
   const visible=records.filter(r=>r.state!=='closed'&&
     (!['open','needs-root'].includes(r.state)||active(row)&&failedSide(db,row.id,r.side)));
-  if(visible.length)return visible.map(({paths,batch,...r})=>{
+  if(visible.length)return visible.map(({paths,batch,canRetry,requested,...r})=>{
     const files=JSON.parse(paths);
     if(r.state==='needs-root')return {side:r.side,state:r.state,candidate:r.pass,paths:files,
       declare:['repair-root',row.id,r.pass,r.side,'Assets/<private source directory>']};
-    return {...r,paths:files,...(r.state==='open'?{maxFiles:batch?files.length:1,
-      command:['repair',row.id,r.pass]}:{})};
+    const command=['repair',row.id,r.pass];
+    return {...r,paths:files,...(requested?{recompileRequested:true}:{}),
+      ...(r.state==='open'?{maxFiles:batch?files.length:1,command,
+        ...(canRetry?{recompileCommand:[...command,'--recompile']}:{})}:{})};
   });
 }
 
-export async function repairSource(db,id,pass,bytes,{roots,masks},runtime){
+export async function repairSource(db,id,pass,bytes,{roots,masks,recompile=false},runtime){
   const row=db.mine(id);
   const offer=db.sql("SELECT * FROM migration_repairs WHERE id=? AND pass=? AND state='open'").get(id,pass);
   if(!active(row)||!offer||!failedSide(db,id,offer.side))
     throw Error('No matching open repair on this migration pass. Check the original ticket.');
+  if(recompile&&offer.guard!==retryMarker)
+    throw Error('Original worker cannot recompile a repair automatically. No patch applied. Use repair without --recompile.');
   const {side,editor_pid:pid}=offer,mask=masks[side],before=[{side,pid}];
   const paths=JSON.parse(offer.paths);
   let count=0;
   const plan=preparePatch(roots,masks,mask,bytes,(root,file)=>{
     if(!paths.includes(file)||!file.endsWith('.cs'))throw Error('Repair only reported private C# sources on the failed Editor.');
-    if(++count>1&&offer.guard!==batchMarker)throw Error('Original worker supports only one repair file. No patch applied.');
+    if(++count>1&&offer.guard!==batchMarker&&offer.guard!==retryMarker)throw Error('Original worker supports only one repair file. No patch applied.');
     checkPrivateDirectory(root,path.posix.dirname(file));
   });
   const omitted=new Set(plan.files.map(item=>item.file));
@@ -126,12 +134,13 @@ export async function repairSource(db,id,pass,bytes,{roots,masks},runtime){
     checkPrivateDirectory(roots[side],path.posix.dirname(item.relative));
     guard.files[index].hash=digest(item.text);
   }
+  if(recompile)guard.recompile=true;
   // No Editor command, file scan, or stdin wait holds the commit right.
   db.transaction(()=>{
     const current=db.mine(id);
     if(!active(current)||current.pid!==row.pid||!alive(row.pid)||!failedSide(db,id,side)||db.writer(mask)||
        !db.sql(`UPDATE migration_repairs SET state='writing',pid=?,guard=?
-         WHERE id=? AND pass=? AND state='open'`).run(process.pid,JSON.stringify(guard),id,pass).changes)
+         WHERE id=? AND pass=? AND state='open' AND guard IS ?`).run(process.pid,JSON.stringify(guard),id,pass,offer.guard).changes)
       throw Error('Repair window closed or Editor no longer verified. No patch applied.');
   });
   let applied=false;
@@ -148,7 +157,8 @@ export async function repairSource(db,id,pass,bytes,{roots,masks},runtime){
     });
   }
   const appliedPaths=plan.files.map(item=>item.relative);
-  return {id,side,pass,paths:appliedPaths,...(count===1?{path:appliedPaths[0]}:{}),state:'applied',needsCompile:true};
+  return {id,side,pass,paths:appliedPaths,...(count===1?{path:appliedPaths[0]}:{}),state:'applied',needsCompile:true,
+    ...(recompile?{recompileRequested:true,wait:['wait',id,'--until-repair']}:{})};
 }
 
 export async function finishRepairs(db,id,roots,masks,runtime,now,code){
@@ -165,11 +175,16 @@ export async function finishRepairs(db,id,roots,masks,runtime,now,code){
       continue;
     }
     let changed=0;
+    const retries=[];
     for(const row of rows){
       if(row.state!=='applied'||code!==1)throw Error('Unconfirmed migration repair on '+row.side+'.');
       const guard=JSON.parse(row.guard),mask=masks[row.side],paths=JSON.parse(row.paths);
       if(!guard.files.length||guard.mask!==mask||guard.files.some(f=>f.side!==row.side||!paths.includes(f.path)))
         throw Error('Repair manifest no longer matches the reported sources.');
+      // Bind the replacement before validating its bytes and every input
+      // outside it. A later preflight cannot adopt an intervening edit.
+      if(guard.recompile===true)
+        retries.push({side:row.side,pass:row.pass,guard,version:stamp(runtime,mask)});
       const issue=manifestIssue(roots,masks,mask,guard);
       if(issue)throw Error(issue);
       const omitted=new Set(guard.files.map(f=>path.join(roots[row.side],f.path)));
@@ -177,6 +192,24 @@ export async function finishRepairs(db,id,roots,masks,runtime,now,code){
         throw Error('Other inputs changed during repair on '+row.side+'.');
       changed|=mask;
     }
-    return changed;
+    return {changed,retries};
+  }
+}
+
+// The automatic handoff never reopens a writer window. Check the same
+// projects and saved scenes again after the normal preflight. Source
+// revisions do not cover .meta files, so recheck each repaired pair too.
+export function verifyRepairRetry({versions,retries},roots,masks,before,editors,written){
+  for(const side of Object.keys(roots)){
+    const original=before.find(e=>e.side===side),current=editors.find(e=>e.side===side);
+    if(!clean(current)||!original?.pid||current.pid!==original.pid||!original.scene||current.scene!==original.scene)
+      throw Error('Original clean Editor and scene required to recompile a repair on '+side+'.');
+    if(!versions[side]||versions[side]!==written[side])
+      throw Error('Inputs changed before automatic repair recompile on '+side+'.');
+  }
+  for(const {side,guard} of retries){
+    for(const file of guard.files)checkPrivateDirectory(roots[side],path.posix.dirname(file.path));
+    const issue=manifestIssue(roots,masks,masks[side],guard);
+    if(issue)throw Error(issue);
   }
 }

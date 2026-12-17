@@ -684,7 +684,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     }));
   }
   async function compile(mask,child,{launch=promisify(execFile),resources={},pendingBytes=()=>0,
-    readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,onCompiled,editors,priorNotice,retryPeer,now=clockMs}={}){
+    readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,onCompiled,editors,priorNotice,retryPeer,requireManual=false,now=clockMs}={}){
     const targets=selected(mask);
     function freeNow(){
       try{
@@ -725,7 +725,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       const expectedPid=boundPid(editors,root);
       const counters=mask=>readRefresh(mask,editors);
       let prior;
-      if(manual(target)){
+      if(requireManual||manual(target)){
         // The marker can precede the probe during first installation.
         // A missing reply or failed identity check is not a missing probe.
         let last;
@@ -741,8 +741,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
               }
               return editorWait(editor);
             }});
+          if(requireManual&&(prior?.manual!==true||prior.side!==side))
+            throw Error('Manual refresh required for a repair recompile.');
         }catch(error){
-          const installing=!last&&(error instanceof InactiveRefresh||
+          const installing=!requireManual&&!last&&(error instanceof InactiveRefresh||
             error.code==='automation_failed'&&error.details?.owner?.error?.code==='command_not_found'||
             error.code==='cli_command_failed'&&error.details?.result?.errors?.[0]?.code==='COMMAND_NOT_FOUND');
           if(!installing){

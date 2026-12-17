@@ -1231,6 +1231,33 @@ export function createStore(directory,allMask,roots={}){
       const at=Date.now(),hold=this.sql('SELECT reviewAt FROM edit_holds WHERE id=?').get(id);
       if(hold?.reviewAt!=null&&at>=hold.reviewAt)throw Error('Migration edit time expired. Check reviews before continuing.');
       this.sql('INSERT OR REPLACE INTO migration_pauses VALUES(?,?)').run(id,at);
+      this.#resetMigrationPass(id);
+    }
+    // Continue the same final request without exposing held or resetting
+    // the writable-time clock. No successor may inherit the failed pass.
+    retryMigration(id,token,retries){
+      return this.transaction(()=>{
+        if(!this.sql(`SELECT 1 FROM jobs JOIN migration_pauses USING(id)
+            WHERE id=? AND proof=? AND owner=? AND pid=? AND kind='migration' AND mask=3
+              AND state='finishing' AND requested='final' AND child IS NULL`)
+            .get(id,digest(token),owner,process.pid)||this.writer(3))
+          throw Error('Lost migration ownership before automatic repair recompile.');
+        const compilers=this.compilers(id,false),failed=compilers.filter(c=>c.phase==='failed');
+        if(compilers.length!==2||!failed.length||compilers.some(c=>c.pid||!c.finishedAt||
+            !['failed','succeeded'].includes(c.phase)||c.editorCheck!=='verified'))
+          throw Error('Both Editor results must be verified before recompiling a repair.');
+        if(failed.some(c=>!retries.some(r=>r.side===c.side)))return false;
+        if(retries.length!==failed.length||retries.some(r=>!this.sql(`SELECT 1 FROM migration_repairs
+            WHERE id=? AND side=? AND pass=? AND state='applied' AND pid IS NULL AND guard=?`)
+            .get(id,r.side,r.pass,JSON.stringify(r.guard))||r.guard.recompile!==true))
+          throw Error('Repair authorization changed before automatic recompile.');
+        this.settleVerification(id,'failed pass before repair recompile');
+        this.#resetMigrationPass(id,true);
+        this.sql("UPDATE jobs SET reason='Private repair verified. Recompiling.' WHERE id=?").run(id);
+        return true;
+      });
+    }
+    #resetMigrationPass(id,recompile=false){
       // A new wait can start before the worker sees the request or the
       // writers finish. Do not present the previous pass as this one.
       this.sql('DELETE FROM compiler_diagnostics WHERE id=?').run(id);
@@ -1238,6 +1265,7 @@ export function createStore(directory,allMask,roots={}){
       for(const {side,timing,previous,phase} of this.sql(`SELECT side,timing,previous,phase FROM compiler_times
         JOIN editor_compilers USING(id,side) WHERE id=? AND timing IS NOT NULL`).all(id)){
         const pass=JSON.parse(timing);
+        if(recompile)pass.recompileAfterRepair=true;
         pass.verifiedSuccess=phase==='succeeded'&&pass.verifiedAt!=null&&(!pass.peerCheck||pass.peerCheck.verifiedAt!=null);
         pass.totals=passTotals(previous&&timingView(JSON.parse(previous),false),timingView(pass,false));
         this.sql('UPDATE compiler_times SET previous=?,timing=NULL WHERE id=? AND side=?').run(JSON.stringify(pass),id,side);

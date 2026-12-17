@@ -319,8 +319,11 @@ if ($ticket.waitReason -eq 'repair' -and $offer.pass) {
         @{path='Assets/Scripts/Example.cs'; find='Call(oldValue)'; replace='Call(newValue)'}
         @{path='Assets/Scripts/Consumer.cs'; find='model.OldName'; replace='model.NewName'}
     )
-    ConvertTo-Json -InputObject $edits -Compress | node $q --project $p repair $edit.id $offer.pass
-    node $q --project $p wait $edit.id
+    # 已核对本端全部修复，原票提供 recompileCommand 时才可选自动复编
+    if ($offer.recompileCommand) {
+        ConvertTo-Json -InputObject $edits -Compress | node $q --project $p repair $edit.id $offer.pass --recompile
+        if ($LASTEXITCODE -eq 0) { node $q --project $p wait $edit.id --until-repair }
+    }
 }
 ```
 
@@ -328,7 +331,10 @@ if ($ticket.waitReason -eq 'repair' -and $offer.pass) {
 - 普通双端迁移没有预先声明任何私有目录时，失败端完成核验后，原持票人可在 `repairs` 查看 `state=needs-root` 的候选。先核对 `paths` 的文件登记、依赖和读者，确认所选目录只归该端、只经导入生效。用 `node $q --project $p repair-root <原票 id> <candidate> <角色> Assets/<私有源码目录>` 限定本轮目录。此命令只登记范围，不操作 Editor 或源码。只用返回的 `state=open`、新 `pass` 和过滤后的 `paths` 执行上例的 `repair`。候选本身不能写入。未确认私有归属或只有共用文件时等原票回到 `held`。候选和未用许可在双端核验收尾时关闭，不延迟归还。检查点、独占借用监听的编辑票、恢复中的迁移和未提供候选的旧进程不能补声明。
 - 只有最终编译已明确报错、编译进程已退出、原实例通过稳定 Edit 检查、场景已保存且无原生切换时，原对话才可能看到 `open` 许可。每轮每端最多一批，从 `paths` 选择本轮编译器明确定位的已有私有 C# 文件，最多 `maxFiles` 个。`command` 给出原票与本轮 `pass` 的参数。升级前已发出的许可仍限一个文件。沿用 `patch` 的唯一原文和容量约束，拒绝多链接文件、链接目录及嵌套 Git 仓库。检查点、共用文件、其他对话的补丁和未列入许可的文件不能提前写入。
 - `repair` 在原票内复核输入、原 PID、稳定 Edit、手动刷新及轮次标识 `pass`。命令只在失败端发布补丁，不排新票，也不调用另一端的 Editor。禁止绕过命令自行写入。若读入补丁或查询期间原票先结束复核，未领取发布权的请求失效。双端复核结束时若仍有已领取的文件替换及读回，原票会等它结束。写入中断或此时再等 60 秒仍未确认，原票保留 `review`，发布进程仍在时不得解除。
-- 整批原文、文件哈希与元数据在首笔写入前一起核对。之后逐文件替换并读回，磁盘写入中断可能留下部分结果，必须在 `review` 逐项核对。`applied` 只代表本批文件已落盘。原票仍须核对新文件、元数据、同端其余输入、对端完整版本和两端稳定性。原编译失败照常返回非零，关联的预排验证失效。等原票回到 `held` 后核对结果，再执行 `finish <id> compile` 重新编译双端，按需重新登记验证。原监听仍由该迁移票在最终成功后恢复。
+- 整批原文、文件哈希与元数据在首笔写入前一起核对。之后逐文件替换并读回，磁盘写入中断可能留下部分结果，必须在 `review` 逐项核对。`applied` 只代表本批文件已落盘。原票仍须核对新文件、元数据、同端其余输入、对端完整版本和两端稳定性。只用 `repair <id> <pass>` 时，原编译失败照常返回非零。等原票回到 `held` 后核对结果，再执行 `finish <id> compile` 重新编译双端。
+- 要把修复接到下一次最终编译，在补丁命令末尾加 `--recompile`。只用当前 `open` 许可返回的 `recompileCommand`。旧进程不支持时会在改文件前拒绝此选项。收到 `recompileRequested=true` 后按 `wait` 给出的命令等原迁移票，勿再次提交 `finish`。若两端都失败，必须各自在本轮提交补丁并选择复编，否则回到 `held`。
+- 双端复核完成后，原票保持 `finishing`，在同一事务中作废旧轮预排验证、关闭旧许可并切换轮次。`compilers[].previousTiming.recompileAfterRepair=true` 表示从上一轮接续。队列按原实例、已保存场景、修复内容与元数据、其余输入和手动刷新状态重新检查。仍按内存预算执行双端官方编译，未改端允许由 Unity 确认 `up_to_date`。一份授权只接续一次。再次编译失败需重新修复，结果不明或版本漂移时留在 `review`。借用的监听只在最终成功后恢复。
+- 上一轮失败绑定的验证不会自动沿用新源码。确认已切换轮次后，按[最终编译期间预排验证](#最终编译期间预排验证)为新版本提交验证，或等编译成功后另行验证。原失败位置仍可按 `errors <id> <角色> --pass <轮次>` 查询。
 
 ### 最终编译期间预排验证
 

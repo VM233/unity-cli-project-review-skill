@@ -7811,6 +7811,174 @@ test('private batch repair finishes before the other Editor leaves its reload: '
   assert.equal(round,drift?1:2);
 });
 
+for(const mode of ['once','deferred root','failed again','both repaired','peer failed','peer changed','late source','late meta',
+  'changed scene','changed pid','lost manual','legacy worker','old pass','unknown peer'])
+test('automatic repair recompile stays on the verified migration: '+mode,async t=>{
+  const {api,db,id,other,spec,left,right,projects,files,original,runtime,calls,run}=patchFixture(t,true);
+  const pathName='Assets/Scripts/One.cs',target=path.join(projects.left,pathName);
+  files.set(target,original);
+  const gate=Promise.withResolvers(),inspect=runtime.inspectEditors,pause=runtime.pause;
+  const both=mode==='both repaired',next=Promise.withResolvers(),reported=Promise.withResolvers();
+  let held=0,child,attempts=0,paused=false,pass,offer,expectedPause,second,watch,leftReports=0;
+  const launches=[],messages=[],manual=[],out=[];
+  const edit={path:pathName,find:'class A',replace:'class Fixed'};
+  t.mock.getter(process,'stdin',()=>({async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify([edit]));}}));
+  t.mock.method(console,'log',s=>out.push(JSON.parse(s)));
+  t.mock.method(console,'error',(_,ticket,side,event)=>{
+    if(ticket===id&&side==='left'&&event==='read-only compiler result'&&++leftReports===2)reported.resolve(true);
+  });
+  if(mode!=='deferred root')spec.repairRoots={left:'Assets/Scripts'};
+  if(both){
+    spec.repairRoots.right='Assets/Scripts';
+    files.set(path.join(projects.right,pathName),original);
+  }
+  const pausedSince=()=>db.sql('SELECT since FROM migration_pauses WHERE id=?').get(id)?.since;
+  runtime.pause=async ms=>{
+    const row=db.read(id);
+    if(row.state!=='held')return pause(ms);
+    if(++held>2)throw Error('Repeated without a new request.');
+    if(held===2)messages.push(row.reason);
+    db.requestMigration(id,'final');
+    if(held===1){expectedPause=pausedSince();child=follow(db);}
+  };
+  runtime.revision=task=>{
+    if(task.kind!=='compile')return null;
+    const root=task.mask===1?projects.left:projects.right;
+    const inputs=[...files].filter(([file])=>!task.omitSources?.has(file)&&file.endsWith('.cs')&&file.startsWith(root+path.sep));
+    return 'a'.repeat(64)+'.'+createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
+  };
+  runtime.inspectEditors=async(mask,step,options)=>{
+    if(step&&paused&&(both&&mask===1&&attempts===1||mode==='failed again'&&mask===2&&attempts===2))await next.promise;
+    if(step&&mask===2&&attempts===1){
+      paused=true;
+      await gate.promise;
+      if(mode==='unknown peer')throw Error('Lost original Editor.');
+    }
+    const states=await inspect(mask,step,options);
+    if(mask===3&&!step&&attempts===1&&held===1&&db.read(id).state==='finishing'){
+      if(mode==='late source')files.set(target,'replacement was changed');
+      if(mode==='late meta')files.set(target+'.meta','guid: changed');
+      if(mode==='changed scene')states[1].scene='Assets/Other.unity';
+      if(mode==='changed pid')states[1].pid++;
+    }
+    return states;
+  };
+  const failed={command:'recompile',success:false,data:{failed:true,status:'completed',compiling:false,
+    errors:[{message:pathName+'(7,3): error CS1503: wrong argument'}],summary:{errors:1,warnings:0}}};
+  runtime.compile=(mask,report,budget)=>{
+    ++attempts;
+    if(budget.requireManual){
+      assert.equal(pausedSince(),expectedPause);
+      assert.equal(db.read(child).state,'stale');
+      assert.equal(db.claim(other,token),false);
+      assert.equal(db.writeBlocker(3).id,id);
+      assert.equal(db.read(id).state,'finishing');
+      assert.equal(held,1);
+      assert.equal(budget.retryPeer,both?undefined:'right');
+      assert.equal(db.compilers(id).every(c=>c.previousTiming?.recompileAfterRepair),true);
+      assert.equal(api.info(db,db.read(id)).repairs,undefined);
+      if(mode==='once')second=follow(db);
+    }
+    const reads={left:0,right:0};
+    return api.services.compile(mask,report,{...budget,resources:{...enough,free:512*MiB},manual:()=>false,
+      readRefresh:async mask=>{
+        const side=mask===1?'left':'right',n=reads[side]++;
+        manual.push(side);
+        return [{...state,side,manual:mode!=='lost manual',domains:1+n,compilations:2+n}];
+      },
+      launch(_,args){
+        const first=args.includes(projects.left);
+        launches.push([attempts,first?'left':'right']);
+        const error=attempts===1&&(first||both||mode==='peer failed')||attempts===2&&mode==='failed again'&&first;
+        return fakeProcess(first?23:24,error?failed:{...good,data:{...good.data,status:first||both?'completed':'up_to_date'}});
+      }});
+  };
+  t.mock.method(api.services,'revision',runtime.revision);
+  const repairSide=mask=>{
+    assert.ok(mask===1||both&&mask===2);
+    return mask===1?left:right;
+  };
+  t.mock.method(api.services,'inspectEditors',async mask=>[{...repairSide(mask)}]);
+  t.mock.method(api.services,'refreshState',async mask=>[{...state,side:repairSide(mask).side}]);
+  const work=run();
+  try{
+    await flush();
+    assert.equal(paused,true,db.read(id).reason);
+    assert.equal(db.claim(other,token),false);
+    if(mode==='legacy worker')db.sql('UPDATE migration_repairs SET guard=? WHERE id=?').run('{"batch":true}',id);
+    [offer]=api.info(db,db.read(child)).after.repairs;
+    if(mode==='deferred root'){
+      assert.equal(offer.state,'needs-root');
+      assert.equal(await api.main([...offer.declare.slice(0,4),'Assets/Scripts'],db),0);
+      offer=out.pop();
+    }
+    pass=offer.pass;
+    assert.equal(offer.state,'open');
+    await assert.rejects(api.main([...offer.command,'--force'],db),/Use repair/);
+    if(mode==='legacy worker'){
+      assert.equal(offer.recompileCommand,undefined);
+      await assert.rejects(api.main([...offer.command,'--recompile'],db),/Original worker/);
+      assert.equal(files.get(target),original);
+    }else{
+      if(mode==='failed again')watch=api.main(['wait',id,'3'],db);
+      assert.deepEqual(offer.recompileCommand,['repair',id,pass,'--recompile']);
+      assert.equal(await api.main(offer.recompileCommand,db),0);
+      const receipt=out.pop();
+      assert.equal(receipt.recompileRequested,true);
+      assert.deepEqual(receipt.wait,['wait',id,'--until-repair']);
+      assert.equal(api.info(db,db.read(id)).repairs[0].recompileRequested,true);
+      assert.equal(files.get(target),original.replace('class A','class Fixed'));
+      assert.equal(db.read(child).state,'queued');
+      assert.equal(db.read(id).state,'finishing');
+      assert.equal(held,1);
+      assert.equal(attempts,1);
+      assert.deepEqual(calls,['stop']);
+      await assert.rejects(api.main(offer.recompileCommand,db),/No matching/);
+      if(mode==='peer changed')files.set(path.join(projects.right,'Assets/A.cs'),'changed');
+      if(mode==='old pass')db.sql("UPDATE migration_repairs SET state='interrupted' WHERE id=?").run(id);
+    }
+    if(both){
+      gate.resolve();
+      await flush();
+      const rightOffer=api.info(db,db.read(id)).repairs.find(r=>r.side==='right');
+      assert.equal(await api.main(rightOffer.recompileCommand,db),0);
+      assert.equal(files.get(path.join(projects.right,pathName)),original.replace('class A','class Fixed'));
+    }
+    if(watch){
+      gate.resolve();
+      assert.equal(await Promise.race([reported.promise,watch]),true);
+      assert.equal(leftReports,2);
+    }
+  }finally{gate.resolve();next.resolve();await work;await watch;}
+  const blocked=['peer changed','late source','late meta','changed scene','changed pid','lost manual','old pass','unknown peer'].includes(mode);
+  assert.equal(db.read(id).state,blocked?'review':'succeeded',db.read(id).reason);
+  assert.equal(db.read(child).state,'stale');
+  assert.deepEqual(calls,blocked?['stop']:['stop','play']);
+  assert.equal(db.claim(other,token),!blocked);
+  if(blocked){
+    assert.equal(held,1);
+    assert.equal(launches.length,2);
+    if(mode==='lost manual')assert.ok(manual.length);
+    if(mode==='late meta')assert.match(db.read(id).reason,/One.cs.meta/);
+    if(mode==='late source')assert.match(db.read(id).reason,/Inputs changed/);
+    if(mode==='changed scene')assert.match(db.read(id).reason,/scene required/);
+    if(mode==='changed pid')assert.match(db.read(id).reason,/instance changed/);
+  }else if(mode==='peer failed'||mode==='legacy worker'){
+    assert.equal(held,2);
+    assert.equal(attempts,2);
+    assert.deepEqual(manual,[]);
+    if(mode==='peer failed')assert.match(messages[0],/Not every failed side/);
+  }else{
+    assert.equal(held,mode==='failed again'?2:1);
+    assert.equal(attempts,mode==='failed again'?3:2);
+    assert.deepEqual(manual,mode==='failed again'?['left','right']:both?['left','left','right','right']:['left','left','right']);
+    assert.equal(launches.length,attempts*2);
+    if(second)assert.ok(db.verification(second).versions);
+    if(mode==='failed again')assert.match(messages[0],/Repair and retry/);
+    assert.equal(right.playing,true);
+  }
+});
+
 for(const kind of ['migration','edit'])test('blocked '+kind+' offers poll without writers and only record actual review transitions',t=>{
   const {db}=fixture(t,true);
   const add=(kind,mask,who)=>{

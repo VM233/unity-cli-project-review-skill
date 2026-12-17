@@ -21,7 +21,7 @@ import {errorReceipt} from './compiler-errors.mjs';
 import {checkPendingFiles,inspectLines,linePreview,sectionCommand,sectionList} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit} from './hold-progress.mjs';
-import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs} from './migration-repair.mjs';
+import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
 import {startEvidence,finishEvidence} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {inputTrace,inputChanges} from './test-inputs.mjs';
@@ -942,7 +942,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         // The intermediate compiler errors belong to this migration. The
         // current checkout is not a valid input to any other refresh until
         // the final compile passes. Source-only writers may still proceed.
-        let deadline=holdDeadline(db,id),previousFinal;
+        let deadline=holdDeadline(db,id),previousFinal,repairRetry;
         if(!handoff&&!spec.recovery){
           rememberEditors(db,id,token,before);
           db.publish(id,token,loaded);
@@ -966,9 +966,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             await runtime.pause(500);
             continue;
           }
-          await awaitStable('Migration compile');
+          const stable=await awaitStable('Migration compile');
           const final=request.requested==='final';
           const written=capture(final);
+          if(repairRetry)verifyRepairRetry(repairRetry,roots,masks,before,stable,written);
           repairInputs=final&&job.mask===3&&!spec.exclusiveListener&&!spec.recovery?written:undefined;
           // Only an in-worker retry of one changed side can suggest a
           // short peer check. Never infer the compiler result from a hash.
@@ -979,13 +980,22 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
                db.compilers(id,false).some(c=>c.side===same[0]&&c.previousTiming?.verifiedSuccess===true))
               retryPeer=same[0];
           }
-          const result=requireKnownCompile(await runtime.compile(job.mask,child,{...budget,retryPeer}));
+          const requireManual=!!repairRetry;
+          repairRetry=undefined;
+          const result=requireKnownCompile(await runtime.compile(job.mask,child,{...budget,retryPeer,requireManual}));
           outcome=result;
           await awaitStable('Waiting for migration reload');
-          const repaired=repairInputs?await finishRepairs(db,id,roots,masks,runtime,now,result.code):0;
+          const {changed:repaired,retries}=repairInputs?
+            await finishRepairs(db,id,roots,masks,runtime,now,result.code):{changed:0};
           previousFinal=result.code===1?repairInputs:undefined;
           repairInputs=undefined;
           if(changed(written,job.mask&~repaired,final))throw Error('Inputs changed during migration compile.');
+          if(retries?.length&&db.retryMigration(id,token,retries)){
+            const versions={...written};
+            for(const {side,version} of retries)versions[side]=version;
+            repairRetry={versions,retries};
+            continue;
+          }
           const output=redact(result.output);
           if(final&&result.code===0){
             if(handoff){
@@ -996,7 +1006,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             return;
           }
           db.resumeMigration(id,token,{code:result.code,output,reason:request.requested==='checkpoint'?
-            'Checkpoint complete. Migrate consumers and finish with compile.':repaired?
+            'Checkpoint complete. Migrate consumers and finish with compile.':retries?.length?
+            'Final compile failed. Not every failed side requested recompile. Review and retry finish with compile.':repaired?
             'Final compile failed. Early repair applied on '+scopeName(repaired)+'. Review and retry finish with compile.':
             'Final compile failed. Repair and retry finish with compile.'});
           deadline=holdDeadline(db,id);
@@ -1535,8 +1546,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         print(summary);
         return 3; // the ticket remains valid, including when the waiting conversation closes
       }
-      for(const c of summary.compilers)if(c.diagnostics&&!reported.has(c.side)){
-        reported.add(c.side);
+      for(const c of summary.compilers){
+        const key='compiler:'+c.side+':'+(c.totals?.passes??0);
+        if(!c.diagnostics||reported.has(key))continue;
+        reported.add(key);
         console.error('Editor queue',id,c.side,'read-only compiler result',JSON.stringify(c.diagnostics));
       }
       for(const r of repairs??[]){
@@ -1544,7 +1557,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if((!r.command&&!r.declare)||reported.has(key))continue;
         reported.add(key);
         console.error('Editor queue',summary.after?.repairs?summary.after.id:id,r.declare?'Only declare a directory verified private to this side. No write permission yet.':
-          'optional private repair batch',JSON.stringify(r));
+          r.recompileCommand?'optional private repair batch, --recompile retries once and retires prior tests':'optional private repair batch',JSON.stringify(r));
       }
       const credit=summary.admission?.progressMs;
       const progress=[row.state,summary.reason,credit?'prior-work='+Math.round(credit/1000)+'s through #'+summary.admission.lastCompleted:'',
@@ -1627,7 +1640,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'resolve <id> --verified [--closed [role] | --reopened <role> | --stable-peer <role>] (restart options only for your exited test, no replay)\n'+
         'recover-listener <review id> [--peer <original PID> Assets/...unity] --verified (owner only, failed idle startup)\n'+
         'finish <migration id> compile --until-repair | repair-root <id> <candidate> <role> Assets/<private directory> (only for needs-root on this pass)\n'+
-        'repair <migration id> <open pass> (one private C# batch as JSON on stdin, final compile still required)\n'+
+        'repair <migration id> <open pass> [--recompile] (private C# JSON on stdin, opt in on each failed side for one final retry)\n'+
         'plan patch [scope] (read-only local listener history, no patch body or Editor probe)\n'+
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
@@ -1998,10 +2011,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           break;
         }
         case 'repair':{
-          if(!id||args.length!==1||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
-            throw Error('Use repair <migration id> <open pass> from the owning conversation.');
+          const recompile=args.length===2&&args[1]==='--recompile';
+          if(!id||args.length!==1&&!recompile||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+            throw Error('Use repair <migration id> <open pass> [--recompile] from the owning conversation.');
           db.mine(id);
-          print(await repairSource(db,id,args[0],await readPatch(process.stdin),{roots,masks},services));
+          print(await repairSource(db,id,args[0],await readPatch(process.stdin),{roots,masks,recompile},services));
           break;
         }
         case 'checkpoint':
