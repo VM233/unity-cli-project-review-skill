@@ -7502,11 +7502,75 @@ function mockFailedReport(t,db,file,body,mode){
   });
   function publish(){
     const now=BigInt(Date.now());
-    original={size:mode==='large'?1048577n:BigInt(body.length),nlink:mode==='linked'?2n:1n,isFile:()=>true,
+    original={size:mode==='oversized'?8388609n:mode==='large'?1048577n:BigInt(body.length),nlink:mode==='linked'?2n:1n,isFile:()=>true,
       dev:10n,ino:9n,birthtimeMs:mode==='old'?0n:now,mtimeMs:mode==='late write'?now+60000n:now};
   }
   return {publish,get reads(){return reads;},get closed(){return closed;}};
 }
+
+const mixedWait=ms=>'[ForcedWait] Example.Prepare waited for capture admission '+
+  '(mixed initial owners; detail is the Example.WriteBlock bit mask), elapsedMs='+ms+
+  ', ticks='+Math.round(ms*10000)+', frequency=10000000, request=120, detail=20, resource=0, thread=1';
+
+test('case review keeps a mixed initial mask separate from other details and an independent exception',async t=>{
+  const {run,fail,review,suite}=retryFixture(t);
+  const earlier=await fail();
+  const row=await run(suite,publish=>{
+    const reports=[
+      {key:'alpha',passed:true,forcedWait:mixedWait(260)},
+      {key:'beta',passed:false,error:mixedWait(246.1833),forcedWait:mixedWait(246.1833)},
+      {key:'gamma',passed:false,error:'TimeoutException: private',forcedWait:mixedWait(214.3644)}];
+    for(const r of reports)publish(r.key,r.passed);
+    return {code:1,output:JSON.stringify({passed:false,reports})};
+  });
+  const view=await review(row.id);
+  assert.deepEqual(view.forcedWaits.map(w=>[w.key,w.elapsedMs,w.thread,w.detail,w.mixedInitialOwners]),
+    [['beta',246.1833,'1','20',true],['gamma',214.3644,'1','20',true]]);
+  assert.equal(view.forcedWaits[1].source,'forcedWait');
+  assert.ok(view.forcedWaits.every(w=>!w.related&&w.otherDetails[0].seq===earlier.seq));
+  assert.deepEqual(view.retryKeys,['beta','gamma']);
+  assert.doesNotMatch(JSON.stringify(view),/private|Example\.WriteBlock/);
+});
+
+for(const mode of ['ok','full-size','oversized','linked','replaced','old','late write','malformed','clipped','unrelated',
+  'passing report','passing case','other owner','other role','wrong folder','two runs','reused run','unconfirmed'])
+test('case wait report reads one bounded failure outside the queue snapshot: '+mode,async t=>{
+  const {api,db,run,review,log,suite}=retryFixture(t);
+  const root=path.resolve('single-project-fixture'),dir='checks',runId='run-'+'a'.repeat(32);
+  const file=path.join(root,'Logs','Verification',runId,dir,'beta.json');
+  const marker=mixedWait(214.3644);
+  const body=Buffer.from(mode==='malformed'?'{invalid':JSON.stringify({passed:mode==='passing report',
+    forcedWait:mode==='clipped'?marker.slice(0,-1):mode==='unrelated'?marker.replace('mixed initial owners','private'):marker,
+    note:mode==='full-size'?'x'.repeat(2*1024*1024):'private'}));
+  const c=mockFailedReport(t,db,file,body,mode);
+  const row=await run(suite,publish=>{
+    c.publish();
+    publish('alpha',true);publish('beta',false);
+    return {code:1,output:JSON.stringify({passed:false,reports:[{key:'alpha',passed:true},
+      {key:'beta',passed:false,error:'TimeoutException'}]})};
+  });
+  const before=await review(row.id);
+  assert.equal(before.forcedWaits,undefined);
+  db.sql('INSERT INTO job_runs VALUES(?,?)').run(row.id,runId);
+  if(mode==='other owner')db.sql("UPDATE jobs SET owner='different' WHERE id=?").run(row.id);
+  if(mode==='two runs')db.sql('INSERT INTO job_runs VALUES(?,?)').run(row.id,'run-'+'b'.repeat(32));
+  if(mode==='reused run')db.sql('INSERT INTO job_runs VALUES(?,?)').run(db.create({kind:'script',token,mask:1,version:null}),runId);
+  if(mode==='unconfirmed')db.sql("UPDATE jobs SET state='review' WHERE id=?").run(row.id);
+  const args=['cases',row.id,'--wait-report',mode==='other role'?'right':'left',mode==='wrong folder'?'../checks':dir,
+    mode==='passing case'?'alpha':'beta'];
+  const writes=()=>db.sql('SELECT total_changes() AS n').get().n;
+  const count=writes();
+  if(mode==='ok'||mode==='full-size'){
+    assert.equal(await api.main(args,db),0);
+    assert.deepEqual(log.at(-1),{seq:row.seq,side:'left',key:'beta',source:'failed-case-report',
+      wait:{site:'Example.Prepare',operation:'capture admission',elapsedMs:214.3644,request:'120',detail:'20',
+        resource:'0',thread:'1',mixedInitialOwners:true}});
+    assert.deepEqual(await review(row.id),before);
+  }else await assert.rejects(api.main(args,db),/No complete wait|Requires one original run|another conversation|Use cases/);
+  assert.equal(writes(),count);
+  assert.equal(c.reads,['ok','full-size','replaced','malformed','clipped','unrelated','passing report'].includes(mode)?1:0);
+  assert.equal(c.closed,c.reads);
+});
 
 for(const mode of ['receipt','wrapped','message only','large','late write','old','short','replaced','linked','foreign',
   'different run','different case','other ticket','different result','malformed','passing report','passing case',

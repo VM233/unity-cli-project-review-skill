@@ -30,11 +30,17 @@ export function caseWaits(summary,rows,errors){
   // A stale Play can exit before writing the summary. A prefixed stderr
   // line can explain an already recorded failure but never validate a run.
   const lines=summary?[]:errors?.split(/\r?\n/)??[];
-  for(const {key,passed,error:message} of summary?.reports??rows){
+  for(const {key,passed,error:message,forcedWait:marker} of summary?.reports??rows){
+    if(passed)continue;
     const error=summary?message:lines.find(line=>line.startsWith(key+' ')&&line.includes('[ForcedWait]'));
-    if(passed||typeof error!=='string')continue;
-    const wait=forcedWait(error);
-    if(wait)waits.push({key,...wait});
+    const primary=typeof error==='string'&&forcedWait(error);
+    if(primary)waits.push({key,...primary});
+    // A script may report an exception and an independent forced wait.
+    // Use only this failed case's full marker. Do not read sibling logs.
+    if(!summary||typeof marker!=='string')continue;
+    const extra=forcedWait(marker,true);
+    if(extra&&(!primary||['site','operation','elapsedMs','request','detail','resource'].some(k=>primary[k]!==extra[k])))
+      waits.push({key,...extra,source:'forcedWait'});
   }
   return waits;
 }

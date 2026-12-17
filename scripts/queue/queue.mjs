@@ -25,7 +25,7 @@ import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,f
 import {startEvidence,finishEvidence,scriptWaitMonitor,scriptWaitDiagnostic} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {inputTrace,inputChanges} from './test-inputs.mjs';
-import {caseEvidence,waitReportStage} from './case-stack.mjs';
+import {caseEvidence,waitReportStage,caseWaitSource,caseWaitReport} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems} from './case-retry.mjs';
 import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchExceptions,playRisks,requestedPlay,requestedListener,caseListener,warnRisks} from './test-notices.mjs';
 import {editorPreflight,burstSince,burstMessage,testBoundary as checkBoundary} from './burst-evidence.mjs';
@@ -1908,7 +1908,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'review-inputs <own ticket> <observed digest> --verified (reviewChanges or verified C# splits, inspect inputReview first)\n'+
         'review-entry <own ticket> <queued SHA256> <observed SHA256> --verified (inspect status first, keep position, then wait)\n'+
         'link-cases <own failed ticket> <role> <Assets/file.cs> <current owner> <cases...> --verified | link-cases <id> --remove <cases...> --verified\n'+
-        'cases <own ticket id> [--load [reported keys...]] | run|submit verify <scope> --retry-cases <own failed id> script <file> [setup...] <retryKeys...> (same load only)\n'+
+        'cases <own ticket id> [--load [reported keys...] | --wait-report <role> <run subfolder> <case>] | run|submit verify <scope> --retry-cases <own failed id> script <file> [setup...] <retryKeys...> (same load only)\n'+
         'run|submit verify <scope> --unless-repeat <failed sequence> <registered Play test> (skip only on identical confirmed load)\n'+
         'run|submit verify <scope> --after-patch <own patch id> <test> (require publication and unchanged patched files, compile all patched roles)\n'+
         'run|submit verify <scope> --after <finish id> <test> (exact active finish required, otherwise no submission)\n'+
@@ -2077,7 +2077,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return 0;
     }
     if(action==='cases'){
-      if(!id||args.length&&args[0]!=='--load')throw Error('Use cases <own ticket id> [--load [reported keys...]].');
+      if(id&&args[0]==='--wait-report'){
+        const query=db=>caseWaitSource(db,id,binding,roots,masks,args.slice(1));
+        const source=store?query(store):Queue.snapshot(query);
+        if(!source?.seq)throw Error('Missing original case ticket.');
+        print(caseWaitReport(source));
+        return 0;
+      }
+      if(!id||args.length&&args[0]!=='--load')
+        throw Error('Use cases <own ticket id> [--load [reported keys...] | --wait-report <role> <run subfolder> <case>].');
       const query=db=>{
         const view=caseReview(db,id,binding,true);
         if(args.length)view.load=caseLoad(db,id,binding,args.slice(1),scopeName,verificationInfo,view.partial);

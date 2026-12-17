@@ -89,10 +89,13 @@ export function finishEvidence(root,start){
 // Same grammar as the case rollup. An unstructured script needs an entire
 // matching line: a quoted log fragment in a warning is not a case failure.
 export function forcedWait(error,whole=false){
-  const hit=/\[ForcedWait\] ([a-zA-Z_][\w.+<>/-]{0,159})(?: \([\w. -]{1,96}:\d{1,8}\))? waited for ([\w -]{1,100})(?: \(initially [\w -]{1,160}\))?, elapsedMs=(\d{1,12}(?:\.\d{1,9})?), ticks=\d+, frequency=\d+, request=(-?\d+), detail=(-?\d+), resource=(-?\d+), thread=(\d+)/.exec(error.slice(0,4096));
+  const hit=/\[ForcedWait\] ([a-zA-Z_][\w.+<>/-]{0,159})(?: \([\w. -]{1,96}:\d{1,8}\))? waited for ([\w -]{1,100})(?: \((?:initially [\w -]{1,160}|mixed initial owners; detail is the [A-Za-z_][\w.]{0,95} bit mask)\))?, elapsedMs=(\d{1,12}(?:\.\d{1,9})?), ticks=\d+, frequency=\d+, request=(-?\d+), detail=(-?\d+), resource=(-?\d+), thread=(\d+)/.exec(error.slice(0,4096));
   if(!hit||whole&&(hit[0]!==error||hit.slice(4).some(n=>n.length>21)))return;
+  // Keep only stable fields. The initial owners say nothing about how
+  // long each reader held a resource or when the consumer next ran.
+  const mixed=hit[0].includes(' (mixed initial owners;');
   return {site:hit[1],operation:hit[2],elapsedMs:Number(hit[3]),request:hit[4],detail:hit[5],resource:hit[6],
-    ...(whole?{thread:hit[7]}:{})};
+    ...(mixed?{mixedInitialOwners:true}:{}),...(whole||mixed?{thread:hit[7]}:{})};
 }
 
 const waitKey=/^[A-Za-z0-9_][\w.-]{0,79}$/;

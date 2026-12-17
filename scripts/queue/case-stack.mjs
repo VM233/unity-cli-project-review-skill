@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {validSource} from './repeated-exceptions.mjs';
+import {forcedWait} from './test-evidence.mjs';
 
 function firstStack(text,root,side){
   if(typeof text!=='string'||text.length>65536)return;
@@ -45,9 +46,13 @@ function failedReport(db,id,key,root,{file,start,end}){
   if(logs!=='Logs'||folder!=='Verification'||!/^run-[a-f0-9]{32}$/.test(run)||
      parts.length>8||parts.at(-1)!==key+'.json'||!parts.every(p=>/^[\w.-]+$/.test(p)&&!p.endsWith('.'))||
      path.join(root,relative)!==file||!db.sql('SELECT 1 FROM job_runs WHERE id=? AND run=?').get(id,run))return;
+  return readFailedReport(file,start,end,1048576n);
+}
+
+function readFailedReport(file,start,end,limit){
   if(fs.realpathSync.native(file)!==file)return;
   const s=fs.lstatSync(file,{bigint:true});
-  if(!s.isFile()||s.nlink!==1n||s.size<2n||s.size>1048576n||s.birthtimeMs<BigInt(start)||
+  if(!s.isFile()||s.nlink!==1n||s.size<2n||s.size>limit||s.birthtimeMs<BigInt(start)||
      s.mtimeMs<s.birthtimeMs||s.mtimeMs>BigInt(end))return;
   const fd=fs.openSync(file,'r');
   try{
@@ -73,6 +78,38 @@ function readReport(db,id,key,root,report){
     if(typeof text==='string'&&text.includes('\n'))return text;
   }
   return ''; // A message-only report cannot recover the original exception.
+}
+
+// An explicit post-run lookup for a failed case whose summary may already
+// contain a different exception. Finish the SQLite read before opening a
+// potentially large report. Never infer a case from run directory contents.
+export function caseWaitSource(db,id,binding,roots,masks,args){
+  const [side,folder,key]=args;
+  const safe=s=>typeof s==='string'&&/^[A-Za-z0-9_][\w.-]{0,79}$/.test(s)&&!s.endsWith('.')&&
+    !/^(?:con|nul|prn|aux|com\d|lpt\d)(?:\.|$)/i.test(s);
+  if(args.length!==3||!Object.hasOwn(roots,side)||!safe(folder)||!safe(key))
+    throw Error('Use cases <own failed ticket> --wait-report <role> <run subfolder> <case>.');
+  const row=db.mine(id),entry=db.testEntry(id);
+  const reported=db.sql('SELECT entry,observed FROM test_cases WHERE id=? AND name=? AND passed=0').get(id,key);
+  const runs=db.sql('SELECT run FROM job_runs WHERE id=? LIMIT 2').all(id);
+  const run=runs[0]?.run;
+  if(row.kind!=='script'||row.state!=='failed'||!(row.mask&masks[side])||!row.started||!row.finished||
+     entry?.binding!==binding||!entry.initialEditors?.[side]||!reported||reported.entry!==entry.casePlan?.entry||
+     reported.observed<row.started||reported.observed>row.finished||runs.length!==1||!/^run-[a-f0-9]{32}$/.test(run)||
+     db.sql('SELECT 1 FROM job_runs WHERE run=? AND id<>?').get(run,id))
+    throw Error('Requires one original run and a reported failure on your finished script in this project.');
+  return {seq:row.seq,side,key,file:path.join(roots[side],'Logs','Verification',run,folder,key+'.json'),
+    start:row.started,end:reported.observed};
+}
+
+export function caseWaitReport({seq,side,key,file,start,end}){
+  let wait;
+  try{
+    const report=readFailedReport(file,start,end,8388608n);
+    if(typeof report?.forcedWait==='string')wait=forcedWait(report.forcedWait,true);
+  }catch{/* Retired or changing evidence cannot establish a wait. */}
+  if(!wait)throw Error('No complete wait in a matching failed report. Keep the original result.');
+  return {seq,side,key,source:'failed-case-report',wait};
 }
 
 // A tagged run may identify the stage more precisely than the script.
