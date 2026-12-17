@@ -6,7 +6,7 @@ import {lineChanges} from './queue/verification-inputs.mjs';
 import {fileCommand} from './queue/file-claims.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import {releasedSections,checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
+import {closedSections,releasedSections,checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
 import {publicationCommand} from './queue/publication.mjs';
 
 const side='project',roots={project:'local'},file='Assets/Surface/Example.shader';
@@ -33,6 +33,59 @@ async function fixture(t){
   result.commit=()=>{repo.head='2'.repeat(40);repo.committed=repo.staged;repo.staged=[];};
   return result;
 }
+
+test('a close reason stays with the requester, outside active claims and publication',async t=>{
+  const f=await fixture(t),{db,ask,list}=f;
+  const {id}=await ask(mover,...args);
+  const reason='同一修复已在 #752 处理，等合并验证。';
+  const notes=(who=mover,targets)=>closedSections(db,who,f.now,targets);
+  await assert.rejects(ask('other','close',id,'--reason',reason),/participant/);
+  for(const invalid of [[],[''],['  '],['one','two'],['line\nbreak'],['a\u202eb'],['a'.repeat(121)]])
+    await assert.rejects(ask(existing,'close',id,'--reason',...invalid),/reason/);
+  assert.equal(list(mover)[0].id,id);
+  assert.deepEqual(notes(),[]);
+  const claims=db.sql('SELECT * FROM file_claims').all();
+  const closed=await ask(existing,'close',id,'--reason',reason);
+  assert.equal(closed.closed,true);
+  assert.equal(closed.reason,reason);
+  assert.deepEqual(db.sql('SELECT * FROM file_claims').all(),claims);
+  assert.deepEqual(list(mover),[]);
+  assert.deepEqual(notes(existing),[]);
+  assert.deepEqual(notes('other'),[]);
+  assert.deepEqual(notes(mover,[{side,path:'Other.cs'}]),[]);
+  assert.equal(notes(mover,[{side,path:file}])[0].reason,reason);
+  assert.equal(notes()[0].id,id);
+  assert.equal(notes()[0].closedBy,existing);
+  assert.equal(notes()[0].tag,'move-includes');
+  assert.equal(notes()[0].closedAt,f.now);
+  assert.equal(closedSections(db,mover,f.now,undefined,'other').length,0);
+  await assert.rejects(ask(mover,'review',id),/files closed/);
+  await assert.rejects(ask('other','review',id),/Unknown, closed or expired/);
+  const again=await ask(mover,...args);
+  assert.deepEqual(await ask(mover,'close',again.id),{id:again.id,closed:true});
+  assert.equal(notes().length,1);
+  f.now+=86400000;
+  assert.deepEqual(notes(),[]);
+});
+
+test('closing and saving a note are atomic, bounded and compatible with an older read-only queue',async t=>{
+  const {db,ask,list,now}=await fixture(t);
+  const {id}=await ask(mover,...args);
+  db.db.exec("CREATE TRIGGER denied BEFORE INSERT ON section_closures BEGIN SELECT RAISE(ABORT,'refused'); END");
+  await assert.rejects(ask(existing,'close',id,'--reason','merged'),/refused/);
+  assert.equal(list(mover)[0].id,id);
+  db.db.exec('DROP TRIGGER denied');
+  for(let i=0;i<65;i++){
+    const item=i?await ask(mover,...args):{id};
+    await ask(existing,'close',item.id,'--reason','done '+i);
+  }
+  const notes=closedSections(db,mover,now);
+  assert.equal(notes.length,64);
+  assert.equal(notes[0].reason,'done 64');
+  assert.ok(!notes.some(n=>n.id===id));
+  db.db.exec('DROP TABLE section_closures');
+  assert.deepEqual(closedSections(db,mover,now),[]);
+});
 
 for(const mode of ['pending','changed own line','existing','no owner','overlap','bad syntax','untracked'])
 test('files claim --lines requests independent sections without acquiring the file: '+mode,async t=>{

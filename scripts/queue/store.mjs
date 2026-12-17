@@ -121,6 +121,10 @@ export function createStore(directory,allMask,roots={}){
           id TEXT PRIMARY KEY,side TEXT NOT NULL,name TEXT NOT NULL,requester TEXT NOT NULL,
           expires INTEGER NOT NULL,body TEXT NOT NULL,UNIQUE(side,name,requester)
         );
+        CREATE TABLE IF NOT EXISTS section_closures(
+          id TEXT PRIMARY KEY,requester TEXT NOT NULL,closed_by TEXT NOT NULL,closed_at INTEGER NOT NULL,
+          side TEXT NOT NULL,path TEXT NOT NULL,tag TEXT NOT NULL,reason TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS section_releases(
           section TEXT PRIMARY KEY REFERENCES file_sections(id) ON DELETE CASCADE,
           observed INTEGER NOT NULL,head TEXT NOT NULL,blob TEXT,staged TEXT

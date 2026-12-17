@@ -255,6 +255,17 @@ export function sectionList(db,who,now=Date.now(),targets){
   return sectionViews(db,who,now,rows,targets);
 }
 
+// Optional coordination notes are private to the original requester. Neither
+// a note nor its absence is an approval, a claim or a publication dependency.
+const closureLifetime=86400000;
+export function closedSections(db,who,now,targets,id){
+  if(!table(db,'section_closures'))return [];
+  const rows=db.sql(`SELECT id,closed_by AS closedBy,closed_at AS closedAt,side,path,tag,reason
+    FROM section_closures WHERE requester=? AND closed_at>? AND (? IS NULL OR id=?)
+    ORDER BY rowid DESC LIMIT 64`).all(who,now-closureLifetime,id??null,id??null);
+  return targets?rows.filter(r=>targets.some(f=>f.side===r.side&&key(f.path??f.relative)===key(r.path))):rows;
+}
+
 // Poll only the inbox owner's active files. Approval, expiration and
 // registration identities are still checked against current contacts.
 export function incomingSections(db,who,sides,now){
@@ -751,11 +762,20 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     });
   }
   const [id]=args;
-  if(!['accept','review','close'].includes(action)||args.length!==1)
+  let reason;
+  if(action==='close'&&args.length>1){
+    if(args.length!==3||args[1]!=='--reason'||!args[2].trim()||[...args[2]].length>120||
+       /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(args[2]))
+      throw Error('Use files close <section id> --reason "one short line" (up to 120 characters).');
+    reason=args[2].trim();
+  }else if(!['accept','review','close'].includes(action)||args.length!==1)
     throw Error('Use files accept|review|close <section id>.');
   function lookup(){
     const row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,now());
-    if(!row)throw Error('Unknown, closed or expired section request.');
+    if(!row){
+      if(closedSections(db,who,now(),undefined,id).length)throw Error('Request closed. See files closed '+id+'.');
+      throw Error('Unknown, closed or expired section request.');
+    }
     const item=JSON.parse(row.body);
     const partner=item.owners.some(c=>c.owner===who);
     const permitted=action==='accept'?partner:action==='review'?item.requester===who:partner||item.requester===who;
@@ -763,14 +783,21 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
       throw Error('Only the named participant can perform this step.');
     return item;
   }
+  if(action==='close')return db.transaction(()=>{
+    const item=lookup(),at=now();
+    if(!db.sql('DELETE FROM file_sections WHERE id=? AND expires>?').run(id,at).changes)
+      throw Error('Request expired before closure.');
+    if(!reason)return {id,closed:true};
+    db.sql('INSERT INTO section_closures(id,requester,closed_by,closed_at,side,path,tag,reason) VALUES(?,?,?,?,?,?,?,?)')
+      .run(id,item.requester,who,at,item.side,item.path,item.tag,reason);
+    db.sql(`DELETE FROM section_closures WHERE closed_at<=? OR rowid NOT IN
+      (SELECT rowid FROM section_closures ORDER BY rowid DESC LIMIT 64)`).run(at-closureLifetime);
+    return {id,closed:true,reason};
+  });
   const original=lookup();
   if(action==='review'&&original.state==='accepted'&&original.route==='split'&&
      !contacts(db,original.side,key(original.path),who,now()).length)
     throw Error('No other active file registration. Check files recheck '+id+' for the current Git object before adopting.');
-  if(action==='close'){
-    db.sql('DELETE FROM file_sections WHERE id=?').run(id);
-    return {id,closed:true};
-  }
   const {side,path:file,selection}=original;
   if(directPath(file))return {id,...directEdit(roots,side,file),state:'not-required'};
   const applied=original.anchored&&action==='review'&&!original.existing;

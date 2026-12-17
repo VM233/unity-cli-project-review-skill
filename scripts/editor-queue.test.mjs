@@ -11331,6 +11331,27 @@ test('direct edits skip the database, file approvals and Editor even with a busy
   assert.equal(warnings.filter(w=>w.includes('files impact')).length,5);
 });
 
+test('the files CLI reports a closure only to the original requester and keeps it out of pending',async t=>{
+  const {api,db,projects}=fixture(t,true),log=[];
+  const file='Assets/Surface.cs',side='left',expires=Date.now()+60000;
+  const id='1994adf0-2096-40bb-b86b-d84e65bde164';
+  const item={id,side,path:file,tag:'stance',requester:api.owner,owners:[{owner:'partner'}],state:'pending'};
+  db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(id,side,file.toLowerCase(),api.owner,expires,JSON.stringify(item));
+  const reason='同一问题已有人负责，尚未验证。';
+  await sectionCommand(db,projects,'partner',['close',id,'--reason',reason]);
+  t.mock.method(console,'log',s=>log.push(JSON.parse(s)));
+  const read=async(...args)=>{
+    assert.equal(await api.main(['files',...args],db),0);
+    return log.pop();
+  };
+  assert.deepEqual(await read('pending'),[]);
+  const notes=await read('closed',id);
+  assert.equal(notes[0].reason,reason);
+  assert.deepEqual(await read('closed'),notes);
+  assert.deepEqual((await read()).closedSections,notes);
+  await assert.rejects(read('closed','bad'),/files closed/);
+});
+
 test('inactive document contacts and requests do not interrupt an Editor owner or transfer approval',async t=>{
   const {api,db,runtime}=fixture(t,true),doc='Docs/Census.md',name=doc.toLowerCase();
   const expires=Date.now()+60000,log=[];

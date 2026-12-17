@@ -18,7 +18,7 @@ import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,ret
 import {toolActivity,warnToolActivity,warnToolPlans} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
-import {checkPendingFiles,incomingSections,inspectLines,linePreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
+import {checkPendingFiles,closedSections,incomingSections,inspectLines,linePreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,testProgressSnapshot,testProgressMessage} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
@@ -1836,7 +1836,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'files impact <role> <Tools/file...> (read-only script dependencies before saving, no Git or Editor calls)\n'+
         'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
         'files claim <role> --tag <task> --lines <selection> <file> [--existing] (request a split only, awaits owners)\n'+
-        'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|separate|close <section id> | files recheck <section ids...> | files adopt <accepted id> <preview hash> --verified\n'+
+        'files lines <role> <file> <lines> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|separate <section id> | files close <section id> [--reason "short reason"] | files closed [section id] | files recheck <section ids...> | files adopt <accepted id> <preview hash> --verified\n'+
         'Select replacements 12,20-22 or anchored whole-line edits after:12+2,after:90-3 (insert 2, delete 3).\n'+
         'begin both --migration [--idle-listener <role> Assets/...unity] [--repair-root <role> Assets/<private sources>] [--wait]\n'+
         'handoff park <held migration> --verified (owner only, after settled pass)\n'+
@@ -1894,6 +1894,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const sides=roles.filter(role=>masks[role]&masks[scope]);
       const claimReview=await retainedClaims(store??Queue,roots,owner,sides);
       printCoordination(store??Queue,{owner,scope,claimReview});
+      return 0;
+    }
+    if(action==='files'&&id==='closed'){
+      if(args.length>1||args.length&&!/^[a-f0-9-]{36}$/.test(args[0]))throw Error('Use files closed [section id].');
+      const read=db=>closedSections(db,owner,Date.now(),undefined,args[0]);
+      print(store?read(store):Queue.snapshot(read));
       return 0;
     }
     if(action==='files'&&id==='pending'){
@@ -2107,6 +2113,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(sections.length){
           result.sections=sections;
           result.releasedSections=releasedForMe(db,result.files??result.changed);
+        }
+        if(!id||id==='list'||id==='check'){
+          const closed=closedSections(db,owner,Date.now(),result.files);
+          if(closed.length)result.closedSections=closed;
         }
         result.activeContacts=fileWaits(db,roles,owner,result);
         const affected=result.files??result.changed;
