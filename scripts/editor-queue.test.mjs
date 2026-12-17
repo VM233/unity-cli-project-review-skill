@@ -643,6 +643,206 @@ test('Play notices require a declared action role and an existing failure for op
   assert.equal(db.list().length,0);
 });
 
+test('listener selection requires explicit follow-latest, a paired listener-aware test and a sequence',t=>{
+  const trial={file:'trial.mjs',verify:true,test:true,allowHost:()=>true};
+  const {api}=fixture(t,true,{inspectHost:async()=>true,actions:{
+    trial,local:{...trial,scope:'left'},edit:{...trial,allowHost:()=>false}}});
+  t.mock.method(fs,'realpathSync',file=>file);
+  const id='11111111-2222-3333-4444-555555555555',flag='--accept-listener';
+  const parse=(...args)=>api.services.describe('verify',args);
+  for(const scope of ['auto','left']){
+    const selected=parse(scope,'--follow-latest',id,flag,'42','trial','sample');
+    assert.equal(selected.acceptListener,42);
+    assert.deepEqual(selected.args,['sample']);
+  }
+  for(const arg of ['0','-1','#2','1.0','00','1e2','1234567890123456'])
+    assert.throws(()=>parse('left','--follow-latest',id,flag,arg,'trial'),/sequence/);
+  for(const args of [['left',flag,'42','trial'],['both','--follow-latest',id,'--require-all',flag,'42','trial'],
+    ['both','--follow-latest',id,flag,'42','trial'],['left','--follow-latest',id,flag,'42','local'],
+    ['left','--follow-latest',id,flag,'42','edit']])assert.throws(()=>parse(...args));
+});
+
+for(const mode of ['explicit','auto','during wait','after restore','unchanged policy','no proof','unverified peer',
+  'protected','metadata','third revision','old revision','different scene','different pid','origin','edit','busy',
+  'assembly','entry assembly','entry origin','entry manual','cancelled','parked','invalid selection','binding',
+  'history','missing late proof','old worker'])
+test('nominated listener migration keeps FIFO, two-sided protection and one exact build: '+mode,async t=>{
+  const files=new Map(),{api,db,id,other,run,spec,right,runtime,projects,calls}=listenerFixture(t,undefined,files);
+  const writer='another',next=db.create({...spec,token,version:null,who:writer}),seq=db.read(next).seq;
+  const original=stamp(),revision=stamp('a','c'),newer=stamp('a','d');
+  const guard={mask:1,versions:{left:original,right:original},files:['left','right'].map(side=>
+    ({side,path:'Assets/Retired.cs',hash:null,meta:null}))};
+  const early=!['during wait','after restore','unchanged policy','invalid selection','missing late proof'].includes(mode);
+  const request={...followSpec,latest:id,...(mode==='auto'?{autoListener:true}:{}),...(early?{acceptListener:seq}:{})};
+  let child,position,drift=false;
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  const choose=()=>api.main(['accept-listener',child,String(seq)],db);
+  const compiled=async(mask,record)=>{
+    assert.equal(mask,3);
+    assert.equal(right.playing,false);
+    for(const side of ['left','right']){
+      const incomplete=mode==='unverified peer'&&side==='left';
+      record(null,{side,phase:'succeeded',timing:{...(!incomplete?{verifiedAt:50}:{}),exitToResultMs:1}});
+    }
+    return {code:0,output:'paired'};
+  };
+  runtime.compile=compiled;
+  runtime.assemblies=(mask,parts)=>{
+    if(mask===3&&parts?.size){
+      if(mode==='entry assembly')drift=true;
+      parts.values().next().value.assemblies=(drift?'f':'c').repeat(64);
+    }
+    return (drift?'f':'c').repeat(64);
+  };
+  const pause=runtime.pause;
+  runtime.pause=async()=>{
+    if(db.read(id).state!=='held')return pause();
+    const create=options=>follow(db,{...request,guard,finishWith:id,...options});
+    if(mode==='invalid selection'){
+      for(const bad of [{acceptListener:seq,guard:{...guard,files:[guard.files[0]]}},
+        {acceptListener:seq,guard:{...guard,files:[guard.files[0],{...guard.files[1],hashOnly:true}]}},
+        {acceptListener:seq,allowHost:false},{acceptListener:seq,build:3},{acceptListener:db.read(other).seq},
+        {acceptListener:seq+1},{acceptListener:db.read(id).seq}]){
+        assert.throws(()=>create(bad),/protected source|paired migration/);
+        assert.equal(db.read(id).state,'held');
+      }
+    }
+    child=create();
+    position=db.read(child).seq;
+    const after=api.info(db,db.read(child)).after;
+    assert.equal(after.listenerDependency.version,early?'migration':'exact');
+    if(early)assert.equal(after.listenerDependency.migrationSeq,seq);
+    else assert.match(after.warning,/accept-listener/);
+  };
+  await run();
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.equal(db.blocker(db.read(next)).id,other);
+  assert.equal(db.blocker(db.read(child)).id,early?next:other);
+  db.cancel(other,'other');
+  assert.equal(db.blocker(db.read(child)).id,next);
+  if(mode==='invalid selection'){
+    assert.throws(()=>db.acceptListener(child,seq,writer),/another conversation/);
+    await assert.rejects(api.main(['accept-listener',child,String(seq),'extra'],db),/Use accept-listener/);
+    await choose();
+    await assert.rejects(choose(),/already selected/);
+    return;
+  }
+  if(mode==='parked'){
+    db.register(next,token);
+    assert.ok(db.claim(next,token));
+    assert.ok(db.park(next,token,'external Play'));
+    db.register(child,token);
+    assert.equal(db.claim(child,token),false);
+    const free=db.create({kind:'compile',mask:1,who:'independent',token,version:null});
+    db.register(free,token);
+    assert.equal(db.claim(free,token),true);
+    assert.equal(db.blocker(db.read(child)).id,free);
+    return;
+  }
+  if(mode==='during wait')await choose();
+  if(mode==='cancelled')db.cancel(next,writer);
+  else{
+    if(mode==='different pid')right.pid++;
+    if(mode==='different scene')right.scene='Assets/Another.unity';
+    const second={...spec,listener:{...spec.listener,scene:right.scene}};
+    if(['old worker','missing late proof'].includes(mode))db.captureListener=()=>{};
+    // Stand in for the other worker's process-local identity only while it
+    // runs the migration. All enrollment and admission use distinct owners.
+    db.sql('UPDATE jobs SET owner=? WHERE id=?').run(api.owner,next);
+    await api.work(db,next,token,second,{...runtime,
+      revision:item=>item.kind==='migration'?null:revision,
+      assemblies:()=>{if(mode==='no proof')throw Error('unreadable DLL');return 'c'.repeat(64);},
+      pause:async()=>{
+        if(db.read(next).state==='ready')db.take(next);
+        else if(db.read(next).state==='held')db.requestMigration(next,'final');
+        else assert.fail('Unexpected second wait: '+db.read(next).reason);
+      },
+      listenerClient:()=>({
+        async automation(name,{action}){
+          assert.equal(db.read(next).requested,'native');
+          assert.equal(db.read(child).state,'queued');
+          assert.equal(db.verification(child).listener.choice?.confirmed??false,false);
+          calls.push(action);
+          return {polling:{command:'read',arguments:{action}}};
+        },
+        async poll({arguments:{action}}){
+          right.playing=right.idleHost=action==='play';
+          return {status:'succeeded'};
+        },
+        close(){}
+      })
+    });
+    db.sql('UPDATE jobs SET owner=? WHERE id=?').run(writer,next);
+    assert.equal(db.read(next).state,'succeeded',db.read(next).reason);
+  }
+  if(mode==='after restore')await choose();
+  if(mode==='missing late proof'){
+    await assert.rejects(choose(),/Original verification unchanged/);
+    assert.equal(db.verification(child).listener.choice,undefined);
+  }
+  if(mode==='history'){
+    for(let i=0;i<70;i++)db.cancel(db.create({kind:'compile',mask:1,token,version:null}));
+    assert.throws(()=>db.read(other),/expired/);
+    assert.equal(db.listener(id).stage,'restored');
+    assert.equal(db.listener(next).stage,'restored');
+    assert.equal(db.verification(child).listener.choice.confirmed,true);
+  }
+  if(output.length)assert.equal(output[0].seq,position);
+  assert.equal(db.read(child).seq,position);
+  assert.deepEqual(db.verification(child,true).guard,guard);
+  assert.equal(db.verification(child).versions.right,original);
+  if(mode==='protected'||mode==='metadata')files.set(path.join(projects.right,'Assets','Retired.cs'+(mode==='metadata'?'.meta':'')),'new');
+  if(mode==='origin')db.sql('DELETE FROM listener_origins').run();
+  if(mode==='binding')db.sql("UPDATE listener_builds SET binding='another pair'").run();
+  if(mode==='edit')right.playing=right.idleHost=false;
+  if(mode==='busy')right.idleHost=false;
+  if(mode==='assembly')drift=true;
+  const builds=[];
+  let tests=0,inspections=0;
+  await api.work(db,child,token,request,{...runtime,
+    inspectEditors:(...args)=>{inspections++;return runtime.inspectEditors(...args);},
+    pause:async()=>{
+      assert.equal(mode,'busy');
+      assert.equal(db.read(child).state,'waiting');
+      assert.equal(db.window(child),undefined);
+      db.cancel(child);
+    },
+    revision:job=>job.kind!=='compile'?original:job.mask===1?newer:
+      mode==='third revision'?newer:mode==='old revision'?original:revision,
+    manualRequested:()=>mode!=='entry manual',
+    compile:async mask=>{
+      builds.push(mask);
+      assert.equal(right.playing,true);
+      assert.equal(mask,1);
+      assert.throws(()=>db.acceptListener(child,seq),/queued/);
+      if(mode==='entry origin')db.sql('DELETE FROM listener_origins').run();
+      return {code:0,output:'peer'};
+    },
+    execute:async task=>{
+      tests++;
+      assert.equal(task.build,1);
+      return {code:0};
+    }
+  });
+  const ok=['explicit','auto','during wait','after restore','history'].includes(mode),row=db.read(child);
+  if(['cancelled','no proof','old worker','unverified peer','binding','different scene','different pid'].includes(mode))
+    assert.equal(inspections,0);
+  assert.equal(row.state,ok?'succeeded':mode==='busy'?'cancelled':'stale',row.reason);
+  assert.deepEqual(builds,ok||mode.startsWith('entry ')?[1]:[]);
+  assert.equal(tests,Number(ok));
+  assert.deepEqual(calls,mode==='cancelled'?['stop','play']:['stop','play','stop','play']);
+  if(mode==='unchanged policy')assert.match(row.reason,/right inputs changed since finish/);
+  if(ok){
+    const {after}=api.info(db,row);
+    assert.equal(after.listenerDependency.assemblyProof,true);
+    assert.equal(after.listenerDependency.migrationSeq,seq);
+    assert.equal(after.adoptedEditors,'left');
+    assert.equal(after.exactEditors,'right');
+    assert.equal(after.latestEditors,'left');
+  }
+});
+
 for(const mode of ['reuse','exact','no listener','idle again','missing proof','old worker','replaced','scene','origin',
   'external play','source drift','DLL drift','during compile','during paired read','lost listener DLL','caller changed','failure','wrong mask'])
 test('finish auto verifies the actual restored listener and never recompiles a playing Editor: '+mode,async t=>{

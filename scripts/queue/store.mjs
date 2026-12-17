@@ -53,6 +53,7 @@ export function createStore(directory,allMask,roots={}){
       this.db=new DatabaseSync(file,{timeout:5000,readOnly});
       this.queries=new Map();
       this.hasPatchLinks=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='patch_dependencies'").get();
+      this.hasListenerChoices=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_choices'").get();
       if(readOnly)return;
       this.db.exec(`
         PRAGMA busy_timeout=5000;
@@ -184,6 +185,14 @@ export function createStore(directory,allMask,roots={}){
         CREATE TABLE IF NOT EXISTS verification_reuse(
           id TEXT PRIMARY KEY REFERENCES verification_listeners(id) ON DELETE CASCADE,
           assemblies TEXT
+        );
+        CREATE TABLE IF NOT EXISTS listener_choices(
+          id TEXT PRIMARY KEY REFERENCES verification_listeners(id) ON DELETE CASCADE,
+          migration TEXT NOT NULL,seq INTEGER NOT NULL,binding TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS listener_builds(
+          id TEXT PRIMARY KEY REFERENCES listener_handoffs(id) ON DELETE CASCADE,
+          binding TEXT NOT NULL,version TEXT NOT NULL,assemblies TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS verification_changes(
           id TEXT NOT NULL REFERENCES verification_links(id) ON DELETE CASCADE,
@@ -455,6 +464,10 @@ export function createStore(directory,allMask,roots={}){
           const proof=this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_reuse'").get()&&
             this.sql('SELECT assemblies FROM verification_reuse WHERE id=?').get(id);
           if(proof)link.listener.reuse=proof;
+          if(this.hasListenerChoices){
+            const choice=this.listenerChoice(id,link,includeGuard);
+            if(choice)link.listener.choice=choice;
+          }
         }
       }
       return link;
@@ -527,21 +540,72 @@ export function createStore(directory,allMask,roots={}){
       if(host.stage!=='stopped'||!Object.hasOwn(roots,host.side))throw Error('auto needs a settled borrowed listener.');
       return 3&~(1<<Object.keys(roots).indexOf(host.side));
     }
+    // One owner-approved exception to the listener's exact finish. The peer
+    // still compiles under its original manifest. Do not infer a new target
+    // from queue order, an Editor PID, or the most recent successful job.
+    acceptListener(id,seq,who=owner){
+      if(!this.db.isTransaction)return this.transaction(()=>this.acceptListener(id,seq,who));
+      const row=this.mine(id,who),link=this.verification(id,true),host=link?.listener;
+      if(!['queued','waiting'].includes(row.state)||row.started||row.requested||this.window(id)||this.preparation(id)?.began)
+        throw Error('Choose a listener only while your verification is queued, before preparation or admission.');
+      if(host?.choice)throw Error('Listener migration already selected for this verification.');
+      const roles=Object.keys(roots);
+      if(row.mask!==3||link?.mask!==3||!host?.allowHost||!roles.includes(host.side)||
+         host.build!==(3&~(1<<roles.indexOf(host.side)))||link.allowed!==host.build||link.guard?.mask!==link.allowed||
+         !roles.every(side=>link.guard.versions[side]&&link.guard.files.some(f=>f.side===side&&!f.hashOnly)))
+        throw Error('Use --follow-latest with a protected source on both Editors and compile only the peer of the borrowed listener.');
+      if(!Number.isSafeInteger(seq)||seq<=link.seq||seq>=row.seq||
+         !link.writers?.some(w=>w.seq===seq&&w.mask===3&&w.kind==='migration'))
+        throw Error('Select a paired migration listed between the original finish and this verification.');
+      const target=this.sql("SELECT id,state FROM jobs WHERE seq=? AND kind='migration' AND mask=3").get(seq);
+      if(!target||this.exclusiveListener(target.id)||terminal(target.state)&&target.state!=='succeeded')
+        throw Error('Migration #'+seq+' is not an eligible paired migration.');
+      this.sql('INSERT INTO listener_choices VALUES(?,?,?,?)').run(id,target.id,seq,Queue.projectBinding);
+      if(target.state==='succeeded'&&!this.listenerChoice(id,link).confirmed)
+        throw Error('No matching verified listener build from migration #'+seq+'. Original verification unchanged.');
+    }
+    listenerChoice(id,link,details=false){
+      const selected=this.sql(`SELECT l.migration AS id,l.seq,j.state,
+        CASE WHEN j.state='succeeded' AND j.code=0 AND j.finished IS NOT NULL AND j.kind='migration' AND j.mask=3
+          AND original.stage='restored' AND h.stage='restored' AND original.side=h.side AND h.side=?
+          AND h.editor_pid=original.editor_pid AND h.scene=original.scene AND l.binding=b.binding AND b.binding=?
+          THEN 1 ELSE 0 END AS confirmed,h.editor_pid AS pid,h.scene,b.version,b.assemblies
+        FROM listener_choices l LEFT JOIN jobs j ON j.id=l.migration AND j.seq=l.seq
+        LEFT JOIN listener_handoffs original ON original.id=?
+        LEFT JOIN listener_handoffs h ON h.id=j.id LEFT JOIN listener_builds b ON b.id=j.id
+        WHERE l.id=?`).get(link.listener.side,Queue.projectBinding,link.id,id);
+      if(!selected)return;
+      const {seq,state,confirmed,pid,scene,version,assemblies}=selected;
+      return {id:selected.id,seq,state,confirmed:!!confirmed,...(details&&confirmed?{pid,scene,version,assemblies}:{})};
+    }
     // Record only a verified final compile. Never hold a transaction while
     // hashing DLLs, and never make restoring Play depend on the optional proof.
     captureListener(parent,read){
-      const target=this.sql(`SELECT r.id,l.side FROM verification_reuse r JOIN verification_listeners l USING(id)
-        JOIN verification_links v USING(id) JOIN jobs j USING(id) WHERE v.parent=? AND j.state='queued'
-        AND v.versions IS NULL`).get(parent);
-      if(!target)return;
-      const c=this.compilers(parent,false).find(c=>c.side===target.side);
-      if(c?.phase!=='succeeded'||c.editorCheck!=='verified'||c.pid||!c.finishedAt)return;
+      const host=this.listener(parent);
+      if(host?.stage!=='stopped')return;
+      const automatic=this.sql(`SELECT 1 FROM verification_reuse r JOIN verification_links v USING(id)
+        JOIN jobs j USING(id) WHERE v.parent=? AND j.state='queued' AND v.versions IS NULL`).get(parent);
+      // A queued owner can still select this build after restoration. Only
+      // scan the listener if a protected successor exists in this interval.
+      const eligible=!this.exclusiveListener(parent)&&this.sql(`SELECT 1 FROM verification_links v
+        JOIN verification_listeners l USING(id) JOIN verification_policies p USING(id) JOIN jobs j USING(id)
+        JOIN jobs m ON m.id=? WHERE v.seq<m.seq AND m.seq<j.seq AND j.finished IS NULL AND v.mask=3
+        AND p.allowed=l.build AND l.build IN (1,2) AND l.allow_host=1 AND l.side=?
+        AND NOT EXISTS(SELECT 1 FROM listener_choices c WHERE c.id=j.id AND c.migration<>m.id)
+        AND (SELECT count(*) FROM json_each(p.guard,'$.versions'))=2`).get(parent,host.side);
+      if(!automatic&&!eligible)return;
+      const compilers=this.compilers(parent,false);
+      const verified=side=>compilers.some(c=>c.side===side&&c.phase==='succeeded'&&c.editorCheck==='verified'&&!c.pid&&c.finishedAt);
+      const paired=eligible&&Object.keys(roots).every(verified);
+      if(!paired&&(!automatic||!verified(host.side)))return;
       let hash;
-      try{hash=read(target.side);}catch{return;}
-      if(typeof hash==='string'&&/^[a-f0-9]{64}$/.test(hash))
-        this.sql('UPDATE verification_reuse SET assemblies=? WHERE id=? AND assemblies IS NULL').run(hash,target.id);
+      try{hash=read(host.side);}catch{return;}
+      if(typeof hash!=='string'||!/^[a-f0-9]{64}$/.test(hash))return;
+      if(automatic)this.sql(`UPDATE verification_reuse SET assemblies=? WHERE assemblies IS NULL
+        AND id IN (SELECT id FROM verification_links WHERE parent=? AND versions IS NULL)`).run(hash,parent);
+      if(paired)return {side:host.side,assemblies:hash};
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,latest,guard,finishWith,expectedFinish,afterPatch,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,requireAll,trackPreparation=false,preparingFor,exclusiveListener=false,replaceEdit}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -658,6 +722,7 @@ export function createStore(directory,allMask,roots={}){
           if(writers.length||guard)this.sql('INSERT INTO verification_policies(id,writers,guard,allowed,files) VALUES(?,?,?,?,?)')
             .run(id,JSON.stringify(writers),guard?JSON.stringify(guard):null,guard?.mask??0,guard?.files.length??0);
         }
+        if(acceptListener!==undefined)this.acceptListener(id,acceptListener,who);
         if(kind==='write'){
           this.sql('UPDATE jobs SET started=? WHERE id=?').run(now,id);
           startHold(this,id,now);
@@ -775,9 +840,10 @@ export function createStore(directory,allMask,roots={}){
       // A blocked multi-Editor request must not reserve the unused side.
       // Inspect at most the active set, never history or result payloads.
       const active=this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.owner,j.reason,w.id AS sealed
-        ${this.hasPatchLinks?',d.parent AS required':''}
+        ${this.hasPatchLinks?',d.parent AS required':''}${this.hasListenerChoices?',l.migration AS selected':''}
         FROM jobs j LEFT JOIN refresh_windows w ON w.id=j.id
         ${this.hasPatchLinks?'LEFT JOIN patch_dependencies d ON d.id=j.id':''}
+        ${this.hasListenerChoices?'LEFT JOIN listener_choices l ON l.id=j.id':''}
         WHERE j.finished IS NULL AND j.requested IS NOT 'entry-review' ORDER BY j.seq`).all();
       const occupied=active.filter(p=>p.kind!=='write'&&!['queued','waiting'].includes(p.state));
       const busy=mask=>occupied.find(p=>p.mask&mask);
@@ -786,9 +852,11 @@ export function createStore(directory,allMask,roots={}){
       if(owner)return owner;
       // A paired test behind a parked single-role patch reserves neither
       // Editor until publication. Other eligible work keeps its FIFO order.
-      const required=p=>p?.required&&active.find(j=>j.id===p.required);
-      const patch=required(active.find(j=>j.id===row.id));
-      if(patch)return patch;
+      // A nominated earlier migration may itself be parked for external
+      // Play. Neither it nor its dependent can reserve the free peer.
+      const required=p=>(p?.required||p?.selected)&&active.find(j=>j.id===(p.required||p.selected));
+      const prerequisite=required(active.find(j=>j.id===row.id));
+      if(prerequisite)return prerequisite;
       if(row.state==='waiting'&&this.window(row.id)&&writing(row.mask))return writing(row.mask);
       return active.find(p=>p.seq<row.seq&&p.kind!=='write'&&(p.mask&row.mask)&&
         (p.state==='queued'||p.state==='waiting'&&p.sealed&&!writing(p.mask))&&!busy(p.mask)&&!required(p));
@@ -1313,7 +1381,9 @@ export function createStore(directory,allMask,roots={}){
     trimHistory(){
       // Retain a single bounded receipt while a dependent is still visible.
       this.sql(`DELETE FROM jobs WHERE seq IN (SELECT seq FROM jobs WHERE finished IS NOT NULL
-        ORDER BY finished DESC,seq DESC LIMIT -1 OFFSET ?) AND id NOT IN (SELECT parent FROM patch_dependencies)`)
+        ORDER BY finished DESC,seq DESC LIMIT -1 OFFSET ?) AND id NOT IN (SELECT parent FROM patch_dependencies)
+        AND id NOT IN (SELECT migration FROM listener_choices UNION SELECT v.parent FROM verification_links v
+          JOIN listener_choices l USING(id))`)
         .run(history);
     }
     // An unresolved child must remain queued for its parent's settlement,
@@ -1382,7 +1452,7 @@ export function createStore(directory,allMask,roots={}){
       const row=this.sql('SELECT stage,issues FROM test_prerequisites WHERE id=?').get(id);
       if(row)return {stage:row.stage,issues:JSON.parse(row.issues)};
     }
-    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,published,publication,protectedReport,prerequisites,entryChange,inputChanges,reviewOwner,reviewCheck}={},from=['running','finishing']){
+    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,reviewOwner,reviewCheck}={},from=['running','finishing']){
       if(!terminal(state)&&state!=='review')throw Error('Invalid outcome.');
       const commit=()=>{
         const current=this.read(id);
@@ -1410,6 +1480,16 @@ export function createStore(directory,allMask,roots={}){
         if(current.state==='review')endReviewWait(this,id);
         if(state==='review')this.sql('INSERT OR REPLACE INTO review_events(id,entered) VALUES(?,?)').run(id,Date.now());
         if(current.kind==='edit'||current.kind==='compile')this.closeInvitations(id);
+        // Publish the proof atomically with success, never for a checkpoint,
+        // a failed startup, a review resolution, or a partially restored pair.
+        if(listenerBuild&&state==='succeeded'&&code===0&&current.kind==='migration'&&current.mask===3&&
+           current.state==='running'&&!current.requested&&!current.child&&
+           Object.keys(roots).every(side=>/^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(compiled?.[side]))){
+          const {side,assemblies}=listenerBuild;
+          this.sql(`INSERT INTO listener_builds SELECT h.id,?,?,? FROM listener_handoffs h
+            JOIN listener_origins o ON o.id=h.id AND o.side=h.side AND o.editor_pid=h.editor_pid AND o.scene=h.scene
+            WHERE h.id=? AND h.side=? AND h.stage='restored'`).run(Queue.projectBinding,compiled[side],assemblies,id,side);
+        }
         if(current.kind==='migration'||current.kind==='edit')this.settleVerification(id,state,code===0&&compiled);
         this.trimHistory();
         return true;

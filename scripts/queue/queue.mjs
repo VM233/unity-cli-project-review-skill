@@ -157,7 +157,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       'Only protected, recompiled scopes may adopt newer inputs.':
       'Changed bound inputs will invalidate this exact verification. Its policy is fixed. '+
       'For a future batch use finish <id> compile --submit-verify <scope> --follow-latest <test> with a protected manifest.'):undefined;
-    const host=link.listener,side=host?.side;
+    const host=link.listener,side=host?.side,choice=host?.choice;
     const conflict=host&&(link.mask&masks[side])&&(!host.allowHost||host.build&masks[side]);
     const peer=conflict&&host.allowHost&&roles.find(r=>r!==side&&link.mask&masks[r]);
     const listenerConflict=conflict?{side,reason:host.build&masks[side]?'compile':'edit-mode'}:undefined;
@@ -167,11 +167,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         ' If its compiled inputs are already correct, a new verify '+peer+' request can reuse a verified idle listener. '+
         'That keeps '+side+' exact and cannot follow newer inputs there. For a future paired finish, consider --submit-verify auto.':''):undefined;
     const listenerDependency=host&&host.allowHost&&(link.mask&masks[side])&&!(host.build&masks[side])?
-      {side,mode:host.reuse?'auto':'explicit',version:'exact',compileWhenPlaying:scopeName(host.build),
-        ...(host.reuse?{assemblyProof:link.versions?!!host.reuse.assemblies:null}:{})}:undefined;
+      {side,mode:host.reuse?'auto':'explicit',version:choice?'migration':'exact',compileWhenPlaying:scopeName(host.build),
+        ...(choice?{migrationSeq:choice.seq,migrationState:choice.state,
+          assemblyProof:terminal(choice.state)?choice.confirmed:null}:
+          host.reuse?{assemblyProof:link.versions?!!host.reuse.assemblies:null}:{})}:undefined;
     const exactListener=listenerDependency&&exact===masks[side];
-    const caution=exactListener&&restricted.length?'Earlier writers '+restricted.map(n=>'#'+n).join(', ')+
-      ' may invalidate the exact '+side+' listener inputs.':undefined;
+    const candidates=exactListener&&partial&&link.writers?.filter(w=>w.kind==='migration'&&w.mask===3&&w.seq>link.seq);
+    const caution=choice?'Requires the verified '+side+' listener restored by migration #'+choice.seq+'.':
+      exactListener&&restricted.length?'Earlier writers '+restricted.map(n=>'#'+n).join(', ')+
+      ' may invalidate the exact '+side+' listener inputs.'+(candidates?.length?
+        ' With protected sources on both sides, choose one restoring migration before admission using accept-listener <own verification id> <seq>.':''):undefined;
     const warning=[listenerWarning,note,caution,partial&&!exactListener?'Exact only on '+scopeName(exact)+'. Changes there invalidate this verification'+
       (restricted.length?' (possible writers '+restricted.map(n=>'#'+n).join(', ')+')':'')+
       '. To follow all Editors, request the full compile scope, protect sources on each and use --require-all before the test.':null]
@@ -559,12 +564,28 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             db.complete(id,'stale',{reason:'Missing compiled inputs for verification of #'+link.seq+'.'},['checking']);
             return;
           }
+          const choice=link?.listener?.choice;
+          if(spec.acceptListener&&spec.acceptListener!==choice?.seq){
+            db.complete(id,'stale',{reason:'Missing or changed listener selection. Test not started.'},['checking']);
+            return;
+          }
+          if(choice){
+            const host=link.listener;
+            if(!choice.confirmed||!spec.latest||!spec.allowHost||!host.allowHost||spec.mask!==3||link.mask!==3||
+               !masks[host.side]||host.build!==(3&~masks[host.side])||link.allowed!==host.build||
+               (!spec.autoListener&&spec.build!==host.build)||!roles.every(role=>link.guard.versions[role])){
+              db.complete(id,'stale',{reason:'Missing verified paired compile and matching listener restoration from migration #'+
+                choice.seq+'. Test not started.'},['checking']);
+              return;
+            }
+            spec={...spec,build:host.build};
+          }
           before=(await runtime.inspectEditors(job.mask,undefined,confirmedOffer?{before:confirmedOffer}:undefined)).map(s=>{
             const listenerOrigin=db.listenerOrigin(s);
             return listenerOrigin?{...s,listenerOrigin}:s;
           });
           reusing=undefined;
-          if(spec.autoListener){
+          if(!choice&&spec.autoListener){
             const host=link?.listener,mask=masks[host?.side],current=before.find(s=>s.side===host?.side);
             if(!link||link.mask!==3||host&&(!host.reuse||!host.allowHost||!mask||host.build!==(3&~mask)||link.allowed&mask)){
               db.complete(id,'stale',{reason:'Missing automatic listener dependency. Test not started.'},['checking']);
@@ -590,6 +611,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             return;
           }
           if(!reason){
+            if(choice){
+              const host=link.listener,current=before.find(s=>s.side===host.side);
+              if(!current?.playing||current.idleHost!==true||current.dirty!==false||current.listenerOrigin?.id!==choice.id||
+                 current.pid!==choice.pid||current.scene!==choice.scene){
+                db.complete(id,'stale',{reason:'Cannot confirm the idle '+host.side+' listener restored by migration #'+
+                  choice.seq+'. Test not started.'},['checking']);
+                return;
+              }
+              reusing={...host,reuse:choice};
+            }
             if(spec.kind==='probe')break;
             if(!db.window(id)&&!db.seal(id,token))return;
             const writer=db.writer(job.mask);
@@ -666,6 +697,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               return;
             }
             const actual=admission?.perRoot.get(roots[role])?.version??compileStamp(role,true);
+            // A nomination replaces only this side's required compile stamp.
+            // It never widens the manifest, preparation or compilation mask.
+            if(reusing?.choice&&role===reusing.side){
+              if(actual===reusing.choice.version)continue;
+              db.complete(id,'stale',{prerequisites,reason:role+' inputs changed since migration #'+
+                reusing.choice.seq+'. Test not started.'},['checking']);
+              return;
+            }
             if(actual===link.versions[role])continue;
             if(!(link.allowed&spec.build&mask)||!link.guard?.versions[role]){
               db.complete(id,'stale',{prerequisites,reason:role+' inputs changed since finish #'+link.seq+'. Test not started.'},['checking']);
@@ -675,7 +714,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
         }
         if(!sameAssembly()){
-          db.complete(id,'stale',{reason:reusing.side+' listener assemblies changed since finish #'+link.seq+
+          db.complete(id,'stale',{reason:reusing.side+' listener assemblies changed since finish #'+(reusing.choice?.seq??link.seq)+
             '. Test not started.'},['checking']);
           return;
         }
@@ -1009,11 +1048,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
           const output=redact(result.output);
           if(final&&result.code===0){
+            let listenerBuild;
             if(handoff){
-              db.captureListener(id,side=>runtime.assemblies(masks[side]));
+              listenerBuild=db.captureListener(id,side=>runtime.assemblies(masks[side]));
               await handoff.finish();
             }
-            db.complete(id,'succeeded',{code:0,output,compiled:written});
+            db.complete(id,'succeeded',{code:0,output,compiled:written,listenerBuild});
             return;
           }
           db.resumeMigration(id,token,{code:result.code,output,reason:request.requested==='checkpoint'?
@@ -1067,6 +1107,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(reusing){
               const live=atEntry.find(s=>s.side===reusing.side),prior=before.find(s=>s.side===reusing.side);
               if(!live?.playing||live.idleHost!==true||live.pid!==prior.pid||live.scene!==prior.scene||live.dirty!==false||
+                 reusing.choice&&db.listenerOrigin(live)?.id!==reusing.choice.id||
                  !states?.some(s=>s.side===reusing.side&&s.manual===true)){
                 db.complete(id,'stale',{code:1,reason:'Restored listener changed before the test. Test not started.'});
                 return;
@@ -1627,6 +1668,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'run|submit verify <scope> --follow-latest <finish id> [--require-all] <test> (JSON array on stdin: side/path with optional sha256 and reviewLines, or absent. Extra hashOnly assets require sha256 or absent)\n'+
         'finish <held id> compile --submit-verify <scope> [--follow-latest [--require-all]] <test> (returns verification ticket immediately, manifest on stdin for --follow-latest)\n'+
         'finish <held id> compile --submit-verify auto [--follow-latest] <paired test> (reuse only the verified restored listener with exact inputs)\n'+
+        'With --follow-latest and protected sources on both Editors, add --accept-listener <migration seq> before the test to bind the listener to one intervening paired migration.\n'+
+        'accept-listener <own queued verification id> <migration seq> (same choice in place before admission, no change to order or protected files)\n'+
         'plan [verify <scope>] <test action> [args...] (offline, includes registered scripts, no ticket)\n'+
         'publish status | scan|begin [scope] [--module <path>] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
         '  check/verify options: [--core <role> | --pin <commit> [--consumer <role> <path> | --no-consumer <role>]...] [--separate <section id>]... [--reviewed-shared]\n'+
@@ -1680,7 +1723,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(spec.retryCases&&!retry?.keys)throw Error('Missing original case ticket.');
       const risk=spec.playMask&&(store?query(store):Queue.snapshot(query));
       print({kind:spec.kind,editors:scopeName(spec.mask),play:scopeName(spec.playMask),playRisks:risk?.length?risk:undefined,
-        caseRetry:retry,afterPatch:spec.afterPatch,unlessRepeat:spec.unlessRepeat,compile:spec.autoListener?'auto':scopeName(spec.build)??'idle selected Editors',
+        caseRetry:retry,afterPatch:spec.afterPatch,acceptListener:spec.acceptListener,unlessRepeat:spec.unlessRepeat,
+        compile:spec.autoListener?'auto':scopeName(spec.build)??'idle selected Editors',
         ...(spec.autoListener?{requiresPairedFinish:true}:{}),
         listenerCandidates:roles.filter(role=>inspectHost&&spec.allowHost&&(masks[role]&spec.mask&~(spec.autoListener?0:spec.build??0))),
         releasable:spec.release,watch:spec.watch});
@@ -1950,6 +1994,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       if(action==='link-cases'){
         print(linkCases(db,id,args,binding,masks));
+        return 0;
+      }
+      if(action==='accept-listener'){
+        if(!id||args.length!==1||!/^[1-9]\d{0,14}$/.test(args[0])||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+          throw Error('Use accept-listener <own queued verification id> <migration seq> outside an Editor job.');
+        db.acceptListener(id,Number(args[0]));
+        print(info(db,db.mine(id)));
         return 0;
       }
       if(action==='review-entry'){

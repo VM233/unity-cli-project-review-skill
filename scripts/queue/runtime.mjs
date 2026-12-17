@@ -98,6 +98,12 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       }
       const requireAll=!!latest&&tail[0]==='--require-all';
       if(requireAll)tail.shift();
+      let acceptListener;
+      if(latest&&!requireAll&&tail[0]==='--accept-listener'){
+        if(!/^[1-9]\d{0,14}$/.test(tail[1]??''))throw Error('Use --accept-listener <earlier migration sequence>.');
+        acceptListener=Number(tail[1]);
+        tail.splice(0,2);
+      }
       const [operation,...args]=tail;
       const autoListener=scope==='auto'&&!Object.hasOwn(masks,scope);
       if((!autoListener&&!Object.hasOwn(masks,scope))||!(operation==='script'||Object.hasOwn(actions,operation)&&actions[operation].verify))
@@ -113,10 +119,12 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(afterFinish&&(!task.test||autoListener))throw Error('--after requires a registered test and an explicit compile scope.');
       if(autoListener&&(!inspectHost||task.mask!==3||!task.test||!task.allowHost||requireAll))
         throw Error('auto requires a registered paired test supporting idle listeners. Use both for --require-all.');
+      if(acceptListener&&(!inspectHost||task.mask!==3||!task.allowHost||masks[scope]===3))
+        throw Error('--accept-listener requires a paired test supporting idle listeners and a peer or auto build.');
       if(requireAll&&(task.mask&~masks[scope]))
         throw Error('--require-all needs an explicit compile scope covering the full test. No test submitted.');
       return {...task,build:autoListener?3:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{}),
-        ...(autoListener?{autoListener:true}:{}),...(unlessRepeat?{unlessRepeat}:{}),...(retryCases?{retryCases}:{}),
+        ...(acceptListener?{acceptListener}:{}),...(autoListener?{autoListener:true}:{}),...(unlessRepeat?{unlessRepeat}:{}),...(retryCases?{retryCases}:{}),
         ...(afterPatch?{afterPatch}:{}),...(afterFinish?{afterFinish}:{}),...(queueExact?{queueExact}:{}),...(requireAll?{requireAll}:{})};
     }
     if(['compile','edit','migration','probe','write','patch'].includes(kind)){
