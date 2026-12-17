@@ -74,8 +74,11 @@ export function timingView(timing,live,now=Date.now()){
       view.pendingPipeline={lastMarker:'stop-without-observed-restart',
         observedMs:end-(progress.observedAt??seen.stoppedAt),calls:pending.calls,statusMs:pending.totalMs};
     }
-    if(seen?.refreshAt!=null&&seen.probeMsAtRefresh!=null)
+    if(seen?.refreshAt!=null&&seen.probeMsAtRefresh!=null){
       view.recovery.afterRefreshProbeMs=Math.max(0,probeMs-seen.probeMsAtRefresh);
+      if(seen.unavailableMs>0&&seen.unavailableMs<=view.recovery.afterRefreshProbeMs)
+        view.recovery.afterRefreshUnavailableMs=seen.unavailableMs;
+    }
   }
   return view;
 }
@@ -138,6 +141,7 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     reloadProgress?.loadPendingPauses?'load-pending-pauses='+reloadProgress.loadPendingPauses:'',
     reloadProgress?.discardedProbeMs?'discarded-probe='+seconds(reloadProgress.discardedProbeMs):'',
     recovery?.afterRefreshProbeMs!=null?'probe-after-refresh>='+seconds(Math.floor(recovery.afterRefreshProbeMs/100)*100):'',
+    recovery?.afterRefreshUnavailableMs?'unavailable-after-refresh>='+seconds(Math.floor(recovery.afterRefreshUnavailableMs/100)*100):'',
     reloadTimeline?'refresh-to-verified='+seconds(reloadTimeline.refreshToVerifiedMs):'',
     reloadTimeline?.afterRefresh?'refresh-to-status='+seconds(reloadTimeline.afterRefresh.toReachableMs):'',
     worker?.recovery?'queue-cpu='+worker.recovery.cpuMs+'ms rss-peak='+worker.recovery.peakRssMiB+'MiB':'',
@@ -381,7 +385,7 @@ function watchReload(root,starts,now,originalAlive,observe){
   // A listener can reopen in InitializeOnLoad, well before Unity finishes
   // restoring objects. Normally probe on restart. A critical-memory
   // reservation may cover that first probe, never an in-flight response.
-  let retryAt,loadPendingPauses=0,missAtBoundary=false;
+  let retryAt,loadPendingPauses=0;
   function response(outcome,unavailable,ms){
     if(done)return;
     if(!restarted){
@@ -413,7 +417,7 @@ function watchReload(root,starts,now,originalAlive,observe){
     if(reason)observe({discardedReads:++discarded,before:next,lastBarrier:reason});
     return reason;
   }
-  return {response,poll:guard,reloadDeadline,expectDomain,missAtBoundary:()=>missAtBoundary};
+  return {response,poll:guard,reloadDeadline,expectDomain};
   function resume(reason){
     if(reason==='reloaded'||reason==='server_start')restarted=true;
     done=true;
@@ -451,10 +455,9 @@ function watchReload(root,starts,now,originalAlive,observe){
       let sample=cache.get(start.name);
       if(!sample||sample.offset!==tail.offset||sample.hash!==tail.hash){
         let announced=false,began=false,stage=-1,started=false,ended;
-        let copied=false,built=false,builds=0,profiles=0;
-        const delta=readLogDelta(root,start,(line,_offset,_raw,complete)=>{
+        let copied=false,built=false,builds=0;
+        const delta=readLogDelta(root,start,line=>{
           line=line.trimEnd();
-          if(started&&complete&&/^Domain Reload Profiling:\s*\d+ms$/.test(line))profiles++;
           if(buildUntil!=null&&!announced&&!began){
             if(/^\[\s*\d+\/\d+\s+\d+(?:\.\d+)?s\] CopyFiles Library[\\/]ScriptAssemblies[\\/][^\\/]+\.dll$/.test(line))
               copied=true;
@@ -487,27 +490,14 @@ function watchReload(root,starts,now,originalAlive,observe){
           }
         },512*1024);
         if(delta.state!=='clear'||delta.end!==tail.offset)return resume('incomplete');
-        sample={name:start.name,offset:tail.offset,hash:tail.hash,stage,ended,started,announced,built,profiles};
+        sample={name:start.name,offset:tail.offset,hash:tail.hash,stage,ended,started,announced,built};
         cache.set(start.name,sample);
       }
       if(sample.ended&&(!milestone||sample.ended!=='reloaded')){
         // Keep only the observed boundary of this exact stop/restart.
         // It cannot prove readiness or move the polling deadline.
-        if(sample.ended==='reloaded'&&restarted&&activeLog===sample.name&&sample.started){
-          // An unanswered discovery can span the final domain reset.
-          // Only the very first scan following that structured miss
-          // qualifies. A pause for finalization consumes the miss below.
-          if(miss==='STATUS_ALL_UNREACHABLE'&&buildUntil!=null&&sample.profiles===1&&!tail.partial&&!active){
-            try{
-              missAtBoundary=originalAlive()&&starts.every(s=>{
-                if(s===start)return true;
-                const other=startEvidence(root,s.side,undefined,s.name);
-                return s.missing?!!other.missing:other.identity===s.identity&&other.offset===s.offset&&other.hash===s.hash;
-              });
-            }catch{missAtBoundary=false;}
-          }
+        if(sample.ended==='reloaded'&&restarted&&activeLog===sample.name&&sample.started)
           observe({reloadedAt:now()});
-        }
         return resume(sample.ended);
       }
       if(sample.stage<0&&!sample.announced&&!sample.built)continue;
@@ -706,7 +696,19 @@ function sampleReload(root,logs,originalAlive,timing,now){
     invalid=true;
     delete timing.reloadSamples;
   }
-  return (step,at)=>{
+  // A negative reply can straddle refresh. Count only the observed
+  // suffix of that request, never the portion before refresh or a
+  // subsequent successful probe. Keep the same log validity rules.
+  sample.unavailable=ms=>{
+    if(invalid||timing.step!=='status'||timing.reloadSamples?.refreshAt==null)return;
+    const tail=Math.min(ms,now()-seen.refreshAt);
+    if(!(tail>0))return;
+    seen.unavailableMs=(seen.unavailableMs??0)+tail;
+    seen.unavailableCalls=(seen.unavailableCalls??0)+1;
+    timing.reloadSamples={...seen};
+  };
+  return sample;
+  function sample(step,at){
     if(invalid||!probeSteps.includes(step))return;
     try{
       for(const source of sources){
@@ -749,7 +751,7 @@ function sampleReload(root,logs,originalAlive,timing,now){
         timing.reloadSamples={...seen};
       }
     }catch{discard();}
-  };
+  }
 }
 
 // The Node coordinator can serve both Editors at once. Its CPU and
@@ -998,17 +1000,13 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
       sampleProgress=sampleReload(root,logs,originalAlive,timing,now);
     },
     observedReload:()=>timing.reloadProgress?.reloadedAt!=null,
-    renewAtBoundary(ms){
-      if(timing.shellRenewal||!reload.missAtBoundary())return false;
-      timing.shellRenewal={retiredAt:now(),trigger:'STATUS_ALL_UNREACHABLE',triggerMs:ms,atBoundary:true};
-      return true;
-    },
     editorResult(outcome,ms){
       if(outcome==='idle')timing.idleAt=now();
       sampleDuration(timing.editorStateResults??={},outcome,ms);
     },
     statusResult(outcome,ms,fresh,rechecking,unavailable,renew){
       if(outcome==='reachable')timing.reachableAt=now();
+      if(unavailable)sampleProgress?.unavailable(ms);
       sampleMemory();
       if(renew)timing.shellRenewal={retiredAt:now(),trigger:outcome,triggerMs:ms};
       else if(fresh&&timing.shellRenewal&&!timing.shellRenewal.outcome)

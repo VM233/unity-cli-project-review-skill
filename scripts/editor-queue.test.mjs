@@ -3821,9 +3821,10 @@ for(const mode of ['baseline','progress','previous failure','late progress','sil
   });
 }
 
-// An inactive discovery shell can fail again after the very request that
-// straddled finalization. Use identical simulated reply costs on both paths.
-for(const mode of ['crossed','no profile','mixed','partial','rotated','other log','busy','new PID','counter','still offline']){
+// A fresh process also missed the first status after a real reload. One
+// failure across the transition does not implicate the original shell.
+for(const mode of ['crossed','no profile','mixed','partial','rotated','other log','busy','new PID','counter','still offline',
+  'refresh overlap','pending after','lost after','mixed after']){
   test('discovery across the final domain report: '+mode,async t=>{
     const {api,db,create,runtime,root}=fixture(t),id=create('compile'),next=create('compile','other');
     assert.ok(db.register(next,token));
@@ -3831,7 +3832,7 @@ for(const mode of ['crossed','no profile','mixed','partial','rotated','other log
     const {now,tick,timers}=memoryClock(t,0),editor={...ready,pid:process.pid};
     const move=ms=>tick(740,ms);
     const shells=[],retired=new Set(),close=UnityCliClient.prototype.close;
-    const early=['crossed','new PID','counter','still offline'].includes(mode);
+    const overlap=['refresh overlap','pending after','lost after','mixed after'].includes(mode);
     let reads=0,commands=0,compiles=0;
     t.mock.method(process,'cpuUsage',()=>({user:now()*2,system:now()}));
     t.mock.method(process.memoryUsage,'rss',()=>64*MiB);
@@ -3873,7 +3874,7 @@ for(const mode of ['crossed','no profile','mixed','partial','rotated','other log
         assert.equal(now(),86159+3000);
         log.append('- Finished resetting the current domain, in 46.444 seconds\n');
         if(mode!=='no profile')log.append('Domain Reload Profiling: 76069ms\n');
-        log.append('Asset Pipeline Refresh (id=1): Total: 78.889 seconds - Initiated by ForceDomainReload\n');
+        if(!overlap)log.append('Asset Pipeline Refresh (id=1): Total: 78.889 seconds - Initiated by ForceDomainReload\n');
         if(mode==='partial')log.append('incomplete');
         if(mode==='rotated')log.rotate();
         if(mode==='other log')other.append('activity\n');
@@ -3881,13 +3882,20 @@ for(const mode of ['crossed','no profile','mixed','partial','rotated','other log
         fail(mode==='busy'?'STATUS_PIPELINE_LOAD_PENDING':'STATUS_ALL_UNREACHABLE',mode==='mixed');
       }
       if(shells.length===2){
-        assert.equal(retired.has(shells[0]),early);
-        assert.equal(this!==shells[0],early);
+        assert.equal(retired.has(shells[0]),false);
+        assert.equal(this,shells[0]);
+        if(overlap){
+          log.append('Asset Pipeline Refresh (id=1): Total: 53.107 seconds - Initiated by ForceDomainReload\n');
+          move(1024);
+          move(8255);
+          fail(mode==='pending after'?'STATUS_PIPELINE_LOAD_PENDING':'STATUS_ALL_UNREACHABLE',mode==='mixed after');
+        }
         if(mode==='still offline'||mode==='no profile'){
           move(9305);
           fail('STATUS_ALL_UNREACHABLE');
         }
       }
+      if(mode==='lost after')log.rotate();
       move(5981);
       const pid=mode==='new PID'?editor.pid+1:editor.pid;
       return {envelope:{data:{instances:[{role:'main',projectPath:root,state:'ready',pid}]}}};
@@ -3908,20 +3916,26 @@ for(const mode of ['crossed','no profile','mixed','partial','rotated','other log
     assert.equal(commands,mode==='new PID'?0:1);
     assert.equal(reads,commands+1);
     assert.equal(timers.size,0);
-    assert.equal(!!timing.shellRenewal?.atBoundary,early);
     assert.equal(retired.size,new Set(shells).size);
-    if(mode==='still offline'){
+    if(mode==='still offline'||mode==='no profile'||mode==='refresh overlap'||mode==='lost after'){
       assert.equal(shells.length,3);
-      assert.equal(shells[1],shells[2]);
-      assert.equal(timing.shellRenewal.outcome,'STATUS_ALL_UNREACHABLE');
-    }
+      assert.notEqual(shells[1],shells[2]);
+      assert.equal(timing.shellRenewal.outcome,'reachable');
+      assert.equal(timing.shellRenewal.ms,5981);
+    }else assert.equal(timing.shellRenewal,undefined);
+    if(mode==='still offline')assert.equal(timing.recovery.afterRefreshUnavailableMs,9305);
+    else if(mode==='refresh overlap'||mode==='pending after'){
+      assert.equal(timing.exitToVerifiedMs,31023+9279);
+      assert.equal(timing.reloadSamples.unavailableCalls,1);
+      assert.equal(timing.recovery.afterRefreshUnavailableMs,8255);
+      assert.equal(timing.reloadTimeline.afterRefresh.toReachableMs,8255+5981);
+      assert.match(compilerDurations(timing),/unavailable-after-refresh>=8\.2s/);
+    }else assert.equal(timing.recovery.afterRefreshUnavailableMs,undefined);
     if(mode==='new PID'||mode==='counter')assert.equal(timing.reloadTimeline,undefined);
     if(mode==='no profile')assert.equal(timing.exitToVerifiedMs,31023+9305);
     if(mode==='crossed'){
       assert.equal(shells.length,2);
-      assert.equal(timing.shellRenewal.triggerMs,11045);
-      assert.equal(timing.shellRenewal.outcome,'reachable');
-      assert.equal(timing.shellRenewal.ms,5981);
+      assert.equal(timing.statusBreakdown.shellStarts,1);
       assert.equal(timing.cliMs,86159);
       assert.equal(timing.exitToVerifiedMs,31023);
       assert.equal(timing.engine.domainReloadMs,76069);
@@ -3932,7 +3946,7 @@ for(const mode of ['crossed','no profile','mixed','partial','rotated','other log
       assert.equal(timing.worker.recovery.cpuMs,93);
       assert.equal(timing.worker.recovery.peakRssMiB,64);
       assert.match(compilerDurations(timing),/refresh-to-verified=17\.0s refresh-to-status=6\.0s/);
-      assert.match(compilerDurations(timing),/shell-renewed-at-reload/);
+      assert.doesNotMatch(compilerDurations(timing),/shell-renewed-at-reload|unavailable-after-refresh/);
     }
   });
 }

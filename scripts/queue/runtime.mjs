@@ -306,22 +306,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   // A single polling loop owns one official NDJSON shell per Editor. Only
   // status runs there. Each request still discovers and validates the main
   // instance. Dynamic commands keep their separate one-shot envelopes.
-  function statusSession({statusResult,pipelineStopped,observedReload,renewAtBoundary,editorResult}={},now=clockMs){
-    let client,root,unreachableBeforeReload;
+  function statusSession({statusResult,pipelineStopped,observedReload,editorResult}={},now=clockMs){
+    let client,root,unreachableBeforeReload=false;
     function close(){client?.close();client=undefined;}
     async function read(project,expectedPid){
       if(root&&root!==project)throw Error('Cannot share a status session between Editors.');
       root=project;
-      const started=now(),afterReload=observedReload?.()===true;
-      // The previous request has settled. Use the next scheduled read
-      // for a fresh discovery when it straddled the witnessed handover.
-      // Neither the negative reply nor the log can authorize an Editor.
-      if(afterReload&&client&&validPid(expectedPid)&&unreachableBeforeReload?.pid===expectedPid&&
-         renewAtBoundary?.(unreachableBeforeReload.ms)){
-        close();
-        unreachableBeforeReload=undefined;
-      }
-      const fresh=!client;
+      const started=now(),fresh=!client,afterReload=observedReload?.()===true;
       client??=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
       let outcome='error',rechecking=false,unavailable=false;
       try{
@@ -353,11 +344,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         // sides of a witnessed domain boundary. Retire only this idle shell.
         // The next normal poll must still resolve the same project and PID.
         const unreachable=unavailable&&outcome==='STATUS_ALL_UNREACHABLE';
-        const renew=afterReload&&!fresh&&!!unreachableBeforeReload&&unreachable&&validPid(expectedPid);
-        const ms=now()-started;
-        unreachableBeforeReload=!afterReload&&unreachable?{pid:expectedPid,ms}:undefined;
+        const renew=afterReload&&!fresh&&unreachableBeforeReload&&unreachable&&validPid(expectedPid);
+        unreachableBeforeReload=!afterReload&&unreachable;
         if(renew)close();
-        statusResult?.(outcome,ms,fresh,rechecking,unavailable,renew);
+        statusResult?.(outcome,now()-started,fresh,rechecking,unavailable,renew);
       }
     }
     // Keep main-thread state reads separate from instance discovery. A
@@ -976,7 +966,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         return observed;
       }:undefined;
       const pause=onCompiled?.(side,{record:trace.inspect,domain,statusResult:trace.statusResult,recheck:trace.recheck,watchMemory:trace.watchMemory,
-        observedReload:trace.observedReload,renewAtBoundary:trace.renewAtBoundary,editorResult:trace.editorResult,
+        observedReload:trace.observedReload,editorResult:trace.editorResult,
         upToDate:passed&&validPid(expectedPid)&&data.status==='up_to_date'&&data.compilationFailed!==true,
         confirmedEditor:passed&&validPid(expectedPid)&&confirmedEditor?.pid===expectedPid&&
           confirmedEditor.side===side&&confirmedEditor.playing===false?confirmedEditor:undefined,
