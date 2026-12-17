@@ -8693,6 +8693,100 @@ test('Burst job evidence stays inside the owning ticket and project: '+mode,asyn
 const projectStack=root=>'InvalidOperationException: Deliver.Receiver uses unsafe Pointers which is not allowed. Private detail\r\n'+
   '  at Demo.Render.OnUpdate (string input) [0x00139] in '+path.join(root,'Assets/Drop.cs')+':93 \r\n\r\n';
 
+for(const mode of ['matched','no opt in','other method','earlier case','queued','wrong job','Play','rotate','truncated',
+    'external cancel','lost response','late success','draining','failed retirement','stale proof','different scope'])
+test('cancel after IL only on a current dependent job with original cleanup proof: '+mode,async t=>{
+  const {api,db,runtime,options,create,log,projects}=pairedPlay(t);
+  t.mock.timers.enable({apis:['setInterval']});
+  t.mock.method(fs,'lstatSync',()=>({isDirectory:()=>true,isSymbolicLink:()=>false,isFile:()=>true}));
+  const id=create(),client=createUnityCliClient({projectPath:projects.left,executablePath:'test',
+    commandMode:'oneshot',spawnProcess:assert.fail});
+  t.after(()=>client.close());
+  const identity={jobId:'original',jobType:'case'},jobAccessToken='private';
+  const polling={command:'vm_job_status',arguments:{job_id:identity.jobId,job_type:identity.jobType,
+    job_access_token:jobAccessToken,agent_id:'cli'}};
+  const commands=[],expected=['matched','lost response','late success','draining','failed retirement'].includes(mode);
+  let snapshot,done=false,failure;
+  t.mock.method(client,'command',async(name,args)=>{
+    if(name==='vm_job_status'){
+      assert.deepEqual(args,polling.arguments);
+      return {...identity,...snapshot};
+    }
+    assert.equal(name,'vm_automation_call');
+    if(args.command==='vm_auto_jobs_cancel'){
+      commands.push(JSON.parse(args.arguments_json));
+      if(mode==='lost response')throw Error('Disconnected');
+      return {ok:true,result:{}};
+    }
+    return {ok:true,result:{...identity,jobAccessToken},polling};
+  });
+  runtime.execute=async(_spec,_id,_token,_child,budget)=>{
+    const old=process.env.UNITY_QUEUE_TEST_INPUTS;
+    try{
+      const guard={mask:3,...budget.guard};
+      api.testBoundary(JSON.stringify(guard),db,id,token);
+      if(mode==='stale proof')guard.burst=guard.burst.map(item=>({...item,ticket:'another'}));
+      if(mode==='different scope')guard.mask=1;
+      process.env.UNITY_QUEUE_TEST_INPUTS=JSON.stringify(guard);
+      if(mode==='earlier case')log.append(invalidWorkerIL);
+      const op=api.nativeJob(async settled=>{
+        if(mode!=='no opt in')settled.cancelOnInvalidIL({right:'Example.Sim.Clock:'+(mode==='other method'?'Stop':'Produce')});
+        const p=(await client.automation(mode==='Play'?'vm_auto_editor_play_mode':'vm_pt_verify',mode==='Play'?{action:'exit'}:{runAsJob:true})).polling;
+        if(mode!=='earlier case')log.append(invalidWorkerIL);
+        t.mock.timers.tick(1000);
+        assert.ok(api.info(db,db.read(id)).fatalExceptions);
+        if(mode==='rotate')log.rotate();
+        if(mode==='truncated')log.truncate();
+        snapshot={status:mode==='queued'?'queued':'running',cancellationRequested:mode==='external cancel'};
+        if(mode==='wrong job')snapshot.jobId='another';
+        await client.poll(p);
+        await client.poll(p);
+        assert.equal(db.read(id).requested,'native');
+        if(mode==='draining'){
+          snapshot={status:'canceled',cleanupStatus:'running'};
+          await client.poll(p);
+          assert.equal(db.read(id).requested,'native');
+        }
+        snapshot={status:expected&&mode!=='late success'?'canceled':'succeeded',
+          cleanupStatus:mode==='failed retirement'?'failed':'succeeded'};
+        await client.poll(p);
+      },db,id,token);
+      if(mode==='wrong job')await assert.rejects(op,{code:'native_job_mismatch'});
+      else if(mode==='failed retirement')await assert.rejects(op,{code:'native_cleanup_unconfirmed'});
+      else if(expected)await assert.rejects(op,e=>e.code==='native_job_terminal'&&
+        e.message.includes('confirmed '+snapshot.status)&&e.message.includes('Example.Sim.Clock:Produce'));
+      else await op;
+      assert.deepEqual(commands,expected?[{...identity,jobAccessToken,expectedProjectPath:projects.left}]:[]);
+      assert.equal(db.read(id).requested,['wrong job','failed retirement'].includes(mode)?'native':null);
+      done=true;
+      return {code:1};
+    }catch(error){failure=error;throw error;}
+    finally{
+      if(old===undefined)delete process.env.UNITY_QUEUE_TEST_INPUTS;
+      else process.env.UNITY_QUEUE_TEST_INPUTS=old;
+    }
+  };
+  await api.work(db,id,token,options,runtime);
+  if(failure)throw failure;
+  assert.ok(done,db.read(id).reason);
+  assert.equal(db.read(id).state,['wrong job','failed retirement'].includes(mode)?'review':'failed');
+});
+
+test('worker IL survives review after a short script exits before the first timer sample',async t=>{
+  const {api,db,runtime,options,create,log}=pairedPlay(t);
+  const id=create();
+  runtime.execute=async()=>{
+    log.append(invalidWorkerIL);
+    runtime.inspectEditors=async()=>{throw Error('Cannot confirm original host.');};
+    return {code:1};
+  };
+  await api.work(db,id,token,options,runtime);
+  const detail=api.info(db,db.read(id));
+  assert.equal(detail.state,'review');
+  assert.equal(detail.fatalExceptions[0].method,'Example.Sim.Clock:Produce');
+  assert.equal(detail.repeatedExceptions,undefined);
+});
+
 function pairedPlay(t){
   const {api,db,runtime,projects}=fixture(t,true);
   const options={kind:'script',mask:3,test:true,allowHost:true,playMask:1,
@@ -8773,6 +8867,72 @@ test('failed case pairs the first listener stack only within this owned boundary
     assert.equal(messages.at(-1).listenerExceptions[0].key,'network');
   }
 });
+
+const invalidWorkerIL='InvalidProgramException: Invalid IL code in Example.Sim.Clock:Produce (): IL_0038: call      0x0a000311\r\n\r\n'+
+  '  at System.Threading.ThreadHelper.ThreadStart_Context (System.Object state) [0x00014] in <'+'b'.repeat(32)+'>:0 \r\n'+
+  '  at System.Threading.ExecutionContext.Run (System.Threading.ExecutionContext ctx) [0x0002b] in <'+'b'.repeat(32)+'>:0 \r\n'+
+  '  at System.Threading.ThreadHelper.ThreadStart () [0x00008] in <'+'b'.repeat(32)+'>:0 \r\n'+
+  'UnityEngine.Debug:LogException(Exception)\r\n'+
+  'UnityEngine.<>c:<RegisterUECatcher>b__0_0(Object, UnhandledExceptionEventArgs) (at C:\\unity\\UnhandledExceptionHandler.bindings.cs:48)\r\n';
+
+for(const mode of ['fatal','ambiguous','truncated','handled','different stack','earlier','escaped','wrong header','reset']){
+  test('only a complete unhandled worker IL failure ends a case batch: '+mode,async t=>{
+    const {api,db,runtime,options,create,log,projects}=pairedPlay(t);
+    const first=create(),next=create(),source='Assets/Runtime/Clock.cs';
+    const detected=['fatal','ambiguous'].includes(mode);
+    const revise=runtime.revision;
+    runtime.revision=(spec,shared)=>{
+      shared?.sourceNames?.set(projects.right,new Map([['clock.cs',mode==='ambiguous'?null:source]]));
+      return revise(spec,shared);
+    };
+    if(mode==='earlier')log.append(invalidWorkerIL);
+    let done=false;
+    runtime.execute=async(_spec,_id,_token,_child,budget)=>{
+      const guard=JSON.stringify(budget.guard);
+      api.testBoundary(guard,db,first,token);
+      api.reportCase('earlier',true,{},db,first,token);
+      api.testBoundary(guard,db,first,token);
+      if(mode!=='earlier'){
+        const text=mode==='handled'?invalidWorkerIL.replace('RegisterUECatcher','OtherHandler'):
+          mode==='different stack'?invalidWorkerIL.replace('ThreadHelper.ThreadStart (','Example.ThreadStart ('):
+          mode==='escaped'?'log: '+invalidWorkerIL:mode==='wrong header'?invalidWorkerIL.replace('IL_0038','bad'):
+          mode==='reset'?invalidWorkerIL.replace('\r\n\r\n','\r\nBegin MonoManager ReloadAssembly\r\n'):invalidWorkerIL;
+        log.append(text.slice(0,-1));
+        if(mode!=='truncated')log.append('\n');
+      }
+      api.reportCase('entry',!detected,{},db,first,token);
+      if(detected)assert.throws(()=>api.testBoundary(guard,db,first,token),e=>
+        e.code==='fatal_editor_exception'&&/Example.Sim.Clock:Produce IL_0038/.test(e.message));
+      else api.testBoundary(guard,db,first,token);
+      done=true;
+      return {code:0};
+    };
+    await api.work(db,first,token,options,runtime);
+    const row=db.read(first),detail=api.info(db,row);
+    assert.ok(done,row.reason);
+    assert.equal(detail.caseResults[0].passed,true);
+    assert.equal(!!detail.fatalExceptions,detected);
+    if(!detected)return;
+    assert.equal(row.state,'failed');
+    assert.match(row.reason,/unhandled InvalidProgramException/);
+    const [incident]=detail.fatalExceptions;
+    assert.equal(incident.count,1);
+    assert.equal(incident.path,mode==='ambiguous'?undefined:source);
+    assert.equal(incident.line,undefined);
+    assert.equal(detail.caseResults[1].listenerException.fatal,'invalid-il');
+    const [risk]=api.info(db,db.read(next)).playRisks;
+    assert.equal(risk.signal,'unhandled-il');
+    assert.equal(risk.role,'listener');
+    assert.equal(risk.ilOffset,'IL_0038');
+    assert.doesNotMatch(JSON.stringify(risk),/UnhandledExceptionHandler|0x0a|ThreadStart|sha256/);
+    let dispatched=false;
+    runtime.execute=async()=>{dispatched=true;return {code:0};};
+    await api.work(db,next,token,{...options,unlessRepeat:row.seq},runtime);
+    assert.equal(dispatched,false);
+    assert.equal(db.read(next).state,'stale');
+    assert.match(db.read(next).reason,/Example.Sim.Clock:Produce IL_0038/);
+  });
+}
 
 for(const mode of ['recent','same','other load','other suffix','absent peer','different field','other line','unrelated error',
   'no case','case passed','stale','review','expired','new writer','no listener','foreign binding','unknown signature',

@@ -184,17 +184,20 @@ export function watchExceptions(db,id,logs,masks,sourceNames){
       entry.next=now+5000;
     }
   }
-  const timer=setInterval(()=>{try{sample(false);}catch{/* Final read remains authoritative. */}},1000);
+  function observe(){try{sample(false);}catch{/* Final read remains authoritative. */}}
+  const timer=setInterval(observe,1000);
   timer.unref();
-  return {stop:()=>{returnedAt=Date.now();clearInterval(timer);},finish:()=>sample(true)};
+  // Expose failures on short runs even if restoration later needs review.
+  return {stop:()=>{returnedAt=Date.now();clearInterval(timer);observe();},finish:()=>sample(true)};
 }
 
 // A digest identifies an exact stack, including older receipts. Expose
 // fixed identifiers only. Never reread another owner's log for a warning.
 function exceptionDetail(report){
-  const {exception,line,count,method,jobField,sha256,burst,generatedPath,generatedLine}=report;
+  const {exception,line,count,method,jobField,sha256,burst,generatedPath,generatedLine,fatal,ilOffset}=report;
   const fingerprint=sha256?createHash('sha256').update(sha256).digest('hex').slice(0,20):undefined;
-  return {exception,line,count,method,jobField,fingerprint,burst,generatedPath,generatedLine};
+  return {exception,line,count,method,jobField,fingerprint,burst,generatedPath,generatedLine,
+    ...(fatal==='invalid-il'?{fatal,ilOffset}:{})};
 }
 
 function contacts(db,side,path,now){
@@ -243,7 +246,7 @@ export function caseListener(roots,masks){
       const [{root,cursor}]=selected;
       let first;
       exceptionReader(root,cursor,found=>{first=found;},true)(512*1024);
-      if(!first||!validSource(first.path))return;
+      if(!first||!validSource(first.path)&&first.fatal!=='invalid-il')return;
       const seenIn=db.sql(`SELECT j.seq FROM test_exceptions e JOIN jobs j USING(id)
         WHERE e.side=? AND j.state='failed' AND j.finished>? AND j.finished<=(SELECT started FROM jobs WHERE id=?)
           AND json_extract(e.summary,'$.sha256')=? ORDER BY j.seq DESC LIMIT 10`)
@@ -357,7 +360,8 @@ export function playRisks(db,roles,masks,mask,id,context,now=Date.now(),listener
       if(previous){previous.seenIn.push(row.seq);continue;}
       const claims=contacts(db,side,report.path,now);
       risks.set(key,{side,seq:row.seq,seenIn:[row.seq],state:row.state,match:context?'same-load':'recent',
-        loadId:loadId(row.signature),...exceptionDetail(report),path:report.path,claims,...(listener?{role:'listener'}:{})});
+        loadId:loadId(row.signature),...exceptionDetail(report),path:report.path,claims,
+        ...(report.fatal==='invalid-il'?{signal:'unhandled-il'}:{}),...(listener?{role:'listener'}:{})});
     }
   }
   if(risks.size)return [...risks.values()];
@@ -465,8 +469,9 @@ export function testNotices(db,sides,who,now=Date.now()){
   for(const row of db.sql('SELECT j.seq,j.owner,j.state,e.summary FROM test_exceptions e JOIN jobs j USING(id) '+
     "WHERE (j.finished IS NULL OR j.finished>?) AND j.state<>'stale' ORDER BY j.seq DESC").all(since)){
     const report=JSON.parse(row.summary);
+    if(report.fatal&&!validSource(report.path))continue;
     const previous=output.length;
-    publish(row,[{side:report.side,path:report.path}],{kind:'exception',...exceptionDetail(report)});
+    publish(row,[{side:report.side,path:report.path}],{kind:report.fatal?'fatal-exception':'exception',...exceptionDetail(report)});
     if(output.length===previous||!report.sha256||!['failed','running'].includes(row.state))continue;
     const key=report.side+'/'+report.sha256;
     if(!repeated.has(key))repeated.set(key,[]);

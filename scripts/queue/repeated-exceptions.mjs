@@ -19,6 +19,32 @@ function jobField(text){
   return /^(?:System\.)?InvalidOperationException: ([A-Za-z_]\w{0,63}(?:\.[A-Za-z_]\w{0,63}){1,3}) uses unsafe Pointers which is not allowed\.(?: |$)/.exec(text)?.[1];
 }
 
+// Mono can fail before it creates a managed frame for the user method.
+// Require the CLR worker entry and Unity's unhandled-exception catcher,
+// never a copied IL message, a handled exception or a partial log line.
+function invalidIL(text){
+  const match=/^(?:System\.)?InvalidProgramException: Invalid IL code in ([A-Za-z_][\w.+]{0,239}):([A-Za-z_]\w{0,119}) \([^()\r\n]{0,512}\): (IL_[a-fA-F0-9]{4,8}): [a-z][\w.]{0,47}(?:\s.*)?$/.exec(text);
+  if(match)return {method:match[1]+':'+match[2],ilOffset:match[3],stage:0};
+}
+function unhandledWorker(il,text){
+  if(!text&&il.stage===0){il.stage=1;return;}
+  if(il.stage<=1&&/^at System\.Threading\.ThreadHelper\.ThreadStart_Context \(System\.Object \w+\) \[0x[\da-f]+\] in <[\da-f]{32}>:0$/i.test(text)){
+    il.stage=2;
+    return;
+  }
+  if(il.stage===2){
+    if(/^at System\.Threading\.ExecutionContext\.Run(?:Internal)? \(.*\) \[0x[\da-f]+\] in <[\da-f]{32}>:0$/i.test(text))return;
+    if(/^at System\.Threading\.ThreadHelper\.ThreadStart \(\) \[0x[\da-f]+\] in <[\da-f]{32}>:0$/i.test(text)){
+      il.stage=3;
+      return;
+    }
+  }else if(il.stage===3){
+    if(/^UnityEngine\.(?:StackTraceUtility|DebugLogHandler|Logger|Debug):\w+\(/.test(text))return;
+    if(/^UnityEngine\.<>c:<RegisterUECatcher>b__\d+_\d+\(Object, UnhandledExceptionEventArgs\) \(at .+[\\/]UnhandledExceptionHandler\.bindings\.cs:\d+\)$/.test(text))return true;
+  }
+  return false;
+}
+
 // Native Burst exceptions have a separate marker and native PCs. Never
 // use the address as identity, or a package cache as the source contact.
 const burstMarker='This Exception was thrown from a job compiled with Burst, which has limited exception support.';
@@ -39,6 +65,11 @@ function burstFrame(text,project){
 // Correlate a generated JobEntity only when both the enclosing type in
 // the method and a unique source name in this root's admission scan agree.
 export function sourceHint(report,index){
+  if(report.fatal==='invalid-il'&&index){
+    const name=report.method.split(/[:+]/)[0].split('.').at(-1);
+    const candidate=index.get((name+'.cs').toLowerCase());
+    return validSource(candidate)?{...report,path:candidate}:report;
+  }
   if(!report.generatedLine||!index)return report;
   const name=report.path.split('/').at(-1).split('__JobEntity_')[0];
   const type=report.method.split(/[.+]/).slice(0,-1);
@@ -58,12 +89,26 @@ export function exceptionReader(root,start,onFirst,hashFirst=false){
     const exception=/^([A-Za-z_][\w.]{0,124}Exception):(?:\s|$)/.exec(text);
     if(exception){
       if(current)prior=null;
-      current=at>=(start.observedAt??start.offset)?{exception:exception[1],header:sha(text),offset:at,jobField:jobField(text)}:null;
+      current=at>=(start.observedAt??start.offset)?{exception:exception[1],header:sha(text),offset:at,jobField:jobField(text),il:invalidIL(text)}:null;
       return;
     }
     if(text==='Begin MonoManager ReloadAssembly'){current=prior=null;return;}
     if(!current)return;
     if(end-current.offset>maxStack){current=prior=null;return;}
+    if(current.il){
+      const result=unhandledWorker(current.il,text);
+      if(result===undefined)return;
+      if(result){
+        const {exception,offset,il:{method,ilOffset}}=current;
+        const report={side,exception,method,ilOffset,fatal:'invalid-il',count:1,sha256:sha(bytes(fd,offset,end-offset))};
+        finding??={...report,file:name,identity,offset,end,lastOffset:offset};
+        if(!first&&onFirst){first=report;onFirst(first);}
+        current=prior=null;
+        return;
+      }
+      // Continue ordinary stack parsing if a normal project frame follows.
+      current.il=undefined;
+    }
     if(text){
       if(current.path)return;
       if(!current.continuation){
@@ -165,11 +210,14 @@ export function firstStack(root,report){
 }
 
 export function exceptionLocation(report){
+  if(report.fatal==='invalid-il')return report.method+' '+report.ilOffset;
   return report.generatedLine?report.method+' (generated '+(report.generatedPath??report.path)+':'+report.generatedLine+')':
     report.path+':'+report.line;
 }
 
 export function exceptionMessage(report){
+  if(report.fatal==='invalid-il')return report.side+' unhandled '+report.exception+' at '+exceptionLocation(report)+
+    '. Stop new cases and finish owned cleanup.';
   return report.side+' repeated '+(report.burst?'Burst job ':'')+report.exception+(report.jobField?' '+report.jobField:'')+
     ' at '+exceptionLocation(report)+' ('+report.count+
     ' occurrences). Stop new cases and finish owned cleanup.';

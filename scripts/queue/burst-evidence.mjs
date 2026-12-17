@@ -278,7 +278,7 @@ export function testBoundary(text=process.env.UNITY_QUEUE_TEST_INPUTS,atBoundary
     const poll=last?.poll??exceptionReader(root,cursor);
     const finding=poll();
     if(finding){
-      const error=Object.assign(Error(exceptionMessage(finding)),{code:'repeated_editor_exception'});
+      const error=Object.assign(Error(exceptionMessage(finding)),{code:finding.fatal?'fatal_editor_exception':'repeated_editor_exception'});
       progress.set(key,{error});
       throw error;
     }

@@ -684,6 +684,7 @@ node $queue submit verify client --retry-cases $ticket script $review.entry $fre
 - 每端首次读到包含项目帧的完整异常栈，先向本票持有人和该文件当前登记者显示 `first-exception`。单次异常只供排查，票结束或该端交还后撤下。若同一次读取已确认连续异常，直接显示 `exception`。工作进程只记录方法名、位置和能从 Unity Jobs 固定格式提取的字段名。当前文件登记者执行 `reviews watch --mine` 可在该票运行期间收到 `source-exception`。本机命令输出提醒，未运行查询的对话不会被唤醒。
 - 本人回执中的 `repeatedExceptions[].timing` 给出工作进程首次读到项目栈 `firstProjectStack`、首次确认连续异常 `confirmed` 的观察时间和原生任务状态，以及 `scriptReturnedAt` 和 `finalCountAt`。时间为 Unix 毫秒，可能晚于日志写入。比较 `confirmed.count` 和最终 `count` 可以看出确认后新增的次数。读到一个块时可能已经积累多条，安全退出仍须等已派发工作终结。
 - 本人查看 `repeatedExceptions` 的首栈字节区间和摘要，用 `stack <本人票 id> <角色>` 在原日志中核对文件身份和 SHA-256 后读回完整首栈。日志轮换或内容变化后拒绝读回。队列不另存原始栈、不截断或改写 Unity 日志。
+- 当前票绑定的 Editor 日志内，Mono 工作线程的 `InvalidProgramException: Invalid IL code` 若包含完整的线程入口与 Unity 未处理异常栈，首次即记入 `fatalExceptions`。用 `stack <本人票 id> <角色>` 读原栈。脚本在下一次 `testBoundary()` 或进入 Play 前收到 `fatal_editor_exception`，保留分项结果并完成原票清理。已结束票不会回填。其他票只看到 `playRisks` 的 `unhandled-il`、方法、IL 偏移和可核对的关联，只有当前项目可唯一对应的源文件才给出文件提示。
 - 连续异常使下一次 `testBoundary()` 或新 Play 在派工前报 `repeated_editor_exception`。保留已完成的结果和未执行项，在原票收尾。已有原生任务继续轮询至终态。不会强停 Editor、主动停止别人的 Play 或修改日志开关。未接入边界的长任务可能继续写日志，最终核验仍会拦截零退出码的假通过。
 
 ### 避免同版重复进场
@@ -694,7 +695,7 @@ node $queue submit verify client --retry-cases $ticket script $review.entry $fre
 - `plan`、`submit`、`status`、`wait` 的 `playRisks` 按端、加载版本和完整首栈摘要合并连续异常。`fingerprint` 用于关联，`seenIn` 是关联序号，`claims` 是该文件当前的登记人与标签。登记只说明有协作者，不证明正在修复或已经修好。排队时的 `recent` 还没核对版本，该端新的编辑或打开票结束后撤下。进场时只有核对当前实例、场景、监听、导入编译计数、程序集、源码和配置均匹配才报 `same-load`。其他场景成功不能证明这个场景已恢复。
 - 已登记 Play 且允许使用另一端监听的双端任务，`playRisks` 也检查前票实际复用的空闲监听，标为 `role=listener`。这保留原来的编译和 Play 范围。已交还的端、未占用的端和纯 Edit 检查不接收该端的提示。要用监听端的故障避免再次进场，新旧两票都需核实同一空闲监听及完整加载版本。仅客户端报断线或历史记录没有监听身份均不足以跳过测试。
 - `signal=paired-job-rejection` 表示 Unity Jobs 拒绝了字段指针。失败用例的监听端首栈及该票两端各自的首次项目栈，必须同时指向相同的异常类型、作业字段、方法、源码路径和行号。只提示声明了相应 Play 和监听的任务。`alsoObservedIn` 仅列同版其他失败票中也出现该监听端首错的票号，不作为跳过依据。原测试方和对应源码的当前登记人可在 `notices --tests` 查看，`files watch` 和 `reviews watch --mine` 会将新增项当作 `case-contact` 提示。不会共享用例名或堆栈原文。
-- 默认继续执行。若确认整张新票依赖此前出错的路径，可执行 `submit verify <编译角色> --unless-repeat <失败序号> <测试> <参数>`，序号用十进制数字。入队时须有 24 小时内该端已失败票的加载记录，并在 `seenIn` 中有连续异常或上述双端交叉核实的作业拒绝。编译后、脚本派发前若再次确认同版，返回 `stale` 并说明跳过的原因。输入改变或无法确认同版则按正常流程验证。选项只影响新票，不跳过编译，不中断前票。不依赖故障路径的用例可分开提交，主动重试时省略该选项。
+- 默认继续执行。若确认整张新票依赖此前出错的路径，可执行 `submit verify <编译角色> --unless-repeat <失败序号> <测试> <参数>`，序号用十进制数字。入队时须有 24 小时内该端已失败票的加载记录，并在 `seenIn` 中有连续异常、上述工作线程未处理的无效 IL 或双端交叉核实的作业拒绝。编译后、脚本派发前若再次确认同版，返回 `stale` 并说明跳过的原因。输入改变或无法确认同版则按正常流程验证。选项只影响新票，不跳过编译，不中断前票。不依赖故障路径的用例可分开提交，主动重试时省略该选项。
 - 需同时保护改动时将 `--unless-repeat <失败序号>` 放在 `--follow-latest` 之前。旧票可以按已有证据匹配，不补写旧回执或展示其他对话原始堆栈。
 
 ### Burst 编译与用例边界
@@ -736,6 +737,8 @@ const result = await nativeJob(async settled => {
   return job.result
 })
 ```
+
+对确实依赖某一工作线程才能完成的独立项目测试，可在 `nativeJob` 内紧挨派工前调用一次 `settled.cancelOnInvalidIL({server:'Example.Simulation.Clock:Produce'})`。按项目指定角色和完整方法名。只有本次声明之后原日志新增的完整未处理异常与声明匹配，且该次新派发的 `vm_pt_*` 异步任务由原回执确认仍为 `running`，才通过 `vm_auto_jobs_cancel` 请求取消一次。适用于 `client.poll` 和 `settled.waitForJob`。原任务返回迟到的成功也按失败处理。日志更换、历史异常、已保存回执恢复、进出 Play 或清理期间均不触发这种取消。取消请求不代表任务退完，仍须核到原终态和资源归还。不可据此停止监听或强制释放会话。
 
 `timeoutMs` 从进入等待开始，硬截止显示在 `deadline`。默认不自动取消。可按用例选择 `cancelAfterMs`（自开始等待起）或 `cancelAfterIdleMs`（自最近一次阶段变化起）。二者同时指定时取较早者。设置取消时需为原任务终态核对至少预留十秒。阶段推进后若剩余时间不足以设置新的空闲时限及预留时间，就只保留绝对时限。只有读到身份一致的可取消快照才尝试一次，无法保证引擎及时响应。默认每 800 毫秒复查，可设 `intervalMs`。可提供同步 `retry(error)`，仅对已识别的暂时性只读轮询错误返回 true。
 

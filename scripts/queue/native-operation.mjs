@@ -1,6 +1,8 @@
 // Only the script holding the original receipt can contact its job. SQLite
 // carries a one-use operation ID and anonymous progress, never a capability.
 import {randomUUID} from 'node:crypto';
+import {startEvidence} from './test-evidence.mjs';
+import {firstStack,exceptionLocation} from './repeated-exceptions.mjs';
 import {setTimeout as pause} from 'node:timers/promises';
 import {UnityCliError,redactCapabilities,nativeJobFailed} from '../unity-cli-client.mjs';
 
@@ -65,6 +67,44 @@ function requireRetirement(c,snapshot){
 
 export function nativeOperation(db,id,token,roots,settled,polls){
   let current,last,limit,automatic=false,nextHeartbeat=0;
+  // An explicit dependency belongs to this dispatch only. Bind its lower
+  // log boundary before submission. A worker report can arrive much later
+  // and still describe the previous case, even in the same Play session.
+  let watched;
+  function cancelOnInvalidIL(dependencies){
+    if(current||watched||!dependencies||typeof dependencies!=='object'||Array.isArray(dependencies)||
+        !Object.keys(dependencies).length||Object.entries(dependencies).some(([side,method])=>
+          !Object.hasOwn(roots,side)||typeof method!=='string'||!/^[A-Za-z_][\w.+]{0,239}:[A-Za-z_]\w{0,119}$/.test(method)))
+      throw new UnityCliError('invalid_native_arguments','Declare exact Editor roles and Type:Method dependencies once before dispatch.');
+    watched=[];
+    const entry=db.testEntry(id);
+    if(!entry?.signature||entry.binding!==db.constructor.projectBinding)return;
+    const guard=JSON.parse(process.env.UNITY_QUEUE_TEST_INPUTS??'{}');
+    for(const [side,method] of Object.entries(dependencies)){
+      const mask=1<<Object.keys(roots).indexOf(side);
+      if(!(guard.mask&mask)||!db.owns(id,token,mask))continue;
+      const logs=guard.burst?.filter(log=>log.ticket===id&&log.root===roots[side]&&log.cursor?.side===side);
+      if(logs?.length!==1)continue;
+      const {cursor}=logs[0];
+      const bound=startEvidence(roots[side],side,undefined,cursor.name,cursor);
+      if(!bound.missing)watched.push({side,mask,method,bound});
+    }
+  }
+  function fatalDependency(){
+    for(const {side,mask,method,bound} of watched){
+      const row=db.sql('SELECT summary FROM test_exceptions WHERE id=? AND side=?').get(id,side);
+      if(!row)continue;
+      const issue=JSON.parse(row.summary);
+      if(issue.fatal!=='invalid-il'||issue.side!==side||issue.method!==method||issue.file!==bound.name||
+          issue.identity!==bound.identity||issue.offset<bound.offset||!db.owns(id,token,mask))continue;
+      try{
+        // Never act on a rotated log, truncated prefix or altered stack.
+        if(startEvidence(roots[side],side,undefined,bound.name,bound).missing)continue;
+        firstStack(roots[side],issue);
+        return issue;
+      }catch{/* The ticket still records the original failure. */}
+    }
+  }
   const check=(client,poll)=>{
     const c=current;
     if(!c||c.client!==client||client.projectPath!==roots[c.side]||poll?.command!=='vm_job_status'||
@@ -113,6 +153,11 @@ export function nativeOperation(db,id,token,roots,settled,polls){
         throw error;
       }
       c.terminal=true;
+      if(c.fatal){
+        settled();
+        throw new UnityCliError('native_job_terminal','Original job confirmed '+state+
+          ' after unhandled invalid IL on '+c.fatal.side+' at '+exceptionLocation(c.fatal)+'.');
+      }
       return;
     }
     if(c.canCancel&&(cleanup||snapshot.cancellationRequested===true||
@@ -145,7 +190,9 @@ export function nativeOperation(db,id,token,roots,settled,polls){
     }else row=db.sql('SELECT cancellation FROM native_operations WHERE id=? AND operation=?').get(id,c.operation);
     if(!row)throw mismatch();
     if(cleanup)return {...snapshot,status:'cleanup',nativeStatus:state};
-    if(!c.canCancel||status==='pending'||(row.cancellation!=='requested'&&!due))return;
+    if(!c.canCancel||status==='pending'||row.cancellation&&row.cancellation!=='requested')return;
+    const fatal=watched?.length&&status==='running'&&!row.cancellation?fatalDependency():undefined;
+    if(row.cancellation!=='requested'&&!due&&!fatal)return;
     const budget=limit?Math.min(5000,Math.floor((limit.end-performance.now())/2)):5000;
     if(budget<1)return;
     // Mark before dispatch. A lost response or killed caller must never
@@ -153,6 +200,7 @@ export function nativeOperation(db,id,token,roots,settled,polls){
     if(!db.sql("UPDATE native_operations SET cancellation='sent' WHERE id=? AND operation=? "+
       "AND (cancellation IS NULL OR cancellation='requested')").run(id,c.operation).changes)return;
     automatic=!!due;
+    c.fatal=fatal;
     try{
       await client.automation(cancelTool,{jobId:c.job_id,jobType:c.job_type,jobAccessToken:c.job_access_token},
         {timeoutMs:budget});
@@ -212,5 +260,5 @@ export function nativeOperation(db,id,token,roots,settled,polls){
     c.retried=true;
     return c.original;
   }
-  return {admitted,beforePoll,retryPoll,timePoll,observed,waitForJob,unresolved:()=>current&&!current.terminal};
+  return {admitted,beforePoll,retryPoll,timePoll,observed,waitForJob,cancelOnInvalidIL,unresolved:()=>current&&!current.terminal};
 }

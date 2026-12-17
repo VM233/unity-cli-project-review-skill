@@ -299,7 +299,7 @@ export class UnityCliClient {
       }
       try { checkPlayRequest(source, process.env.UNITY_QUEUE_TEST_INPUTS); }
       catch (error) {
-        const code = ['burst_compile_error', 'repeated_editor_exception'].includes(error.code) ? error.code : 'stale_test_inputs';
+        const code = ['burst_compile_error', 'repeated_editor_exception', 'fatal_editor_exception'].includes(error.code) ? error.code : 'stale_test_inputs';
         throw new UnityCliError(code, error.message);
       }
     }

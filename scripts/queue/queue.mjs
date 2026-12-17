@@ -508,6 +508,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const window=db.window(row.id),link=db.verification(row.id),report=db.testReport(row.id);
     const ownTest=details&&row.owner===owner&&(row.kind==='script'||actions[row.kind]?.test);
     const entry=ownTest&&db.testEntry(row.id);
+    const incidents=entry?exceptions(db,row.id):undefined;
+    const fatal=incidents?.filter(r=>r.fatal),repeated=incidents?.filter(r=>!r.fatal);
     const prior=ownTest&&!terminal(row.state)&&!entry&&includeNotices?
       recentStartups(db,roles.filter(s=>masks[s]&row.mask),masks):undefined;
     const compilers=db.compilers(row.id,details);
@@ -584,7 +586,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         patchHints(db,row.mask):undefined,
       caseResults:entry?.casePlan?caseDetails(db,row):undefined,
       caseRetry:entry?.retry,caseReview:entry?.casePlan&&['failed','stale','review'].includes(row.state)?['cases',row.id]:undefined,
-      repeatedExceptions:entry?exceptions(db,row.id):undefined,
+      repeatedExceptions:repeated?.length?repeated:undefined,
+      fatalExceptions:fatal?.length?fatal:undefined,
       errorPreview:details?errorPreview(row,compilers,row.requested==='final'&&row.mask===3&&!exclusiveListener):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
       burst:burst?.map(({waits,...result})=>result),editorWaits:editorWaits?.length?editorWaits:undefined,
@@ -1594,7 +1597,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               if(same){
                 db.complete(id,'stale',{code:1,reason:'Explicit --unless-repeat matched the same load as #'+spec.unlessRepeat+
                   ' ('+same.side+' '+exceptionLocation(same)+', '+same.fingerprint+
-                  (same.signal?' '+same.signal+' '+same.jobField:'')+(same.loadId?' load '+same.loadId:'')+
+                  (same.signal?' '+same.signal+(same.jobField?' '+same.jobField:''):'')+(same.loadId?' load '+same.loadId:'')+
                   '). Test not started. Check the source or omit this option for a deliberate retry.'});
                 return;
               }
@@ -1665,7 +1668,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(burstIssue)outcome={...outcome,code:outcome.code||1,reason:burstMessage(burstIssue)+' '+(outcome.reason??'')};
       const scriptFailed=spec.test&&outcome.code&&db.testReport(id).scriptExitCode;
       if(spec.test){
-        const first=exceptions(db,id)?.[0];
+        const incidents=exceptions(db,id);
+        const first=incidents?.find(r=>r.fatal)??incidents?.[0];
         const cases=spec.casePlan&&caseResults(db,id);
         const failed=cases?.filter(r=>!r.passed);
         const incomplete=retry&&(cases?.length!==retry.keys.length||cases.some(c=>!retry.keys.includes(c.key)));
@@ -1760,7 +1764,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(target?.initialEditors)target.initialEditors=JSON.parse(target.initialEditors);
       if(!target?.signature||!playRisks(db,roles,masks,spec.playMask,null,target,Date.now(),spec.allowHost?spec.mask:0)
           ?.some(r=>r.seenIn.includes(spec.unlessRepeat)))
-        throw Error('--unless-repeat requires a recent failed ticket with a verified load and repeated exceptions or a confirmed paired Job rejection in this Play scope. No submission.');
+        throw Error('--unless-repeat requires a recent failed ticket with a verified load and repeated exceptions, unhandled invalid IL or a confirmed paired Job rejection in this Play scope. No submission.');
     }
     if(spec.autoListener&&!finishWith){
       const parent=spec.latest??'<finish id>';
@@ -2331,7 +2335,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return exceptions(db,id)?.find(r=>r.side===side);
       };
       const report=store?query(store):Queue.snapshot(query);
-      if(!report?.sha256)throw Error('No verified repeated exception on this ticket and side.');
+      if(!report?.sha256)throw Error('No verified repeated exception or unhandled IL failure on this ticket and side.');
       print({side,count:report.count,stack:redact(firstStack(roots[side],report))});
       return 0;
     }
@@ -2382,7 +2386,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             const view=files?watchFiles(db,roles,owner):watchMine(db,roles,owner);
             if(files&&view.waitReason==='idle')return view;
             const inbox=testInbox(db)?.filter(n=>n.mine)??[];
-            const contact=n=>n.kind==='case'||n.kind==='paired-job-rejection';
+            const contact=n=>n.kind==='case'||n.kind==='paired-job-rejection'||n.kind==='fatal-exception';
             const issues=files?[]:inbox.filter(n=>n.state==='running'&&!contact(n));
             const linked=inbox.filter(contact);
             const burst=burstInbox(db)?.filter(n=>n.mine)??[];
