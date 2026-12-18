@@ -686,7 +686,7 @@ export function releasedSections(db,who,sides,now=Date.now(),targets){
   const rows=db.sql(`SELECT s.id,s.side,s.name,s.body,r.observed,r.head,r.blob,r.staged,own.path AS claimed
     FROM file_sections s LEFT JOIN section_releases r ON r.section=s.id
     LEFT JOIN file_claims own ON own.side=s.side AND own.name=s.name AND own.owner=s.requester AND own.expires>?
-    WHERE s.requester=? AND s.expires>? AND json_extract(s.body,'$.state')='accepted'
+    WHERE s.requester=? AND s.expires>? AND json_extract(s.body,'$.state') IN ('accepted','reviewed')
       AND NOT EXISTS(SELECT 1 FROM file_claims c WHERE c.side=s.side AND c.name=s.name AND c.owner<>? AND c.expires>?)
     ORDER BY s.rowid`).all(now,who,now,who,now);
   const result=[];
@@ -695,20 +695,23 @@ export function releasedSections(db,who,sides,now=Date.now(),targets){
     if(!sides.includes(side)||directPath(name)||targets&&!targets.some(f=>f.side===side&&key(f.path)===name))continue;
     const item=JSON.parse(row.body);
     if(item.route!=='split')continue;
-    result.push({id,side,path:item.path,selection:item.selection,base:item.base,
+    result.push({id,side,path:item.path,state:item.state,selection:item.selection,base:item.base,
+      ...(row.claimed===item.path&&blob&&staged===blob?{closeReleased:['files','recheck','--close-released',id]}:{}),
       atRelease:observed?{observed,head,blob,fileChanged:item.base!==blob,indexChanged:staged!==blob}:null,
       ...(row.claimed===item.path?{wholeFileClaim:true}:{}),inspect:['files','recheck',id]});
   }
   return result.length?result:undefined;
 }
 
-function acceptedRecord(db,id,at){
+function acceptedRecord(db,id,at,includeReviewed=false){
   const row=db.sql('SELECT * FROM file_sections WHERE id=? AND expires>?').get(id,at);
   const item=row&&JSON.parse(row.body);
-  if(!item||item.requester!==row.requester||item.id!==id||item.side!==row.side||item.state!=='accepted'||
+  const reviewed=includeReviewed&&item?.state==='reviewed'&&oid(item.expected)&&oid(item.approval?.commit)&&item.approval.lines;
+  const proof=reviewed?item.approval:item?.pendingProof;
+  if(!item||item.requester!==row.requester||item.id!==id||item.side!==row.side||!reviewed&&item.state!=='accepted'||
      item.route!=='split'||!item.binding||!oid(item.base)||!oid(item.commit)||!item.lines||
      item.owners.length!==1||item.accepted.length!==1||item.accepted[0]!==item.owners[0].owner||
-     !item.pendingProof?.contacts?.[0]||item.pendingProof.contacts.length!==1||item.expires!==row.expires||
+     !proof?.contacts?.[0]||proof.contacts.length!==1||item.expires!==row.expires||
      directPath(item.path)||pathsFor([item.path])[0]!==item.path||key(item.path)!==row.name)
     throw Error('Requires your live accepted split with one original owner and a tracked file binding.');
   if(db.sql('SELECT 1 FROM file_sections WHERE side=? AND name=? AND expires>? AND id<>?').get(row.side,row.name,at,id))
@@ -717,14 +720,24 @@ function acceptedRecord(db,id,at){
 }
 
 function releasedRecord(db,who,id,at){
-  const row=acceptedRecord(db,id,at),{item}=row;
+  const row=acceptedRecord(db,id,at,true),{item}=row;
   if(item.requester!==who)throw Error('Requires your live accepted split.');
   if(contacts(db,row.side,row.name,who,at).length)
     throw Error('A file owner is still registered. Keep the split and coordinate files review with that owner.');
   const own=db.sql('SELECT path,tag,seq,expires FROM file_claims WHERE side=? AND name=? AND owner=? AND expires>?')
     .get(row.side,row.name,who,at);
   if(own&&own.path!==item.path)throw Error('Registered path differs from the accepted path. Inspect files check first.');
-  return {item,wholeFileClaim:!!own,identity:digest([row.body,own])};
+  if(db.sql('SELECT 1 FROM section_patches WHERE section=? AND released=0').get(id))
+    throw Error('An outstanding patch still depends on the original section.');
+  const release=db.sql('SELECT * FROM section_releases WHERE section=?').get(id);
+  // Only an earlier, successful readback can identify an unchanged, unused
+  // proposal with a pre-existing delta. It cannot establish authorship.
+  const readback=own?.seq&&item.state==='accepted'&&item.existing===false&&
+    Number.isSafeInteger(item.pendingSince)&&own.seq<=item.pendingProof.acceptedThrough&&db.sql(`SELECT j.seq FROM source_receipts r JOIN jobs j USING(id)
+      WHERE r.side=? AND r.path=? AND r.hash=? AND r.basis='readback'
+      AND j.owner=? AND j.seq=? AND j.state='succeeded' AND j.finished<=?`)
+    .get(item.side,item.path,item.version,who,own.seq,item.pendingSince)?.seq;
+  return {item,wholeFileClaim:!!own,release,readback,identity:digest([row.body,own,release,readback])};
 }
 
 // A preapproved replacement binds positions before the edit. A fresh diff
@@ -768,10 +781,10 @@ function projectRemainder(remaining,replay){
 
 // Reproduce the owner's complete blob, both before editing and after applying
 // exactly the accepted edits. No original registration or approval is revived.
-async function releasedProjection(roots,item,read,confirmations){
+async function releasedProjection(roots,item,read,confirmations,initial,readback){
   const {side,path:file,selection,base,mode,binding,meta}=item;
   if(!Object.hasOwn(roots,side))throw Error('Unknown project.');
-  const root=roots[side],current=await read(root,file);
+  const root=roots[side],current=initial??await read(root,file);
   if(!oid(current.commit)||!oid(current.base)||current.mode!==mode||current.binding!==binding||current.meta!==meta)
     throw Error('File mode, repository or metadata changed after acceptance.');
   const original=current.base===base?current.original:await current.history(item);
@@ -792,11 +805,13 @@ async function releasedProjection(roots,item,read,confirmations){
     if(item.existing&&expected!==item.pendingProof.expected)throw Error('Accepted projection changed.');
   }else if(prior.lines!==item.lines||prior.span!==item.span)throw Error('Original selection or anchor changed.');
   const objects=ownerObjects(original,current.bytes,applied?prior:{mapping:[]});
-  if(blob(objects.remainder,base.length)!==current.base)
+  const residual=blob(objects.remainder,base.length)!==current.base;
+  if(residual&&(!readback||applied||item.anchored||current.base===base))
     throw Error('HEAD does not exactly match the owner-only file. Check overlaps, missing commits and unrelated edits.');
   const remaining=await inspectLines(roots,args,async()=>current);
   const expected=blob(objects.combined,base.length);
-  if(applied?projectRemainder(remaining,replay)!==expected:remaining.route!=='split'||expected!==current.base)
+  if(applied?projectRemainder(remaining,replay)!==expected:remaining.route!=='split'||
+     (residual?!remaining.changes?.length||remaining.omitted||remaining.mapping.some(m=>m.changed):expected!==current.base))
     throw Error('Remaining diff does not exactly match the accepted selection.');
   const confirm=async()=>{
     const fresh=await (current.refresh?current.refresh('independent'):read(root,file));
@@ -806,6 +821,7 @@ async function releasedProjection(roots,item,read,confirmations){
   if(confirmations)confirmations.push(confirm);
   else await confirm();
   return {commit:current.commit,base:current.base,version,applied,expected,selection:remaining.selection,
+    ...(residual?{priorReadback:readback,requiresDiffReview:true}:{}),
     mapping:replay?.mapping??remaining.mapping,changes:remaining.changes,omitted:remaining.omitted};
 }
 
@@ -854,8 +870,22 @@ async function handoffSections(db,roots,who,ids,read,now){
   });
 }
 
-async function releasedClaim(db,roots,who,id,read,now,confirmation,detail){
-  const {item,identity,wholeFileClaim}=releasedRecord(db,who,id,now());
+// Reviewed edits bind the exact resulting bytes. Reproduce the original
+// split and its owner-first objects, then re-read the independent index.
+async function releasedReview(roots,item,current,read){
+  const {side,path:file,version}=item;
+  const {first,second,step,mapping}=await separateProjection(roots,item,current,read);
+  if(step==='owner')throw Error('Original edits are not committed. Inspect the remaining diff before publishing.');
+  const fresh=await (current.refresh?current.refresh('independent'):read(roots[side],file));
+  if(fresh.commit!==current.commit||fresh.base!==current.base||fresh.mode!==item.mode||
+     fresh.binding!==item.binding||fresh.meta!==item.meta||sha(fresh.bytes)!==version)
+    throw Error('Git or working file changed during inspection.');
+  return {commit:current.commit,base:current.base,version,applied:step!=='complete',expected:(second??first).to,
+    selection:item.selection,mapping:mapping??item.mapping,step};
+}
+
+async function releasedClaim(db,roots,who,id,read,now,confirmation,detail,close=false){
+  const {item,identity,wholeFileClaim,release,readback}=releasedRecord(db,who,id,now());
   const {side,path:file}=item;
   const confirm=()=>{
     const at=now();
@@ -863,7 +893,15 @@ async function releasedClaim(db,roots,who,id,read,now,confirmation,detail){
     return at;
   };
   let proof;
-  try{proof=await releasedProjection(roots,item,read);}
+  let recorded;
+  try{
+    const current=await read(roots[side],file);
+    recorded=wholeFileClaim&&oid(release?.head)&&release.blob===current.base&&release.staged===current.base;
+    if(close&&!recorded)throw Error('Automatic closure needs your sole claim and a matching release observation. Preview files recheck first.');
+    if(recorded&&current.contains)await current.contains(release.head);
+    proof=item.state==='reviewed'?await releasedReview(roots,item,current,read):
+      await releasedProjection(roots,item,read,undefined,current,recorded?readback:undefined);
+  }
   catch(error){
     if(wholeFileClaim&&detail){
       confirm(); // Do not suggest sole ownership after a concurrent handoff.
@@ -874,15 +912,22 @@ async function releasedClaim(db,roots,who,id,read,now,confirmation,detail){
   }
   const hash=digest([identity,proof]);
   const result={id,side,path:file,previous:item.selection,previousBase:item.base,...proof};
-  if(!confirmation){
+  if(close&&proof.requiresDiffReview){
+    Object.assign(detail,{priorReadback:proof.priorReadback,changes:proof.changes,inspect:['files','recheck',id]});
+    throw Error('Prior changes remain outside the unused selection. Inspect the entire diff before verified adoption.');
+  }
+  if(!close&&!confirmation){
     confirm();
-    return {...result,state:'accepted',adopt:['files','adopt',id,hash,'--verified'],
+    return {...result,state:item.state,...(recorded&&!proof.requiresDiffReview?{closeReleased:['files','recheck','--close-released',id]}:{}),
+      adopt:['files','adopt',id,hash,'--verified'],
       ...(wholeFileClaim?{wholeFileClaim:true,beforeWrite:'adopt'}:{}),
-      advice:wholeFileClaim?
+      advice:proof.requiresDiffReview?
+        'This unused selection is unchanged. Earlier readback does not identify the author of the remaining edits. Review all changed ranges against HEAD before files adopt.':
+        wholeFileClaim?
         'You hold the whole file. Before writing, verify the full diff and metadata. Run the returned files adopt command to close the open split and keep your claim. No files review needed.':
         'Review the whole remaining diff and metadata first. Adoption closes only your request and registers this file. No write or staging permission.'};
   }
-  if(hash!==confirmation)throw Error('Preview changed. Inspect files recheck again before adopting.');
+  if(!close&&hash!==confirmation)throw Error('Preview changed. Inspect files recheck again before adopting.');
   return db.transaction(()=>{
     const at=confirm();
     const baseline=proof.applied?{git:'changed',entries:[{path:file,xy:' M',blob:proof.base,staged:proof.base,
@@ -936,7 +981,7 @@ export function requesterInspections(db,who,sides,now){
   return notices;
 }
 
-async function recheckOne(db,roots,who,id,read,now,detail){
+async function recheckOne(db,roots,who,id,read,now,detail,close){
   const saved=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,now());
   const item=saved&&JSON.parse(saved.body);
   const owner=item&&item.id===id&&originalParticipant(db,item,who,now());
@@ -944,13 +989,12 @@ async function recheckOne(db,roots,who,id,read,now,detail){
     throw Error('Unknown, expired or foreign section.');
   if(directPath(item.path))return {id,...directEdit(roots,item.side,item.path),state:'not-required'};
   Object.assign(detail,{side:item.side,path:item.path,selection:item.selection});
+  if(close||item.requester===who&&['accepted','reviewed'].includes(item.state)&&
+     !contacts(db,item.side,key(item.path),who,now()).length)
+    return releasedClaim(db,roots,who,id,read,now,undefined,detail,close);
   if(item.state==='pending')return recheckSelection(db,roots,item,saved,read,now);
   if(item.state==='accepted'){
-    if(!owner){
-      if(!contacts(db,item.side,key(item.path),who,now()).length)
-        return releasedClaim(db,roots,who,id,read,now,undefined,detail);
-      return recheckSelection(db,roots,item,saved,read,now);
-    }
+    if(!owner)return recheckSelection(db,roots,item,saved,read,now);
     requestInspection(db,item,who,saved,now(),'review',detail);
     throw Error('Only the requester can complete the initial files review after writing the accepted section.');
   }
@@ -1022,13 +1066,15 @@ async function reviewedMapping(roots,item,snapshot){
 }
 
 async function recheckSections(db,roots,who,ids,read,now){
-  if(!ids.length||ids.length>64||new Set(ids).size!==ids.length)throw Error('Use files recheck <1 to 64 distinct section ids>.');
+  const close=ids[0]==='--close-released';
+  if(close)ids=ids.slice(1);
+  if(!ids.length||ids.length>64||new Set(ids).size!==ids.length)throw Error('Use files recheck [--close-released] <1 to 64 distinct section ids>.');
   const checked=[],conflicts=[];
   let next=0;
   async function run(){
     while(next<ids.length){
       const id=ids[next++],detail={id};
-      try{checked.push(await recheckOne(db,roots,who,id,read,now,detail));}
+      try{checked.push(await recheckOne(db,roots,who,id,read,now,detail,close));}
       catch(error){
         if(error.baseLine)detail.baseLine=error.baseLine;
         conflicts.push({...detail,reason:error.message.slice(0,256)});
@@ -1543,7 +1589,9 @@ export function publicationSections(db,who,files,conflicts,observed,separate=[])
         (plan.anchored||plan.binding)&&plan.commit!==file.commit&&!bound?'section-head-changed':
         file.relative!==plan.path||entry.kind!=='M'||entry.from!==plan.base||entry.to!==plan.expected||
         entry.mode!==plan.mode||entry.fromMode!==plan.mode?'section-blob-mismatch':null;
-      if(reason)conflicts.push({side:file.side,path:file.relative,section:plan.id,reason});
+      if(reason)conflicts.push({side:file.side,path:file.relative,section:plan.id,reason,
+        ...(plan.state==='recheck-owners'?{beforeStaging:['files','recheck',plan.id],
+          advice:'Inspect releasedSections before staging. A sole requester can use closeReleased after a matching handoff.'}:{})});
     }
   }
   return plans;

@@ -115,9 +115,9 @@ function reportSection(db,job,side,file,hash,at){
   if(!row)return;
   const item=JSON.parse(row.body);
   if(item.route!=='split')return;
-  if(item.state==='accepted'&&!sectionContacts(db,side,key(file),job.owner,at).length)
+  if(['accepted','reviewed'].includes(item.state)&&!sectionContacts(db,side,key(file),job.owner,at).length)
     throw new DeclarationConflict('Original owner released '+file+'. Use files recheck '+row.id+
-      ' before reporting. A whole-file claim leaves the split open. Verify the full diff and use files adopt only on a matching preview.');
+      ' before reporting. A whole-file claim leaves the split open. Check closeReleased or verify the full diff and use files adopt only on a matching preview.');
   if(item.state!=='reviewed')
     throw new DeclarationConflict('Complete approvals and files review '+row.id+' before reporting this section of '+file+'.');
   if(!item.binding||!item.approval?.lines||!item.expected||item.path!==file||item.version!==hash||
@@ -152,7 +152,7 @@ async function noteReleased(db,roots,who,changed,observe,now){
   const names=new Set(changed.map(t=>slot(t.side,t.path))),at=now();
   const targets=[];
   for(const {id,body,side,name} of db.sql(`SELECT id,body,side,name FROM file_sections
-    WHERE expires>? AND requester<>? AND json_extract(body,'$.state')='accepted'`).all(at,who)){
+    WHERE expires>? AND requester<>? AND json_extract(body,'$.state') IN ('accepted','reviewed')`).all(at,who)){
     if(!names.has(slot(side,name)))continue;
     const item=JSON.parse(body);
     if(item.route!=='split'||item.owners.length!==1||item.owners[0].owner!==who||

@@ -14569,6 +14569,43 @@ test('an exact preview cannot bind to a later finish or silently lose its versio
   }finally{spawner.mock.restore();syncBuiltinESMExports();}
 });
 
+test('an open ticket reports bounded startup evidence to waiters without authorizing readiness',async t=>{
+  const {api,db,runtime,create}=fixture(t,true);
+  runtime.revision=()=>null;
+  runtime.inspectEditors=async()=>[{...ready,side:'right'}];
+  const opening=db.create({kind:'open',mask:2,token,version:null});
+  const next=create('compile','other');
+  const peer=db.create({kind:'compile',mask:1,token,version:null,who:'else'});
+  const out=[];
+  t.mock.method(console,'log',s=>out.push(JSON.parse(s)));
+  runtime.execute=async(_spec,id,_token,_child,budget)=>{
+    const write=budget.onScriptError;
+    write('Opening left ready elapsed=2s probes=1 last=none\n');
+    write('arbitrary path '+'X'.repeat(2048)+'Opening right ready elapsed=1s probes=1 last=none\n');
+    assert.equal(api.info(db,db.read(next)).openProgress,undefined);
+    write('Opening right project-lo');
+    write('aded elapsed=135s probes=5 last=timeout\r\n');
+    write('Opening right ready elapsed=2s probes=1 last=none secret\n');
+    const expected={seq:1,side:'right',stage:'project-loaded',elapsedSeconds:135,probes:5,lastIssue:'timeout'};
+    for(const ticket of [opening,next])assert.deepEqual(api.info(db,db.read(ticket)).openProgress,expected);
+    assert.equal(api.info(db,db.read(peer)).openProgress,undefined);
+    assert.equal(await api.main(['list'],db),0);
+    const [running,waiting,free]=out.pop();
+    assert.deepEqual(running.openProgress,expected);
+    assert.deepEqual(waiting.openProgress,expected);
+    assert.match(waiting.reason,/Waiting for #1.*project-loaded/);
+    assert.equal(free.openProgress,undefined);
+    write('Opening right ready elapsed=415s probes=15 last=none\n');
+    assert.equal(db.read(id).state,'running');
+    assert.equal(db.blocker(db.read(next)).id,id);
+    return {code:0,output:'ready'};
+  };
+  await api.work(db,opening,token,{kind:'open',mask:2},runtime);
+  assert.equal(db.read(opening).state,'succeeded',db.read(opening).reason);
+  assert.equal(api.info(db,db.read(next)).openProgress,undefined);
+  assert.equal(db.blocker(db.read(next)),undefined);
+});
+
 for(const mode of ['sources','other inputs','unverified action','compiler failed','during compile','success','spoof'])
 test('a standalone compile and Edit action proves only pre-dispatch source drift: '+mode,async t=>{
   const {api,db,runtime}=fixture(t);

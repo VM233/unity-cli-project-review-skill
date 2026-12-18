@@ -19,7 +19,8 @@ const work=Buffer.from('\uFEFFfirst\r\nnew color\r\nstable\r\nold path\r\ncenter
 const edited=Buffer.from(work.toString().replaceAll('old path','new path'));
 const expected=blob(Buffer.from(head.toString().replaceAll('old path','new path')));
 const plan=[side,file,'4,6'],args=['propose',...plan,'--tag','move-includes'];
-async function fixture(t){
+async function fixture(t,relative=file){
+  const file=relative;
   const {Queue}=createStore('unused',1),db=new Queue(':memory:');
   t.after(()=>db.close());
   const result={db,source:{base:blob(head),mode:'100644',original:head,bytes:work,meta:'a'},now:Date.now()};
@@ -1229,6 +1230,98 @@ test('released split previews and independently registers only its exact remaind
   assert.equal(JSON.parse(db.sql('SELECT baseline FROM claim_baselines').get().baseline).git,
     state==='before'?'clean':'changed');
   await assert.rejects(ask(mover,...part.adopt.slice(1)),/Requires your live/);
+});
+
+async function releaseAfterCommit(f,committed=f.remainder,relative=file){
+  const {source,db}=f;
+  Object.assign(source,{commit:'2'.repeat(40),base:blob(committed),original:committed});
+  const observe=async(_roots,targets)=>new Map(targets.map(target=>
+    [target,{head:source.commit,entries:[{blob:source.base,staged:source.base}]}]));
+  await fileCommand(db,roots,existing,['release',side,relative],{now:()=>f.now,observe});
+}
+
+for(const stage of ['accepted','reviewed','anchor','shifted','complete'])
+test('sole requester can retire an exact released split in one check: '+stage,async t=>{
+  const f=stage==='accepted'?await releasedFixture(t,{applied:true}):
+    await separateFixture(t,stage==='shifted'?stage:stage==='anchor');
+  const {db,ask,files,id,source,list}=f;
+  if(stage!=='accepted')await releaseAfterCommit(f,stage==='complete'?f.combined:f.remainder);
+  const close=['recheck','--close-released',id];
+  assert.equal((await ask(mover,...close)).conflicts.length,1);
+  await files(mover,'claim');
+  const before=db.sql('SELECT * FROM file_claims').all();
+  assert.equal((await ask(existing,...close)).conflicts.length,1);
+  const [hint]=releasedSections(db,mover,[side]);
+  assert.deepEqual(hint.closeReleased,['files',...close]);
+  const preview=await ask(mover,'recheck',id);
+  assert.deepEqual(preview.conflicts,[]);
+  assert.deepEqual(preview.checked[0].closeReleased,hint.closeReleased);
+  assert.equal(preview.checked[0].expected,blob(Buffer.from(source.bytes.toString().replaceAll('\r\n','\n'))));
+  assert.equal(list(mover).length,1);
+  const result=await ask(mover,...close);
+  assert.deepEqual(result.conflicts,[]);
+  assert.equal(result.checked[0].claimRetained,true);
+  assert.equal(result.checked[0].closedSection,id);
+  assert.deepEqual(list(mover),[]);
+  assert.deepEqual(db.sql('SELECT * FROM file_claims').all(),before);
+});
+
+for(const drift of ['expired','other owner','metadata','staged','different blob','other edits','new claim','new tip'])
+test('closing a reviewed handoff cannot bypass '+drift,async t=>{
+  const f=await separateFixture(t,false),{ask,db,files,source,id}=f;
+  await releaseAfterCommit(f);
+  await files(mover,'claim');
+  if(drift==='expired')db.sql('DELETE FROM section_releases').run();
+  if(drift==='other owner')await files('third','share');
+  if(drift==='metadata')source.meta='b';
+  if(drift==='staged')source.refresh=async mode=>{
+    if(mode==='independent')throw Error('staged metadata');
+    return source;
+  };
+  if(drift==='different blob')db.sql('UPDATE section_releases SET staged=?').run(blob(head));
+  if(drift==='other edits')source.bytes=Buffer.concat([edited,Buffer.from('other\n')]);
+  if(drift==='new claim'||drift==='new tip'){
+    const history=source.history;
+    source.history=async item=>{
+      assert.equal(db.db.isTransaction,false);
+      if(drift==='new claim')await files('third','share');
+      else source.refresh=async()=>({...source,commit:'3'.repeat(40)});
+      return history(item);
+    };
+  }
+  const result=await ask(mover,'recheck','--close-released',id);
+  assert.equal(result.conflicts.length,1);
+  assert.equal(db.sql('SELECT count(*) AS n FROM file_sections').get().n,1);
+});
+
+test('an unused approval over prior readback still needs explicit review of the remaining diff',async t=>{
+  const file='Assets/Scripts/Example.cs';
+  const f=await fixture(t,file),{ask,db,source}=f;
+  Object.assign(source,{binding:'a'.repeat(64),commit:'1'.repeat(40),history:async()=>head,
+    bytes:Buffer.from(work.toString().replace('last','earlier work'))});
+  const hash=createHash('sha256').update(source.bytes).digest('hex');
+  const patch=db.create({kind:'patch',mask:1,who:mover,token:'writer',version:'source'});
+  db.register(patch,'writer');
+  assert.ok(db.claim(patch,'writer'));
+  assert.ok(db.start(patch,'writer',null));
+  db.complete(patch,'succeeded',{code:0,published:[{side,relative:file,published:hash}]});
+  f.now=Date.now()+1;
+  const {id}=await ask(mover,'propose',side,file,'4,6','--tag','unused');
+  await ask(existing,'accept',id);
+  await releaseAfterCommit(f,Buffer.from(work.toString().replaceAll('\r\n','\n')),file);
+  const refuse=await ask(mover,'recheck','--close-released',id);
+  assert.match(refuse.conflicts[0].reason,/Prior changes remain/);
+  const preview=await ask(mover,'recheck',id);
+  assert.deepEqual(preview.conflicts,[]);
+  const [part]=preview.checked;
+  assert.equal(part.requiresDiffReview,true);
+  assert.equal(part.closeReleased,undefined);
+  assert.equal(part.changes.length,1);
+  assert.equal(part.changes[0].newStart,7);
+  db.sql("UPDATE source_receipts SET basis='reported'").run();
+  await assert.rejects(ask(mover,...part.adopt.slice(1)),/owner-only/);
+  db.sql("UPDATE source_receipts SET basis='readback'").run();
+  assert.equal((await ask(mover,...part.adopt.slice(1))).claimRetained,true);
 });
 
 for(const problem of ['overlap','other lines','owner not committed','changed replacement','metadata','binding',

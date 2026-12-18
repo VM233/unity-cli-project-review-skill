@@ -627,10 +627,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const released=releasedSections(db,owner,roles,Date.now(),targets);
     if(released){
       const changed=released.filter(r=>r.atRelease?.fileChanged).length;
-      console.error('No other active owner on '+released.length+' accepted section(s).'+
+      console.error('No other active owner on '+released.length+' accepted or reviewed section(s).'+
         (changed?' Git file changed at release on '+changed+'.':'')+
         ' Before writing inspect files recheck '+released.map(s=>s.id).join(' ')+'. Check releasedSections.'+
-        (released.some(r=>r.wholeFileClaim)?' A whole-file claim leaves the split open. Verify the preview and use its files adopt command to close it before writing.':''));
+        (released.some(r=>r.wholeFileClaim)?' A whole-file claim leaves the split open. Use closeReleased on exact matches or verify the preview and use its files adopt command before writing.':''));
     }
     return released;
   }
@@ -722,6 +722,36 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(failures.length)return {id:row.id,seq:row.seq,stage:row.requested,readOnly:true,failures,
       resume:['wait',row.id,...(canRepair?['--until-repair']:[])]};
   }
+  // Only the registered open process can emit progress. Never copy an
+  // arbitrary stderr line into the shared reason or use it for admission.
+  const opening=/^Opening ([a-zA-Z][\w-]{0,31}) (launching|pipeline|project-loaded|compiling|importing|play-transition|ready|timeout) elapsed=(\d{1,6})s probes=(\d{1,5}) last=(none|busy|offline|timeout|not-ready|unreachable|error)$/;
+  function openProgress(row){
+    if(row?.kind!=='open'||row.state!=='running')return;
+    const m=opening.exec(row.reason);
+    if(m&&Object.hasOwn(masks,m[1])&&(row.mask&masks[m[1]]))
+      return {seq:row.seq,side:m[1],stage:m[2],elapsedSeconds:Number(m[3]),probes:Number(m[4]),lastIssue:m[5]};
+  }
+  function openingMonitor(db,id,mask){
+    let tail='',skip=false,last='',next=0;
+    return data=>{
+      for(const part of data.split(/(?<=\n)/)){
+        if(!skip&&tail.length+part.length<=180)tail+=part;
+        else skip=true;
+        if(!part.endsWith('\n'))continue;
+        const reason=skip?'':tail.replace(/\r?\n$/,'');
+        tail='';skip=false;
+        const progress=openProgress({kind:'open',state:'running',mask,reason});
+        if(!progress)continue;
+        const key=progress.side+' '+progress.stage;
+        if(key===last&&Date.now()<next)continue;
+        last=key;next=Date.now()+15000;
+        try{db.note(id,reason);}catch{/* Optional diagnostics cannot interrupt the launcher. */}
+      }
+    };
+  }
+  function blockerReason(row){
+    return 'Waiting for #'+row.seq+' ('+row.kind+', '+row.state+').'+(openProgress(row)?' '+row.reason:'');
+  }
   function info(db,row,details=true,includeNotices=details,present=alive,progress,inbox=requestsForMe,overlaps=overlapsForMe,projection){
     const blocking=terminal(row.state)?null:projection?projection.blocker(row):db.blocker(row);
     const admissionCheck=projection?projection.latest.get(row.id):db.admissionCheck(row.id,details);
@@ -753,7 +783,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(ownTest)scriptWaitDiagnostic(db,row,entry,report,diagnostic);
     if(blocking&&(row.state==='waiting'&&!window||row.state==='queued'&&!row.reason)){
       if(row.reason)diagnostic.lastCheckReason=row.reason;
-      diagnostic.reason='Waiting for #'+blocking.seq+' ('+blocking.kind+', '+blocking.state+').';
+      diagnostic.reason=blockerReason(blocking);
     }else if(admissionCheck&&row.state==='waiting'&&!row.requested&&row.reason===admissionCheck.reason&&
              Date.now()>=admissionCheck.retryAt){
       diagnostic.lastCheckReason=row.reason;
@@ -872,6 +902,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         nativeView(db,row.id,true):undefined,
       blockingSource:blocking?'ticket':playSource(diagnostic.reason),
       blockedBy:blocking?.id,blockedBySeq:blocking?.seq,blockedByKind:blocking?.kind,blockingState:blocking?.state,
+      openProgress:openProgress(row)??openProgress(blocking),
       blockingPreparationForSeq:blocking?.inheritedSeq??undefined,
       blockingReview:reviewBlocker(db,blocking)};
   }
@@ -1953,7 +1984,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             db.armTest(id,token,plan,{...entry,binding,casePlan:spec.casePlan,retry,entrySha256:baseline.entry});
           }
           const waits=scriptWaitMonitor(spec),scriptStart=Date.now();
-          if(waits)budget.onScriptError=waits.write;
+          if(spec.kind==='open')budget.onScriptError=openingMonitor(db,id,job.mask);
+          else if(waits)budget.onScriptError=waits.write;
           if(spec.test)monitor=watchTest(db,id,burst,masks,shared?.sourceNames,shared?.trace);
           let executed;
           try{executed=await runtime.execute(spec,id,token,child,budget);}
@@ -2544,6 +2576,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       // absent database, compiler payloads or reminder on a second stream.
       const read=db=>{
         const rows=db.list(true),projection=db.admissionView();
+        const opening=rows.some(r=>r.kind==='open'&&r.state==='running');
         const progress=rows.some(row=>row.state==='running')?testProgressSnapshot(db):new Map();
         const physical=progress.size?testPhysicalReading():undefined;
         return rows.map(row=>{
@@ -2553,15 +2586,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const compilation=compilerActivity(seq,steps);
           const preparation=row.requested==='preparing'?preparationView(db,row):undefined;
           const admissionCheck=projection.latest.get(id);
-          const retrying=admissionCheck||playSource(row.reason);
+          const retrying=opening||admissionCheck||playSource(row.reason);
           const blocking=retrying&&['waiting','queued'].includes(state)&&!row.requested?projection.blocker(row):undefined;
           return {id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,
             pendingSections:row.pendingSections,admissionCheck,blockedBySeq:blocking?.seq,
             lastCheckReason:!admissionCheck&&playSource(row.reason)?row.reason:undefined,
             preparation:preparationMilestone(preparation)??undefined,withdrawTest:db.withdrawCommand(row),
             testProgress:progress.get(id),testPhysicalMemory:test?physical:undefined,compilation,
+            openProgress:openProgress(row)??openProgress(blocking),
             reason:compilerWait(compilation)||preparationLabel(preparation)||
-              (blocking?'Waiting for #'+blocking.seq+' ('+blocking.kind+', '+blocking.state+').':undefined),
+              (blocking?blockerReason(blocking):openProgress(row)?row.reason:undefined),
             workerObservation:test||compilation?workerObservation(row,steps,test?physical?.freeMiB:compilation.freePhysicalMiB,alive):undefined,
             entryGuard:['queued','waiting'].includes(state)?db.entryGuard(id):undefined};
         });
@@ -2615,7 +2649,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'files guard-entry <role> <Tools/script.mjs|ps1> <SHA256> [wait seconds] | files release-entry <own guard id> (60s, pauses only admissions using this entry)\n'+
         'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
         'files claim <role|both> --tag <task> --lines <selection> <file> [--existing] (two matching tracked files for both, awaits owners)\n'+
-        'files lines <role|both> <file> <lines,after:N+K,after:M-K> [--existing] | files propose <role|both> <file> <lines> --tag <task> [--existing] | files accept <section id> [paired id] | files review|callers|separate <section id> | files recheck <section ids...> | files handoff <accepted id> [peer id] | files adopt <accepted id> <preview hash> --verified\n'+
+        'files lines <role|both> <file> <lines,after:N+K,after:M-K> [--existing] | files propose <role|both> <file> <lines> --tag <task> [--existing] | files accept <section id> [paired id] | files review|callers|separate <section id> | files recheck [--close-released] <section ids...> | files handoff <accepted id> [peer id] | files adopt <accepted or reviewed id> <preview hash> --verified\n'+
         'Select replacements 12,20-22 or anchored whole-line edits after:12+2,after:90-3 (insert 2, delete 3).\n'+
         'begin both --migration [--idle-listener <role> Assets/...unity] [--repair-root <role> Assets/<private sources>] [--wait]\n'+
         'handoff park <held migration> --verified (owner only, after settled pass)\n'+
