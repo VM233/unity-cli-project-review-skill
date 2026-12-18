@@ -9,7 +9,23 @@ import path from 'node:path';
 import {standalone,createEditorQueue} from './editor-queue.mjs';
 import {digest} from './queue/store.mjs';
 
-if(!isMainThread&&workerData?.queueRestart){
+if(!isMainThread&&workerData?.queueRestart&&process.argv.at(-1)==='relay-test'){
+  const context=workerContext(),payload=JSON.parse(process.env.UNITY_QUEUE_WORK);
+  const counter=context.bytes,step=Number(context.nonce);
+  assert.equal(process.pid,payload.pid);
+  assert.equal(process.env.UNITY_QUEUE_PROOF,'original');
+  assert.equal(Atomics.add(counter,0,1),0,'the previous worker must exit before adoption');
+  assert.equal(Atomics.add(counter,1,1),step-1);
+  assert.deepEqual(context.confirmation,step===1?undefined:[{scene:'original'}]);
+  if(step<5){
+    const scene=step===1?'original':'do not replace';
+    assert.equal(context.reload(String(step+1),Buffer.from('not the original patch'),[{scene}]),'relayed');
+    if(payload.fault==='duplicate')context.reload('different',undefined,[]);
+    if(payload.fault==='exit')process.exitCode=7;
+    await new Promise(resolve=>setTimeout(resolve,20));
+  }
+  Atomics.sub(counter,0,1);
+}else if(!isMainThread&&workerData?.queueRestart){
   assert.equal(import.meta.main,true);
   assert.equal(typeof standalone,'function');
   assert.deepEqual(process.argv.slice(2),['--project','fixture','_worker','test-id']);
@@ -55,6 +71,15 @@ if(!isMainThread&&workerData?.queueRestart){
     assert.equal(process.env.UNITY_QUEUE_PROOF,undefined);
   }finally{db.close();}
 }else{
+  for(const fault of ['none','duplicate','exit'])test('one supervisor owns successive isolates without overlapping them: '+fault,async()=>{
+    const bytes=new Uint8Array(new SharedArrayBuffer(2));
+    const run=restartWorker({entry:fileURLToPath(import.meta.url),entryArgs:[],id:'relay-test',
+      nonce:'1',token:'original',payload:{pid:process.pid,fault},bytes});
+    if(fault==='none')await run;
+    else await assert.rejects(run,fault==='exit'?/exited with code 7/:/Invalid queue replacement/);
+    assert.deepEqual([...bytes],[0,fault==='none'?5:1]);
+  });
+
   test('a fresh isolate uses the original OS lifetime, patch and arguments and sees indirect module changes',async()=>{
     await restartWorker({entry:fileURLToPath(import.meta.url),entryArgs:['--project','fixture'],id:'test-id',
       nonce:'one-use',token:'fixture',payload:{pid:process.pid},bytes:Buffer.from('fixture body')});

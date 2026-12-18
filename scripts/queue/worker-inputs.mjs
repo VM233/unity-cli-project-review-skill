@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {registerHooks} from 'node:module';
-import {Worker,workerData} from 'node:worker_threads';
+import {Worker,workerData,parentPort} from 'node:worker_threads';
 import {setTimeout as delay} from 'node:timers/promises';
 
 export const preload=import.meta.url;
@@ -75,25 +75,50 @@ export function workerContext(entry,entryArgs,id,token,payload){
   hook=null;
   if(!inputs)return;
   const restart=workerData?.queueRestart;
+  const relay=restart?.relay===relayKey&&parentPort;
   return {
     nonce:restart?.nonce,
     bytes:restart?.bytes,confirmation:restart?.confirmation,
     changed:inputs.changed,settle:inputs.settle,
-    reload:(nonce,bytes,confirmation)=>restartWorker({entry,entryArgs,id,token,payload,nonce,bytes,confirmation})
+    reload(nonce,bytes,confirmation){
+      if(!relay)return restartWorker({entry,entryArgs,id,token,payload,nonce,bytes,confirmation});
+      // The root retains the original command, token, and patch. Never
+      // accept a replacement for those via a worker message.
+      relay.postMessage({type:relayKey,nonce,confirmation});
+      return 'relayed';
+    }
   };
 }
 
-// A fresh JS isolate reloads the whole graph. Same OS process, same PID and
-// lifetime. The parked caller has no live transactions and never runs the
-// ticket again. Only one new worker can consume the database handoff.
-export function restartWorker({entry,entryArgs,id,token,payload,nonce,bytes,confirmation}){
-  return new Promise((resolve,reject)=>{
-    const worker=new Worker(entry,{
-      execArgv:['--import',preload],argv:[...entryArgs,'_worker',id],
-      env:{...process.env,UNITY_QUEUE_WORK:JSON.stringify(payload),UNITY_QUEUE_PROOF:token},
-      workerData:{queueRestart:{nonce,bytes,confirmation}}
+const relayKey='editor-queue-reload-v1';
+
+// Keep one supervisor and at most one replacement in this PID. The next
+// isolate can adopt the one-use database nonce only after its predecessor
+// exits cleanly. A worker from before this protocol can still supervise
+// the first upgrade using its existing one-shot restart path.
+export async function restartWorker({entry,entryArgs,id,token,payload,nonce,bytes,confirmation}){
+  const env={...process.env,UNITY_QUEUE_WORK:JSON.stringify(payload),UNITY_QUEUE_PROOF:token};
+  for(;;){
+    const next=await new Promise((resolve,reject)=>{
+      const worker=new Worker(entry,{
+        execArgv:['--import',preload],argv:[...entryArgs,'_worker',id],env,
+        workerData:{queueRestart:{nonce,bytes,confirmation,relay:relayKey}}
+      });
+      let request,failure;
+      worker.on('message',message=>{
+        if(message?.type!==relayKey)return;
+        if(request||typeof message.nonce!=='string'||!message.nonce||message.nonce===nonce)
+          failure=Error('Invalid queue replacement handoff.');
+        else request=message;
+      });
+      worker.once('error',error=>{failure=error;});
+      worker.once('exit',code=>{
+        if(failure||code)reject(failure??Error('Updated queue worker exited with code '+code+'.'));
+        else resolve(request);
+      });
     });
-    worker.once('error',reject);
-    worker.once('exit',code=>code?reject(Error('Updated queue worker exited with code '+code+'.')):resolve());
-  });
+    if(!next)return;
+    nonce=next.nonce;
+    confirmation??=next.confirmation;
+  }
 }

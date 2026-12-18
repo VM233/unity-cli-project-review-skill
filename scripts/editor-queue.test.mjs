@@ -12075,6 +12075,115 @@ test('a sealed take can survive an update after two earlier reloads: '+change,as
   assert.equal(db.claim(other,token),true);
 });
 
+for(const mode of ['stable','changed input','changed metadata','changed policy','still dirty','cancel','continuous'])
+test('a protected waiter keeps its turn across updates before and after product preparation: '+mode,async t=>{
+  let now=Date.now(),dirty=true,prepares=0,compiles=0,runs=0,replacements=0,peer,later;
+  t.mock.method(Date,'now',()=>now);
+  const issue={side:'left',product:'Renderer',reason:'inputs-changed'};
+  const hook={
+    check:()=>!dirty||{ready:false,issues:[issue]},
+    async prepare({report}){
+      assert.equal(++prepares,1);
+      assert.equal(db.window(id),undefined);
+      assert.equal(report('waiting','Renderer'),true);
+      // Another test can proceed while this ticket waits on the product.
+      now+=16*60000;
+      peer=startBatch(db,'script',3,'builder');
+      later=db.create({kind:'compile',mask:1,who:'later',token,version:null});
+      db.register(later,token);
+      dirty=false;
+      versions.left=stamp('e','b');
+    }
+  };
+  const {api,db,runtime,parent,first,files,target,versions,spec,entries,manifest}=guardedFollow(t,false,{prepareTest:hook});
+  const id=follow(db,{...spec,trackPreparation:true,guard:manifest(entries)});
+  const original=db.read(id),registered=db.verification(id,true);
+  db.complete(parent,'succeeded',{code:0,compiled:versions});
+  db.complete(first,'cancelled',{},['queued']);
+  versions.left=stamp('a','c');
+  runtime.pause=async()=>{
+    assert.equal(db.blocker(db.read(id)).id,peer);
+    now+=3*60000;
+    db.complete(peer,'succeeded',{code:0});
+    assert.equal(db.claim(later,token),false);
+  };
+  runtime.compile=async()=>{compiles++;return {code:0,output:'compiled'};};
+  runtime.execute=async()=>{runs++;return {code:0};};
+  const replace=async nonce=>{
+    const generation=replacements;
+    await api.work(db,id,token,spec,runtime,{
+      nonce,policyChanged:mode==='changed policy'&&generation===3,
+      changed:()=>generation<2||peer&&(generation===2||mode==='continuous')?'shared-tool.mjs':null,
+      async reload(next){
+        assert.equal(db.read(id).started,null);
+        assert.equal(db.db.isTransaction,false);
+        assert.equal(db.reloadInfo(id).pending,true);
+        if(++replacements===3){
+          assert.equal(db.claim(later,token),false);
+          if(mode==='cancel')db.cancel(id);
+          if(mode==='changed input')files.set(target,'new unreviewed input');
+          if(mode==='changed metadata')files.set(target+'.meta','new importer');
+          if(mode==='still dirty')dirty=true;
+        }
+        assert.ok(replacements<=4);
+        await replace(next);
+      }
+    });
+  };
+  await replace();
+  const row=db.read(id);
+  assert.equal(row.state,mode==='stable'?'succeeded':mode==='cancel'?'cancelled':'stale',row.reason);
+  assert.equal(replacements,mode==='continuous'?4:3);
+  assert.equal(db.reloadInfo(id).generation,replacements);
+  assert.equal(db.reloadInfo(id).consecutive,replacements-2);
+  assert.equal(db.reloadInfo(id).pending,false);
+  assert.deepEqual([row.seq,row.owner,row.created],[original.seq,original.owner,original.created]);
+  assert.deepEqual(db.verification(id,true).guard,registered.guard);
+  assert.equal(prepares,1);
+  assert.equal(runs,Number(mode==='stable'));
+  assert.equal(compiles,runs);
+  if(!runs)assert.equal(row.started,null);
+  if(mode==='changed input')assert.match(row.reason,/Protected input changed: left\/Assets\/Source54\.cs\./);
+  if(mode==='changed metadata')assert.match(row.reason,/Protected metadata changed: left\/Assets\/Source54\.cs\.meta\./);
+  assert.equal(db.claim(later,token),true);
+});
+
+test('a new reload allowance requires successful readmission without a retained writer seal',t=>{
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const {api,db}=fixture(t);
+  const id=db.create({kind:'script',test:true,mask:1,token,version:null});
+  assert.ok(db.register(id,token)&&db.claim(id,token));
+  const deadline=api.info(db,db.read(id)).admission.deadline;
+  const cycle=()=>{
+    const {nonce}=db.reserveReload(id,token,'queue.mjs');
+    assert.ok(nonce&&db.adoptReload(id,token,nonce));
+    assert.equal(db.adoptReload(id,token,nonce),false);
+  };
+  cycle();
+  cycle();
+  now+=180000;
+  assert.equal(db.reserveReload(id,token,'queue.mjs').limit,true);
+  assert.ok(db.seal(id,token)&&db.park(id,token,'writer'));
+  assert.ok(db.claim(id,token));
+  assert.equal(db.reloadInfo(id).consecutive,2);
+  assert.equal(db.reserveReload(id,token,'queue.mjs').limit,true);
+  db.unseal(id);
+  assert.ok(db.park(id,token,'other user'));
+  const other=startBatch(db,'compile',1,'other');
+  assert.equal(db.claim(id,token),false);
+  assert.equal(db.reloadInfo(id).consecutive,2);
+  db.complete(other,'succeeded',{code:0});
+  assert.equal(db.claim(id,'wrong'),false);
+  assert.equal(db.reloadInfo(id).consecutive,2);
+  assert.ok(db.claim(id,token));
+  assert.equal(db.reloadInfo(id).consecutive,0);
+  cycle();
+  assert.equal(db.reloadInfo(id).generation,3);
+  assert.equal(db.reloadInfo(id).consecutive,1);
+  assert.equal(api.info(db,db.read(id)).admission.deadline,deadline);
+});
+
 test('repeated tool replacement is bounded without reordering or granting a partially validated edit',async t=>{
   const {db,api,create,runtime}=fixture(t);
   const id=create('edit'),next=create('compile','another');

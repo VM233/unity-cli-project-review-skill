@@ -818,10 +818,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const next=db.reserveReload(id,token,source,!!confirmedOffer);
       if(!next)return;
       if(next.limit){
-        db.complete(id,'stale',{reason:'Queue tools changed repeatedly. No dispatch. Check the installation and resubmit.'},notStarted);
+        db.complete(id,'stale',{reason:'Queue tools changed repeatedly in one admission. No dispatch. Check workerReload and resubmit after the tools stabilize.'},notStarted);
         return;
       }
-      await worker.reload(next.nonce,spec.bytes,confirmedOffer);
+      const handoff=await worker.reload(next.nonce,spec.bytes,confirmedOffer);
+      // The original supervisor owns the terminal check after the last
+      // isolate exits. Relay only a pending, not-yet-consumed handoff.
+      if(handoff==='relayed'&&worker.nonce&&db.reloadInfo(id)?.pending)return;
       const row=db.read(id);
       if(!terminal(row.state)&&row.state!=='review')throw Error('Updated queue worker exited before ticket completion.');
     }

@@ -96,6 +96,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasTestRunners=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='test_runners'").get();
       this.hasSectionPatches=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='section_patches'").get();
       this.hasPatchLinks=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='patch_dependencies'").get();
+      this.hasReloadPasses=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_reload_passes'").get();
       this.hasListenerTimes=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_times'").get();
       this.hasListenerChoices=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_choices'").get();
       this.hasListenerRequests=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_listener_requests'").get();
@@ -123,6 +124,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS worker_reloads(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           generation INTEGER NOT NULL,source TEXT NOT NULL,at INTEGER NOT NULL,nonce TEXT
+        );
+        CREATE TABLE IF NOT EXISTS worker_reload_passes(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,baseline INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS edit_holds(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
@@ -1124,7 +1128,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
     }
     reloadInfo(id){
       const row=this.sql('SELECT generation,source,at,nonce IS NOT NULL AS pending FROM worker_reloads WHERE id=?').get(id);
-      if(row)return {...row,pending:!!row.pending};
+      if(!row)return;
+      const baseline=this.hasReloadPasses?this.sql('SELECT baseline FROM worker_reload_passes WHERE id=?').get(id)?.baseline:0;
+      return {...row,pending:!!row.pending,consecutive:row.generation-(baseline??0)};
     }
     reloadable(id,token){
       return this.sql("SELECT 1 FROM jobs WHERE id=? AND pid=? AND owner=? AND proof=? AND started IS NULL "+
@@ -1137,9 +1143,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(current?.pending)throw Error('A replacement worker already owns this handoff.');
         // One last bounded handoff for a taken offer. The caller checks
         // the original Editor identities and the replacement checks again.
-        if(current?.generation>=2){
+        if(current?.consecutive>=2){
           const row=this.read(id);
-          if(current.generation!==2||!confirmed||row.state!=='checking'||!['edit','migration'].includes(row.kind)||
+          if(current.consecutive!==2||!confirmed||row.state!=='checking'||!['edit','migration'].includes(row.kind)||
              this.window(id)?.loaded!==null||this.writer(row.mask)||this.listener(id))return {limit:true};
         }
         const nonce=randomUUID();
@@ -1346,8 +1352,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(offer&&['edit','migration'].includes(row.kind)&&this.ownsWorker(id,token))
           trackReviewWait(this,row,blocking);
         if(blocking)return false;
-        return this.sql(`UPDATE jobs SET state='checking',reason='' WHERE id=? AND proof=? AND pid=?
+        const acquired=this.sql(`UPDATE jobs SET state='checking',reason='' WHERE id=? AND proof=? AND pid=?
           AND state IN ('queued','waiting')`).run(id,digest(token),process.pid).changes===1;
+        // Count churn within one admission, not across the whole queue
+        // lifetime. Only winning a fresh turn after yielding both the
+        // reservation and seal rotates the budget. No timer, poll, take,
+        // preparation heartbeat or worker replacement can do this.
+        if(acquired)this.sql(`INSERT OR REPLACE INTO worker_reload_passes(id,baseline)
+          SELECT r.id,r.generation FROM worker_reloads r WHERE r.id=? AND r.nonce IS NULL
+          AND NOT EXISTS(SELECT 1 FROM refresh_windows w WHERE w.id=r.id)`).run(id);
+        return acquired;
       });
     }
     note(id,reason){
