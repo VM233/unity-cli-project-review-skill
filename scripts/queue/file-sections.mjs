@@ -8,7 +8,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash,randomUUID} from 'node:crypto';
 import {pathsFor,repository,directEdit,directPath,sectionContacts as contacts,registrationKeys,sectionOwnersMatch,claimReleased} from './file-claims.mjs';
-import {lineChanges} from './verification-inputs.mjs';
+import {initialGuid,lineChanges} from './verification-inputs.mjs';
 import {oid} from './publication-git.mjs';
 import {anchoredEdits,appliedSelection} from './section-anchors.mjs';
 import {sectionChecks} from './section-mapping.mjs';
@@ -56,7 +56,7 @@ function blob(bytes,length){
 
 // HEAD can advance independently. Bind the actual checkout, file and
 // committed sidecar at an immutable revision instead of the whole tree.
-async function contextAt(root,relative,commit){
+async function fileContext(root,relative,commit){
   const cwd=repository(root,relative);
   if(!cwd||!oid(commit))throw Error('Cannot bind the section repository.');
   const name=path.relative(cwd,path.join(root,relative)).split(path.sep).join('/');
@@ -65,7 +65,22 @@ async function contextAt(root,relative,commit){
     env:{...process.env,GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'}});
   if(stdout.length&&!/^(100644|100755) blob [a-f0-9]+\t[^\0]+\0$/.test(stdout.toString()))
     throw Error('Unexpected tracked metadata entry.');
-  return digest([cwd,name,sha(stdout)]);
+  const entry=/^100644 blob ([a-f0-9]+)\t/.exec(stdout.toString());
+  const metaBlob=entry&&oid(entry[1])&&stdout.toString()===entry[0]+name+'.meta\0'?entry[1]:undefined;
+  return {binding:digest([cwd,name,sha(stdout)]),metaBlob};
+}
+
+async function contextAt(root,relative,commit){
+  return (await fileContext(root,relative,commit)).binding;
+}
+
+// Matching a pair does not replace either side's raw working hash. Require
+// the exact canonical Git object, including its final newline, on each side.
+export function scriptMetaEol(file,bytes,metaBlob){
+  if(!/\.cs$/i.test(file)||!metaBlob||!oid(metaBlob)||!bytes||bytes.at(-1)!==10||!initialGuid(bytes))return;
+  const lf=Buffer.from(bytes.toString('latin1').replaceAll('\r\n','\n'),'latin1');
+  if(blob(lf,metaBlob.length)===metaBlob)
+    return {ending:lf.length===bytes.length?'LF':'CRLF',lf:sha(lf),blob:metaBlob};
 }
 
 function sameBase(previous,current){
@@ -117,13 +132,14 @@ async function observe(root,relative,lockedCommit){
     const status=await git('status','--porcelain=v1','-z','--no-renames','--untracked-files=all','--ignored=matching','--',name);
     if(status.toString()!=='?? '+name+'\0')throw Error('Expected an untracked, non-ignored file.');
   }
-  const [finalEntry,finalStage,tip,binding]=await Promise.all([tree(),index(),head(),base?contextAt(root,relative,commit):null]);
+  const [finalEntry,finalStage,tip,context]=await Promise.all([tree(),index(),head(),base?fileContext(root,relative,commit):null]);
+  const binding=context?.binding??null;
   if(!oid(commit)||entry!==finalEntry||staged!==finalStage||commit!==tip&&
       (!base||binding!==await contextAt(root,relative,tip)||(await git('ls-tree','-z',tip,'--',name)).toString()!==entry))
     throw Error('Git base or index changed. Inspect again.');
   function workingFile(){
     const bytes=readFile(file),meta=readFile(file+'.meta',true);
-    return {bytes,meta:meta===null?null:sha(meta)};
+    return {bytes,meta:meta===null?null:sha(meta),metaEol:scriptMetaEol(relative,meta,context?.metaBlob)};
   }
   async function history(item){
     const entry=(await git('ls-tree','-z',item.commit,'--',name)).toString();
@@ -160,18 +176,19 @@ export async function inspectLines(roots,[side,file,selection,...extra],read=obs
   if(directPath(file))return {...directEdit(roots,side,file),selection,existing};
   const anchored=typeof selection==='string'&&/(?:^|,)after:/.test(selection);
   let selected=anchored?null:numbers(selection);
-  const {base,mode,original,bytes,meta,commit,binding,history,refresh}=await read(roots[side],file);
+  const {base,mode,original,bytes,meta,metaEol,commit,binding,history,refresh}=await read(roots[side],file);
   const working=rows(bytes),head=original===null?[]:rows(original);
   // Keep file contents and Git readers out of receipts and persisted plans.
   function tracked(plan){
+    if(metaEol)plan.metaEol=metaEol;
     return Object.defineProperties(plan,{
       history:{value:async item=>{
         const previous=await history(item);
         if(blob(previous,item.base.length)!==item.base)throw Error('Historical file object mismatch.');
         return {before:rows(previous),after:head};
       }},
-      confirm:{value:async()=>{
-        const fresh=await (refresh?refresh():read(roots[side],file));
+      confirm:{value:async(checkMeta=false)=>{
+        const fresh=await (refresh?refresh(checkMeta):read(roots[side],file));
         if(fresh.base!==base||fresh.mode!==mode||fresh.binding!==binding||fresh.meta!==meta||sha(fresh.bytes)!==plan.version)
           throw Error('File, metadata or Git base changed during comparison. Repeat files lines.');
       }}
@@ -400,11 +417,10 @@ function sectionViews(db,who,now,rows,targets){
 // The proposal's mapping.changed describes a Git delta at proposal time.
 // A files check is read-only. Report drift separately without touching the
 // agreement, querying Git again or reading files during queue polling.
-export function checkPendingFiles(roots,sections,read=readFile){
+function worktreeCheck(roots,read){
   let budget=16*1024*1024;
   const seen=new Map();
-  for(const item of sections){
-    if(!item.pendingSnapshot||!Object.hasOwn(roots,item.side))continue;
+  return item=>{
     const name=path.join(roots[item.side],item.path);
     if(!seen.has(name)){
       let result;
@@ -416,9 +432,33 @@ export function checkPendingFiles(roots,sections,read=readFile){
       seen.set(name,result);
     }
     const current=seen.get(name);
-    item.pendingSnapshot.worktree=!current?'unknown':item.meta!==current.meta?'metadata-changed':
+    return !current?'unknown':item.meta!==current.meta?'metadata-changed':
       item.version!==current.version?'file-changed':'same';
+  };
+}
+
+export function checkPendingFiles(roots,sections,read=readFile){
+  const compare=worktreeCheck(roots,read);
+  for(const item of sections)if(item.pendingSnapshot&&Object.hasOwn(roots,item.side))
+    item.pendingSnapshot.worktree=compare(item);
+}
+
+// A hint on the requester's explicit write receipts, never a Git probe,
+// an approval or a scan on the worker's queue polling path.
+export function acceptedDrift(db,roots,who,sides,now=Date.now(),targets,read=readFile){
+  const snapshots=db.sql(`SELECT s.body FROM file_sections s
+    WHERE s.requester=? AND s.expires>? AND json_extract(s.body,'$.state')='accepted'
+      AND EXISTS(SELECT 1 FROM file_claims c WHERE c.side=s.side AND c.name=s.name AND c.owner<>? AND c.expires>?)
+    ORDER BY s.rowid`).all(who,now,who,now);
+  const compare=worktreeCheck(roots,read),changes=[];
+  for(const {body} of snapshots){
+    const item=JSON.parse(body),{id,side,path:file,selection}=item;
+    if(!sides.includes(side)||item.requester!==who||item.route!=='split'||directPath(file)||
+       targets&&!targets.some(t=>t.side===side&&key(t.path)===key(file)))continue;
+    const worktree=compare(item),ownersChanged=!sectionOwnersMatch(db,item,now);
+    if(worktree!=='same'||ownersChanged)changes.push({id,side,path:file,selection,worktree,ownersChanged});
   }
+  if(changes.length)return {changes,recheck:['files','recheck',...changes.map(c=>c.id)]};
 }
 
 function requestBlock(db,who,plan,owners,at){
@@ -523,10 +563,17 @@ function renewedOwners(db,item,at,keys){
   return owners;
 }
 
-async function recheckPending(db,roots,item,saved,read,now){
+// Before the requester writes, both pending and fully accepted proposals
+// still describe the original selection. A changed target needs review,
+// never a new pre-edit baseline inferred from a post-edit worktree.
+async function recheckSelection(db,roots,item,saved,read,now){
   const {id,side,path:file,pendingProof:proof}=item;
+  const accepted=item.state==='accepted';
   if(item.route!=='split'||!item.binding||!proof?.contacts||!item.lines)
-    throw Error('Pending remapping needs a tracked split and an original registration proof. Review and propose again.');
+    throw Error('Remapping needs a tracked split and an original registration proof. Review and propose again.');
+  if(accepted&&(!item.owners.length||!item.owners.every(c=>item.accepted.includes(c.owner))||
+     !proof.contacts.every(Boolean)||proof.contacts.length!==item.owners.length||item.approval||item.expected))
+    throw Error('Cannot confirm the original accepted selection. Check files pending.');
   const current=await inspectLines(roots,[side,file,item.selection,...(item.existing?['--existing']:[])],
     async(root,path)=>{
       const snapshot=await read(root,path);
@@ -537,20 +584,25 @@ async function recheckPending(db,roots,item,saved,read,now){
      item.existing&&current.project(current)!==proof.expected)
     throw Error('Target lines, line endings, anchor context or projected object changed. Review and propose again.');
   const checkOthers=await checkOtherSections(db,item.requester,current,now,id);
+  if(accepted)await current.confirm(true);
   return db.transaction(()=>{
     const at=now(),row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
-    if(row?.body!==saved.body)throw Error('The pending request changed or expired during review.');
+    if(row?.body!==saved.body)throw Error('The section request changed or expired during review.');
     const owners=renewedOwners(db,item,at,proof.contacts);
     checkOthers(at);
     const previous=item.selection;
     const changed=current.version!==item.version||stringify(item.owners)!==stringify(owners);
-    const cleared=changed?item.accepted.length:0;
+    const cleared=changed&&!accepted?item.accepted.length:0;
     if(changed){
-      Object.assign(item,current,{owners,accepted:[],pendingSince:at,revision:(item.revision??0)+1});
+      if(!accepted)Object.assign(item,{accepted:[],pendingSince:at});
+      // A new pre-edit snapshot cannot predate a verification already queued.
+      if(accepted&&current.version!==item.version&&Number.isSafeInteger(proof.acceptedThrough))
+        proof.acceptedThrough=db.sql('SELECT coalesce(max(seq),0) AS seq FROM jobs').get().seq;
+      Object.assign(item,current,{owners,revision:(item.revision??0)+1});
       db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
     }
-    return {id,side,path:file,previous,selection:item.selection,state:'pending',changed,cleared,
-      mapping:item.mapping,accepted:item.accepted,expires:item.expires,next:'files accept '+id};
+    return {id,side,path:file,previous,selection:item.selection,state:item.state,changed,cleared,
+      mapping:item.mapping,accepted:item.accepted,expires:item.expires,next:accepted?'files review '+id:'files accept '+id};
   });
 }
 
@@ -818,9 +870,13 @@ async function recheckOne(db,roots,who,id,read,now,detail){
     throw Error('Unknown, expired or foreign section.');
   if(directPath(item.path))return {id,...directEdit(roots,item.side,item.path),state:'not-required'};
   Object.assign(detail,{side:item.side,path:item.path,selection:item.selection});
-  if(item.state==='pending')return recheckPending(db,roots,item,saved,read,now);
+  if(item.state==='pending')return recheckSelection(db,roots,item,saved,read,now);
   if(item.state==='accepted'){
-    if(!owner)return releasedClaim(db,roots,who,id,read,now,undefined,detail);
+    if(!owner){
+      if(!contacts(db,item.side,key(item.path),who,now()).length)
+        return releasedClaim(db,roots,who,id,read,now,undefined,detail);
+      return recheckSelection(db,roots,item,saved,read,now);
+    }
     requestInspection(db,item,who,saved,now(),'review',detail);
     throw Error('Only the requester can complete the initial files review after writing the accepted section.');
   }
@@ -1088,19 +1144,42 @@ export async function callerPreview(store,roots,who,id,{read=observe,scan=scanCa
 
 // One convenience request, two independently bound proposals. Never copy
 // an observation, Git binding or approval from the other checkout.
-function sameSelection(a,b){
-  return a.side!==b.side&&a.binding&&b.binding&&a.route==='split'&&b.route==='split'&&
-    ['path','base','mode','version','meta','selection','existing','lines','span'].every(k=>a[k]===b[k])&&
-    stringify(a.mapping)===stringify(b.mapping);
+function pairDifferences(a,b){
+  const differences=[];
+  if(a.side===b.side)differences.push('same checkout role');
+  for(const s of [a,b]){
+    if(!s.binding)differences.push(s.side+' missing Git binding');
+    if(s.route!=='split')differences.push(s.side+' '+s.route+' ('+s.reason+')');
+  }
+  const fields={path:'path',base:'Git blob',mode:'Git mode',version:'working source',selection:'selection',
+    existing:'existing flag',lines:'selected lines or context',span:'anchor span'};
+  for(const [field,label] of Object.entries(fields))if(a[field]!==b[field])differences.push(label);
+  if(stringify(a.mapping)!==stringify(b.mapping))differences.push('line or anchor mapping');
+  if(a.meta!==b.meta){
+    const x=a.metaEol,y=b.metaEol;
+    if(!x||!y||x.ending===y.ending||x.blob!==y.blob||x.lf!==y.lf)
+      differences.push('working .meta ('+a.side+' '+(a.meta?.slice(0,12)??'missing')+', '+b.side+' '+(b.meta?.slice(0,12)??'missing')+')');
+  }
+  return differences;
+}
+
+const sameSelection=(a,b)=>!pairDifferences(a,b).length;
+
+async function confirmPair(plans){
+  const checkMeta=plans[0].meta!==plans[1].meta;
+  await Promise.all(plans.map(async plan=>{
+    try{await plan.confirm(checkMeta);}
+    catch(error){throw Error(plan.side+': '+error.message);}
+  }));
 }
 
 async function sectionPlans(roots,[scope,...args],read){
   const roles=Object.keys(roots);
   if(scope!=='both'||roles.length!==2)return [await inspectLines(roots,[scope,...args],read)];
-  const plans=await Promise.all(roles.map(side=>inspectLines(roots,[side,...args],read)));
-  if(plans.every(p=>p.route==='direct'))return plans;
-  if(!sameSelection(...plans))throw Error('A paired request needs identical tracked files, working metadata and independent sections. Inspect files lines on each role separately.');
-  return plans;
+  return Promise.all(roles.map(async side=>{
+    try{return await inspectLines(roots,[side,...args],read);}
+    catch(error){throw Error(side+': '+error.message);}
+  }));
 }
 
 export async function sectionPreview(store,roots,who,args,read=observe,now=Date.now){
@@ -1109,6 +1188,9 @@ export async function sectionPreview(store,roots,who,args,read=observe,now=Date.
   if(sides.length===1)return sides[0];
   if(sides[0].route==='direct')return {route:'direct',sides};
   const count=db=>db&&table(db,'file_sections')?db.sql('SELECT COUNT(*) AS n FROM file_sections WHERE expires>?').get(now()).n:0;
+  const differences=pairDifferences(...plans);
+  if(differences.length)return {scope:'both',route:'blocked',canRequest:false,reason:'pair-mismatch',differences,sides};
+  if(plans[0].meta!==plans[1].meta)await confirmPair(plans);
   const capacity=(store?.snapshot?store.snapshot(count):count(store))<=62;
   const canRequest=capacity&&sides.every(s=>s.canRequest);
   return {scope:'both',route:canRequest?'split':'blocked',canRequest,sides,...(!capacity?{reason:'request-limit'}:{})};
@@ -1117,6 +1199,10 @@ export async function sectionPreview(store,roots,who,args,read=observe,now=Date.
 async function proposeSections(db,roots,who,plans,tag,splitOnly,now){
   const paired=plans.length===2;
   if(plans[0].route==='direct')return paired?{route:'direct',sides:plans}:plans[0];
+  if(paired){
+    const differences=pairDifferences(...plans);
+    if(differences.length)throw Error('Paired sections need identical inputs. Check '+differences.join(', ')+'. Inspect files lines both before coordinating separate requests.');
+  }
   const checks=await Promise.all(plans.map(async plan=>{
     const {side,path:file,selection,existing}=plan;
     if(splitOnly&&plan.route!=='split')
@@ -1127,7 +1213,7 @@ async function proposeSections(db,roots,who,plans,tag,splitOnly,now){
     const checkOthers=await checkOtherSections(db,who,plan,now);
     return {plan,expected,checkOthers};
   }));
-  if(paired)await Promise.all(plans.map(plan=>plan.confirm()));
+  if(paired)await confirmPair(plans);
   return db.transaction(()=>{
     const at=now(),pair=paired?randomUUID():undefined;
     db.sql('DELETE FROM file_sections WHERE expires<=?').run(at);
@@ -1217,7 +1303,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     const [a,b]=checks.map(c=>c.original);
     if(!a?.pair||a.pair!==b?.pair||a.tag!==b.tag||a.requester!==b.requester||!sameSelection(a,b))
       throw Error('Accept only the two matching proposals from one paired request. Inspect files pending.');
-    await Promise.all(checks.map(c=>c.current.confirm()));
+    await confirmPair(checks.map(c=>c.current));
     return db.transaction(()=>({scope:'both',pair:a.pair,sections:checks.map(c=>c.apply())}));
   }
   const {apply,provider}=checks[0];

@@ -200,7 +200,7 @@ export function missingSourceMetadata(guard){
     warning:'Missing .cs metadata at submission. Check inputReview after import. Only the owner can confirm a first GUID on a recompiled side. Other metadata changes invalidate the test.'};
 }
 
-function initialGuid(bytes){
+export function initialGuid(bytes){
   if(bytes.length>64)return;
   const match=/^fileFormatVersion: 2(\r?\n)guid: ([a-f0-9]{32})(?:\1)?$/.exec(bytes.toString('latin1'));
   if(match&&match[2]!=='0'.repeat(32))return match[2];

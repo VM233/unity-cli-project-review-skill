@@ -12736,6 +12736,55 @@ test('written reports only approved live C# lines without acquiring the shared f
   assert.equal(db.sql('SELECT count(*) AS n FROM file_claims WHERE owner=?').get(api.owner).n,0);
 });
 
+test('only the requester sees pre-write drift on accepted lines and can recheck them before take',async t=>{
+  const {db,api,files,projects}=patchFixture(t);
+  const source='Assets/A.cs',side='left',name=path.join(projects.left,source);
+  const original=Buffer.from('first\nsecond\nthird\n');
+  const base=createHash('sha1').update('blob '+original.length+'\0').update(original).digest('hex');
+  files.set(name,original.toString());
+  const read=async()=>{
+    assert.equal(db.db.isTransaction,false);
+    return {binding:'a'.repeat(64),commit:'1'.repeat(40),mode:'100644',original,base,bytes:Buffer.from(files.get(name)),meta:null};
+  };
+  await fileCommand(db,projects,'owner',['claim',side,source]);
+  const ask=(who,...args)=>sectionCommand(db,projects,who,args,{read});
+  const {id}=await ask(api.owner,'propose',side,source,'2','--tag','test');
+  await ask('owner','accept',id);
+  const ticket=db.create({kind:'migration',mask:1,token,version:null});
+  const other=db.create({kind:'migration',mask:1,token,version:null,who:'someone'});
+  db.register(ticket,token);db.claim(ticket,token);db.offer(ticket,token,Date.now()+60000);
+  const answer=[],warnings=[];
+  t.mock.method(console,'log',s=>answer.push(JSON.parse(s)));
+  t.mock.method(console,'error',(...args)=>warnings.push(args.join(' ')));
+  files.set(name,'owner edit\n'+original);
+  const before=fs.readFileSync.mock.callCount();
+  await api.main(['status',other],db);
+  assert.equal(answer.pop().acceptedDrift,undefined);
+  assert.equal(fs.readFileSync.mock.callCount(),before);
+  await api.main(['wait',ticket,'0'],db);
+  const drift=answer.pop().acceptedDrift;
+  assert.deepEqual(drift.recheck,['files','recheck',id]);
+  assert.equal(drift.changes[0].worktree,'file-changed');
+  assert.ok(warnings.some(w=>w.includes(drift.recheck.join(' '))));
+  assert.equal(db.read(ticket).state,'ready');
+  const checked=await ask(api.owner,'recheck',id);
+  assert.equal(checked.checked[0].selection,'3');
+  await api.main(['status',ticket],db);
+  assert.equal(answer.pop().acceptedDrift,undefined);
+  files.set(name+'.meta','guid: new');
+  const taking=api.main(['take',ticket],db);
+  assert.ok(db.start(ticket,token,null));
+  assert.equal(await taking,0);
+  assert.equal(answer.pop().acceptedDrift.changes[0].worktree,'metadata-changed');
+  files.delete(name+'.meta');
+  files.set(name,files.get(name).replace('second','replacement'));
+  await ask(api.owner,'review',id);
+  const proof=JSON.parse(db.sql('SELECT body FROM file_sections WHERE id=?').get(id).body).approval.replacement;
+  assert.equal(proof.acceptedThrough,db.read(other).seq);
+  assert.equal(proof.selection,'3');
+  assert.equal(db.read(ticket).state,'held');
+});
+
 test('returned registration hints reach ready and take receipts without Git, never another owner',async t=>{
   const {db,api,create}=fixture(t,true);
   const id=create('migration'),who=api.owner,other=create('compile','peer');

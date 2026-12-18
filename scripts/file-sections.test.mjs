@@ -7,7 +7,7 @@ import {fileCommand,retainedClaims} from './queue/file-claims.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {pendingSections,sectionReminder,watchFiles} from './queue/review-progress.mjs';
-import {sectionPreview,closedSections,fileOverlaps,releasedSections,checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
+import {scriptMetaEol,sectionPreview,closedSections,fileOverlaps,releasedSections,checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
 import {planSectionPatch,sectionPatchView,pollSectionPatch,checkSectionPatch} from './queue/section-patch.mjs';
 import {publicationCommand} from './queue/publication.mjs';
 
@@ -924,8 +924,13 @@ test('paired split requests and decisions remain atomic: '+mode,async t=>{
       .run('r'+i,'left','assets/other'+i,'other',expires,'{}');
   }
   if(mode==='meta'){
-    await assert.rejects(preview(),/identical/);
-    await assert.rejects(ask(mover,...command),/identical/);
+    const view=await preview();
+    assert.equal(view.canRequest,false);
+    assert.equal(view.reason,'pair-mismatch');
+    assert.match(view.differences[0],/working \.meta.*left.*right/);
+    assert.equal(view.sides.length,2);
+    await assert.rejects(ask(mover,...command),/identical.*working \.meta/);
+    assert.equal(sectionList(db,mover).length,0);
     return;
   }
   const seen=await preview();
@@ -966,6 +971,60 @@ test('paired split requests and decisions remain atomic: '+mode,async t=>{
   assert.deepEqual(receipt.sections.map(s=>s.state),['accepted','accepted']);
   assert.equal(pending(),undefined);
   assert.equal(db.sql('SELECT COUNT(*) AS n FROM jobs').get().n,0);
+});
+
+test('paired anchors retain exact local metadata when only standard C# checkout endings differ',async t=>{
+  const {db,ask,roots,sources}=await handoffFixture(t);
+  const source='Assets/Shared/Diagnostic.cs',selection='after:516+8';
+  const base=Array.from({length:540},(_,n)=>'row '+n);
+  const work=['other 1','other 2','other 3','other 4',...base];
+  const lf=Buffer.from('fileFormatVersion: 2\nguid: '+'a'.repeat(32)+'\n');
+  const crlf=Buffer.from(lf.toString().replaceAll('\n','\r\n'));
+  const sha=b=>createHash('sha256').update(b).digest('hex');
+  const tracked=blob(lf);
+  const proof=bytes=>scriptMetaEol(source,bytes,tracked);
+  for(const invalid of [lf.subarray(0,-1),Buffer.from(lf.toString().replace('a'.repeat(32),'b'.repeat(32))),
+    Buffer.from(lf.toString().replace('2\n','2\r\n')),Buffer.concat([lf,Buffer.from('other: {}\n')]),null])
+    assert.equal(proof(invalid),undefined);
+  assert.equal(scriptMetaEol(file,lf,tracked),undefined);
+  assert.equal(scriptMetaEol(source,lf,undefined),undefined);
+  const first=sources.get(roots.left),second=sources.get(roots.right);
+  let staged=false;
+  for(const [s,meta] of [[first,crlf],[second,lf]]){
+    Object.assign(s,{bytes:encode(work),original:encode(base),base:blob(encode(base)),meta:sha(meta),metaEol:proof(meta)});
+    s.refresh=async check=>{
+      assert.equal(db.db.isTransaction,false);
+      assert.equal(check,true);
+      if(staged&&s===second)throw Error('Staged or unmerged metadata.');
+      return s;
+    };
+  }
+  second.binding='c'.repeat(64);
+  await fileCommand(db,roots,existing,['claim','both',source]);
+  const preview=()=>sectionPreview(db,roots,mover,['both',source,selection],async root=>sources.get(root));
+  const propose=()=>ask(mover,'claim','both','--tag','sync','--lines',selection,source);
+  const observed=await preview();
+  assert.equal(observed.canRequest,true);
+  assert.deepEqual(observed.sides.map(s=>[s.metaEol.ending,s.mapping[0].baseAfter]),[['CRLF',512],['LF',512]]);
+  assert.doesNotMatch(JSON.stringify(observed),/guid:|row 512/);
+  staged=true;
+  await assert.rejects(propose(),/right.*Staged/);
+  staged=false;
+  const pair=(await propose()).sections.map(s=>s.id);
+  assert.deepEqual(pendingSections(db,existing,Object.keys(roots))[0].paired.accept,['files','accept',...pair]);
+  first.meta=sha(lf);
+  await assert.rejects(ask(existing,'accept',...pair),/Working metadata changed/);
+  first.meta=sha(crlf);
+  staged=true;
+  await assert.rejects(ask(existing,'accept',...pair),/right.*Staged/);
+  staged=false;
+  const answer=await ask(existing,'accept',...pair);
+  assert.deepEqual(answer.sections.map(s=>s.meta),[sha(crlf),sha(lf)]);
+  work.splice(516,0,...Array.from({length:8},(_,n)=>'insert '+n));
+  first.bytes=second.bytes=encode(work);
+  const a=await ask(mover,'review',pair[0]),b=await ask(mover,'review',pair[1]);
+  assert.equal(a.expected,b.expected);
+  assert.equal(db.list().length,0);
 });
 
 test('publish cleanup suggests paired handoff, returns only the original claims and leaves adoption to the requester',async t=>{
@@ -1961,15 +2020,52 @@ for(const mode of ['before','existing','anchored','existing anchor','renewal','p
   });
 }
 
-for(const mode of ['target','deleted','duplicate','metadata','binding','mode','git object','owner','reclaimed',
+for(const selection of ['12',beforeGaps,mixedBefore])for(const late of [false,true])
+test('approved selection rechecks before writing without another approval: '+selection+' existing='+late,async t=>{
+  const {ask,source,db,files,list,fixture:f}=await anchorFixture(t);
+  const owner=textRows.slice();
+  owner[29]='owner edit';
+  source.binding='a'.repeat(64);
+  const edit=selection===beforeGaps?applyGaps:selection===mixedBefore?editMixed:rows=>rows.map((v,i)=>i===11?'new line':v);
+  const before=late?edit(owner):owner;
+  source.bytes=encode(before,'\r\n');
+  const {id,expires}=await ask(mover,'propose',side,file,late&&selection===beforeGaps?afterGaps:
+    late&&selection===mixedBefore?mixedAfter:selection,'--tag','request',...(late?['--existing']:[]));
+  await ask(existing,'accept',id);
+  source.bytes=encode(['new owner prefix',...before],'\r\n');
+  source.commit='3'.repeat(40);
+  f.now+=5;
+  await files(existing,'claim');
+  const {checked,conflicts}=await ask(mover,'recheck',id);
+  assert.deepEqual(conflicts,[]);
+  const [remap]=checked;
+  assert.equal(remap.state,'accepted');
+  assert.equal(remap.changed,true);
+  assert.equal(remap.cleared,0);
+  assert.equal(remap.expires,expires);
+  assert.deepEqual(remap.accepted,[existing]);
+  assert.equal(remap.next,'files review '+id);
+  assert.equal(remap.mapping[0].line??remap.mapping[0].after,(selection==='12'?12:selection===beforeGaps?6:3)+1);
+  assert.equal(list(mover)[0].state,'accepted');
+  assert.equal((await ask(mover,'recheck',id)).checked[0].changed,false);
+  source.bytes=encode(['new owner prefix',...edit(owner)],'\r\n');
+  const reviewed=await ask(mover,'review',id);
+  assert.equal(reviewed.expected,blob(encode(edit(textRows))));
+  assert.equal(reviewed.state,'reviewed');
+  assert.doesNotMatch(db.sql('SELECT body FROM file_sections').get().body,/owner edit|owner prefix|new line/);
+  assert.equal(db.list().length,0);
+});
+
+for(const accepted of [false,true])for(const mode of ['target','deleted','duplicate','metadata','binding','mode','git object','owner','reclaimed',
   'expired','closed','anchor','old proof','different eol','existing content','during read']){
-  test('pending recheck refuses changed inputs or approvals: '+mode,async t=>{
+  test((accepted?'accepted':'pending')+' recheck refuses changed inputs or approvals: '+mode,async t=>{
     const f=await anchorFixture(t),{ask,source,db,files}=f;
     source.binding='f'.repeat(64);
     const late=mode==='existing content';
     if(late)source.bytes=Buffer.from(source.bytes.toString().replace('base 12','my replacement'));
     const {id,expires}=mode==='anchor'?await f.start():
       await ask(mover,'propose',side,file,'12','--tag','doc',...(late?['--existing']:[]));
+    if(accepted)await ask(existing,'accept',id);
     const change=(old,value)=>{source.bytes=Buffer.from(source.bytes.toString().replace(old,value));};
     if(mode==='target')change('base 12','other task');
     if(mode==='duplicate')change('base 12','base 12\r\nbase 12');
@@ -1999,7 +2095,7 @@ for(const mode of ['target','deleted','duplicate','metadata','binding','mode','g
       assert.equal(db.sql('SELECT body FROM file_sections WHERE id=?').get(id),undefined);
       return;
     }
-    const result=await ask(existing,'recheck',id);
+    const result=await ask(accepted?mover:existing,'recheck',id);
     assert.equal(result.conflicts.length,1,mode);
     assert.equal(result.checked.length,0);
     assert.deepEqual(db.sql('SELECT body FROM file_sections WHERE id=?').get(id),previous);

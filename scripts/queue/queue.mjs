@@ -22,7 +22,7 @@ import {waitForFiles} from './file-wait.mjs';
 import {toolActivity,warnToolActivity,warnToolPlans,guardEntry,releaseEntry} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
-import {callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,requesterInspections,sectionPreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
+import {acceptedDrift,callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,requesterInspections,sectionPreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,restorationProgress,testProgressSnapshot,testProgressMessage,startRunnerHeartbeat} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
@@ -497,6 +497,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     warnOverlaps(inbox?.fileOverlaps);
     if(inbox?.sectionRequests)console.error(sectionReminder(inbox.sectionRequests));
   }
+  function driftForMe(db,sides,targets){
+    const drift=acceptedDrift(db,roots,owner,sides,Date.now(),targets);
+    if(drift)console.error('Accepted sections need inspection. Before writing use '+drift.recheck.join(' ')+
+      '. Inspect acceptedDrift and use the returned coordinates. After editing use files review.');
+    return drift;
+  }
   function releasedForMe(db,targets){
     const released=releasedSections(db,owner,roles,Date.now(),targets);
     if(released){
@@ -521,6 +527,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         ...(untilErrors&&!ticket.errorPreview&&!ticket.after?.errorPreview?['--until-errors']:[]),
         ...(throughReview?['--through-review']:[])];
     }
+    if(['ready','held'].includes(state)&&['edit','migration','write'].includes(ticket.kind)){
+      const sides=roles.filter(role=>masks[role]&masks[ticket.editors]);
+      const drift=driftForMe(db,sides);
+      if(drift)ticket={...ticket,acceptedDrift:drift};
+    }
     const releasedSections=!terminal(state)?releasedForMe(db):undefined;
     // This is the caller's own receipt, not a poll of every waiting job.
     const preview=ticket.errorPreview??ticket.after?.errorPreview;
@@ -536,7 +547,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const missingMetadata=ticket.followLatest&&!terminal(state)&&!ticket.startedAt?
       missingSourceMetadata(db.verification(id,true)?.guard):undefined;
     print({id,state,followLatest:ticket.followLatest,missingMetadata,waitReason,blockingReview:ticket.blockingReview,fileWatch,sectionWait,sectionRequests,fileOverlaps:ticket.fileOverlaps,
-      fileNotice:ticket.fileNotice,releasedSections,...ticket});
+      acceptedDrift:ticket.acceptedDrift,fileNotice:ticket.fileNotice,releasedSections,...ticket});
     warnFileRisks(ticket.fileNotice?.risks,{ownTest});
     warnOverlaps(ticket.fileOverlaps);
     if(sectionRequests?.length&&waitReason!=='section-request')console.error(sectionReminder(sectionRequests));
@@ -2830,7 +2841,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
         }
         const sections=sectionList(db,owner,Date.now(),result.files);
-        if(id==='check')checkPendingFiles(roots,sections);
+        if(id==='check'){
+          checkPendingFiles(roots,sections);
+          if(sections.length)result.acceptedDrift=driftForMe(db,roles,result.files);
+        }
         if(sections.length){
           result.sections=sections;
           result.releasedSections=releasedForMe(db,result.files??result.changed);
