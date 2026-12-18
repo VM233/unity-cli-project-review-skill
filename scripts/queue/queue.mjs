@@ -1296,11 +1296,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const sourceOnly=!spec.test&&pendingSources(job.version,version);
           const detail=sourceOnly?'Source files in the selected Editor scope changed':
             spec.test?'The queued test entry changed':'Versioned Editor inputs changed';
-          // Exit 75 is reserved here for an associated, not-yet-started
-          // source mismatch. A nonzero child exit alone cannot grant replay.
+          // The parent builder alone uses exit 75. A standalone compile +
+          // Edit action keeps the ordinary error code and identifies its
+          // own ticket. Callers must also check the original terminal row.
           const unstarted=sourceOnly&&spec.file&&db.buildingInput(id);
+          const binding=unstarted?{parent:unstarted.id}:
+            sourceOnly&&spec.file&&spec.build&&!spec.prepare&&job.started===null&&job.child===null?{ticket:id,seq:job.seq}:null;
           db.complete(id,'stale',{code:unstarted?75:1,
-            output:unstarted?JSON.stringify({stage:'source-changed-before-dispatch',parent:unstarted.id,dispatched:false}):'',
+            output:binding?JSON.stringify({stage:'source-changed-before-dispatch',...binding,dispatched:false}):'',
             reason:detail+' while waiting. Review the current revision before resubmitting.',
             entryChange:spec.test&&spec.file?{path:path.relative(primary,spec.file).split(path.sep).join('/'),observed}:undefined,
             prerequisites,protectedReport:checkProtected(job.mask,protection,'admission').protectedReport},['checking']);

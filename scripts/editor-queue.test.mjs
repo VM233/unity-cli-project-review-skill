@@ -14569,6 +14569,40 @@ test('an exact preview cannot bind to a later finish or silently lose its versio
   }finally{spawner.mock.restore();syncBuiltinESMExports();}
 });
 
+for(const mode of ['sources','other inputs','unverified action','compiler failed','during compile','success','spoof'])
+test('a standalone compile and Edit action proves only pre-dispatch source drift: '+mode,async t=>{
+  const {api,db,runtime}=fixture(t);
+  const file='emit.mjs',spec={kind:'export',file,mask:1,test:false,...(mode==='unverified action'?{}:{build:1})};
+  const id=db.create({...spec,version:stamp(),token});
+  const proof={stage:'source-changed-before-dispatch',ticket:id,seq:db.read(id).seq,dispatched:false};
+  let compiled=0,invoked=0;
+  runtime.revision=()=>mode==='other inputs'?stamp('z'):
+    mode==='sources'||mode==='unverified action'||compiled&&mode==='during compile'?stamp('a','d'):stamp();
+  runtime.compile=async mask=>{
+    compiled++;
+    assert.equal(mask,1);
+    assert.equal(db.read(id).state,'running');
+    return {code:mode==='compiler failed'?1:0,output:'compiled'};
+  };
+  runtime.execute=async()=>{
+    invoked++;
+    assert.equal(compiled,1);
+    return mode==='spoof'?{code:1,output:JSON.stringify(proof)}:{code:0,output:'ok'};
+  };
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id);
+  const before=['sources','other inputs','unverified action'].includes(mode);
+  assert.equal(row.state,before||mode==='during compile'?'stale':mode==='success'?'succeeded':'failed',row.reason);
+  assert.equal(row.started===null,before);
+  assert.equal(compiled,before?0:1);
+  assert.equal(invoked,Number(['success','spoof'].includes(mode)));
+  if(mode==='sources'){
+    assert.equal(row.code,1);
+    assert.deepEqual(JSON.parse(db.result(id).output),proof);
+    assert.equal(api.info(db,row).startedAt,null);
+  }else if(mode!=='spoof')assert.doesNotMatch(db.result(id).output??'',/source-changed-before-dispatch/);
+});
+
 for(const mode of ['ordinary','eligible','coalesced','conflict','meta','peer','product','repeat','unrelated failure','wrong code','dispatched','cancel'])
 test('an unstarted preparation source conflict reacquires the original ticket before retry: '+mode,async t=>{
   let dirty=true,prepares=0,executions=0,firstChild;

@@ -930,6 +930,8 @@ const result = await nativeJob(async settled => {
 
 若关联的构建子票在**派发前**只因源码版本改变而 `stale`，可免一次手工重投。仅适用于 `building` 阶段已登记产品、尚未报告分片进度且准备原因均为 `inputs-changed` 的票。子票返回退出码 75 及 `stage=source-changed-before-dispatch`、`parent`、`dispatched=false`。构建器须先核对所属准备票和回执，终止本次准备并释放构建锁后，才向队列传回数值 `error.code=75`。队列同时查验子票身份、未派工状态和退出码。单凭错误文本或退出码不能重试。
 
+独立构建可把注册的非测试 Edit 操作与编译合在一张票。为操作声明 `verify:true`，用 `submit verify <角色> <操作> ...` 提交，再用 `wait <id>` 读取原票。先核对输入，随后在同票内编译、等重载、复查版本再派发操作。建议到操作真正启动才分配输出目录。只因源码变动在派发前终止时，退出码仍为 1，`output` 的 JSON 含 `stage=source-changed-before-dispatch`、`ticket`、`seq` 和 `dispatched=false`。只接受本人原票的终态 `stale`，核对编号、顺序号、操作、范围和 `startedAt=null`。构建器须重新核实自身依赖，限次回队尾。脚本自己打印的同名内容、编译失败、已派发或结果不明均不授权重放。
+
 原票按原顺位重新核对入口、前票、保护项和精确端。若已有同版成品则复用，否则只可为原产品和原因再准备一次。查看 `preparation.recheck` 中原导出子票的编号及耗时。再次发生同类变化则以 `stale` 结束。已经派工、回执不明、真正编译失败或发布异常均不自动重放。
 
 准备返回后，原票重新确认 Editor 状态并封闭写入，按原保护清单、原入口、原最终编译和完整测试范围复核。编译后进场前再次检查。仍失效时按 `stale` 退回，在本人详细回执的 `prerequisites.issues` 查完整清单。`prerequisites.stage` 区分到号时的 `admission`、准备期间的 `preparation` 和编译后的 `before-test`。源码冲突同时保留在 `protectedChanges`。构建器抛错时为 `failed`。最近子票编译成功只说明脚本已编译，发布申请被拒时先核对本人的在途写票或复核票，再查看本人回执 `errors` 末尾的导出、构建或发布错误，核清保护项后再重投。`plan` 不做准备。
