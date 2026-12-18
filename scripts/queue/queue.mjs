@@ -41,7 +41,7 @@ import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compile
 import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure,preparationMilestone,preparationTiming} from './test-preparation.mjs';
 import {nativeView,requestNativeCancel} from './native-operation.mjs';
 import {nativeFailure} from './native-review.mjs';
-import {readManifest,captureManifest,manifestIssue,inputProposal,publicationGuard} from './verification-inputs.mjs';
+import {readManifest,captureManifest,manifestIssue,inputProposal,publicationGuard,missingSourceMetadata} from './verification-inputs.mjs';
 import {listenerHandoff,listenerTimer,outsidePlay,idlePlay,patchListeners,warnPatchListeners} from './listener.mjs';
 import {reserveRecovery,attachRecovery,reserveResume,verifyStoppedEditors,rememberEditors,parkForTransfer} from './listener-recovery.mjs';
 
@@ -90,7 +90,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   function reviewInputs(db,id,args){
     if(!id||args.length!==2||args[1]!=='--verified'||!/^[a-f0-9]{64}$/.test(args[0])||
        process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
-      throw Error('Use review-inputs <own ticket> <observed digest> --verified only after inspecting every changed source.');
+      throw Error('Use review-inputs <own ticket> <observed digest> --verified only after inspecting every proposed source or initial .meta GUID.');
     const row=db.mine(id),review=db.inputReview(id);
     if(!review?.confirm||review.digest!==args[0])throw Error('No matching pending input review. Inspect status again.');
     const {guard}=db.verification(id,true);
@@ -527,7 +527,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const sides=[...new Set(sites.map(s=>s.side))];
       ticket={...ticket,fileNotice:fileNotice(db,owner,sides,{sites})};
     }else if(ownTest)ticket={...ticket,fileNotice:fileNotice(db,owner,roles,{roots,testId:id})};
-    print({id,state,followLatest:ticket.followLatest,waitReason,blockingReview:ticket.blockingReview,fileWatch,sectionWait,sectionRequests,fileOverlaps:ticket.fileOverlaps,
+    const missingMetadata=ticket.followLatest&&!terminal(state)&&!ticket.startedAt?
+      missingSourceMetadata(db.verification(id,true)?.guard):undefined;
+    print({id,state,followLatest:ticket.followLatest,missingMetadata,waitReason,blockingReview:ticket.blockingReview,fileWatch,sectionWait,sectionRequests,fileOverlaps:ticket.fileOverlaps,
       fileNotice:ticket.fileNotice,releasedSections,...ticket});
     warnFileRisks(ticket.fileNotice?.risks,{ownTest});
     warnOverlaps(ticket.fileOverlaps);
@@ -1982,6 +1984,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const follower=kind==='verify'&&spec.test&&!spec.afterPatch?
       db.create({...spec,token,version:input,followFinish:true,guard,finishWith,expectedFinish,trackPreparation}):undefined;
     if(follower){
+      const missing=missingSourceMetadata(guard);
+      if(missing)console.error('Editor queue',follower,missing.warning,missing.count,JSON.stringify(missing.examples));
       const {after,followLatest:follow}=verificationReceipt(db,db.read(follower),db.verification(follower));
       if(follow?.exactEditors)console.error('Editor queue',follower,follow.summary,
         follow.selectListener?'Optional before admission: '+follow.selectListener.join(' '):after.warning??'');
@@ -2595,38 +2599,38 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         throw Error(files?'Use files watch [seconds in 0..86400].':'Use reviews watch <own ticket>|--mine [seconds in 0..86400].');
       const until=clockMs()+Number(seconds)*1000;
       let previousLinks,lastOverlap;
+      const live=n=>['first-exception','exception','fatal-exception','request-wait'].includes(n.kind);
+      const issueReason=issues=>issues.some(n=>n.kind!=='request-wait')?'source-exception':'request-wait';
       for(;;){
         const read=db=>{
           if(files||ticket==='--mine'){
             const view=files?watchFiles(db,roles,owner):watchMine(db,roles,owner);
             if(files&&view.waitReason==='idle')return view;
             const inbox=testInbox(db)?.filter(n=>n.mine||n.writeReceipt?.recordedByMe||
-              !files&&n.ranByMe&&n.state==='running'&&['first-exception','exception','fatal-exception'].includes(n.kind))??[];
-            const contact=n=>n.kind==='case'||n.kind==='paired-job-rejection'||n.kind==='fatal-exception';
-            const issues=files?[]:inbox.filter(n=>n.state==='running'&&(!contact(n)||n.kind==='fatal-exception'));
-            const linked=inbox.filter(n=>contact(n)&&!issues.includes(n));
+              !files&&n.ranByMe&&n.state==='running'&&live(n))??[];
+            const issues=files?[]:inbox.filter(n=>n.state==='running'&&live(n));
+            const linked=inbox.filter(n=>['case','paired-job-rejection','fatal-exception','request-wait'].includes(n.kind)&&!issues.includes(n));
             const burst=burstInbox(db)?.filter(n=>n.mine)??[];
             if(burst.length)view.burstNotices=burst;
-            const keys=linked.map(n=>JSON.stringify([n.seq,n.kind,n.key,n.linkedAt]));
+            const keys=linked.map(n=>JSON.stringify([n.seq,n.kind,n.key,n.linkedAt,n.side,n.firstException?.observed?.at]));
             // Existing contacts remain visible but must not wake every new wait.
-            const fresh=previousLinks&&keys.some(key=>!previousLinks.has(key));
+            const fresh=previousLinks&&linked.find((_,i)=>!previousLinks.has(keys[i]));
             const burstKeys=burst.map(n=>'burst/'+n.seq+'/'+n.side+'/'+n.observed);
             const newBurst=previousLinks&&burstKeys.some(key=>!previousLinks.has(key));
             previousLinks=new Set([...keys,...burstKeys]);
             if(!view.waitReason&&newBurst)view.waitReason='burst-compile';
             if(issues.length||linked.length)view.testNotices=[...issues,...linked];
             if((!view.waitReason||view.waitReason==='idle')&&(issues.length||fresh))
-              view.waitReason=issues.length?'source-exception':'case-contact';
+              view.waitReason=issues.length?issueReason(issues):fresh.kind==='request-wait'?'request-wait':'case-contact';
             return view;
           }
           const row=db.mine(ticket);
           const sectionRequests=requestsForMe(db);
           const entryReview=row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(ticket):undefined;
           const inputReview=row.requested==='input-review'&&!terminal(row.state)?db.inputReview(ticket):undefined;
-          const issues=row.state==='running'?testInbox(db)?.filter(n=>n.seq===row.seq&&
-            ['first-exception','exception','fatal-exception'].includes(n.kind)):undefined;
+          const issues=row.state==='running'?testInbox(db)?.filter(n=>n.seq===row.seq&&live(n)):undefined;
           const waitReason=entryReview?'entry-review':inputReview?'input-review':row.state==='ready'?'ready':
-            issues?.length?'source-exception':
+            issues?.length?issueReason(issues):
             sectionRequests&&!terminal(row.state)&&row.state!=='review'?'section-request':undefined;
           const failure=row.state==='stale'&&finishFailure(db,row,roles,owner,db.verification(ticket));
           return {id:ticket,seq:row.seq,state:row.state,entryReview,inputReview,review:reviewView(db,row,roles,owner),

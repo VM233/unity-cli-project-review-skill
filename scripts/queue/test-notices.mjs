@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {availableBytes,physicalSamples} from './compile-budget.mjs';
 import {saveCasePolls} from './case-polls.mjs';
+import {requestWaits} from './test-evidence.mjs';
 import {validSource,exceptionReader,sourceHint} from './repeated-exceptions.mjs';
 
 const label=name=>typeof name==='string'&&/^[A-Za-z0-9_][\w.-]{0,79}$/.test(name);
@@ -231,7 +232,30 @@ function watchExceptions(db,id,logs,masks,sourceNames,trace){
       const receipt=receipts.get(site.path);
       return receipt?{...site,receipt}:site;
     };
-    entry.poll=exceptionReader(root,cursor,first=>{entry.first=entry.describe(first);});
+    const waits=requestWaits(),groups=[];
+    let saved=0;
+    entry.poll=exceptionReader(root,cursor,first=>{entry.first=entry.describe(first);},false,waits.observe);
+    entry.saveWaits=(mask,now)=>{
+      if(!waits.pairs.size)return;
+      // Write once per new pair and once if the first stack arrives later.
+      // It belongs to this side and ticket, not necessarily to this request.
+      const version=2*waits.pairs.size+Number(!!entry.first);
+      if(saved===version)return;
+      for(const pair of [...waits.pairs.values()].slice(groups.length)){
+        const {sourceFile,...fields}=pair;
+        const type=/(?:^|\.)([A-Za-z_]\w*)\.[A-Za-z_]\w*$/.exec(pair.site)?.[1];
+        const name=sourceFile??(type&&type+'.cs');
+        const file=name&&sourceNames?.get(root)?.get(name.toLowerCase());
+        const hint=validSource(file)?entry.describe({side:entry.side,path:file}):{};
+        groups.push({...fields,at:now,path:hint.path,receipt:hint.receipt,
+          via:hint.path?(sourceFile?'source-location':'type-name'):undefined});
+      }
+      const first=entry.first&&{...entry.first,observed:entry.observed};
+      db.sql("INSERT INTO test_request_waits SELECT id,?,? FROM jobs WHERE id=? AND state='running' AND (mask&?)<>0 "+
+        "ON CONFLICT(id,side) DO UPDATE SET summary=excluded.summary")
+        .run(entry.side,JSON.stringify({groups,first}),id,mask);
+      saved=version;
+    };
     return entry;
   });
   function sample(final){
@@ -253,6 +277,7 @@ function watchExceptions(db,id,logs,masks,sourceNames,trace){
             .run(entry.side,JSON.stringify(first),id,mask);
         }
       }
+      try{entry.saveWaits(mask,now);}catch{/* Optional contacts never gate the exception check. */}
       if(!report||!final&&(report.count===entry.count||now<entry.next))continue;
       entry.confirmed??={...observed(),count:report.count};
       report.timing={firstProjectStack:entry.observed,confirmed:entry.confirmed,
@@ -454,6 +479,42 @@ export function warnRisks(risks,reported=new Set()){
   }
 }
 
+// No inference across tickets or Editors. A contact sees only its own
+// source locations. Same-side observations do not establish causality.
+function requestWaitNotices(db,sides,who,since,owners,output){
+  if(!has(db,'test_request_waits'))return;
+  const rows=db.sql(`SELECT j.seq,j.owner,j.state,w.side,w.summary FROM test_request_waits w
+    JOIN jobs j USING(id) JOIN test_reports r USING(id)
+    WHERE j.state IN ('running','review','failed') AND (j.finished IS NULL OR j.finished>?)
+      AND (r.released IS NULL OR json_extract(r.plan,'$.side')<>w.side)
+    ORDER BY j.seq DESC`).all(since);
+  for(const {seq,owner,state,side,summary} of rows){
+    if(!sides.includes(side))continue;
+    const {groups,first}=JSON.parse(summary),ranByMe=owner===who;
+    for(const [index,group] of groups.entries()){
+      const files=[];
+      let writeReceipt;
+      function visible(site){
+        if(!validSource(site?.path))return ranByMe;
+        const path=site.path,contacts=owners(side,path);
+        const recordedByMe=!!site.receipt&&!!db.sql('SELECT 1 FROM jobs WHERE seq=? AND owner=?').get(site.receipt,who);
+        if(!ranByMe&&!contacts.includes(who)&&!recordedByMe)return false;
+        if(site.receipt&&(!writeReceipt||recordedByMe))writeReceipt={seq:site.receipt,recordedByMe};
+        if(!files.some(f=>f.path===path))files.push({side,path,contacts});
+        return true;
+      }
+      const showWait=visible(group),showStack=visible(first);
+      if(!showWait&&!showStack)continue;
+      const {path,receipt,via,line,...wait}=group;
+      const firstException=first&&{exception:first.exception,observed:first.observed,
+        ...(showStack?{path:first.path,line:first.line,method:first.method}:{})};
+      output.push({seq,state,side,kind:'request-wait',key:'pair-'+index,ranByMe,
+        mine:files.some(f=>f.contacts.includes(who)),writeReceipt,files,...wait,
+        source:showWait&&path?{path,line,via}:undefined,firstException});
+    }
+  }
+}
+
 // The original run and the live file registration remain separate facts.
 // A later completed verdict clears only that suite's corresponding case.
 export function testNotices(db,sides,who,now=Date.now()){
@@ -547,6 +608,7 @@ export function testNotices(db,sides,who,now=Date.now()){
   for(const {row,detail,side,other,path} of pairedJobFailures(db,now)){
     publish(row,[{side,path},{side:other,path}],{kind:'paired-job-rejection',...detail});
   }
+  requestWaitNotices(db,sides,who,since,owners,output);
   const repeated=new Map();
   for(const row of db.sql('SELECT j.seq,j.owner,j.state,e.summary FROM test_exceptions e JOIN jobs j USING(id) '+
     "WHERE (j.finished IS NULL OR j.finished>?) AND j.state<>'stale' ORDER BY j.seq DESC").all(since)){
@@ -570,10 +632,11 @@ export function testNotices(db,sides,who,now=Date.now()){
 
 export function warnTests(notices,reported=new Set()){
   for(const n of notices??[]){
-    const key=JSON.stringify([n.seq,n.kind,n.key,n.files[0].side]);
+    const key=JSON.stringify([n.seq,n.kind,n.key,n.side??n.files[0].side,n.firstException?.observed?.at]);
     if(reported.has(key))continue;
     reported.add(key);
-    console.error(n.kind==='first-exception'?'Editor queue first stack. Provisional, no verdict.':
+    console.error(n.kind==='request-wait'?'Editor queue repeated request wait. Same-side first exception, if present, is a separate observation.':
+      n.kind==='first-exception'?'Editor queue first stack. Provisional, no verdict.':
       'Editor queue test issue. Confirm the case and source before retrying.',JSON.stringify(n));
   }
 }

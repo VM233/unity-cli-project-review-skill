@@ -436,6 +436,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
           id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,summary TEXT NOT NULL,
           PRIMARY KEY(id,side)
         );
+        CREATE TABLE IF NOT EXISTS test_request_waits(
+          id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,summary TEXT NOT NULL,
+          PRIMARY KEY(id,side)
+        );
         CREATE TABLE IF NOT EXISTS test_exceptions(
           id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,summary TEXT NOT NULL,
           PRIMARY KEY(id,side)
@@ -1957,7 +1961,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
           .run(id,Queue.projectBinding,proposal.digest,JSON.stringify(proposal.files),now,deadline);
         this.unseal(id);
         this.sql("UPDATE jobs SET state='waiting',requested='input-review',reason=? WHERE id=?")
-          .run('Protected C# inputs changed. Waiting for the owner to inspect inputReview before dispatch.',id);
+          .run(proposal.files[0].guid?'New C# metadata. Check the initial GUID and source in inputReview before dispatch.':
+            'Protected C# inputs changed. Waiting for the owner to inspect inputReview before dispatch.',id);
         return deadline;
       });
     }

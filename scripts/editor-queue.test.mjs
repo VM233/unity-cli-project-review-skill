@@ -18,7 +18,7 @@ import {warnToolPlans,guardEntry,releaseEntry} from './queue/tool-activity.mjs';
 import {planSectionPatch} from './queue/section-patch.mjs';
 import {sectionCommand} from './queue/file-sections.mjs';
 import {compilerNotices} from './queue/compile-notices.mjs';
-import {testNotices,casePlan} from './queue/test-notices.mjs';
+import {testNotices,warnTests,casePlan} from './queue/test-notices.mjs';
 import {heldView,holdSnapshot,holdMessage,reportProgress,startRunnerHeartbeat,testProgressMessage} from './queue/hold-progress.mjs';
 import {repairSource,finishRepairs} from './queue/migration-repair.mjs';
 import {readManifest,captureManifest,manifestIssue} from './queue/verification-inputs.mjs';
@@ -10636,6 +10636,159 @@ const waitSpec={kind:'script',mask:1,test:true,watch:{project:'[ForcedWait]'},ar
 const joinedWait=ms=>'[ForcedWait] Group worker 0 completing preparation range waited for unsignalled wait handle, '+
   'elapsedMs='+ms+', ticks='+Math.round(ms*10000)+', frequency=10000000, request=2, detail=6, resource=42, thread=22643';
 
+test('a repeated request reaches source contacts during another ticket without borrowing a first stack',async t=>{
+  const {api,db,runtime,root,create}=fixture(t);
+  const spec={kind:'script',mask:1,test:true,playMask:1};
+  const writer=create('patch','writer');
+  db.sql("UPDATE jobs SET state='succeeded',finished=? WHERE id=?").run(Date.now()-100,writer);
+  db.sql("INSERT INTO source_receipts VALUES('project','Assets/Example.cs',?,?,'patch')").run(writer,'a'.repeat(64));
+  const id=create('script'),next=create('script');
+  const claim=db.sql('INSERT INTO file_claims(side,name,path,owner,tag,expires) VALUES(?,?,?,?,?,?)');
+  for(const name of ['Example','Drop'])claim.run('project','assets/'+name.toLowerCase()+'.cs','Assets/'+name+'.cs',name,'task',Date.now()+60000);
+  runtime.revision=(_,shared)=>{
+    shared?.sourceNames?.set(root,new Map([['example.cs','Assets/Example.cs']]));
+    shared?.trace?.files.set(path.join(root,'Assets/Example.cs'),{root,digest:'a'.repeat(64)});
+    return stamp();
+  };
+  let tick;
+  t.mock.method(globalThis,'setInterval',fn=>{tick=fn;return {unref(){}};});
+  t.mock.method(globalThis,'clearInterval',()=>{tick=null;});
+  const out=[],inbox=who=>testNotices(db,['project'],who);
+  const reported=new Set(),warnings=[];
+  t.mock.method(console,'error',(...args)=>warnings.push(args));
+  t.mock.method(console,'log',s=>out.push(JSON.parse(s)));
+  const log=editorLog(t,'EditorCli.log',burstHeader+domainLog(root)+projectStack(root));
+  const first=waitLine.replace('capture admission','prior input');
+  const last=waitLine.replace('capture admission','standing sources');
+  runtime.execute=async()=>{
+    db.native(id,token,true);
+    for(let i=0;i<7;i++)log.append(waitLine.replace('detail=12','detail='+i)+'\n');
+    log.append(first+'\r\n'+last);tick();
+    assert.deepEqual(inbox(api.owner),[]);
+    log.append('\n');tick();
+    const [pair]=inbox('Example');
+    assert.equal(pair.kind,'request-wait');
+    assert.equal(pair.seq,db.read(id).seq);
+    assert.equal(pair.mine,true);
+    assert.deepEqual(pair.source,{path:'Assets/Example.cs',line:undefined,via:'type-name'});
+    assert.equal(pair.request,'7');
+    assert.deepEqual(pair.samples.map(s=>s.operation),['prior input','standing sources']);
+    assert.equal(pair.firstException,undefined);
+    assert.equal(inbox('writer')[0].writeReceipt.recordedByMe,true);
+    assert.deepEqual(inbox('Drop'),[]);
+    assert.deepEqual(inbox('other'),[]);
+    assert.deepEqual(testNotices(db,['other'],api.owner),[]);
+    for(const key of [id,'--mine']){
+      assert.equal(await api.main(['reviews','watch',key,'0'],db),3);
+      assert.equal(out.at(-1).waitReason,'request-wait');
+    }
+    warnTests(inbox('Example'),reported);
+    const before=db.sql('SELECT total_changes() AS n').get().n;
+    tick();
+    assert.equal(db.sql('SELECT total_changes() AS n').get().n,before);
+    warnTests(inbox('Example'),reported);
+    assert.equal(warnings.length,1);
+    log.append(projectStack(root));tick();
+    warnTests(inbox('Example'),reported);
+    assert.equal(warnings.length,2);
+    assert.equal(inbox('Example')[0].firstException.exception,'InvalidOperationException');
+    assert.doesNotMatch(JSON.stringify(inbox('Example')),/Drop|OnUpdate|Private|sha256|fixture/);
+    const issue=inbox('Drop').find(n=>n.kind==='request-wait');
+    assert.equal(issue.firstException.line,93);
+    assert.equal(issue.source,undefined);
+    assert.equal(issue.writeReceipt,undefined);
+    assert.equal(inbox(api.owner).find(n=>n.kind==='request-wait').firstException.observed.nativePending,true);
+    assert.equal(db.read(id).requested,'native');
+    assert.equal(db.blocker(db.read(next)).id,id);
+    assert.equal(api.info(db,db.read(next)).playRisks,undefined);
+    assert.deepEqual(inbox('other'),[]);
+    db.native(id,token,false);
+    return {code:1};
+  };
+  await api.work(db,id,token,spec,runtime);
+  const view=api.info(db,db.read(id));
+  assert.equal(view.state,'failed',view.reason);
+  assert.equal(view.editorWaits[0].count,9);
+  assert.equal(view.editorWaits[0].samples.length,8);
+  assert.equal(inbox('Example')[0].samples[1].operation,'standing sources');
+  assert.equal(inbox('Drop')[0].firstException.method,'Demo.Render.OnUpdate');
+  assert.deepEqual(testNotices(db,['project'],'Example',Date.now()+86400001),[]);
+  db.sql('UPDATE file_claims SET owner=? WHERE owner=?').run('replacement','Example');
+  assert.deepEqual(inbox('Example'),[]);
+  assert.equal(inbox('replacement')[0].mine,true);
+  db.sql("UPDATE jobs SET state='stale' WHERE id=?").run(id);
+  assert.deepEqual(inbox('writer'),[]);
+});
+
+test('repeated request identity requires complete adjacent lines in the bound interval and cannot fail a passing script',async t=>{
+  const {api,db,runtime,root,create}=fixture(t);
+  const id=create('script');
+  const log=editorLog(t,'Editor.log',burstHeader+domainLog(root)+waitLine+'\n');
+  const inbox=()=>testNotices(db,['project'],api.owner);
+  let tick;
+  t.mock.method(globalThis,'setInterval',fn=>{tick=fn;return {unref(){}};});
+  t.mock.method(globalThis,'clearInterval',()=>{tick=null;});
+  runtime.execute=async()=>{
+    log.append(waitLine+'\nBegin MonoManager ReloadAssembly\n');
+    for(const part of ['Example.Prepare','detail=12','request=7','resource=0','thread=1'])
+      log.append(waitLine+'\n'+waitLine.replace(part,part+'1')+'\n\n');
+    const zero=waitLine.replace('request=7','request=0');
+    log.append(zero+'\n'+zero+'\n'+waitLine+'\n'+waitLine+' extraneous\n');
+    tick();
+    assert.deepEqual(inbox(),[]);
+    const exact=waitLine.replace('request=7','request=9223372036854775807');
+    log.append((exact+'\n').repeat(8));tick();
+    assert.equal(inbox().length,1);
+    assert.equal(inbox()[0].request,'9223372036854775807');
+    assert.deepEqual(inbox()[0].files,[]);
+    assert.equal(inbox()[0].firstException,undefined);
+    assert.deepEqual(testNotices(db,['project'],'other'),[]);
+    assert.doesNotThrow(()=>api.checkStartup('project',db,id,token));
+    return {code:0};
+  };
+  await api.work(db,id,token,{kind:'script',mask:1,test:true},runtime);
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.deepEqual(inbox(),[]);
+});
+
+test('a repeated request stays on its own Editor, prefers an explicit file and ends at early release',async t=>{
+  const {api,db,runtime,id,projects,release,run}=pairedTail(t);
+  const log=editorLog(t,'EditorCli.log',burstHeader.replace('Upm-4','Upm-5')+domainLog(projects.right));
+  const peer=log.add('Editor.log',burstHeader+domainLog(projects.left));
+  const revision=runtime.revision;
+  runtime.revision=(spec,shared)=>{
+    shared?.sourceNames?.set(projects.right,new Map([['example.cs','Assets/Example.cs'],['driver.cs','Assets/Driver.cs']]));
+    return revision(spec);
+  };
+  const notices=who=>testNotices(db,['left','right'],who).filter(n=>n.kind==='request-wait');
+  for(const name of ['Example','Driver'])db.sql('INSERT INTO file_claims(side,name,path,owner,tag,expires) VALUES(?,?,?,?,?,?)')
+    .run('right','assets/'+name.toLowerCase()+'.cs','Assets/'+name+'.cs',name,'task',Date.now()+60000);
+  let tick;
+  t.mock.method(globalThis,'setInterval',fn=>{tick=fn;return {unref(){}};});
+  t.mock.method(globalThis,'clearInterval',()=>{tick=null;});
+  runtime.execute=async(_spec,_id,_proof,child)=>{
+    child(process.pid);
+    peer.append(projectStack(projects.left));
+    const wait=waitLine.replace(' waited for',' (Driver.cs:77) waited for')+'\n';
+    log.append(wait.repeat(2));tick();
+    assert.deepEqual(notices('Example'),[]);
+    const [pair]=notices('Driver');
+    assert.equal(pair.side,'right');
+    assert.equal(pair.firstException,undefined);
+    assert.deepEqual(pair.source,{path:'Assets/Driver.cs',line:77,via:'source-location'});
+    assert.equal(notices(api.owner)[0].firstException,undefined);
+    await release();
+    log.append(projectStack(projects.right)+wait.repeat(2));tick();
+    assert.deepEqual(notices(api.owner),[]);
+    assert.deepEqual(notices('Driver'),[]);
+    return {code:1};
+  };
+  await run();
+  assert.equal(db.read(id).state,'failed',db.read(id).reason);
+  assert.deepEqual(notices('Driver'),[]);
+  assert.equal(api.info(db,db.read(id)).editorWaits[0].count,2);
+});
+
 test('named capture preserves every complete owner wait, distinct from script failure and Burst outcome',async t=>{
   const {db,api,root,runtime,create}=fixture(t,true,{actions:{capture:{file:'Capture.mjs',test:true}}});
   const id=create('capture'),first=joinedWait(201.4372),last=joinedWait(218.9909);
@@ -14638,6 +14791,82 @@ test('protected source opt-in review holds no Editor and keeps the original succ
   assert.equal(compiles,Number(success||mode==='after compile'));
   if(mode==='expired')assert.match(row.reason,/review expired/);
   if(success)assert.ok(api.info(db,row).inputReview.confirmed<=now());
+});
+
+for(const mode of ['confirm','crlf','second change','after compile','mixed','source changed','existing','zero','importer','explicit veto','exact','expired'])
+test('missing metadata can only bind an initial GUID to the original C# after owner review: '+mode,async t=>{
+  const {api,db,entries,files,target,parent,first,versions,runtime,spec,enqueue,projects}=guardedFollow(t);
+  const input=entries[0];
+  if(mode==='exact')input.side='right';
+  const file=path.join(projects[input.side],input.path);
+  files.set(file,'class FirstImport {}');
+  if(mode==='existing')files.set(file+'.meta','fileFormatVersion: 2\nguid: '+'8'.repeat(32));
+  if(mode==='explicit veto')entries.push({...input,path:input.path+'.meta',absent:true,hashOnly:true});
+  if(mode==='mixed')entries.at(-1).reviewChanges=true;
+  const id=enqueue(),seq=db.read(id).seq,guard=db.verification(id,true).guard;
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',()=>{});
+  await api.main(['status',id],db);
+  const {missingMetadata}=output.at(-1);
+  assert.equal(missingMetadata.count,mode==='existing'?53:54);
+  assert.equal(missingMetadata.examples.length,8);
+  assert.equal(missingMetadata.examples.includes(input.side+'/'+input.path+'.meta'),mode!=='existing');
+  assert.match(missingMetadata.warning,/inputReview/);
+  assert.doesNotMatch(JSON.stringify(missingMetadata),/fixture|FirstImport/);
+  db.cancel(first,'other');
+  const guid=(mode==='zero'?'0':'a').repeat(32);
+  const meta=mode==='crlf'?'fileFormatVersion: 2\r\nguid: '+guid+'\r\n':
+    'fileFormatVersion: 2\nguid: '+guid+(mode==='importer'?'\nMonoImporter:\n  executionOrder: 2':'');
+  files.set(file+'.meta',meta);
+  db.complete(parent,'succeeded',{code:0,compiled:versions});
+  if(mode==='source changed')files.set(file,'class Replacement {}');
+  if(mode==='mixed')files.set(target,'class Replacement {}');
+  let pauses=0,tests=0,compiles=0;
+  runtime.pause=async()=>{
+    assert.equal(++pauses,1);
+    const row=db.read(id),review=api.info(db,row).inputReview;
+    assert.equal(row.state,'waiting');
+    assert.equal(row.requested,'input-review');
+    assert.equal(row.started,null);
+    assert.ok(!db.window(id));
+    assert.equal(compiles,0);
+    assert.equal(review.files.length,1);
+    const hash=createHash('sha256').update(meta).digest('hex');
+    assert.deepEqual(review.files[0],{side:'left',path:input.path+'.meta',from:null,to:hash,guid,sourceSha256:guard.files[0].hash});
+    assert.equal(api.info(db,{...row,owner:'peer'}).inputReview,undefined);
+    const confirm=review.confirm;
+    if(mode==='expired'){
+      t.mock.method(Date,'now',()=>review.deadline+1);
+      await assert.rejects(api.main(confirm,db),/No matching/);
+      return;
+    }
+    files.set(file+'.meta',meta.replace(guid,'b'.repeat(32)));
+    await assert.rejects(api.main(confirm,db),/changed again/);
+    files.set(file+'.meta',meta);
+    files.set(file,'class Later {}');
+    await assert.rejects(api.main(confirm,db),/changed again/);
+    files.set(file,'class FirstImport {}');
+    assert.deepEqual(db.verification(id,true).guard,guard);
+    await api.main(confirm,db);
+    assert.equal(db.read(id).seq,seq);
+    assert.deepEqual(db.verification(id,true).guard.files[0],{...guard.files[0],meta:hash});
+    await assert.rejects(api.main(confirm,db),/No matching/);
+    if(mode==='second change')files.set(file+'.meta',meta.replace(guid,'c'.repeat(32)));
+  };
+  runtime.compile=async mask=>{
+    assert.equal(mask,1);compiles++;
+    if(mode==='after compile')files.set(file+'.meta',meta+'\n');
+    return {code:0};
+  };
+  runtime.execute=async()=>{tests++;return {code:0};};
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id),ok=['confirm','crlf'].includes(mode);
+  assert.equal(row.state,ok?'succeeded':'stale',row.reason);
+  assert.equal(pauses,Number(ok||['second change','after compile','expired'].includes(mode)),row.reason);
+  assert.equal(compiles,Number(ok||mode==='after compile'));
+  assert.equal(tests,Number(ok));
+  if(mode==='expired')assert.match(row.reason,/review expired/);
 });
 
 test('input approvals require existing C# on a compiled role and never broaden hash-only or absence protection',t=>{

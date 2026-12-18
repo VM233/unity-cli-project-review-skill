@@ -78,7 +78,7 @@ export function sourceHint(report,index){
   return {...report,generatedPath:report.path,path:candidate};
 }
 
-export function exceptionReader(root,start,onFirst,hashFirst=false){
+export function exceptionReader(root,start,onFirst,hashFirst=false,onWait){
   const {name,side,identity}=start;
   const prefix=path.join(root,'Assets').replaceAll('\\','/')+'/';
   const project=prefix.slice(0,-'Assets/'.length);
@@ -113,6 +113,8 @@ export function exceptionReader(root,start,onFirst,hashFirst=false){
   function line(raw,at,end,fd){
     const text=Buffer.from(raw,'latin1').toString('utf8').trim()
       .replace(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.\dZ:+-]*\s+/,'');
+    if(onWait&&at>=start.waitFrom&&raw.length<4096&&text.startsWith('[ForcedWait] '))
+      onWait(text,at,end);
     const exception=/^([A-Za-z_][\w.]{0,124}Exception):(?:\s|$)/.exec(text);
     if(exception){
       if(current)prior=null;

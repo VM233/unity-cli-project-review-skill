@@ -192,6 +192,20 @@ export function captureManifest(roots,masks,scope,build,items,stamp){
   return guard;
 }
 
+// Missing does not prove a file is new, or that Unity wrote its sidecar.
+// Keep the null hash strict and make the risk visible before the first import.
+export function missingSourceMetadata(guard){
+  const items=guard?.files.filter(f=>f.hash&&f.meta===null&&!f.hashOnly&&/\.cs$/i.test(f.path));
+  if(items?.length)return {count:items.length,examples:items.slice(0,8).map(f=>f.side+'/'+f.path+'.meta'),
+    warning:'Missing .cs metadata at submission. Check inputReview after import. Only the owner can confirm a first GUID on a recompiled side. Other metadata changes invalidate the test.'};
+}
+
+function initialGuid(bytes){
+  if(bytes.length>64)return;
+  const match=/^fileFormatVersion: 2(\r?\n)guid: ([a-f0-9]{32})(?:\1)?$/.exec(bytes.toString('latin1'));
+  if(match&&match[2]!=='0'.repeat(32))return match[2];
+}
+
 // The patch publisher already verified each complete file against the
 // exact emitted bytes. Read only its sidecar here, outside the transaction.
 // Missing proof disables dependent verification, never a completed write.
@@ -228,6 +242,11 @@ export function manifestIssue(roots,masks,scope,guard,changes=[],updates){
         change=actual===null?'removed':expected===null?'added':'modified';
       }catch{/* Preserve the failure without exposing local paths or contents. */}
       const item={index,side,metadata,change};
+      if(updates&&metadata&&change==='added'&&meta===null&&hash&&/\.cs$/i.test(relative)&&
+         (guard.mask&masks[side])&&guard.versions?.[side]){
+        const guid=initialGuid(bytes);
+        if(guid)updates.set(index,{guid,meta:digest(bytes)});
+      }
       // A reviewed replacement may supply a two-hash proof instead of
       // persisting a line inventory for every large shared C# file.
       if(updates&&!metadata&&!rows&&!hashOnly&&change==='modified'&&/\.cs$/i.test(relative))
@@ -252,15 +271,21 @@ export function manifestIssue(roots,masks,scope,guard,changes=[],updates){
     (changes.length>1?' (+'+(changes.length-1)+' more, see protectedChanges)':'');
 }
 
-// A single modified source outside the opted-in set, any metadata drift,
-// an uncertain comparison or an exact side vetoes the whole proposal.
+// New GUIDs require a separate owner review with every source unchanged.
+// Never mix that review with source edits, existing metadata or exact sides.
 // Derive the replacement and its review evidence from the very same reads.
 export function inputProposal(id,guard,changes,updates,reviewed){
   if(!updates?.size||updates.size!==changes.length||changes.length>32)return;
   const next={...guard,files:guard.files.slice()},files=[];
   for(const {index,metadata,change,lines} of changes){
     const old=guard.files[index],fresh=updates.get(index);
-    if(metadata||change!=='modified'||!fresh)return;
+    if(metadata){
+      if(change!=='added'||old.meta!==null||!fresh?.guid||changes.some(c=>!c.metadata))return;
+      files.push({side:old.side,path:old.path+'.meta',from:null,to:fresh.meta,guid:fresh.guid,sourceSha256:old.hash});
+      next.files[index]={...old,meta:fresh.meta};
+      continue;
+    }
+    if(change!=='modified'||!fresh)return;
     const file={side:old.side,path:old.path,from:old.hash,to:fresh.hash};
     if(old.reviewChanges&&lines?.mode==='ranges')file.ranges=lines.ranges;
     else{

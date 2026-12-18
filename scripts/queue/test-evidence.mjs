@@ -100,6 +100,32 @@ export function forcedWait(error,whole=false){
     ...(mixed?{mixedInitialOwners:true}:{}),...(whole||mixed?{thread:hit[7]}:{})};
 }
 
+function waitSource(text){
+  const source=/ \(([A-Za-z_][\w. -]{0,92}\.cs):([1-9]\d{0,7})\) waited for /.exec(text);
+  return source?{sourceFile:source[1],line:Number(source[2])}:{};
+}
+
+// Separate from the verdict and from the first eight samples at release.
+// A request number alone can recur for another resource, epoch or worker.
+// Require two adjacent, complete records in this reader's own byte interval.
+export function requestWaits(){
+  const pairs=new Map();
+  let previous;
+  function observe(text,offset,end){
+    if(pairs.size>=4)return;
+    const wait=forcedWait(text,true);
+    if(!wait||!wait.elapsedMs||/^-?0+$/.test(wait.request))return;
+    const {site,request,detail,resource,thread,operation,elapsedMs}=wait;
+    const fields={site,request,detail,resource,thread,...waitSource(text)};
+    const key=JSON.stringify(fields);
+    const sample={operation,elapsedMs};
+    if(previous?.end===offset&&previous.key===key&&!pairs.has(key))
+      pairs.set(key,{...fields,samples:[previous.sample,sample]});
+    previous={key,sample,end};
+  }
+  return {pairs,observe};
+}
+
 // A native case may publish its wait counter and a complete marker in
 // failures[] instead of a top-level forcedWait. Keep the reported sample,
 // not an invented first event or the sum of several waits.
@@ -112,9 +138,7 @@ export function runtimeWait(failures){
        typeof f.error!=='string')return;
     const wait=forcedWait(f.error,true);
     if(!wait)return;
-    const source=/ \(([A-Za-z_][\w. -]{0,92}\.cs):([1-9]\d{0,7})\) waited for /.exec(f.error);
-    sample={...wait,stage:'runtime-wait',caseIndex:f.index,waitCount:f.waits,
-      ...(source?{sourceFile:source[1],line:Number(source[2])}:{})};
+    sample={...wait,stage:'runtime-wait',caseIndex:f.index,waitCount:f.waits,...waitSource(f.error)};
   }
   return sample;
 }
