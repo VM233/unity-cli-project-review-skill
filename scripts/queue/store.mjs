@@ -52,8 +52,15 @@ function pressureWindow(prior,decision,now){
 
 export function createStore(directory,allMask,roots={},presentJobs){
   const polls=casePolls();
-  const protectsPair=guard=>Object.keys(roots).every(side=>
-    guard?.versions?.[side]&&guard.files.some(f=>f.side===side&&!f.hashOnly));
+  const protectedOn=(guard,side)=>guard?.versions?.[side]&&guard.files?.some(f=>f.side===side&&!f.hashOnly);
+  const protectsPair=guard=>Object.keys(roots).every(side=>protectedOn(guard,side));
+  function requirePair(guard){
+    const missing=Object.keys(roots).filter(side=>!protectedOn(guard,side));
+    if(missing.length)throw Error('Missing a protected source or input version on '+missing.join(', ')+
+      '. Supply ordinary source entries for both Editors. Hash-only entries do not qualify.');
+  }
+  const editOnlyScope=(mask,build,allowHost,auto)=>mask===3&&allowHost&&
+    (auto?build===3:build===1||build===2);
   function databasePath(readOnly=false){
     const folder=directory;
     if(!readOnly)mkdirSync(folder,{recursive:true});
@@ -103,6 +110,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasListenerTimes=exists('listener_times');
       this.hasListenerChoices=exists('listener_choices');
       this.hasListenerRequests=exists('verification_listener_requests');
+      this.hasWithoutListener=exists('verification_without_listener');
       this.hasNativeOperations=exists('native_operations');
       this.hasEntryGuards=exists('entry_guards');
       this.hasPreparationPlans=exists('preparation_plans');
@@ -303,6 +311,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS verification_listener_requests(
           id TEXT PRIMARY KEY REFERENCES verification_listeners(id) ON DELETE CASCADE,
           requested NOT NULL,via TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS verification_without_listener(
+          id TEXT PRIMARY KEY REFERENCES verification_links(id) ON DELETE CASCADE,
+          via TEXT NOT NULL CHECK(via IN ('finish','verify'))
         );
         CREATE TABLE IF NOT EXISTS verification_reuse(
           id TEXT PRIMARY KEY REFERENCES verification_listeners(id) ON DELETE CASCADE,
@@ -627,9 +639,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
     }
     verification(id,includeGuard=false){
       const link=this.sql(`SELECT v.parent AS id,v.seq,v.mask,v.versions,p.writers,p.allowed,p.files,p.adopted,
+        ${this.hasWithoutListener?'n.via AS withoutListener,':''}
         CASE WHEN ? THEN p.guard END AS guard FROM verification_links v
+        ${this.hasWithoutListener?'LEFT JOIN verification_without_listener n ON n.id=v.id':''}
         LEFT JOIN verification_policies p ON p.id=v.id WHERE v.id=?`).get(Number(includeGuard),id);
       if(!link)return;
+      if(!link.withoutListener)delete link.withoutListener;
       for(const key of ['versions','writers','guard'])if(link[key])link[key]=JSON.parse(link[key]);
       // Read-only status can run against a store created by older workers.
       if(this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_listeners'").get()){
@@ -754,8 +769,15 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(spec.autoListener&&(mask!==3||parent.state!=='held'||host&&host.stage!=='stopped'))return;
       const build=spec.autoListener?this.autoBuild(parent.id):spec.build;
       return {id:parent.id,seq:parent.seq,mask,allowed:mask&build,
+        ...(!host&&spec.acceptListener==='latest'&&editOnlyScope(mask,build,spec.allowHost,spec.autoListener)?
+          {withoutListener:'plan'}:{}),
         listener:host?{side:host.side,build,allowHost:spec.allowHost,reuse:spec.autoListener}:undefined,
         writers:this.#verificationWriters(active,parent,mask,host,build,spec.allowHost)};
+    }
+    confirmsNoListener(link,spec){
+      return !!link?.withoutListener&&!link.listener&&!this.listener(link.id)&&spec.acceptListener==='latest'&&
+        editOnlyScope(link.mask,spec.build,spec.allowHost,spec.autoListener)&&spec.mask===3&&
+        link.allowed===spec.build&&link.guard?.mask===link.allowed&&protectsPair(link.guard);
     }
     listenerSelectionOpen(row){
       return ['queued','waiting'].includes(row.state)&&!row.started&&!row.requested&&
@@ -781,10 +803,15 @@ export function createStore(directory,allMask,roots={},presentJobs){
         throw Error('Choose a listener only while your verification is queued, before preparation or admission.');
       if(host?.choice)throw Error('Listener migration already selected for this verification.');
       const roles=Object.keys(roots);
-      if(row.mask!==3||link?.mask!==3||!host?.allowHost||!roles.includes(host.side)||
-         host.build!==(3&~(1<<roles.indexOf(host.side)))||link.allowed!==host.build||link.guard?.mask!==link.allowed||
-         !protectsPair(link.guard))
-        throw Error('Use --follow-latest with a protected source on both Editors and compile only the peer of the borrowed listener.');
+      if(!host)throw Error(link?'Finish #'+link.seq+' borrowed no listener. Cannot select a migration. '+
+        'Keep the existing input policy or omit --accept-listener when submitting.':
+        'Listener selection requires a verification linked to a paired migration.');
+      if(row.mask!==3||link.mask!==3||!host.allowHost||!roles.includes(host.side))
+        throw Error('A paired migration and a paired test supporting the borrowed '+host.side+' listener are required.');
+      if(host.build!==(3&~(1<<roles.indexOf(host.side)))||link.allowed!==host.build||link.guard?.mask!==link.allowed)
+        throw Error('Borrowed '+host.side+' listener. Compile only '+roles.find(role=>role!==host.side)+
+          ' with --follow-latest and a protected source on both Editors.');
+      requirePair(link.guard);
       if(seq==='latest'){
         const last=listenerWriter(link);
         if(!last)return; // No intervening writer. Keep the original exact listener.
@@ -1109,8 +1136,17 @@ export function createStore(directory,allMask,roots={},presentJobs){
             allowHost&&guard?.mask===build&&protectsPair(guard));
           if(writers.length||guard)this.sql('INSERT INTO verification_policies(id,writers,guard,allowed,files) VALUES(?,?,?,?,?)')
             .run(id,JSON.stringify(writers),guard?JSON.stringify(guard):null,guard?.mask??0,guard?.files.length??0);
-        }
-        if(acceptListener!==undefined)this.acceptListener(id,acceptListener,who,finishWith?'finish':'verify');
+          const via=finishWith?'finish':'verify';
+          if(acceptListener==='latest'&&!host){
+            // A plan is not a handoff. With no actual loan the option has
+            // nothing to select. Preserve the exact mask and all FIFO risks.
+            if(!editOnlyScope(overlap,build,allowHost,autoListener)||guard?.mask!==build)
+              throw Error('Finish #'+parent.seq+' borrowed no listener. Use a paired finish with --follow-latest, '+
+                'a protected source on each Editor and the requested compile scope, or omit --accept-listener.');
+            requirePair(guard);
+            this.sql('INSERT INTO verification_without_listener VALUES(?,?)').run(id,via);
+          }else if(acceptListener!==undefined)this.acceptListener(id,acceptListener,who,via);
+        }else if(acceptListener!==undefined)throw Error('Listener selection needs a protected paired finish.');
         if(kind==='write'){
           this.sql('UPDATE jobs SET started=? WHERE id=?').run(now,id);
           startHold(this,id,now);

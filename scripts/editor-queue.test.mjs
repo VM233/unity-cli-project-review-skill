@@ -513,12 +513,13 @@ test('paired migration owns stop, failed checkpoint, failed final, repair and re
 const followSpec={kind:'script',test:true,mask:3,build:1,allowHost:true};
 const follow=(db,spec=followSpec,who)=>db.create({...spec,who,token,version:null,followFinish:true});
 
-for(const [scope,latest] of [['auto'],['both'],['left'],['left',true]])
-test('finish CLI keeps the paired manifest and declared verification policy: '+scope+(latest?' latest':''),async t=>{
+for(const [scope,latest] of [['auto'],['both'],['left'],['left',true],['left','edit']])
+test('finish CLI keeps the paired manifest and declared verification policy: '+scope+(latest==='edit'?' latest without loan':latest?' latest':''),async t=>{
   const flags=latest?['--accept-listener','latest']:[];
   const {db,api,id,other,root,right,run,runtime,projects}=listenerFixture(t,undefined,undefined,false,{
     script:{allowHost:()=>true},census:{file:'combined.mjs',test:true,verify:true,allowHost:()=>true}
   });
+  if(latest==='edit')right.playing=right.idleHost=false;
   if(scope==='left'&&!latest)await fileCommand(db,projects,api.owner,['claim','both','Assets/Old.cs']);
   const file=path.join(root,'Tools','combined.mjs'),relative='Tools/combined.mjs';
   for(const [name,mock] of [['realpathSync',file],['statSync',{size:3}],['readFileSync',Buffer.from('abc')]]){
@@ -587,7 +588,15 @@ test('finish CLI keeps the paired manifest and declared verification policy: '+s
     assert.equal(followLatest.latestEditors,after.latestEditors);
     assert.equal(followLatest.exactEditors,after.exactEditors);
     assert.equal(followLatest.preview,undefined);
-    if(latest){
+    if(latest==='edit'){
+      assert.deepEqual(followLatest.listenerRequest,{value:'latest',via:'finish',resolution:'no-borrowed-listener'});
+      assert.equal(followLatest.exactFromSeq,1);
+      assert.equal(followLatest.exactEditors,'right');
+      assert.equal(after.listenerDependency,undefined);
+      assert.equal(await api.main(['status',launch.id],db),0);
+      assert.deepEqual(logs.at(-1).followLatest,followLatest);
+      assert.match(warnings.join(' '),/borrowed no listener/);
+    }else if(latest){
       assert.equal(launches.length,1);
       assert.deepEqual(followLatest.exactWriters,[]);
       assert.equal(followLatest.exactFromSeq,1);
@@ -633,20 +642,22 @@ test('finish CLI keeps the paired manifest and declared verification policy: '+s
     if(scope==='both'){
       assert.match(warnings.join(' '),/restores right in Play Mode/);
       assert.equal(after.listenerDependency,undefined);
-    }else{
+    }else if(latest!=='edit'){
       assert.equal(after.listenerDependency.mode,scope==='auto'?'auto':'explicit');
       assert.doesNotMatch(warnings.join(' '),/Exact only on|restores right in Play Mode/);
     }
-    if(scope==='auto'){
+    if(scope==='auto'||latest==='edit'){
       const spec=api.dispatchSpec(launch.request.kind,launch.request.args);
+      if(latest==='edit')assert.equal(spec.acceptListener,'latest');
       db.cancel(other,'other');
       const calls=[];
       await api.work(db,launch.id,launch.token,spec,{...runtime,
         compile:async mask=>{calls.push(mask);return {code:0,output:'ok'};},
-        execute:async task=>{assert.equal(right.playing,true);calls.push(task.mask);return {code:0};}});
+        execute:async task=>{assert.equal(right.playing,latest!=='edit');calls.push(task.mask);return {code:0};}});
       const row=db.read(launch.id);
       assert.equal(row.state,'succeeded',row.reason);
       assert.deepEqual(calls,[1,3]);
+      if(latest==='edit')return;
       await assert.rejects(api.main(['submit','verify','left','--after',id,'census','too-late'],db),/active finish/);
       assert.equal(launches.length,3);
       for(const [index,ticket] of siblings.entries()){
@@ -669,6 +680,83 @@ test('finish CLI keeps the paired manifest and declared verification policy: '+s
       assert.deepEqual(calls,[1,3,1,'impact-stress',1,'another-case']);
     }
   }finally{spawner.mock.restore();syncBuiltinESMExports();}
+});
+
+for(const mode of ['finish','append','auto','exact drift','receipt lost','guard lost','plan only'])
+test('latest with no borrowed listener preserves the original build and manifest: '+mode,async t=>{
+  const trial={file:'trial.mjs',test:true,verify:true,allowHost:()=>true};
+  const {api,db,id,other,run,right,runtime,calls}=listenerFixture(t,undefined,undefined,false,{trial});
+  right.playing=right.idleHost=false;
+  const writer=db.create({kind:'patch',mask:3,who:'next',token,version:null});
+  const original=stamp(),changed=stamp('c','d'),automatic=mode==='auto',build=automatic?3:1;
+  const request={...followSpec,build,latest:id,acceptListener:'latest',...(automatic?{autoListener:true}:{})};
+  const guard={mask:build,versions:{left:original,right:original},files:Array.from({length:26},(_,i)=>({
+    side:i<17?'left':'right',path:'Assets/Removed'+i+'.cs',hash:null,meta:null}))};
+  const output=[],work=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(fs,'realpathSync',file=>file);
+  let child;
+  const pause=runtime.pause;
+  runtime.pause=async()=>{
+    if(db.read(id).state!=='held')return pause();
+    assert.equal(db.listener(id),undefined);
+    const plan=async value=>{
+      const count=()=>db.sql('SELECT total_changes() AS n').get().n;
+      const before=count();
+      await api.main(['plan','verify',automatic?'auto':'left','--follow-latest',id,'--accept-listener',value,'trial'],db);
+      assert.equal(count(),before);
+      return output.pop().followLatest;
+    };
+    const preview=await plan('latest');
+    assert.equal(preview.blocked,undefined);
+    assert.equal(preview.listenerRequest.resolution,'no-borrowed-listener');
+    assert.equal(preview.latestEditors,automatic?'both':'left');
+    assert.equal(preview.exactEditors,automatic?undefined:'right');
+    const submit=opts=>follow(db,{...request,guard,finishWith:id,...opts});
+    if(mode==='plan only'){
+      assert.equal((await plan('3')).blocked,true);
+      assert.throws(()=>submit({acceptListener:3}),/borrowed no listener/);
+      assert.throws(()=>submit({guard:{...guard,files:guard.files.slice(0,17)}}),/protected source.*right/);
+      assert.throws(()=>submit({guard:{...guard,files:guard.files.map(f=>({...f,hashOnly:f.side==='right'}))}}),/protected source.*right/);
+      assert.equal(db.read(id).state,'held');
+      assert.equal(db.list().length,3);
+      return pause();
+    }
+    if(mode==='append')db.requestMigration(id,'final');
+    child=submit(mode==='append'?{finishWith:undefined}:{});
+    const view=api.info(db,db.read(child));
+    assert.equal(view.after.protectedFiles,26);
+    assert.equal(view.after.listenerDependency,undefined);
+    assert.deepEqual(view.followLatest.listenerRequest,{value:'latest',via:mode==='append'?'verify':'finish',resolution:'no-borrowed-listener'});
+    assert.equal(view.followLatest.exactFromSeq,automatic?undefined:1);
+    assert.deepEqual(view.followLatest.exactWriters,automatic?[]:[3]);
+    if(!automatic)assert.match(view.followLatest.summary,/borrowed no listener.*right inputs.*exactly.*#3/);
+    assert.equal(view.followLatest.selectListener,undefined);
+    assert.equal(db.sql('SELECT count(*) n FROM listener_choices').get().n,0);
+  };
+  await run();
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  if(mode==='plan only')return;
+  assert.equal(db.blocker(db.read(child)).id,other);
+  db.cancel(other,'other');
+  assert.equal(db.blocker(db.read(child)).id,writer);
+  db.cancel(writer,'next');
+  if(mode==='receipt lost')db.sql('DELETE FROM verification_without_listener WHERE id=?').run(child);
+  if(mode==='guard lost')db.sql("UPDATE verification_policies SET guard=json_remove(guard,'$.versions.right') WHERE id=?").run(child);
+  await api.work(db,child,token,request,{...runtime,
+    revision:spec=>spec.kind==='compile'&&spec.mask===2&&mode==='exact drift'?changed:original,
+    compile:async mask=>{work.push(mask);return {code:0,output:'ok'};},
+    execute:async()=>{work.push('test');return {code:0};}});
+  const row=db.read(child);
+  assert.deepEqual(calls,[]);
+  if(['exact drift','receipt lost','guard lost'].includes(mode)){
+    assert.equal(row.state,'stale',row.reason);
+    assert.match(row.reason,mode==='exact drift'?/right inputs changed/:/no-listener receipt/);
+    assert.deepEqual(work,[]);
+  }else{
+    assert.equal(row.state,'succeeded',row.reason);
+    assert.deepEqual(work,[build,'test']);
+  }
 });
 
 test('follow-latest plans use the active finish, never reserve a candidate or skip a later writer',async t=>{

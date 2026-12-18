@@ -325,6 +325,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       exactEditors:scopeName(exact),...(partial?{exactWriters:restricted}:{}),
       mode:link.allowed?'latest':'exact',protectedFiles:link.files??0,latestEditors:scopeName(link.allowed),
       adoptedEditors:scopeName(link.adopted),writersAtSubmit,...(listenerConflict?{listenerConflict}:{}),
+      ...(link.withoutListener?{withoutListener:link.withoutListener}:{}),
       ...(listenerDependency?{listenerDependency}:{}),warning};
   }
 
@@ -347,7 +348,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return {...preview,maxLatestEditors,summary:'No matching active finish for this owner. Plan with your held edit or active finish ID.'+
         (maxLatestEditors&&plan.mask!==plan.build?' Only '+maxLatestEditors+' could follow with this compile scope.':'')};
     }
-    const {latestEditors,exactEditors,exactWriters=[],listenerDependency:host}=after;
+    const {latestEditors,exactEditors,exactWriters=[],listenerDependency:host,withoutListener}=after;
     const candidate=host?.latestCandidateAtSubmit,requested=plan?.acceptListener;
     const last=exactWriters.findLast(n=>n>after.seq);
     const pick=requested==='latest'?candidate:requested;
@@ -356,9 +357,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const blocked=summary=>({...preview,finishSeq:after.seq,blocked:true,summary});
       if(!latestEditors||plan.requireAll&&latestEditors!==scopeName(plan.mask))
         return blocked('The requested compile and protected finish scopes do not overlap as required.');
-      if(requested&&(!host||!exactEditors))
-        return blocked('Listener selection needs a borrowed listener and compilation of its peer.');
-      if(requested==='latest'&&last&&!candidate)
+      if(requested&&!withoutListener&&(!host||!exactEditors))
+        return blocked(!host&&!after.listenerConflict?'Finish #'+after.seq+' borrowed no listener. No migration can be selected.':
+          'Compile only the peer of the borrowed listener to select its restoration.');
+      if(requested==='latest'&&!withoutListener&&last&&!candidate)
         return blocked('Last '+host.side+' writer #'+last+' has no matching listener plan.');
       if(pick&&!after.writersAtSubmit.some(w=>w.seq===pick&&w.seq>after.seq&&w.kind==='migration'&&w.editors==='both'))
         return blocked('Requested migration is outside the eligible writer list.');
@@ -368,15 +370,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const risk=after.writersAtSubmit.filter(w=>exactWriters.includes(w.seq)&&(!selected||w.seq>selected)&&!skipped?.includes(w.seq));
     // The requested option and the selected version are separate facts.
     // Never turn the recorded request (or a missing legacy receipt) into a pin.
-    const request=host&&(plan?{value:requested??'original',via:'plan'}:host.request??{value:'unrecorded'});
+    const request=withoutListener?{value:'latest',via:withoutListener}:
+      host&&(plan?{value:requested??'original',via:'plan'}:host.request??{value:'unrecorded'});
     const latest=request?.value==='latest';
-    const missing=!selected&&(latest&&last!==undefined||Number.isInteger(request?.value));
-    const resolution=skipped?'restored-before-cancellation':selected?'selected-migration':
+    const missing=!withoutListener&&!selected&&(latest&&last!==undefined||Number.isInteger(request?.value));
+    const resolution=withoutListener?'no-borrowed-listener':skipped?'restored-before-cancellation':selected?'selected-migration':
       missing?'missing-selection':last?'original-finish':'no-intervening-writer';
     const listenerRequest=request&&{...request,resolution};
     const selectListener=ticket&&candidate&&!selected&&!missing?['accept-listener',ticket,String(candidate)]:undefined;
     const choice=latest?(request.via==='accept-listener'?'accept-listener latest':'--accept-listener latest'):'';
-    const explanation=!host?'':missing?'Listener selection is missing. Check the verification before admission. ':
+    const explanation=withoutListener?'Finish #'+after.seq+' borrowed no listener. --accept-listener latest leaves the compile scope unchanged. ':
+      !host?'':missing?'Listener selection is missing. Check the verification before admission. ':
       skipped?choice+' skipped '+skipped.map(n=>'#'+n).join(', ')+' cancelled before dispatch. ':
       selected&&latest?choice+' selected #'+selected+'. ':
       !last?(latest?choice+' found no intervening ':'No intervening ')+host.side+' writer. ':'';
@@ -1147,6 +1151,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
           if(link&&(!link.versions||!spec.test||!spec.build)){
             db.complete(id,'stale',{reason:'Missing compiled inputs for verification of #'+link.seq+'.'},['checking']);
+            return;
+          }
+          if((link?.withoutListener||spec.acceptListener==='latest'&&!link?.listener)&&!db.confirmsNoListener(link,spec)){
+            db.complete(id,'stale',{reason:'Missing or changed no-listener receipt or paired protection. Test not started.'},['checking']);
             return;
           }
           const choice=link?.listener?.choice;
