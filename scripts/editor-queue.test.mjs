@@ -516,9 +516,10 @@ const follow=(db,spec=followSpec,who)=>db.create({...spec,who,token,version:null
 for(const [scope,latest] of [['auto'],['both'],['left'],['left',true]])
 test('finish CLI keeps the paired manifest and declared verification policy: '+scope+(latest?' latest':''),async t=>{
   const flags=latest?['--accept-listener','latest']:[];
-  const {db,api,id,other,root,right,run,runtime}=listenerFixture(t,undefined,undefined,false,{
+  const {db,api,id,other,root,right,run,runtime,projects}=listenerFixture(t,undefined,undefined,false,{
     script:{allowHost:()=>true},census:{file:'combined.mjs',test:true,verify:true,allowHost:()=>true}
   });
+  if(scope==='left'&&!latest)await fileCommand(db,projects,api.owner,['claim','both','Assets/Old.cs']);
   const file=path.join(root,'Tools','combined.mjs'),relative='Tools/combined.mjs';
   for(const [name,mock] of [['realpathSync',file],['statSync',{size:3}],['readFileSync',Buffer.from('abc')]]){
     const real=fs[name];
@@ -609,6 +610,9 @@ test('finish CLI keeps the paired manifest and declared verification policy: '+s
     }else if(scope==='left'){
       assert.deepEqual(followLatest.listenerRequest,{value:'original',via:'finish',resolution:'original-finish'});
       assert.deepEqual(followLatest.exactWriters,[3]);
+      assert.deepEqual(logs[0].fileNotice.risks.files.map(c=>c.tests),[
+        [{seq:4,worktree:'same'}],[{seq:4,worktree:'same'}]]);
+      assert.doesNotMatch(warnings.join(' '),/Registered file check|#4 same/);
       assert.equal(followLatest.exactFromSeq,1);
       assert.match(followLatest.summary,/Only left can follow.*right listener.*#1.*#3.*entire test even if all protected paths match/);
       assert.deepEqual(followLatest.selectListener,['accept-listener',launch.id,'3']);
@@ -14802,16 +14806,35 @@ test('the waiting owner can see drift on registered inputs before dispatch witho
   db.complete(parent,'succeeded',{code:0,compiled:versions});
   const original=db.verification(id,true);
   db.register(first,token);db.claim(first,token);db.start(first,token,null);
-  const rows=[];
+  const rows=[],warnings=[];
   t.mock.method(console,'log',s=>rows.push(JSON.parse(s)));
-  t.mock.method(console,'error',()=>{});
-  const inspect=async()=>{await api.main(['status',id],db);return rows.pop().fileNotice;};
+  t.mock.method(console,'error',(...args)=>warnings.push(args.join(' ')));
+  const inspect=async()=>{
+    warnings.length=0;
+    await api.main(['status',id],db);
+    const row=rows.pop();
+    assert.deepEqual(row.after.writersAtSubmit,[{seq:2,kind:'migration',editors:'left'}]);
+    assert.match(row.after.warning,/#2 migration left/);
+    return row.fileNotice;
+  };
   const before=fs.readFileSync.mock.callCount();
   for(let i=0;i<5;i++)api.info(db,db.read(id));
   assert.equal(fs.readFileSync.mock.callCount(),before);
-  assert.equal((await inspect()).risks.files[0].tests[0].worktree,'same');
+  assert.deepEqual((await inspect()).risks.files[0].tests,[{seq:3,worktree:'same'}]);
+  assert.doesNotMatch(warnings.join('\n'),/Registered file check|#3 same/);
   files.set(target+'.meta','guid: replaced');
   assert.equal((await inspect()).risks.files[0].tests[0].worktree,'changed');
+  assert.ok(warnings.some(s=>s.includes('left/'+file+' changed')));
+  assert.doesNotMatch(warnings.join('\n'),/#3|Earlier writers may affect/);
+  // A known metadata mismatch still wins over an unreadable source.
+  fs.lstatSync.mock.mockImplementationOnce(()=>({isSymbolicLink:()=>true}));
+  assert.equal((await inspect()).risks.files[0].tests[0].worktree,'changed');
+  files.set(target+'.meta','guid: 001122');
+  fs.lstatSync.mock.mockImplementationOnce(()=>({isSymbolicLink:()=>true}));
+  assert.equal((await inspect()).risks.files[0].tests[0].worktree,'unverified');
+  assert.ok(warnings.some(s=>s.includes('left/'+file+' unverified')));
+  assert.doesNotMatch(warnings.join('\n'),/#3/);
+  files.set(target+'.meta','guid: replaced');
   assert.equal(db.read(id).state,'queued');
   assert.deepEqual(db.verification(id,true),original);
   db.sql('UPDATE file_claims SET expires=0').run();

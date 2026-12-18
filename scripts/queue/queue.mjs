@@ -429,13 +429,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const overlapsForMe=db=>fileOverlaps(db,owner,roles);
   function warnFileRisks(risks,{beforeFinish=false,ownTest=false}={}){
     if(!risks)return;
-    const files=risks.files.filter(c=>!beforeFinish||c.tests?.some(t=>t.worktree!=='same'));
+    // On the verifier's receipt tests[] names the guard itself. Only
+    // after.writersAtSubmit identifies earlier writers, never by path.
+    const files=risks.files.filter(c=>!(beforeFinish||ownTest)||c.tests?.some(t=>t.worktree!=='same'));
     if(!files.length)return;
     const preview=files.slice(0,5).map(c=>c.side+'/'+c.path+
       (c.compilerLines?' lines '+c.compilerLines.join(','):'')+
-      (c.tests?' '+c.tests.slice(0,5).map(t=>'#'+t.seq+' '+t.worktree).join(', '):''));
+      (c.tests?' '+c.tests.slice(0,5).map(t=>ownTest?t.worktree:'#'+t.seq+' '+t.worktree).join(', '):''));
     console.error('Registered file check.',JSON.stringify(preview),
-      ownTest?'Earlier writers may affect your protected files. Check files pending and the working diff.':
+      ownTest?'Protected inputs changed or could not be verified. Check the working diff. No writer inferred.':
       beforeFinish?'A queued test may be invalidated. Check the diff and existing sections. No writer inferred.':
       'Run files check and files lines before editing. Coordinate the affected sections first.');
   }
