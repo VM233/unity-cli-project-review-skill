@@ -4184,6 +4184,133 @@ for(const mode of ['crossed','unproven','quiet','already unloaded','early unload
   });
 }
 
+// The negative status and its closing log read can have different clocks.
+// Hold readiness fixed across the paced run and the unproven control.
+for(const mode of ['critical','normal','unknown','no unload','no refresh','second refresh','rotate','changed PID',
+  'mixed','no profile','no announcement','wrong count','already done','still offline','late close','contradiction']){
+  test('low memory at the closing status read: '+mode,async t=>{
+    const {api,db,create,root,runtime}=fixture(t),id=create('compile'),next=create('compile','other');
+    assert.ok(db.register(next,token));
+    const log=editorLog(t,'EditorCli.log','prior\n'),{now,tick,timers}=memoryClock(t,0);
+    const editor={...ready,pid:process.pid},calls=[],holds=[];
+    const pressure=mode==='normal'?1024:mode==='unknown'?null:420;
+    const refresh='Asset Pipeline Refresh (id=1): Total: 81.253 seconds - Initiated by StopAssetImportingV2(ForceSynchronousImport | ForceDomainReload)\n';
+    const start='Unloading 0 Unused Serialized files (Serialized files now loaded: 0)\n';
+    const end='Unloading 487 unused Assets / (1.5 MB). Loaded Objects now: 15633.\n';
+    const restart=21000+7560+1000,reply=restart+12561;
+    const readyAt=reply+(mode==='still offline'?30000:mode==='already done'?0:14903);
+    let skew=0,loads=0,commands=0,reads=0,confirms=0,refreshed=false,unloading=false,done=false;
+    const clock=()=>now()+skew;
+    const advance=ms=>{
+      const to=clock()+ms;
+      if(!refreshed&&to>=reply+863&&mode!=='no refresh'){
+        refreshed=true;
+        log.append(refresh);
+      }
+      if(refreshed&&!unloading&&to>=reply+2869&&mode!=='no unload'){
+        unloading=true;
+        log.append(start);
+      }
+      if(unloading&&!done&&to>=readyAt){log.append(end);done=true;}
+      tick(pressure,ms);
+    };
+    runtime.now=clock;
+    runtime.inspectEditors=async(mask,step,opts)=>{
+      if(!step)return [editor];
+      const result=await api.services.inspectEditors(mask,step,opts);
+      if(calls.length===2)skew=mode==='late close'?8000:4;
+      return result;
+    };
+    runtime.pause=async ms=>{
+      assert.equal(db.claim(next,token),false);
+      if(clock()>=reply){
+        const timing=db.compilers(id)[0].timing;
+        holds.push(timing.step);
+        if(mode==='rotate')log.rotate();
+        if(mode==='second refresh'&&holds.length===2)
+          log.append('Asset Pipeline Refresh (id=2): Total: 0.008 seconds - Initiated by RefreshV2(NoUpdateAssetOptions)\n');
+      }
+      advance(ms);
+      if(clock()===1000)log.append('Begin MonoManager ReloadAssembly\nPipeline Server stopped\n');
+      if(clock()===restart)log.append('Start HTTP server: port:7801\n');
+    };
+    runtime.execute=(spec,id,token,child,budget)=>api.services.compile(1,child,{...budget,manual:()=>true,
+      sleep:runtime.pause,readRefresh:async()=>{
+        if(!reads++)return [state];
+        advance(1334);
+        return [{...state,domains:2,compilations:mode==='wrong count'?4:3}];
+      },
+      launch(_,args){
+        if(args.at(-1)==='recompile_status'){
+          confirms++;
+          return fakeProcess(29,{status:'completed',failed:false,compilationFailed:false,errors:[]});
+        }
+        loads++;
+        log.append(mode==='no announcement'?'[ 1/2  0.1s] CopyFiles Library/ScriptAssemblies/Test.dll\n'+
+          '*** Tundra build success (1 seconds), 1 item updated, 2 evaluated\n':
+          'Reloading assemblies after forced synchronous recompile.\n');
+        return fakeProcess(28,{...good,data:{...good.data,status:'completed',compilationFailed:mode==='contradiction'}});
+      }});
+    t.mock.method(UnityCliClient.prototype,'request',async(args,opts)=>{
+      assert.deepEqual(args,['status','--project-path',root]);
+      assert.equal(opts.timeoutMs,20000);
+      assert.equal(db.claim(next,token),false);
+      calls.push(clock());
+      const fail=(code,extra=[])=>{throw new UnityCliError('cli_command_failed',code,
+        {response:{envelope:{errors:[{code},...extra]}}});};
+      if(calls.length===1){advance(7560);fail('STATUS_PIPELINE_LOAD_PENDING');}
+      if(calls.length===2){
+        advance(12561);
+        // The log is already complete but the interval sampler hasn't seen
+        // these bytes. They first appear when the failed request unwinds.
+        if(mode!=='no profile')log.append('Domain Reload Profiling: 78319ms\n');
+        if(mode==='already done')log.append(refresh+start+end);
+        fail('STATUS_ALL_UNREACHABLE',mode==='mixed'?[{code:'OTHER'}]:[]);
+      }
+      const remaining=readyAt-clock();
+      if(remaining>11621){advance(11621);fail('STATUS_ALL_UNREACHABLE');}
+      advance(Math.max(11113,remaining));
+      return {envelope:{data:{instances:[{role:'main',projectPath:root,state:'ready',pid:editor.pid+Number(mode==='changed PID')}]}}};
+    });
+    t.mock.method(UnityCliClient.prototype,'automation',async name=>{
+      assert.equal(name,'vm_auto_editor_state');
+      commands++;
+      advance(13298);
+      return {result:{projectPath:root,isPlaying:false,isPaused:false,isIdle:true,isCompiling:false,
+        isUpdating:false,isChangingPlayMode:false}};
+    });
+    await api.work(db,id,token,{kind:'compile',mask:1},runtime);
+    const row=db.read(id),{timing}=db.compilers(id)[0],ok=!['wrong count','changed PID'].includes(mode);
+    assert.equal(row.state,ok?'succeeded':'review',row.reason);
+    assert.equal(db.claim(next,token),ok);
+    assert.equal(loads,1);
+    assert.equal(commands,mode==='changed PID'?0:mode==='contradiction'?2:1);
+    assert.equal(confirms,Number(mode==='contradiction'));
+    assert.equal(timers.size,0);
+    assert.deepEqual(calls.slice(0,2),[21000,restart]);
+    const skip=['normal','unknown','mixed','no profile','no announcement','already done','late close'].includes(mode);
+    // Contradictory verdicts use the direct status reader, with no
+    // simulated four-millisecond delay from the normal inspection wrapper.
+    const ticks=skip?0:mode==='rotate'?1:mode==='second refresh'?2:mode==='no unload'?3:mode==='contradiction'?7:6;
+    if(mode!=='no profile'){
+      assert.equal(holds.length,ticks);
+      if(!skip){
+        assert.equal(timing.unloadRetry.profileOnReturnMs,mode==='contradiction'?0:4);
+        assert.equal(timing.unloadRetry.until,reply+7000);
+        assert.equal(holds[0],'refresh_finishing');
+        if(ticks>=3&&mode!=='no refresh')assert.deepEqual(holds.slice(1,3),['post_refresh_check','post_refresh_check']);
+        if(ticks>3)assert.ok(holds.slice(3).every(s=>s===(mode==='no refresh'?'refresh_finishing':'post_refresh_unload')));
+      }
+      assert.equal(calls[2],reply+skew+1000*ticks);
+    }
+    if(skip)assert.equal(timing.unloadRetry,undefined);
+    if(mode==='critical'||mode==='normal'||mode==='no announcement'){
+      assert.equal(calls.length,mode==='critical'?3:4);
+      assert.equal(timing.exitToVerifiedMs,reply+4+(mode==='critical'?6000:11621)+11113+13298+1334);
+    }
+  });
+}
+
 // The official request across the profile failed just before the forced
 // refresh completed. Replay equal readiness and command costs with and
 // without the forced-reload announcement. The log cannot supply readiness.
@@ -6627,6 +6754,76 @@ test('an anonymous compile waiter reads live scalars only, with no inferred proc
   assert.equal(listing[1].workerObservation,undefined);
   assert.doesNotMatch(JSON.stringify(listing),/pid|private|history|foreign|12123|73512/i);
   assert.equal(db.sql('SELECT total_changes() AS n').get().n,count);
+});
+
+test('queued owners can see a current reload stage and elapsed time without reading compiler history',async t=>{
+  const {api,db,create}=fixture(t,true),id=create('compile','different-owner'),waiting=create('script');
+  assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,null));
+  db.register(waiting,token);
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const out=[];
+  t.mock.method(console,'log',text=>out.push(JSON.parse(text)));
+  t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>930*MiB);
+  const timing={step:'status',stepSince:now-2000,cliExitedAt:now-121000,spentMs:{},probes:3,
+    lastUnmet:'private cause',reloadSamples:{stoppedAt:now-80000},reloadProgress:{stage:'types',private:'hidden'}};
+  const send=()=>db.child(id,null,{phase:'succeeded',side:'left',timing});
+  for(const [signal,expected] of [['stoppedAt','types'],['serverAt','server_start'],['domainAt','domain'],
+      ['refreshAt','refresh'],['unloadAt','unloading'],['unloadedAt','unloaded']]){
+    timing.reloadSamples[signal]=now;
+    send();
+    const count=()=>db.sql('SELECT total_changes() AS n').get().n,before=count();
+    const blocked=api.info(db,db.read(waiting)).blockingCompilation;
+    assert.deepEqual(blocked.steps,[{side:'left',phase:'verifying',step:'status',reloadStage:expected,
+      probes:3,postCliElapsedMs:now-timing.cliExitedAt}]);
+    assert.deepEqual(blocked,api.info(db,db.read(id)).compilation);
+    assert.equal(await api.main(['list'],db),0);
+    assert.deepEqual(out.pop()[0].compilation,JSON.parse(JSON.stringify(blocked)));
+    assert.equal(count(),before);
+    now+=2000;
+  }
+  timing.reloadProgress.stage='hidden';
+  delete timing.reloadSamples;
+  send();
+  const view=()=>api.info(db,db.read(waiting)).blockingCompilation;
+  assert.equal(view().steps[0].reloadStage,undefined);
+  assert.doesNotMatch(JSON.stringify(view()),/hidden|private|different-owner|pid/i);
+  timing.peerCheck={step:'status',stepSince:now,spentMs:{}};
+  timing.verifiedAt=now;
+  timing.step=null;
+  send();
+  assert.deepEqual(view().steps,[{side:'left',phase:'rechecking',step:'status'}]);
+});
+
+test('wait --until-progress ignores more status attempts but returns on a real reload boundary',async t=>{
+  const {api,db,create}=fixture(t,true),id=create('compile','different-owner'),waiting=create('script');
+  assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,null));
+  db.register(waiting,token);
+  const output=[],lines=[];
+  const timing={step:'status',stepSince:Date.now(),cliExitedAt:Date.now()-95000,spentMs:{},probes:2,
+    reloadSamples:{stoppedAt:Date.now()},reloadProgress:{stage:'types'}};
+  const send=()=>db.child(id,null,{side:'left',phase:'succeeded',timing});
+  send();
+  let rounds=0;
+  const read=db.compilerSteps.bind(db);
+  t.mock.method(db,'compilerSteps',ticket=>{
+    if(ticket===id){
+      rounds++;
+      if(rounds===2){timing.probes++;timing.step='retry_editor_check';send();}
+      if(rounds===3){timing.reloadSamples.serverAt=Date.now();send();}
+    }
+    return read(ticket);
+  });
+  t.mock.method(console,'log',text=>output.push(JSON.parse(text)));
+  t.mock.method(console,'error',(...args)=>lines.push(args.join(' ')));
+  assert.equal(await api.main(['wait',waiting,'4','--until-progress'],db),3);
+  assert.equal(rounds,3);
+  assert.equal(output[0].waitReason,'compilation-progress');
+  assert.equal(output[0].previousCompilation.steps[0].reloadStage,'types');
+  assert.equal(output[0].blockingCompilation.steps[0].reloadStage,'server_start');
+  assert.match(lines.join(' '),/reload=types.*after-cli=.*status-requests=2/);
+  assert.equal(db.read(id).state,'running');
+  assert.equal(db.read(waiting).state,'queued');
 });
 
 test('compiler activity shows only live steps and current physical memory to a queued owner',async t=>{

@@ -36,7 +36,7 @@ import {editorPreflight,burstSince,burstMessage,afterCompileBurst,noticeTestBurs
   testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
-import {compilerActivity,compilerActivityLabel,recentReloadPressure,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
+import {compilerActivity,compilerActivityLabel,compilationMilestone,recentReloadPressure,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure,preparationMilestone,preparationTiming} from './test-preparation.mjs';
 import {nativeView,requestNativeCancel} from './native-operation.mjs';
@@ -1971,7 +1971,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(!Number.isInteger(seconds)||seconds<0||seconds>86400)throw Error('Wait seconds must be in 0..86400.');
     const until=Date.now()+seconds*1000;
     const reported=new Set(),reminders=new Map();
-    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap,initialProgress,initialPrep,lastWorker;
+    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap,initialProgress,initialPrep,initialCompilation,lastWorker;
     // Only the display can reuse a PID observation between regular checks.
     // Reaping, ownership and recovery always consult their own live evidence.
     const seen=new Map();
@@ -2087,6 +2087,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           printTicket(db,{...summary,waitReason:'test-progress',previousTestProgress:initialProgress},options);
           return 3;
         }
+        const compile=compilationMilestone(summary.compilation??summary.blockingCompilation);
+        if(initialCompilation===undefined)initialCompilation=compile;
+        else if(JSON.stringify(compile)!==JSON.stringify(initialCompilation)){
+          printTicket(db,{...summary,waitReason:'compilation-progress',previousCompilation:initialCompilation},options);
+          return 3;
+        }
       }
       if(Date.now()>=until||!throughReview&&summary.blockingState==='review'){
         printTicket(db,summary,options);
@@ -2129,6 +2135,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const preparing=preparationTiming(summary.preparation);
       if(progress!==last||now>=nextTiming&&(activity||worker!==lastWorker||preparing)){
         const times=summary.compilers.filter(c=>c.timing).map(c=>c.side+' '+compilerDurations(c.timing));
+        for(const step of summary.blockingCompilation?.steps??[])if(step.postCliElapsedMs!=null)
+          times.push(step.side+' after-cli='+(step.postCliElapsedMs/1000).toFixed(1)+'s status-requests='+step.probes);
         if(activity?.freePhysicalMiB!=null)times.push('physical-free='+activity.freePhysicalMiB+'MiB');
         else if(summary.testPhysicalMemory?.low)times.push('low physical memory '+summary.testPhysicalMemory.freeMiB+'MiB');
         if(worker)times.push(worker);

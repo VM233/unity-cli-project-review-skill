@@ -1508,10 +1508,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
     compilerSteps(id){
       return this.sql(`SELECT c.side,c.phase,c.pid,c.reason,
         json_extract(t.timing,'$.step') AS step,json_extract(t.timing,'$.peerCheck.step') AS peer,
-        json_extract(t.timing,'$.admission.recoveryFloorMiB') AS floor
+        json_extract(t.timing,'$.admission.recoveryFloorMiB') AS floor,
+        json_extract(t.timing,'$.cliExitedAt','$.probes','$.reloadProgress.stage','$.reloadProgress.serverAt',
+          '$.reloadSamples.serverAt','$.reloadSamples.domainAt','$.reloadSamples.refreshAt',
+          '$.reloadSamples.unloadAt','$.reloadSamples.unloadedAt') AS marks
         FROM editor_compilers c LEFT JOIN compiler_times t USING(id,side)
-        WHERE c.id=? ORDER BY c.side`).all(id).map(({step,peer,floor,...row})=>({...row,
-          timing:{step,peerCheck:peer?{step:peer}:undefined,admission:floor!=null?{recoveryFloorMiB:floor}:undefined}}));
+        WHERE c.id=? ORDER BY c.side`).all(id).map(({step,peer,floor,marks,...row})=>{
+          const [cliExitedAt,probes,stage,restart,serverAt,domainAt,refreshAt,unloadAt,unloadedAt]=marks?JSON.parse(marks):[];
+          return {...row,timing:{step,peerCheck:peer?{step:peer}:undefined,admission:floor!=null?{recoveryFloorMiB:floor}:undefined,
+            cliExitedAt,probes,reloadProgress:{stage,serverAt:restart},reloadSamples:{serverAt,domainAt,refreshAt,unloadAt,unloadedAt}}};
+        });
     }
     compilers(id,details=true){
       const rows=this.sql(`SELECT c.side,c.phase,c.pid,c.started AS startedAt,c.finished AS finishedAt,

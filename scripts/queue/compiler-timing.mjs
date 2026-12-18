@@ -1,7 +1,7 @@
 // Observations only. Neither an Editor log nor a timer can authorize release.
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import {startEvidence,readLogDelta} from './test-evidence.mjs';
-import {availableBytes,MiB,physicalSamples} from './compile-budget.mjs';
+import {availableBytes,MiB,physicalSamples,reserveMiB} from './compile-budget.mjs';
 
 export const clockMs=()=>Math.round(performance.timeOrigin+performance.now());
 
@@ -869,6 +869,7 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
     memory.minimumMiB=Math.min(memory.minimumMiB,free);
     memory.latestMiB=free;
     memory.samples++;
+    return free;
   }
   function refreshResult(outcome){
     const checks=timing.refreshChecks??={results:{},recheckStatusMs:0,recheckEditorMs:0};
@@ -890,7 +891,13 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
     timing.stepSince=at;
     if(sampleProgress&&(probeSteps.includes(prior)||probeSteps.includes(step))){
       // On transition, spentMs already includes the whole previous read.
+      const closing=prior==='status'&&miss?.start===stepSince&&miss.critical&&
+        (step==='retry_editor_check'||step==='retry_reload')&&timing.reloadSamples?.domainAt==null;
       sampleProgress(probeSteps.includes(prior)?prior:step,at);
+      // The status reply and its synchronous closing log sample are not
+      // simultaneous. Bind only a newly observed profile to that exact miss.
+      if(closing&&timing.reloadSamples?.domainAt>=miss.at)
+        miss.profileAtClose=timing.reloadSamples.domainAt;
     }
     if(deferredSteps.includes(step))timing.lastUnmet=reloadWait(step);
     if(step==='vm_auto_editor_state'){
@@ -1001,9 +1008,15 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
   // forced refresh does. The tail of that refresh and any following asset
   // unload share one retry budget. Neither observation can prove idle.
   let miss;
-  function retryPhase(step,checkUntil,at){
+  function retryPhase(step,retry,at){
     if(step==='refresh_finishing'||step==='post_refresh_unload')return step;
-    if(step==='refreshed'&&at<checkUntil)return 'post_refresh_check';
+    if(step!=='refreshed')return;
+    // A forced refresh can follow the closing profile in the next tick.
+    // Give its unload the same single sampling interval as a refresh that
+    // was already visible, without moving the original retry deadline.
+    if(retry.triggerPhase==='refresh'||retry.profileOnReturnMs!=null)
+      retry.checkUntil??=Math.min(retry.until,timing.reloadSamples.refreshAt+timing.physicalMemory.intervalMs);
+    if(at<retry.checkUntil)return 'post_refresh_check';
   }
   function unloadRetry(deadline){
     const at=now(),retry=timing.unloadRetry;
@@ -1012,7 +1025,7 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
       // A delayed timer must not schedule a final tick past the budget.
       const elapsed=at+1000>Math.min(retry.until,deadline-statusTimeoutMs);
       const step=elapsed?'limit':sampleProgress.retryStep();
-      const phase=retryPhase(step,retry.checkUntil,at);
+      const phase=retryPhase(step,retry,at);
       if(phase)return phase;
       retry.endedAt=at;
       retry.resumedBy=step;
@@ -1021,8 +1034,9 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
     const last=miss,seen=timing.reloadSamples,progress=timing.reloadProgress;
     miss=undefined;
     if(!last||!seen||progress?.reloadedAt==null)return;
+    const onReturn=last.profileAtClose!=null&&last.profileAtClose===seen.domainAt&&seen.domainAt<=progress.reloadedAt;
     const acrossDomain=progress.announcedAt!=null&&seen.refreshAt==null&&
-      last.start<seen.domainAt&&seen.domainAt<=last.at&&last.start<=progress.reloadedAt;
+      last.start<seen.domainAt&&(seen.domainAt<=last.at||onReturn)&&last.start<=progress.reloadedAt;
     const afterRefresh=last.code==='STATUS_ALL_UNREACHABLE'&&seen.unloadAt!=null&&
       last.start>=progress.reloadedAt&&last.start>=seen.refreshAt;
     // The same failed status can span BOTH the domain profile and the
@@ -1036,11 +1050,12 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
     // phase change can renew this limit or use the last full status slot.
     const until=last.at+retryGap(last.ms);
     if(at+1000>until||until+statusTimeoutMs>deadline)return;
-    const checkUntil=acrossRefresh?Math.min(until,seen.refreshAt+timing.physicalMemory.intervalMs):undefined;
-    const phase=retryPhase(sampleProgress.retryStep(),checkUntil,at);
+    const plan={startedAt:at,until,triggerMs:last.ms,trigger:last.code,
+      triggerPhase:acrossDomain?'domain':acrossRefresh?'refresh':'unload',
+      ...(acrossDomain&&onReturn?{profileOnReturnMs:seen.domainAt-last.at}:{})};
+    const phase=retryPhase(sampleProgress.retryStep(),plan,at);
     if(!phase)return;
-    timing.unloadRetry={startedAt:at,until,triggerMs:last.ms,trigger:last.code,
-      triggerPhase:acrossDomain?'domain':acrossRefresh?'refresh':'unload',...(acrossRefresh?{checkUntil}:{})};
+    timing.unloadRetry=plan;
     return phase;
   }
   const reload=watchReload(root,logs,now,originalAlive,progress=>{
@@ -1062,12 +1077,13 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
     statusResult(outcome,ms,fresh,rechecking,unavailable,renew){
       if(outcome==='reachable')timing.reachableAt=now();
       if(unavailable)sampleProgress?.unavailable(ms);
-      sampleMemory();
+      const free=sampleMemory();
       const retry=timing.unloadRetry;
       if(retry?.endedAt!=null&&!retry.outcome)Object.assign(retry,{outcome,ms});
       const negative=unavailable&&outcome==='STATUS_ALL_UNREACHABLE'||rechecking&&outcome==='STATUS_NOT_READY';
       miss=negative&&!renew&&!timing.shellRenewal&&!timing.editorStateQueries&&timing.step==='status'&&
-        timing.stepSince>=timing.reloadProgress?.serverAt?{start:timing.stepSince,at:now(),ms,code:outcome}:undefined;
+        timing.stepSince>=timing.reloadProgress?.serverAt?{start:timing.stepSince,at:now(),ms,code:outcome,
+          critical:outcome==='STATUS_ALL_UNREACHABLE'&&free<reserveMiB}:undefined;
       if(renew)timing.shellRenewal={retiredAt:now(),trigger:outcome,triggerMs:ms};
       else if(fresh&&timing.shellRenewal&&!timing.shellRenewal.outcome)
         Object.assign(timing.shellRenewal,{outcome,ms});

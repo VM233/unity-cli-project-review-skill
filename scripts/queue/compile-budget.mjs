@@ -168,6 +168,23 @@ export function workerLabel(observed){
     ...commands.map(c=>c.side+'-cli='+c.state)].filter(Boolean).join(' ');
 }
 
+// Expose a fixed vocabulary from the latest committed observation. A
+// repeated status call, a timer or memory pressure is not a reload milestone.
+function reloadStage({reloadProgress:p,reloadSamples:s}){
+  if(s?.unloadedAt!=null)return 'unloaded';
+  if(s?.unloadAt!=null)return 'unloading';
+  if(s?.refreshAt!=null)return 'refresh';
+  if(s?.domainAt!=null)return 'domain';
+  if(s?.serverAt!=null||p?.serverAt!=null)return 'server_start';
+  if(['assembly_updated','announced','stopped','plugins','modes','types'].includes(p?.stage))return p.stage;
+}
+
+export function compilationMilestone(activity){
+  if(!activity)return null;
+  return {seq:activity.seq,steps:activity.steps.map(({side,phase,reloadStage,postCliElapsedMs})=>
+    ({side,phase,reloadStage,afterCli:postCliElapsedMs!=null}))};
+}
+
 // Live display only. Never turn a historical admission reason or a low
 // physical memory sample into a new dependency on the peer.
 export function compilerActivity(seq,compilers){
@@ -177,7 +194,10 @@ export function compilerActivity(seq,compilers){
     const step=peer||timing?.step||undefined;
     const active=['waiting','preparing','compiling','confirming'].includes(phase);
     if(!active&&!step)continue;
+    const recovery=!peer&&step&&Number.isSafeInteger(timing?.cliExitedAt);
     steps.push({side,phase:active?phase:peer?'rechecking':'verifying',step,
+      ...(recovery?{postCliElapsedMs:Math.max(0,Date.now()-timing.cliExitedAt),
+        probes:Number.isSafeInteger(timing.probes)?timing.probes:0,reloadStage:reloadStage(timing)}:{}),
       ...(phase==='waiting'&&reason?.startsWith(reloadReason)?{waitingFor:'memory-or-reload'}:
         phase==='waiting'&&(reason?.includes(memoryReason)||reason?.includes(pressureLabel))?{waitingFor:'memory-or-peer'}:{})});
   }
@@ -188,8 +208,8 @@ export function compilerActivity(seq,compilers){
 }
 
 export function compilerActivityLabel(activity){
-  if(activity)return '#'+activity.seq+' '+activity.steps.map(({side,phase,step,waitingFor})=>
-    [side,phase,waitingFor,step].filter(Boolean).join(' ')).join(', ')+
+  if(activity)return '#'+activity.seq+' '+activity.steps.map(({side,phase,step,waitingFor,reloadStage})=>
+    [side,phase,waitingFor,step,reloadStage&&'reload='+reloadStage].filter(Boolean).join(' ')).join(', ')+
     (activity.recoveryFloorMiB?' recovery-floor='+activity.recoveryFloorMiB+'MiB':'');
 }
 
