@@ -82,7 +82,8 @@ export function idleMemory({roots,masks,entry,entryArgs,inspectEditors},
     const offline=parked.filter(j=>builds.includes(j)||j.phase==='waiting'&&
       builds.some(b=>b.product===j.product&&(b.mask&j.mask)!==0));
     const last=Math.max(0,...jobs.map(j=>j.finished??0),...offline.map(j=>j.began));
-    return {seq:jobs.at(-1)?.seq??0,ended:last||null,active:open.length-offline.length,offline:offline.length,
+    const blockers=open.filter(j=>!offline.includes(j)).slice(0,4).map(({seq,state})=>({seq,state}));
+    return {seq:jobs.at(-1)?.seq??0,ended:last||null,active:open.length-offline.length,blockers,offline:offline.length,
       identity:offline.map(j=>[j.seq,j.phase,j.ticket,j.product,j.began].join('/')).join(',')};
   }
   const due=(p,a)=>Math.max((a.ended??p.enabledAt)+idle,p.lastAt?p.lastAt+cooldown:0);
@@ -96,7 +97,7 @@ export function idleMemory({roots,masks,entry,entryArgs,inspectEditors},
       p.lastAt&&at<p.lastAt+cooldown?'cooldown':at<due(p,current)?'waiting-idle':
       !pressure(bytes)?'waiting-pressure':'eligible';
     return {enabled:!!p.enabledAt,phase,active:current.active+current.offline,offlinePreparations:current.offline,freeMiB:mib(bytes),thresholdMiB:mib(minimumFree),
-      idleSeconds:idle/1000,cooldownSeconds:cooldown/1000,
+      ...(current.active?{blockedBy:current.blockers}:{}),idleSeconds:idle/1000,cooldownSeconds:cooldown/1000,
       watcherPid:watching?p.pid:null,watchingUntil:watching?p.until:null,eligibleAfter:p.enabledAt&&!current.active?due(p,current):null,
       last:p.summary?JSON.parse(p.summary):null};
   }
@@ -206,11 +207,19 @@ export function idleMemory({roots,masks,entry,entryArgs,inspectEditors},
         }
         if(message.event==='result'&&pending&&pending.pid===message.id&&Number.isSafeInteger(message.bytes)&&message.bytes>=0){
           pending.afterMiB=mib(message.bytes);
-          pending.state=message.ok===true?'trimmed':'rejected';
+          pending.state=message.changed===true?'worker-changed':message.ok===true?'trimmed':'rejected';
           pending=undefined;
           return;
         }
-        if(message.event==='done'&&!pending){done=true;return;}
+        if(message.event==='done'&&!pending){
+          if(Number.isSafeInteger(message.observed)&&message.observed>0&&message.observed<=32*targets.length&&
+             Number.isSafeInteger(message.eligible)&&message.eligible>=0&&message.eligible<=message.observed){
+            report.observedWorkers=message.observed;
+            report.quietWorkers=message.eligible;
+          }
+          done=true;
+          return;
+        }
         throw Error('Invalid memory observation.');
       });
       if(done)report.state=report.workers.length?'completed':'no-quiet-worker';
@@ -224,17 +233,31 @@ export function idleMemory({roots,masks,entry,entryArgs,inspectEditors},
   async function watch(db,nonce){
     if(!nonce||!db.sql('UPDATE idle_memory SET pid=? WHERE binding=? AND nonce=? AND pid IS NULL AND enabledAt IS NOT NULL')
       .run(process.pid,binding,nonce).changes)return;
-    let result={at:now(),state:'not-due'};
+    let result={at:now(),state:'not-due'},retry;
     try{
       for(;;){
         const p=policy(db),at=now();
         if(!p?.enabledAt||p.nonce!==nonce||p.until<=at)return;
         const a=activity(db),ready=due(p,a);
+        if(retry){
+          // One fresh observation only. No consent, PID or worker sample
+          // survives the delay, and other jobs never wait for this timer.
+          if(a.active||a.seq!==retry.seq||a.ended!==retry.ended||a.identity!==retry.identity){
+            retry=undefined;
+          }else if(!pressure(free())||db.pendingBytes(at))return;
+          else if(at<retry.at){await sleep(Math.min(p.until-at,retry.at-at));continue;}
+        }
         result={at,state:a.active?'queue-busy':at<ready?'not-due':'no-pressure'};
         if(!a.active&&at>=ready&&pressure(free())&&!db.pendingBytes(at)){
           result=await attempt(db,nonce,a);
+          if(retry)result.recheckedAfter=retry.first;
           if(result.workers.length)return;
-          if(activity(db).seq!==a.seq)continue;
+          if(activity(db).seq!==a.seq){retry=undefined;continue;}
+          if(!retry&&result.state==='no-quiet-worker'&&result.observedWorkers&&
+             result.quietWorkers===0&&now()+idle<p.until){
+            retry={seq:a.seq,ended:a.ended,identity:a.identity,at:now()+idle,first:result.at};
+            continue;
+          }
           return;
         }
         await sleep(Math.max(1,Math.min(p.until-at,!a.active&&ready>at?ready-at:30000)));

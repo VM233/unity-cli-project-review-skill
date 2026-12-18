@@ -139,7 +139,7 @@ export function passTotals(previous,current){
 export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
   assemblyWaitMs,announcedWaitMs,pipelineWaitMs,finalizingWaitMs,refreshWaitMs,postRefreshCheckMs,unloadWaitMs,unloadRetry,statusBreakdown,afterReloadStatus,shellRenewal,postCliMemory,
   probes,editorStateQueries,editorStateResults,recovery,reloadProgress,reloadTimeline,worker,pendingPipeline,
-  reusedReloadCheck,peerCheck,admission,incremental,physicalMemory,engine,editorReadMs,refreshReadMs,compilerStatusMs}){
+  reusedReloadCheck,peerCheck,admission,incremental,sinceCompile,physicalMemory,engine,editorReadMs,refreshReadMs,compilerStatusMs}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
   return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
     admission?'launch='+admission.mode+' initial='+admission.availableMiB+'MiB'+
@@ -153,6 +153,8 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
       (admission.preflight?' preflight-overlap='+seconds(admission.preflight.overlapMs)+
         (admission.preflight.expired?' baseline-refreshed':''):'')+
       (admission.sinceAdmissionMs!=null?' to-launch='+seconds(admission.sinceAdmissionMs):''):'',
+    sinceCompile?'patches-since-#'+sinceCompile.previousSeq+'='+sinceCompile.patches.map(p=>
+      '#'+p.seq+'('+p.files+' files,'+p.csharp+' C#)').join(',')+(sinceCompile.truncated?',...':''):'',
     incremental?'unity=up_to_date'+(incremental.previousVerified?' previous-pass=verified':'')+
       (incremental.sameLoadAs?' same-load=#'+incremental.sameLoadAs:''):'',
     postCliElapsedMs!=null?'after-cli='+seconds(postCliElapsedMs):'',

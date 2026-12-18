@@ -262,6 +262,46 @@ for(const scenario of ['same','scene','pid','dirty','contract','unsealed'])test(
   assert.equal(db.claim(next,token),true);
 });
 
+for(const mode of ['new build','up to date','prior error','no check','missing peer','outside window','other checkout','many'])
+test('standalone compile history shows only intervening patch receipts, never a reuse verdict: '+mode,t=>{
+  const {api,db,create}=fixture(t,true);
+  const simulate=(id,start,phase='succeeded')=>db.sql('UPDATE jobs SET started=?,finished=?,state=?,code=? WHERE id=?')
+    .run(start,start+10,phase,phase==='succeeded'?0:1,id);
+  const build=(id,at,cliStatus,prior=false)=>{
+    simulate(id,at,prior&&mode==='prior error'?'failed':'succeeded');
+    for(const side of ['left','right']){
+      db.sql('INSERT INTO editor_compilers(id,side,phase,started,finished,reason) VALUES(?,?,?,?,?,?)')
+        .run(id,side,'succeeded',at,at+9,'');
+      db.sql('INSERT INTO compiler_times(id,side,timing) VALUES(?,?,?)').run(id,side,JSON.stringify({
+        cliStatus,exitToResultMs:2,verifiedAt:prior&&mode==='no check'?null:at+8,
+        ...(prior&&mode==='missing peer'?{peerCheck:{step:'status'}}:{})}));
+    }
+  };
+  const next=create('compile'),last=create('migration');
+  build(last,100,'completed',true);
+  for(let i=0;i<(mode==='many'?10:1);i++){
+    const patch=create('patch','writer');
+    simulate(patch,mode==='outside window'?50:120+20*i);
+    db.sql('INSERT INTO patch_receipts VALUES(?,?,?)').run(patch,mode==='other checkout'?'elsewhere':api.Queue.projectBinding,
+      JSON.stringify({files:['A.cs','B.CS','C.hlsl'].map(name=>({side:'left',path:'Assets/'+name}))}));
+  }
+  build(next,500,mode==='up to date'?'up_to_date':'completed');
+  const [client,peer]=db.compilers(next);
+  assert.equal(peer.timing.sinceCompile,undefined);
+  assert.equal(!!client.timing.incremental,mode==='up to date');
+  assert.equal(db.compilers(next,false)[0].timing.sinceCompile,undefined);
+  const context=client.timing.sinceCompile;
+  if(mode==='many'){
+    assert.equal(context.truncated,true);
+    assert.equal(context.patches.length,8);
+    assert.equal(context.patches[0].seq,12);
+  }else if(mode==='new build'||mode==='up to date'){
+    assert.deepEqual(context,{previousSeq:2,patches:[{seq:3,files:3,csharp:2}]});
+    assert.match(compilerDurations(client.timing),/patches-since-#2=#3/);
+    assert.doesNotMatch(JSON.stringify(context),/writer|Assets/);
+  }else assert.equal(context,undefined);
+});
+
 for(const mode of ['same','other side','new PID','no counters','imports','shader','settings','assemblies','scene',
   'failed test','intervening writer','new compile','no confirmation','new binding','previous release','current release'])
 test('only Unity confirms incrementality and matching loaded fingerprints annotate adjacent tests: '+mode,async t=>{

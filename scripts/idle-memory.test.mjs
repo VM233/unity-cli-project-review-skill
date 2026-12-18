@@ -98,6 +98,43 @@ test('memory pressure during independent preparation: '+mode,async t=>{
   }
 });
 
+for(const mode of ['quiet later','busy twice','no workers','healthy later','queued later','disable','offline','changed at offer'])
+test('one bounded resample of busy workers with fresh consent: '+mode,async t=>{
+  const f=await fixture(t),start=f.time;
+  t.mock.method(Date,'now',()=>f.time);
+  const sample=f.sample;
+  let attempts=0;
+  f.sample=async(editors,receive)=>{
+    attempts++;
+    if(mode==='changed at offer'){
+      assert.equal(await receive({event:'ready'}),'verify');
+      assert.equal(await receive(f.offer),'release');
+      await receive({event:'result',id:f.offer.id,changed:true,ok:false,bytes:f.offer.bytes});
+      return receive({event:'done',observed:2,eligible:1});
+    }
+    if(attempts===1||mode==='busy twice')
+      return receive({event:'done',observed:mode==='no workers'?0:2,eligible:0});
+    return sample(editors,receive);
+  };
+  f.hook=async step=>{
+    if(step!=='sleep'||attempts!==1)return;
+    if(mode==='healthy later')f.free=minimumFree;
+    if(mode==='queued later'&&!f.db.list().length)f.job();
+    if(mode==='disable')await f.memory.configure(f.db,'disable');
+    if(mode==='offline')f.db.sql('INSERT INTO offline_starts VALUES(?,?)').run(Math.floor(f.time/1000),MiB);
+  };
+  await f.watch();
+  const fresh=mode==='quiet later'||mode==='busy twice';
+  assert.equal(attempts,fresh?2:1);
+  if(fresh){
+    assert.equal(f.probes[2][0]-start,240000);
+    assert.equal(f.status().last.recheckedAfter,start+120000);
+  }
+  assert.deepEqual(f.events,mode==='quiet later'?[17,18]:[]);
+  if(mode==='changed at offer')assert.equal(f.status().last.workers[0].state,'worker-changed');
+  if(mode==='queued later')assert.deepEqual(f.status().blockedBy,[{seq:1,state:'queued'}]);
+});
+
 test('a new drain near expiry keeps exactly one watcher and gives the new job its full quiet interval',async t=>{
   const f=await fixture(t);
   t.mock.method(Date,'now',()=>f.time);

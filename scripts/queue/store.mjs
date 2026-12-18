@@ -106,6 +106,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasTestRunners=exists('test_runners');
       this.hasSectionPatches=exists('section_patches');
       this.hasPatchLinks=exists('patch_dependencies');
+      this.hasPatchReceipts=exists('patch_receipts');
       this.hasReloadPasses=exists('worker_reload_passes');
       this.hasListenerTimes=exists('listener_times');
       this.hasListenerChoices=exists('listener_choices');
@@ -1722,6 +1723,30 @@ export function createStore(directory,allMask,roots={},presentJobs){
       }
       return recordNotice(this,id,side,phase,timing,sample,now,roots[side]);
     }
+    // History is explanatory only. A patch can be queued before the prior
+    // build and land after it. Use actual dispatch times, never FIFO numbers
+    // or comparisons of metadata-only and full-content fingerprints.
+    compileHistory(id,side){
+      if(!this.hasPatchReceipts)return;
+      const prior=this.sql(`SELECT p.seq,p.state,p.finished,j.started,c.phase,
+          json_extract(t.timing,'$.verifiedAt') AS verified,
+          json_extract(t.timing,'$.peerCheck') IS NULL OR
+          json_extract(t.timing,'$.peerCheck.verifiedAt') IS NOT NULL AS checked
+        FROM jobs j JOIN jobs p ON p.id<>j.id AND p.finished<=j.started
+        JOIN editor_compilers c ON c.id=p.id AND c.side=? AND c.started IS NOT NULL
+        LEFT JOIN compiler_times t ON t.id=c.id AND t.side=c.side
+        WHERE j.id=? ORDER BY p.finished DESC,p.seq DESC LIMIT 1`).get(side,id);
+      if(prior?.state!=='succeeded'||prior.phase!=='succeeded'||!prior.verified||!prior.checked)return;
+      const patches=this.sql(`SELECT p.seq,count(*) AS files,
+          sum(lower(substr(json_extract(f.value,'$.path'),-3))='.cs') AS csharp
+        FROM jobs p JOIN patch_receipts r ON p.id=r.id AND r.binding=?
+        JOIN json_each(r.guard,'$.files') f
+        WHERE p.kind='patch' AND p.state='succeeded' AND p.code=0 AND p.started>=? AND p.finished<=?
+          AND json_extract(f.value,'$.side')=?
+        GROUP BY p.id ORDER BY p.finished DESC,p.seq DESC LIMIT 9`)
+        .all(Queue.projectBinding,prior.finished,prior.started,side).map(row=>({...row}));
+      if(patches.length)return {previousSeq:prior.seq,patches:patches.slice(0,8),...(patches.length>8?{truncated:true}:{})};
+    }
     // A current Unity incremental verdict needs no historical guess.
     // Attribute it to the preceding test only when both final entry
     // fingerprints exist and no intervening dispatch occupied this scope.
@@ -1778,6 +1803,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         }else if(['succeeded','failed','skipped'].includes(row.phase)||row.phase==='confirming'&&!alive(row.pid)){
           // Older workers retained the departed recompile PID here.
           row.pid=null;
+        }
+        if(details&&kind==='compile'&&row.timing?.cliStatus){
+          const context=this.compileHistory(id,row.side);
+          if(context)row.timing.sinceCompile=context;
         }
         if(row.phase==='succeeded'&&row.timing?.cliStatus==='up_to_date'){
           row.timing.incremental={recompiled:false};

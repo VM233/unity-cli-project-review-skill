@@ -17,6 +17,42 @@ $child = @{
     CommandLine='"D:\Engine Test\Editor\Unity.exe" "-adb2" "-batchMode" "-noUpm" "-name" "AssetImportWorkerHW0" "-projectPath" "D:/Project Test" "-logFile" "Logs/AssetImportWorkerHW0.log" "-parentPid" "45" "-name" "other-value"'
 }
 Assert-IdleCase ((Get-WorkerKind $main $child $root) -eq 'import') 'import in the selected project'
+# Never survey the machine for the paired projection tests.
+& {
+    $firstMain=$main.Clone()
+    $firstMain.SessionId=[Diagnostics.Process]::GetCurrentProcess().SessionId
+    $firstMain.ParentProcessId=1
+    $firstMain.CommandLine='"D:\Engine Test\Editor\Unity.exe" -projectPath "D:\Project Test"'
+    $one=$child.Clone()
+    $one.SessionId=$firstMain.SessionId
+    $one.WorkingSetSize=512MB
+    $one.UserModeTime=$one.KernelModeTime=$one.ReadTransferCount=$one.WriteTransferCount=0
+    $secondMain=$firstMain.Clone()
+    $secondMain.ProcessId=66
+    $secondMain.CommandLine=$firstMain.CommandLine.Replace('Project Test','Other Project')
+    $two=$one.Clone()
+    $two.ProcessId=67
+    $two.ParentProcessId=66
+    $two.CommandLine=$one.CommandLine.Replace('Project Test','Other Project').Replace('"45"','"66"')
+    $editors=@(@{pid=45;root=$root},@{pid=66;root='D:\Other Project'})
+    $queries=[Collections.Generic.List[string]]::new()
+    $inventory=@($one,$two,$secondMain,$firstMain)
+    function Get-CimInstance($ClassName,$Filter,$OperationTimeoutSec,$Property) {
+        $queries.Add($Filter)
+        return $inventory
+    }
+    $sample=Get-IdleSample $editors
+    Assert-IdleCase ($sample.Count -eq 2 -and $queries.Count -eq 1 -and $queries[0] -like '*ParentProcessId=45*ParentProcessId=66*') 'single query for two editors'
+    $two.ParentProcessId=45
+    Assert-IdleCase ((Get-IdleSample $editors).Count -eq 1) 'wrong parent is not another candidate'
+    $two.ParentProcessId=66
+    $inventory+=@($one)*32
+    Assert-IdleCase ((Get-IdleSample $editors).Count -eq 1) 'over-budget parent excluded'
+    $inventory+=@($one)*34
+    Assert-IdleCase ((Get-IdleSample $editors).Count -eq 0) 'truncated inventory excluded'
+    $editors[1].pid=45
+    Assert-IdleCase ((Get-IdleSample $editors).Count -eq 0 -and $queries.Count -eq 4) 'repeated PID not surveyed'
+}
 foreach ($field in @('ParentProcessId','SessionId','CreationDate','ExecutablePath')) {
     $other=$child.Clone()
     $other[$field]=@{ParentProcessId=76;SessionId=2;CreationDate=$main.CreationDate.AddSeconds(-1);ExecutablePath='D:\other\Unity.exe'}[$field]
@@ -69,6 +105,7 @@ if ($MyInvocation.InvocationName -ne '.' -and $testArgs -icontains '-NonInteract
     $testArgs -icontains '-File' -and [IO.Path]::GetFullPath($testArgs[-1]) -ieq $PSCommandPath) {
     $testHost=[Diagnostics.Process]::GetCurrentProcess()
     try {
+        Assert-IdleCase (![IdlePages]::MatchesIo($testHost.SafeHandle,[uint64]::MaxValue,[uint64]::MaxValue)) 'native I/O mismatch'
         $before=$testHost.WorkingSet64
         $completed=[IdlePages]::EmptyWorkingSet($testHost.SafeHandle)
         $testHost.Refresh()
