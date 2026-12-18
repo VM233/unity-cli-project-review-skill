@@ -18,6 +18,7 @@ import {preload,workerContext} from './worker-inputs.mjs';
 import {sectionPatch,sectionPatchView,planSectionPatch,pollSectionPatch,checkSectionPatch} from './section-patch.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,retainedClaims} from './file-claims.mjs';
+import {waitForFiles} from './file-wait.mjs';
 import {toolActivity,warnToolActivity,warnToolPlans,guardEntry,releaseEntry} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
@@ -2220,6 +2221,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'files [check|claim|share|release <scope> [--tag <task>] <file...|->] (advisory, 24h, use - for JSON paths)\n'+
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
         'files pending | files overlaps | files watch [seconds] (read-only incoming requests and shared registrations)\n'+
+        'files wait <scope> [--seconds 0..86400] [--or-commit] <file...|-> (read-only, first file without other owners across selected roles, optional local blob change)\n'+
         'files impact <role> <Tools/file...> (read-only script dependencies before saving, no Git or Editor calls)\n'+
         'files guard-entry <role> <Tools/script.mjs|ps1> <SHA256> [wait seconds] | files release-entry <own guard id> (60s, pauses only admissions using this entry)\n'+
         'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
@@ -2279,6 +2281,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         listenerCandidates:roles.filter(role=>inspectHost&&spec.allowHost&&(masks[role]&spec.mask&~(spec.autoListener?0:spec.build??0))),
         releasable:spec.release,watch:spec.watch});
       return 0;
+    }
+    if(action==='files'&&id==='wait'){
+      const report=await waitForFiles(store??Queue,roots,owner,args);
+      print(report);
+      return report.waitReason==='unclaimed'?0:3;
     }
     if(action==='files'&&id==='impact'){
       const [side,...files]=args;

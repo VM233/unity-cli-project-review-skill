@@ -93,6 +93,9 @@ if ($LASTEXITCODE) { throw '查看 changed 与 conflicts，分开处理已登记
 ```
 
 - `files` 列出有效登记，含对话的 `owner` 摘要、`mine`、可选任务名 `tag`、最近自动登记的票序号 `seq` 和到期时间 `expires`（UTC 毫秒）。摘要沿用票的标识。未提供 `CODEX_THREAD_ID` 的普通终端共用本机终端身份。写票收到 `fileNotice` 时，可查同端其他对话的登记。
+- 要接续别人正在改的行时，在票外运行 `node $q --project $p files wait $scope --seconds 3600 @paths`。不必先登记。默认等一小时，可选 0 到 86400 秒，0 只查当前状态。多个文件中任一文件在指定各端都没有其他有效登记就返回，剩余路径按 `waitForRelease` 继续等。双端共用文件选 `both`。可用 `-` 输入 JSON 路径数组。收到本人写票或取得发布权后停止等待。普通文档和工具直接编辑。
+  - 默认只在开始与返回时查 Git。加 `--or-commit` 后，观察到相关发布权归还时复查，另约每 30 秒复查一次。文件或对应 `.meta` 的本地 HEAD 对象改变时也会提醒，仍有登记的路径继续保留。看 `files[].repo`、`head`、`initialHead`、`headChanges` 和 `changes`。无关提交、仅暂存和登记续期不触发提交提醒。此命令不能确认远端推送或作者。
+  - 退出码 0 表示至少有一项在 `clean`，只供复核。退出码 3 时看 `waitReason` 和 `files[].review`。`needs-review` 表示其他登记已解除或到期，但仍有分段、文件差异或基线未核实。`local-commit` 表示仅看到本地文件提交变化。`timeout`、`own-reservation`、`no-history` 分别表示等候时间用尽、本人须先处理持票或发布权、没有队列记录。返回后按 `inspect` 重查并核对行号，再登记和取票。等待不占位、不续期、不释放任何登记。
 - `files check` 按目标所在的 Git 仓库或子模块查文件及对应 `.meta`，再读当前登记。看 `files[].changes[].xy` 的两列 Git 状态，前一列是暂存区，后一列是工作树，`??` 为未跟踪，`!!` 为忽略。发现他人登记 `other-owner`、无登记的已有变化 `unclaimed-change` 或无法可靠读取 Git `git-unavailable` 时，列出 `conflicts` 并返回退出码 3。检查目录的导入信息时，明确传 `Assets/目录.meta`，只查所属父仓的这个文件，不展开目录或子模块。目录不存在时也可以按这个精确路径查删除状态。Git 状态只表示本次查询所见，不能证明作者、文件存在或内容未变。历史未登记的差异保留原状，不按最近的票追认。
 - 登记人只负责联络。首次 `files claim` 或 `files share` 记录当时的 Git 状态、摘要和可定位的差异行段，不保存文件正文。续期保留首次观察，释放时一并清除。有 `changeReview` 时对照 `atClaim`、当前 `vsHead` 和 `vsIndex`。其中 `pre-existing-change` 表示登记时已有差异，`unknown-at-claim` 表示旧登记缺少可信基线，`document-diff` 提醒核对文档和 `Docs/` 下的附件。即使只有本人登记，也要确认哪些行属于本次。没有 `changedSinceClaim` 或范围不可用时，直接核对 Git 和工作区。
 - `files`、释放和发布检查也会提醒本人登记中的文档及原有改动。大文件和批量读取有上限，未能观察时保留未知状态。提醒不自动分配作者、接受协作或授权整文件暂存。

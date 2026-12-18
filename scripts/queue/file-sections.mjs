@@ -401,6 +401,7 @@ export async function linePreview(store,who,plan,now=Date.now){
   if(block)conflicts.unshift(block);
   const {outside,project,...summary}=plan;
   return {...summary,owners,sections,conflicts,mappedSections,canRequest:!conflicts.length&&plan.route==='split',
+    ...(owners.length&&plan.route==='owner'?{waitForRelease:['files','wait',plan.side,plan.path]}:{}),
     ...(conflicts.length&&plan.route==='split'?{route:'blocked',reason:conflicts[0].reason}:{})};
 }
 

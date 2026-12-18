@@ -1,0 +1,118 @@
+// Wait outside the Editor and publication queues. A local Git change is a
+// reason to inspect, never proof of a push, ownership or permission to write.
+import {setTimeout as sleep} from 'node:timers/promises';
+import {clockMs} from './compiler-timing.mjs';
+import {directPath,fileSelection,gitState,repository,sectionContacts} from './file-claims.mjs';
+import {observeShares} from './shared-files.mjs';
+import {readManifest} from './verification-inputs.mjs';
+
+function registrations(store,who,targets,at){
+  const read=db=>{
+    const publications=db.sql('SELECT id,owner,mask FROM git_publications').all();
+    const held=publications.some(row=>row.owner===who)||
+      !!db.sql("SELECT 1 FROM jobs WHERE finished IS NULL AND owner=? AND state IN ('ready','held') LIMIT 1").get(who);
+    const sections=db.sql('SELECT id,requester FROM file_sections WHERE side=? AND name=? AND expires>? ORDER BY id');
+    const claims=targets.map(({side,path})=>{
+      const name=path.toLowerCase();
+      return {owners:sectionContacts(db,side,name,who,at),sections:sections.all(side,name,at)};
+    });
+    return {held,claims,publications};
+  };
+  const view=store.snapshot?store.snapshot(read):read(store);
+  if(!Array.isArray(view))return view;
+}
+
+function changes(before,after){
+  if(!before||!after||before.repo!==after.repo||before.entries.length!==after.entries.length||
+     before.entries.some((entry,i)=>entry.name!==after.entries[i].name))return;
+  return after.entries.flatMap(({name,blob},i)=>before.entries[i].blob===blob?[]:
+    [{name,from:before.entries[i].blob,to:blob}]);
+}
+
+export async function waitForFiles(store,roots,who,[scope,...args],
+  {now=clockMs,pause=sleep,observe=observeShares,status=gitState,input=process.stdin}={}){
+  const roles=Object.keys(roots);
+  const sides=scope==='both'&&roles.length===2?roles:Object.hasOwn(roots,scope)?[scope]:[];
+  let seconds,orCommit=false;
+  while(args[0]?.startsWith('--')){
+    const option=args.shift();
+    if(option==='--seconds'&&seconds===undefined&&/^\d+$/.test(args[0])&&Number(args[0])<=86400)
+      seconds=Number(args.shift());
+    else if(option==='--or-commit'&&!orCommit)orCommit=true;
+    else throw Error('Use files wait <scope> [--seconds 0..86400] [--or-commit] <file...|->.');
+  }
+  if(!sides.length)throw Error('Specify a project role or both for a paired queue.');
+  if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+    throw Error('Wait for file registration changes outside a queue job.');
+  const {paths,metadata}=fileSelection(args.length===1&&args[0]==='-'?await readManifest(input,'files wait'):args);
+  if(paths.some(directPath))throw Error('Files outside Unity inputs need no registration. Edit them directly.');
+  const targets=paths.flatMap(path=>sides.map(side=>({side,path,metaOnly:metadata.has(path.toLowerCase())})));
+  const mask=sides.reduce((n,side)=>n|1<<roles.indexOf(side),0);
+  const names=paths.map(path=>metadata.has(path.toLowerCase())?path+'.meta':path);
+  const free=view=>names.filter((_,i)=>sides.every((_,j)=>!view.claims[i*sides.length+j].owners.length));
+  const sample=()=>registrations(store,who,targets,now());
+  const read=()=>observe(roots,targets,repository);
+  const started=now(),until=started+(seconds??3600)*1000;
+  let baseline,publishers=[],nextGit=Infinity;
+
+  for(;;){
+    const view=sample();
+    if(!view)return {waitReason:'no-history'};
+    const available=free(view),due=available.length||now()>=until;
+    if(!due&&view.held)return {waitReason:'own-reservation'};
+    const active=view.publications.filter(p=>p.mask&mask).map(p=>p.id);
+    const returned=publishers.some(id=>!active.includes(id));
+    publishers=active;
+    // No database snapshot spans Git or sleep. Normally read Git only at
+    // entry and handoff. A publication return is a hint, with a slow fallback
+    // for a short publication between samples or a commit outside the queue.
+    if(!due&&!baseline){
+      baseline=await read();
+      nextGit=now()+30000;
+      continue;
+    }
+    if(due||orCommit&&(returned||now()>=nextGit)){
+      const snapshot=await read();
+      nextGit=now()+30000;
+      const diffs=targets.map(t=>changes(baseline?.get(t),snapshot.get(t)));
+      const moved=diffs.some(diff=>diff?.length);
+      if(due||orCommit&&moved){
+        const states=new Map(await Promise.all(sides.map(async side=>
+          [side,await status(roots[side],paths,undefined,metadata)])));
+        const last=sample();
+        if(!last)return {waitReason:'no-history'};
+        // A different owner may already have picked up the file during Git.
+        // Only signal paths observed without other owners on both reads.
+        const released=free(last).filter(name=>available.includes(name));
+        const pending=names.filter(name=>!released.includes(name));
+        if(!released.length&&!(orCommit&&moved)&&now()<until)continue;
+        const files=targets.map((t,i)=>{
+          const current=snapshot.get(t),initial=baseline?.get(t),contact=last.claims[i];
+          const state=states.get(t.side).get(t.path);
+          const reasons=[];
+          if(contact.owners.length)reasons.push('other-owner');
+          if(contact.sections.length)reasons.push('section');
+          if(!current||baseline&&!diffs[i])reasons.push('baseline-unavailable');
+          if(current&&!current.entries[0].blob)reasons.push('missing-in-head');
+          if(current?.entries.some(e=>e.staged!==e.blob))reasons.push('index-changed');
+          if(state.git!=='clean')reasons.push(state.git==='changed'?'local-changes':'git-unavailable');
+          return {...t,...contact,...state,...current,initialHead:initial?.head,headChanges:diffs[i],review:reasons};
+        });
+        const clean=released.filter(name=>{
+          const first=names.indexOf(name)*sides.length;
+          const group=files.slice(first,first+sides.length);
+          if(group.length===2&&group.every(f=>f.entries)&&
+             JSON.stringify(group[0].entries.map(e=>e.blob))!==JSON.stringify(group[1].entries.map(e=>e.blob)))
+            for(const file of group)file.review.push('different-head-blobs');
+          return group.every(f=>!f.review.length);
+        });
+        const waitReason=clean.length?'unclaimed':released.length?'needs-review':orCommit&&moved?'local-commit':'timeout';
+        return {waitReason,scope,elapsedMs:now()-started,unclaimed:released,clean,files,
+          ...(pending.length?{waitForRelease:['files','wait',scope,...pending]}:{}),
+          inspect:['files','check',scope,...names]};
+      }
+    }
+    const remaining=until-now();
+    if(remaining>0)await pause(Math.min(remaining,now()-started<30000?1000:3000));
+  }
+}

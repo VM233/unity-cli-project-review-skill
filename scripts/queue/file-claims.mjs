@@ -44,7 +44,8 @@ function sectionOptions(conflicts,tag,metadata){
   const byFile=new Map();
   for(const {side,path:file,reason} of conflicts){
     if((reason&&reason!=='other-owner')||metadata.has(key(file)))continue;
-    byFile.set(slot(side,file),{side,path:file,preview:['files','lines',side,file,'<lines>'],
+    byFile.set(slot(side,file),{side,path:file,waitForRelease:['files','wait',side,file],
+      preview:['files','lines',side,file,'<lines>'],
       request:['files','claim',side,'--tag',tag??'<task>','--lines','<lines>',file]});
   }
   return byFile.size?{sectionOptions:[...byFile.values()]}:{};
@@ -62,6 +63,13 @@ export function pathsFor(input){
     if(!files.has(key(file)))files.set(key(file),asset(file));
   }
   return [...files.values()];
+}
+
+export function fileSelection(supplied){
+  const paths=pathsFor(supplied);
+  const metadata=new Set(supplied.filter(file=>/\.meta$/i.test(file)).map(key));
+  for(const file of supplied)if(!/\.meta$/i.test(file))metadata.delete(key(file));
+  return {paths,metadata};
 }
 
 function put(db,who,side,relative,now,tag=null,seq=null){
@@ -289,7 +297,7 @@ export function repository(root,relative,metaOnly=false){
   return repo;
 }
 
-async function gitState(root,files,run=promisify(execFile),metadata=new Set()){
+export async function gitState(root,files,run=promisify(execFile),metadata=new Set()){
   const groups=new Map(),result=new Map();
   for(const file of files){
     result.set(file,{git:'unknown'});
@@ -320,7 +328,8 @@ async function gitState(root,files,run=promisify(execFile),metadata=new Set()){
         const {stdout}=await run('git',['--no-optional-locks','--literal-pathspecs','-c','core.fsmonitor=false',
           'status','--porcelain=v1','-z','--no-renames','--untracked-files=all','--ignored=matching','--ignore-submodules=all',
           '--',...[...batch.values()].flatMap(({relative,metaOnly})=>metaOnly?[relative+'.meta']:[relative,relative+'.meta'])],
-          {cwd,windowsHide:true,timeout:10000,maxBuffer:1024*1024});
+          {cwd,windowsHide:true,timeout:10000,maxBuffer:1024*1024,
+            env:{...process.env,GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'}});
         if(stdout&&!stdout.endsWith('\0'))continue;
         for(const row of stdout.split('\0')){
           if(!row)continue;
@@ -521,15 +530,13 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
     if(!tag||!/^[\p{L}\p{N}_.-]{1,48}$/u.test(tag))throw Error('Use a short task tag without spaces.');
   }
   const supplied=args.length===1&&args[0]==='-'?await readManifest(input,'files'):args;
-  const all=pathsFor(supplied);
+  const {paths:all,metadata}=fileSelection(supplied);
   const direct=action==='release'||action==='written'?[]:sides.flatMap(side=>
     all.filter(directPath).map(file=>directEdit(roots,side,file)));
   const advisory=direct.length?{direct}:{};
   const declaring=action==='claim'||action==='share';
   const paths=declaring?all.filter(file=>!directPath(file)):all;
   if(declaring&&!paths.length)return {owner:who,action,changed:[],conflicts:[],...advisory};
-  const metadata=new Set(supplied.filter(file=>/\.meta$/i.test(file)).map(key));
-  for(const file of supplied)if(!/\.meta$/i.test(file))metadata.delete(key(file));
   const targets=sides.flatMap(side=>paths.map(path=>({side,path,metaOnly:metadata.has(key(path))})));
   const notices=()=>sharedNotices(db,roots,who,{now,observe,run,files:targets,skipClaims:action==='check',releasing:action==='release'});
   if(action!=='check'){
