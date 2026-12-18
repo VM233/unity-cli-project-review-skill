@@ -69,20 +69,29 @@ export function preparationMilestone(view){
     observed:p?.observed,total:p?.total,stepSeq:t?.seq,stepState:t?.state};
 }
 
+function expansionLimit(view){
+  const b=view.lastOffline;
+  if(b?.grant!==0)return;
+  const age=Date.now()-b.at;
+  if(age>=0&&age<15000)return b;
+}
+
+// Varying samples belong on the periodic timing line. Only a change of
+// work, expansion constraint or worker count should prompt an early update.
 export function preparationTiming(view){
   if(!view||view.ended!=null)return;
   const seconds=ms=>Math.floor(ms/1000)+'s';
-  const b=view.lastOffline,w=b?.window;
+  const b=expansionLimit(view),w=b?.window;
   return ['preparation='+seconds(view.elapsedMs),view.countAgeMs!=null&&'last-count-change='+seconds(view.countAgeMs),
-    w&&Date.now()-b.at<15000&&'expansion-limited='+seconds(b.at-w.since)].filter(Boolean).join(' ');
+    w&&'expansion-limited='+seconds(b.at-w.since),
+    b?.shortfallMiB>0&&'budget-sample='+b.freeMiB+' MiB available, '+b.shortfallMiB+' MiB short'].filter(Boolean).join(' ');
 }
 
 export function preparationLabel(view){
   if(!view||view.ended!=null)return '';
-  const p=view.relatedBuild??view.progress,t=view.ticket,b=view.lastOffline;
-  const limit=b&&b.grant===0&&Date.now()-b.at<15000&&
-    [b.editorBusy&&'Editor compiling or reloading',b.shortfallMiB==null?'memory unknown':
-      b.shortfallMiB>0&&b.freeMiB+' MiB available, '+b.shortfallMiB+' MiB short'].filter(Boolean).join(', ');
+  const p=view.relatedBuild??view.progress,t=view.ticket,b=expansionLimit(view);
+  const limit=b&&[b.editorBusy&&'Editor compiling or reloading',b.shortfallMiB==null?'memory unknown':
+    b.shortfallMiB>0&&'below '+b.requiredFreeMiB+' MiB for next worker'].filter(Boolean).join(', ');
   return [view.phase,view.product,view.phase==='input-error'&&'waiting for corrected inputs',view.recheck&&'rechecked after #'+view.recheck.seq,
     view.relatedBuild&&'same product #'+p.seq+' '+p.phase,
     view.builder==='unreported'&&'no active builder reporting',view.builder==='ambiguous'&&'multiple possible builders',

@@ -836,7 +836,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         let overlap=false,reloadWait,waited=!!gate,baselineRefreshed=false;
         if(peer&&!peer.done&&!first&&(free<parallel||initial<parallel)){
           reason=pressure?memoryWait:'Low memory after parallel preflight.';
-          report('waiting',null,'After parallel preflight, '+mib(free)+' MiB available. Waiting for '+peer.side+'. '+memoryWait);
+          report('waiting',null,'After parallel preflight, '+mib(free)+' MiB at that check. Waiting for '+peer.side+'. '+memoryWait);
           await waitForHeadroom(lane(peer.settled.promise),recovered);
           waited=true;
           free=sampleFree();
@@ -874,12 +874,12 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           // only the existing pre-probe pause, never a status response.
           const retry=side===retryPeer&&prior?.manual===true&&validPid(expectedPid);
           if(peer?.reloading&&!retry&&free<(reloadWait?recovery:parallel)){
-            const from=now();
-            report('waiting',null,reloadReason+' '+mib(free)+' MiB available. Waiting for '+peer.side+
+            const from=now(),startMiB=reloadWait?.startMiB??mib(free);
+            report('waiting',null,reloadReason+' Waiting for '+peer.side+
               ' to start probing or '+mib(recovery)+' MiB across three 2-second samples.');
             await waitForHeadroom(peer.reloading,recovered);
             free=sampleFree();
-            reloadWait={ms:(reloadWait?.ms??0)+Math.max(0,now()-from),end:peer.reloading?'headroom':'probe'};
+            reloadWait={startMiB,ms:(reloadWait?.ms??0)+Math.max(0,now()-from),end:peer.reloading?'headroom':'probe'};
             waited=true;
             if(peer.reloading&&free<recovery)continue;
           }

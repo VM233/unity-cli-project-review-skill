@@ -10,7 +10,7 @@ import {standalone,bind,createEditorQueue} from './editor-queue.mjs';
 import {createRuntime,serialReason} from './queue/runtime.mjs';
 import {reserveRecovery,failedListenerMessage} from './queue/listener-recovery.mjs';
 import {compilerTiming,timingView,compilerDurations,recheckTail,editorChecks} from './queue/compiler-timing.mjs';
-import {testPreparation,preparationProgress,preparationLabel} from './queue/test-preparation.mjs';
+import {testPreparation,preparationProgress,preparationLabel,preparationTiming} from './queue/test-preparation.mjs';
 import {MiB,minimumFree,recoveredFree,recentReloadPressure} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
 import {claimRisks,fileCommand,patchConflicts} from './queue/file-claims.mjs';
@@ -1894,12 +1894,59 @@ test('listener take uses one fresh pair after the read-only counters: '+(exclusi
   assert.equal(db.claim(other,token),true);
 });
 
+for(const exclusive of [true,false])test('listener timing separates take, stop, both rechecks and restoration: '+exclusive,async t=>{
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const {api,db,id,run,runtime,calls,events}=listenerFixture(t,async()=>{now+=23;return true;},undefined,exclusive);
+  const view=()=>api.info(db,db.read(id)).listenerTiming;
+  const read=runtime.inspectEditors,refresh=runtime.refreshState,wait=runtime.pause;
+  let held;
+  runtime.pause=async()=>{
+    if(db.read(id).state==='held'){
+      held=view();
+      now+=2000; // editing time belongs to neither the stop nor the restart
+    }else assert.equal(view(),undefined);
+    await wait();
+  };
+  runtime.inspectEditors=async(...args)=>{
+    if(events.length===1)now+=!calls.length?150:args[0]===3?500:300;
+    else if(events.length===2)now+=calls.length===2?55:41;
+    return read(...args);
+  };
+  runtime.refreshState=async(...args)=>{
+    if(events.length===1)now+=calls.length?78:63;
+    return refresh(...args);
+  };
+  runtime.onTransition=async action=>{
+    if(action==='stop'){
+      now+=700;
+      assert.equal(view().sinceTakeMs,936);
+    }else now+=1300;
+  };
+  await run();
+  const row=db.read(id);
+  assert.equal(row.state,'succeeded',row.reason);
+  assert.deepEqual(calls,['stop','play']);
+  assert.equal(held.takeToHeldMs,1814);
+  assert.equal(held.grantedAt-held.takenAt,1814);
+  assert.deepEqual(held.acquire,{refreshBeforeMs:63,pairBeforeMs:150,verifyIdleMs:23,stopMs:700,verifyEditMs:300,
+    refreshAfterMs:78,pairAfterMs:500});
+  assert.equal(held.restore,undefined);
+  assert.deepEqual(view().restore,{beforePlayMs:41,playMs:1300,verifyIdleMs:55});
+  assert.equal(view().takeToHeldMs,held.takeToHeldMs);
+  assert.doesNotMatch(JSON.stringify(view()),/private|receipt|scene|pid/i);
+});
+
 test('a late external Play restores the listener before denying the write, with no wait for the peer',async t=>{
   const {db,id,run,left,right,calls,events,runtime}=listenerFixture(t);
   runtime.onTransition=async action=>{if(action==='stop')left.playing=true;};
   await run();
   assert.equal(db.read(id).state,'failed');
   assert.match(db.read(id).reason,/Listener restored/);
+  const timing=db.listenerTiming(db.read(id));
+  assert.ok(timing.acquire.stopMs>=0&&timing.restore.verifyIdleMs>=0);
+  assert.equal(timing.takeToHeldMs,undefined);
+  assert.equal(timing.sinceTakeMs,undefined);
   assert.deepEqual(events,['ready']);
   assert.deepEqual(calls,['stop','play']);
   assert.equal(left.playing,true);
@@ -1913,6 +1960,10 @@ test('no listener is started when both Editors were originally editing',async t=
   await run();
   assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
   assert.equal(db.listener(id),undefined);
+  const timing=db.listenerTiming(db.read(id));
+  assert.ok(timing.takeToHeldMs>=0);
+  assert.equal(timing.acquire.stopMs,undefined);
+  assert.equal(timing.restore,undefined);
   assert.deepEqual(calls,[]);
 });
 
@@ -1920,6 +1971,10 @@ test('the last host read can veto stopping when a session opens during the peer 
   const {db,id,calls,right,run}=listenerFixture(t,async()=>false);
   await run();
   assert.equal(db.read(id).state,'failed');
+  const timing=db.listenerTiming(db.read(id));
+  assert.ok(timing.acquire.verifyIdleMs>=0);
+  assert.equal(timing.acquire.stopMs,undefined);
+  assert.equal(timing.takeToHeldMs,undefined);
   assert.equal(db.read(id).started,null);
   assert.equal(db.listener(id),undefined);
   assert.deepEqual(calls,[]);
@@ -6685,6 +6740,7 @@ test('low-memory paired reload admission: '+mode,async t=>{
       const admission=db.compilers(id)[1].timing.admission;
       if(held){
         assert.equal(reads[1],2);
+        assert.equal(admission.reloadWait.startMiB,pressure?5318:2342);
         assert.equal(admission.reloadWait.ms,launchedAt-firstPausedAt);
         if(mode==='recovery')assert.equal(admission.reloadWait.ms,6000);
         assert.equal(admission.reloadWait.end,mode==='recovery'?'headroom':'probe');
@@ -6709,6 +6765,40 @@ test('a resource dip between sampling and actual dispatch preserves serializatio
   assert.deepEqual(started,['left']);
   assert.equal(db.read(id).state,'review');
   right.resolve(good);
+});
+
+test('live pressure and reload reasons replace a frozen reading, without updating tickets or waking timers',async t=>{
+  const {api,db,create}=fixture(t,true),id=create('compile','foreign'),next=create('script');
+  assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,null));
+  db.register(next,token);
+  let free=623;
+  t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>free*MiB);
+  const frozen='Low memory during domain reload. 3632 MiB available. Waiting for left to start probing or 5120 MiB across three 2-second samples.';
+  const timing={step:'domain_finalizing',stepSince:Date.now(),cliExitedAt:Date.now()-21000,spentMs:{},
+    admission:{recoveryFloorMiB:5120},reloadProgress:{serverAt:Date.now()-1000},lastUnmet:'private detail'};
+  db.child(id,null,{phase:'succeeded',side:'left',timing});
+  db.child(id,null,{phase:'waiting',side:'right',reason:frozen});
+  const out=[];
+  t.mock.method(console,'log',s=>out.push(JSON.parse(s)));
+  const before=db.sql('SELECT total_changes() AS n').get().n;
+  const active=api.info(db,db.read(id)),blocked=api.info(db,db.read(next));
+  assert.equal(active.compilers[0].phase,'succeeded');
+  for(const reason of [active.compilers[1].reason,active.reason,blocked.reason]){
+    assert.match(reason,/left verifying domain_finalizing reload=server_start/);
+    assert.match(reason,/right waiting memory-or-reload.*5120MiB.*physical-free=623MiB pressure=critical/);
+    assert.doesNotMatch(reason,/private|3632/);
+  }
+  assert.match(blocked.reason,/Waiting for #1/);
+  free=1700;
+  await api.main(['list'],db);
+  assert.match(out.at(-1)[0].reason,/physical-free=1700MiB pressure=low/);
+  free=6200;
+  assert.match(api.info(db,db.read(next)).reason,/physical-free=6200MiB pressure=normal/);
+  assert.equal(db.sql('SELECT total_changes() AS n').get().n,before);
+  assert.equal(db.compilers(id)[1].reason,frozen);
+  assert.equal(db.claim(next,token),false);
+  db.child(id,42,{phase:'compiling',side:'right',timing:{step:'recompile',stepSince:Date.now(),spentMs:{}}});
+  assert.doesNotMatch(api.info(db,db.read(next)).reason,/memory-or-reload|recovery-floor/);
 });
 
 test('an anonymous compile waiter reads live scalars only, with no inferred process ownership',async t=>{
@@ -13588,10 +13678,14 @@ test('a passive product waiter sees both bottlenecks, stale samples, progress ag
   const ask=free=>db.admitOffline(1,3,795,free*MiB,id);
   report('5','242');
   ask(990);
-  assert.match(preparationLabel(view()),/Editor compiling or reloading, 990 MiB available, 4925 MiB short/);
+  const first=api.info(db,db.read(other)).reason;
+  assert.match(first,/same product #1 building 5\/242 1 active, 3 pending, Editor compiling or reloading, below 5915 MiB for next worker/);
+  assert.match(preparationTiming(view()),/990 MiB available, 4925 MiB short/);
   t.mock.timers.tick(10000);
   ask(1320);
   report('5','242');
+  assert.equal(api.info(db,db.read(other)).reason,first);
+  assert.match(preparationTiming(view()),/1320 MiB available, 4595 MiB short/);
   assert.equal(view().countAgeMs,10000);
   assert.equal(view().lastOffline.window.bothMs,10000);
   ask(8000);
@@ -13601,6 +13695,7 @@ test('a passive product waiter sees both bottlenecks, stale samples, progress ag
   assert.equal(view().lastOffline.window.bothMs,10000);
   t.mock.timers.tick(16000);
   assert.doesNotMatch(preparationLabel(view()),/Editor compiling/);
+  assert.doesNotMatch(preparationTiming(view()),/budget-sample|expansion-limited/);
   ask(980);
   assert.equal(view().lastOffline.window.since,Date.now());
   const second=preparingProduct(db,{mask:2});
@@ -13642,6 +13737,9 @@ test('wait --until-progress follows the one shared builder without waking on bud
   assert.equal(out[1][1].preparation.builderSeq,1);
   assert.equal(out[1][1].preparation.observed,13);
   assert.equal(out[1][1].preparation.total,242);
+  assert.match(out[1][1].reason,/same product #1 building 13\/242 1 active, 3 pending, below 5915 MiB for next worker/);
+  assert.match(lines[1],/1392 MiB available, 4523 MiB short/);
+  assert.equal(lines[1].split('same product').length,2);
   assert.deepEqual(out[1][1].withdrawTest,['withdraw-test',other]);
 });
 
@@ -13707,7 +13805,8 @@ test('a shared build is observable from the waiting preparation and never admits
     assert.equal(view().relatedBuild.id,undefined);
     assert.equal(view().lastOffline.shortfallMiB,714);
     assert.deepEqual(view().lastOffline,api.info(db,db.read(id)).preparation.lastOffline);
-    assert.match(preparationLabel(view()),/1 active, 2 pending, 5206 MiB available, 714 MiB short/);
+    assert.match(preparationLabel(view()),/1 active, 2 pending, below 5920 MiB for next worker/);
+    assert.match(preparationTiming(view()),/5206 MiB available, 714 MiB short/);
     assert.doesNotMatch(preparationLabel({...view(),lastOffline:{...view().lastOffline,at:Date.now()-20000}}),/MiB/);
     assert.equal(db.lastOffline(id,db.preparation(id).began+1,'Renderer'),undefined);
     assert.equal(db.lastOffline(id,db.preparation(id).began,'OtherProduct'),undefined);

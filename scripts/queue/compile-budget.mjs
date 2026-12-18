@@ -143,6 +143,10 @@ export function recentReloadPressure(db,roles,now=Date.now()){
   return best;
 }
 
+function pressureLevel(freeMiB){
+  return freeMiB==null?'unknown':freeMiB<reserveMiB?'critical':freeMiB<minimumFree/MiB?'low':'normal';
+}
+
 // Read-only PID existence is a hint. It cannot establish identity, progress
 // or permission to reap a worker. Never consult historical CLI PIDs after exit.
 export function workerObservation(row,compilers,freeMiB,present){
@@ -156,7 +160,7 @@ export function workerObservation(row,compilers,freeMiB,present){
     if(!pid||!(phase==='compiling'||phase==='confirming'&&timing?.step==='recompile_status'))continue;
     commands.push({side,state:state(pid)});
   }
-  const pressure=freeMiB==null?'unknown':freeMiB<reserveMiB?'critical':freeMiB<minimumFree/MiB?'low':'normal';
+  const pressure=pressureLevel(freeMiB);
   return {seq:row.seq,pressure,freeMiB,worker:state(row.pid),...(row.child?{child:state(row.child)}:{}),
     ...(commands.length?{commands}:{})};
 }
@@ -211,6 +215,20 @@ export function compilerActivityLabel(activity){
   if(activity)return '#'+activity.seq+' '+activity.steps.map(({side,phase,step,waitingFor,reloadStage})=>
     [side,phase,waitingFor,step,reloadStage&&'reload='+reloadStage].filter(Boolean).join(' ')).join(', ')+
     (activity.recoveryFloorMiB?' recovery-floor='+activity.recoveryFloorMiB+'MiB':'');
+}
+
+// One physical reading per status snapshot. Neither a historical admission
+// sample nor today's free RAM certifies the scheduler's three-sample gate.
+export function compilerWait(activity){
+  if(!activity?.steps.some(s=>s.waitingFor||s.postCliElapsedMs!=null))return;
+  const free=activity.freePhysicalMiB;
+  const memory='physical-free='+(free==null?'unknown':free+'MiB')+' pressure='+pressureLevel(free);
+  return compilerActivityLabel(activity)+' '+memory;
+}
+
+export function liveCompilerReason(reason,activity){
+  const wait=compilerWait(activity);
+  return wait?[reason,wait].filter(Boolean).join(' '):reason;
 }
 
 // Only low memory is reversible. A missed sample is not evidence of sustained

@@ -96,6 +96,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasTestRunners=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='test_runners'").get();
       this.hasSectionPatches=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='section_patches'").get();
       this.hasPatchLinks=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='patch_dependencies'").get();
+      this.hasListenerTimes=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_times'").get();
       this.hasListenerChoices=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_choices'").get();
       this.hasListenerRequests=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_listener_requests'").get();
       this.hasNativeOperations=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_operations'").get();
@@ -348,6 +349,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS compiler_error_sets(
           id TEXT NOT NULL,side TEXT NOT NULL,pass INTEGER NOT NULL,summary TEXT NOT NULL,records BLOB NOT NULL,
           PRIMARY KEY(id,side,pass),FOREIGN KEY(id,side) REFERENCES editor_compilers(id,side) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS listener_times(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          taken INTEGER NOT NULL,granted INTEGER,timing TEXT
         );
         CREATE TABLE IF NOT EXISTS listener_handoffs(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
@@ -1354,9 +1359,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
         .run(String(expires),id,digest(token),process.pid).changes===1;
     }
     take(id,who=owner){
+      if(!this.db.isTransaction)return this.transaction(()=>this.take(id,who));
+      const at=Date.now();
       if(!this.sql(`UPDATE jobs SET state='checking',requested=NULL,reason='' WHERE id=? AND owner=?
-          AND state='ready' AND CAST(requested AS INTEGER)>?`).run(id,who,Date.now()).changes)
+          AND state='ready' AND CAST(requested AS INTEGER)>?`).run(id,who,at).changes)
         throw Error('A current ready ticket from this conversation is required.');
+      this.sql('INSERT OR IGNORE INTO listener_times(id,taken) SELECT id,? FROM listener_plans WHERE id=?').run(at,id);
     }
     start(id,token,version,adopted=0){
       if(adopted)return this.transaction(()=>{
@@ -1376,7 +1384,18 @@ export function createStore(directory,allMask,roots={},presentJobs){
     }
     startEditHold(id,at,event){
       this.sql('INSERT OR REPLACE INTO verification_workers VALUES(?,?)').run(id,process.pid);
+      if(!event||event==='granted')
+        this.sql('UPDATE listener_times SET granted=? WHERE id=? AND granted IS NULL').run(at,id);
       startHold(this,id,at,event);
+    }
+    listenerTiming(row){
+      if(!this.hasListenerTimes||row.kind!=='migration')return;
+      const record=this.sql('SELECT taken,granted,timing FROM listener_times WHERE id=?').get(row.id);
+      if(!record)return;
+      const {taken,granted,timing}=record;
+      const live=granted==null&&['checking','running'].includes(row.state);
+      return {takenAt:taken,...(granted!=null?{grantedAt:granted,takeToHeldMs:Math.max(0,granted-taken)}:
+        live?{sinceTakeMs:Math.max(0,Date.now()-taken)}:{}),...(timing?JSON.parse(timing):{})};
     }
     listener(id){
       return this.sql('SELECT side,editor_pid AS editorPid,scene,stage FROM listener_handoffs WHERE id=?').get(id);

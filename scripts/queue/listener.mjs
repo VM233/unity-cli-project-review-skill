@@ -65,8 +65,34 @@ export function listenerIssue({side,scene},states,before,requirePlaying=false){
   return '';
 }
 
-export function listenerHandoff({db,id,token,runtime,policy,original,mask,nativeJob,inspectHost}){
+// Collect wall times alongside the original calls, without a second probe
+// or a database round trip between the last idle check and the stop.
+export function listenerTimer(db,id){
+  const timing={};
+  let changed=false;
+  async function measure(phase,key,action){
+    const group=timing[phase]??={};
+    const start=Date.now();
+    try{return await action();}
+    finally{
+      group[key]=(group[key]??0)+Math.max(0,Date.now()-start);
+      changed=true;
+    }
+  }
+  function save(){
+    if(!changed)return;
+    try{
+      db.sql('UPDATE listener_times SET timing=? WHERE id=? AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND pid=?)')
+        .run(JSON.stringify(timing),id,id,process.pid);
+      changed=false;
+    }catch{/* Optional diagnostics cannot change listener ownership. */}
+  }
+  return {measure,save};
+}
+
+export function listenerHandoff({db,id,token,runtime,policy,original,mask,nativeJob,inspectHost,timer}){
   const {side,scene}=policy;
+  const measure=timer?.measure??((_phase,_key,run)=>run());
   const host=original.find(s=>s.side===side);
   const same=s=>s?.side===side&&s.pid===host.pid&&s.scene===scene&&s.dirty===false&&
     s.stable&&s.paused===false&&!s.closed&&!s.pending;
@@ -123,16 +149,17 @@ export function listenerHandoff({db,id,token,runtime,policy,original,mask,native
   }
 
   async function resume(){
-    const state=await readHost();
+    const state=await measure('restore','beforePlayMs',()=>readHost());
     if(!state.playing){
       db.listenerStep(id,token,'restoring');
-      await invoke('play');
+      await measure('restore','playMs',()=>invoke('play'));
     }
-    const restored=state.playing?state:await readHost(true);
+    const restored=state.playing?state:await measure('restore','verifyIdleMs',()=>readHost(true));
     if(!restored.playing||restored.idleHost!==true)
       throw Error('The original idle listener could not be verified after restoration.');
     db.listenerStep(id,token,'restored');
     db.rememberListener(id,token,restored);
+    timer?.save();
   }
 
   return {
@@ -141,17 +168,18 @@ export function listenerHandoff({db,id,token,runtime,policy,original,mask,native
       // or session must still veto admission before a mutation is reserved.
       const probe=runtime.listenerClient(side);
       try{
-        if(await inspectHost(probe,side)!==true)throw Error('Listener no longer idle. Migration not granted.');
+        if(await measure('acquire','verifyIdleMs',()=>inspectHost(probe,side))!==true)throw Error('Listener no longer idle. Migration not granted.');
       }finally{probe.close();}
       if(!db.beginListener(id,token,host,original.find(s=>s.side!==side)))return;
       // From here on cancellation must not release a possibly dispatched job.
-      await invoke('stop');
+      await measure('acquire','stopMs',()=>invoke('stop'));
       db.listenerStep(id,token,'stopped');
+      timer?.save();
       try{
-        if((await readHost()).playing)throw Error('Listener did not return to Edit Mode.');
+        if((await measure('acquire','verifyEditMs',()=>readHost())).playing)throw Error('Listener did not return to Edit Mode.');
         const expected=original.map(s=>s.side===side?{...s,playing:false,idleHost:false}:s);
-        const states=await runtime.refreshState(3,expected);
-        const editors=await runtime.inspectEditors(3,undefined,{before:expected});
+        const states=await measure('acquire','refreshAfterMs',()=>runtime.refreshState(3,expected));
+        const editors=await measure('acquire','pairAfterMs',()=>runtime.inspectEditors(3,undefined,{before:expected}));
         const issue=listenerIssue(policy,editors,expected);
         if(issue)throw Error(issue);
         return {editors,states};

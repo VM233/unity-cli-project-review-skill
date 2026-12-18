@@ -36,13 +36,13 @@ import {editorPreflight,burstSince,burstMessage,afterCompileBurst,noticeTestBurs
   testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
-import {compilerActivity,compilerActivityLabel,compilationMilestone,recentReloadPressure,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
+import {compilerActivity,compilerActivityLabel,compilerWait,liveCompilerReason,compilationMilestone,recentReloadPressure,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure,preparationMilestone,preparationTiming} from './test-preparation.mjs';
 import {nativeView,requestNativeCancel} from './native-operation.mjs';
 import {nativeFailure} from './native-review.mjs';
 import {readManifest,captureManifest,manifestIssue,inputProposal,publicationGuard} from './verification-inputs.mjs';
-import {listenerHandoff,outsidePlay,idlePlay,patchListeners,warnPatchListeners} from './listener.mjs';
+import {listenerHandoff,listenerTimer,outsidePlay,idlePlay,patchListeners,warnPatchListeners} from './listener.mjs';
 import {reserveRecovery,attachRecovery,reserveResume,verifyStoppedEditors,rememberEditors,parkForTransfer} from './listener-recovery.mjs';
 
 const canonical=root=>{
@@ -613,6 +613,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(row.reason)diagnostic.lastCheckReason=row.reason;
       diagnostic.reason='Waiting for #'+blocking.seq+' ('+blocking.kind+', '+blocking.state+').';
     }
+    // Render only on the read side. Older workers may still have a one-off
+    // memory figure in their reason. Do not present it as a live reading.
+    const live=compilation??blockingCompilation;
+    if(live){
+      diagnostic.reason=liveCompilerReason(diagnostic.reason,live);
+      if(compilation)for(const c of compilers){
+        if(c.phase!=='waiting'||!compilation.steps.some(s=>s.side===c.side&&s.waitingFor))continue;
+        c.reason=liveCompilerReason(c.reason.replace(/\b\d+ MiB available\. Waiting for /,'Waiting for '),compilation);
+      }
+    }
     const {after,followLatest}=verificationReceipt(db,row,link);
     const afterPatch=row.owner===owner?db.patchDependency(row.id):undefined;
     if(details&&link&&row.state==='stale')after.listenerFailure=finishFailure(db,row,roles,owner,link);
@@ -634,6 +644,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
     }
     const prepared=preparationView(db,row);
+    const preparing=row.requested==='preparing'&&preparationLabel(prepared);
+    if(preparing)diagnostic.reason=[diagnostic.reason,preparing].filter(Boolean).join(' ');
     if(prepared?.phase==='failed'&&details&&row.owner===owner){
       const errors=db.result(row.id).errors;
       const cause=preparation.diagnose(errors,prepared.issues);
@@ -705,7 +717,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       workerReload:db.reloadInfo(row.id),
       workerPid:row.pid,childPid:row.child,compilers,compilation,blockingCompilation,testStage:testStage(row,report),...report,
       ...(['compile','edit','patch'].includes(row.kind)?db.patchBatch(row.id):{}),
-      listener:db.listener(row.id),nativePending:row.requested==='native',
+      listener:db.listener(row.id),listenerTiming:db.listenerTiming(row),nativePending:row.requested==='native',
       nativeOperation:details&&row.owner===owner&&row.state==='running'&&row.requested==='native'?
         nativeView(db,row.id,true):undefined,
       blockingSource:blocking?'ticket':playSource(row.reason),
@@ -774,6 +786,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       worker?.nonce?db.adoptReload(id,token,worker.nonce):db.register(id,token);
     if(!joined)return;
     let outcome,checks,replacing=false,confirmedOffer=worker?.confirmation,burst=[],monitor,retry,baseline;
+    const timer=spec.kind==='migration'&&spec.listener&&!spec.recovery?listenerTimer(db,id):undefined;
     function sealedConfirmation(snapshot){
       return spec.offer&&snapshot?.length===roles.filter(side=>masks[side]&spec.mask).length&&
         snapshot.every(s=>s.stable&&s.paused===false&&s.dirty===false&&s.scene&&
@@ -1270,14 +1283,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           throw error;
         }
       }else if(spec.kind==='migration'){
-        loaded=loadedRevision(await runtime.refreshState(job.mask,before));
+        const refresh=()=>runtime.refreshState(job.mask,before);
+        loaded=loadedRevision(await (timer?timer.measure('acquire','refreshBeforeMs',refresh):refresh()));
         const update=outdated();
         if(update)return await reload(update);
         if(spec.listener){
           if(db.read(id).state!=='checking')return;
           // Re-read both identities, saved scenes and host occupancy after
           // taking the offer and verifying manual refresh, just before stop.
-          const current=await runtime.inspectEditors(job.mask,undefined,{before});
+          const current=await timer.measure('acquire','pairBeforeMs',()=>runtime.inspectEditors(job.mask,undefined,{before}));
           const changedTool=outdated();
           if(changedTool)return await reload(changedTool);
           if(db.read(id).state!=='checking')return;
@@ -1288,12 +1302,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const host=current.find(s=>s.side===spec.listener.side);
           if(host.playing){
             handoff=listenerHandoff({db,id,token,runtime,policy:spec.listener,original:current,
-              mask:masks[host.side],nativeJob,inspectHost});
+              mask:masks[host.side],nativeJob,inspectHost,timer});
             const acquired=await handoff.acquire();
             if(!acquired)return;
             before=acquired.editors;
             loaded=loadedRevision(acquired.states);
             db.admitMigration(id,token,loaded);
+            timer.save();
           }
           spec={...spec,listener:undefined};
         }
@@ -1305,6 +1320,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       const boundary=spec.kind==='edit'&&!isolated&&db.pendingPatch(job)?editBoundary():null;
       if(!handoff&&!spec.recovery&&!db.start(id,token,version,adopted))return; // cancellation won the final race
+      if(!handoff)timer?.save();
       const child=(pid,progress)=>db.child(id,pid,progress);
       const now=runtime.now??clockMs;
       function checkEditors(phase,tracking){
@@ -1857,7 +1873,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       recordBurst(row.mask);
       db.complete(id,row.started?'review':'failed',{...outcome,output:redact(outcome?.output),errors:redact(outcome?.errors),
         testPhysicalMemory:monitor?.memory(),code:1,reason:messages(error)},[row.state]);
-    }finally{monitor?.stop();}
+    }finally{monitor?.stop();timer?.save();}
   }
 
   async function prepareOutside(db,id,spec,allowed){
@@ -2226,18 +2242,22 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           r.recompileCommand?'optional private repair batch, --recompile retries once and retires prior tests':'optional private repair batch',JSON.stringify(r));
       }
       const credit=summary.admission?.progressMs;
-      const progress=[row.state,summary.reason,credit?'prior-work='+Math.round(credit/1000)+'s through #'+summary.admission.lastCompleted:'',
+      const activity=summary.compilation??summary.blockingCompilation;
+      const live=compilerWait(activity);
+      // Print the live memory with the existing 15-second timing update.
+      // A changing MiB value alone must not wake or flood a waiting CLI.
+      const stableReason=text=>live&&text?.endsWith(live)?text.slice(0,-live.length).trimEnd():text;
+      const progress=[row.state,stableReason(summary.reason),credit?'prior-work='+Math.round(credit/1000)+'s through #'+summary.admission.lastCompleted:'',
         summary.afterPatch?'patch=#'+summary.afterPatch.seq+' '+(summary.afterPatch.state??'missing'):'',
-        preparationLabel(summary.preparation),summary.blockedBy,holdMessage(summary.blockingHold),
+        summary.blockedBy,holdMessage(summary.blockingHold),
         testProgressMessage(summary.seq,summary.testProgress),testProgressMessage(summary.blockedBySeq,summary.blockingTest),
-        compilerActivityLabel(summary.blockingCompilation),
+        compilerActivityLabel(summary.blockingCompilation??(live?summary.compilation:undefined)),
         ...summary.compilers.map(c=>
-        [c.side,c.phase,c.timing?.cliStatus,c.editorCheck&&'editor='+c.editorCheck,c.timing?.step,c.pid?'pid='+c.pid:'',c.reason,
+        [c.side,c.phase,c.timing?.cliStatus,c.editorCheck&&'editor='+c.editorCheck,c.timing?.step,c.pid?'pid='+c.pid:'',stableReason(c.reason),
           c.timing?.step&&c.timing.lastUnmet?'last unmet: '+c.timing.lastUnmet:'',
           c.timing?.peerCheck?.step,c.timing?.peerCheck?.step&&c.timing.peerCheck.lastUnmet?
             'last unmet: '+c.timing.peerCheck.lastUnmet:''].filter(Boolean).join(' '))].filter(Boolean).join(' ');
       const now=clockMs();
-      const activity=summary.compilation??summary.blockingCompilation;
       const worker=workerLabel(summary.workerObservation);
       const preparing=preparationTiming(summary.preparation);
       if(progress!==last||now>=nextTiming&&(activity||worker!==lastWorker||preparing)){
@@ -2311,6 +2331,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           return {id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,
             preparation:preparationMilestone(preparation)??undefined,withdrawTest:db.withdrawCommand(row),
             testProgress:progress.get(id),testPhysicalMemory:test?physical:undefined,compilation,
+            reason:compilerWait(compilation)||preparationLabel(preparation)||undefined,
             workerObservation:test||compilation?workerObservation(row,steps,test?physical?.freeMiB:compilation.freePhysicalMiB,alive):undefined,
             entryGuard:['queued','waiting'].includes(state)?db.entryGuard(id):undefined};
         });

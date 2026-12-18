@@ -560,6 +560,8 @@ foreach ($report in $result.protectedChanges) {
 - 双端独占资源更新用 `begin both --exclusive --idle-listener <角色> <已保存场景路径>`。例如 `node $q begin both --exclusive --idle-listener server Assets/Scenes/server.unity`。这张票复用迁移的恢复流程，显示 `kind=migration`、`exclusiveListener=true`。持有期间两端都不允许普通写票并入。未指定监听的普通独占票仍会等待 Play 结束。
 
 1. 等待和 `ready` 期间保留原监听。60 秒内用 `take <id>` 领取。借用已确认空闲的监听时，若原票的双端预约仍完整，领取后先只读手动刷新计数，随后一次复查两端原进程、已保存场景、对端 Edit 状态和本端空闲证明。停止前最后单独确认监听就绪、没有世界、没有会话。相邻两票仍需分别恢复和领取。排队不能替代接手确认，也不能为前票出具恢复凭据。若原本都在 Edit 则不切换 Play。只有返回 `held` 才能写入。
+   - 用 `status <id>` 查看 `listenerTiming`。从队列接受领取到首次取得写权记为 `takeToHeldMs`，等待确认时显示 `sinceTakeMs`。不包括排队时间和领取命令返回后的轮询延迟。旧票没有该记录。
+   - `acquire` 依次列出读取手动刷新计数 `refreshBeforeMs`、双端复核 `pairBeforeMs`、最后的空闲复核 `verifyIdleMs`、停止请求至原生终态 `stopMs`、退出后复核 `verifyEditMs`、刷新计数 `refreshAfterMs` 和双端复核 `pairAfterMs`。总耗时还包括工作进程收到领取通知和队列检查。恢复时另看 `restore` 的启动前复核 `beforePlayMs`、原生请求 `playMs` 与最终空闲复核 `verifyIdleMs`。各段是本机调用的经过时间，含相应的重试，不等同于引擎的一条序列化采样。缺失项没有测量值，耗时不能证明已获写权或已恢复。
 2. 接口迁移按上节执行 `checkpoint`，普通独占更新直接收尾。两种票都必须用 `finish <id> compile`。最终编译失败时在原票修复重试。成功后队列只恢复本票停止的监听，确认原实例、原场景和空闲就绪后才交还。禁止另一张票提前恢复。
 3. 若停止后、授予写入前发现对端进入 Play，先恢复原监听再拒绝迁移。人工操作和队列外程序仍可能在两次检查之间改变 Editor，尤其开始写入后不要手动进场。中断、实例变化或原生操作结果不明时保留 `review`，查 `listener.stage`、`nativePending` 和原始原生回执，禁止重发不明操作。私有轮询参数只保存在本地队列库的 `listener_receipts`，随票过期，禁止上传。
 
@@ -832,6 +834,8 @@ const result = await nativeJob(async settled => {
 
 若首端已成功编译，手动刷新和原实例已核对，且程序集更新或重载信号正在推迟首个状态查询，后发端余量低于本轮并行门槛时显示 `waitingFor=memory-or-reload`。沿用本轮恢复门槛连续 3 次的条件，也可在首端结束这段有界等待、开始第一次正式查询时继续派工，无需等待查询返回。超过 5 秒的手动刷新基线须重读，重新派工前复查内存。首端失败、没有重载信号或后发端符合下文的同票未变端增量检查条件时不增加这段等待。用 `admission.reloadWait.ms` 查看实际等候时间，`end` 为 `headroom` 或 `probe`。`wait` 同步显示 `reload-wait`。若首端在第一次查询前观察到同一日志中 Pipeline 停止后重启，原 PID 仍在，域尚未完成重置，另一端尚未派发，且当前可用余量低于预留的 1 GiB，`reloadProgress.criticalAtRestart=true`。首端最多再观察 20 秒，仍受原 80 秒总窗口限制。对端达到连续恢复条件时可独立开工。首端不会因首次查询卡住而一直占用编译名额。错开部分重载与后发编译可能增加整票时间，不能保证内存峰值。
 
+当某端因内存等待或正在做编译后的就绪核实时，`list` 和 `status` 的 `reason` 会显示当前工作端、已观察到的重载进度和本次查询的物理余量。等待票也能看到直接阻塞它的这次编译。低于 1024 MiB 标为 `critical`，低于 4096 MiB 标为 `low`。这是物理内存读数，不能替代扣除预留后连续三次采样的派工条件。`phase=succeeded` 表示收到了编译成功回执，还需检查 `editorCheck`。若对端在等首次就绪探测或内存恢复，派发后可查看 `timing.admission.reloadWait` 的等待初值 `startMiB`、耗时 `ms` 和本次等待结束的原因 `end`。开始探测可以结束这段等待，无需等探测结果返回。
+
 `list` 显示正在执行的 `compilation`。`status <id>` 查看本票 `compilation` 或直接挡住本票的 `blockingCompilation`。等待者只读取当前进度、在途命令和恢复门槛。首次复核期间，`steps[].postCliElapsedMs` 从编译进程退出开始累计，`probes` 是本端已发起的状态查询次数。`reloadStage` 取工作进程最近上报的重载标记，可能滞后。`server_start` 表示观察到 Pipeline 服务重启，`domain`、`refresh`、`unloading`、`unloaded` 分别对应域计时、强制刷新汇总、卸载开始和结束。这些标记不能证明 Editor 已就绪。读取进度不会发起 Unity 查询。需要本票的逐项耗时时查 `status <id>` 的 `compilers`。`seq` 为实际执行票号，`steps` 只列仍在工作的端。等待端的 `waitingFor=memory-or-peer` 表示等待内存恢复或首端让出编译机会。两种内存等待期间，有派发回执时可从 `recoveryFloorMiB` 或 `wait` 的 `recovery-floor` 查看恢复门槛。后续的 `confirming` 核对矛盾的编译回执，`verifying` 核对首次稳定状态，`rechecking` 表示此前已稳定、正在与对端共同复核。`freePhysicalMiB` 和 `wait` 的 `physical-free` 是查询时的物理余量，未扣预留，供排查用。派工时的 `admission.reason` 只解释当时的决策，不能据此断定仍在等内存。
 
 仅因低内存串行时，两端已绑定原实例，首端编译进程正常退出且回报 `completed`、零错误，但仍有 `compilationFailed=true` 待核实，首端确认原实例空闲进入新域核验时，后发端即可并行读取手动刷新基线。这里只提前读取计数，编译仍等原准入条件。计数读完后等候超过 5 秒则在派发前重读，重读后再核对内存。后发端 `timing.admission.preflight.overlapMs` 是读取与等待准入重叠的时间，包含可能的读取重试，不能当作整票节省的时间。`expired=true` 表示已重读。提前读取不代替原实例、实际编译、新域和最终恢复检查。
@@ -839,6 +843,8 @@ const result = await nativeJob(async settled => {
 同一工作进程重试双端迁移的最终编译时，若仅一端输入改变，另一端上轮已编译成功并通过稳定检查，队列可提前安排未变端的官方增量检查。仅因内存等待、两端都有手动刷新基线且原实例已核实时适用。首端编译进程须已正常退出，正式回执为 `completed`、零错误且 `failed=false`。若只剩 `compilationFailed=true` 需要只读复核，后发端可在复核期间运行自己的 `recompile`。`admission.mode=serial` 和 `duringPeerConfirmation=true` 表示两条编译命令串行，后发端与首端只读复核重叠。首端编译仍在运行时沿用上述内存门槛。显式串行、路径冲突、缺少证明或编译命令结果不明时不走这条路径。未变端是否重编仍由 Unity 判断，最终结果仍须通过两端原有核验。
 
 排查离线构建时用只读的 `plan-offline <活动数> <待启动数> <每进程估算MiB>`。它只返回当前预算下的 `wouldGrant`，不预留内存。已在构建或等同一产物时也可以看 `status` 的 `preparation.lastOffline`。其中 `at` 是实际构建进程上一次采样的时间，`active`、`remaining` 是当时的活动数和待启动数。拒绝扩容时，`editor-busy` 表示编译或重载核验仍占用资源，`memory` 表示可用内存不足。`freeMiB` 已扣除临时预留的 `pendingMiB`，`requiredFreeMiB` 和 `shortfallMiB` 表示新增一个进程需要的余量与缺口。连续同一原因阻塞时约每 10 秒更新一次，停止请求扩容后保留最后一次采样时间。采样不计为构建进度，也不证明产物可用。相同条件下无需更新记录的拒绝走只读查询。增加并发前仍在写事务内重新核对余量和预留。
+
+`list` 和 `status` 的等待原因会标出同产物的唯一在建票、已报告的进度和最近 15 秒内的扩容限制。例如 `1 active, 3 pending` 指一份构建的分片数。门槛针对新增进程。等同一产物的请求仍须在取得构建锁后重验输入和产物。仅预算读数变化时，`wait` 在定时输出中更新余量和缺口，不将其计为工作进展。
 
 `lastOffline.window` 用于判断已有分片工作期间，为什么不能增开进程。相邻两次留存的观测相隔不足 15 秒、分片数和单进程估算一致且原因相同时，间隔计入仅内存不足的 `memoryMs`、仅 Editor 忙的 `editorMs`、同时受限的 `bothMs` 或余量不明的 `unknownMs`，互不重复。原因切换的间隔不计。新获准、分片变化或采样断开时开始新一轮统计。观察跨度不是构建停顿时长，不用它推算节省时间。
 
