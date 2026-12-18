@@ -112,6 +112,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasListenerChoices=exists('listener_choices');
       this.hasListenerRequests=exists('verification_listener_requests');
       this.hasWithoutListener=exists('verification_without_listener');
+      this.hasRepairLinks=exists('verification_repairs');
       this.hasNativeOperations=exists('native_operations');
       this.hasEntryGuards=exists('entry_guards');
       this.hasPreparationPlans=exists('preparation_plans');
@@ -304,6 +305,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS verification_policies(
           id TEXT PRIMARY KEY REFERENCES verification_links(id) ON DELETE CASCADE,
           writers TEXT NOT NULL,guard TEXT,allowed INTEGER NOT NULL,files INTEGER NOT NULL,adopted INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS verification_repairs(
+          id TEXT PRIMARY KEY REFERENCES verification_links(id) ON DELETE CASCADE,
+          side TEXT NOT NULL,files INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS verification_listeners(
           id TEXT PRIMARY KEY REFERENCES verification_links(id) ON DELETE CASCADE,
@@ -641,11 +646,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
     verification(id,includeGuard=false){
       const link=this.sql(`SELECT v.parent AS id,v.seq,v.mask,v.versions,p.writers,p.allowed,p.files,p.adopted,
         ${this.hasWithoutListener?'n.via AS withoutListener,':''}
+        ${this.hasRepairLinks?'r.side AS repairSide,r.files AS repairCount,':''}
         CASE WHEN ? THEN p.guard END AS guard FROM verification_links v
+        ${this.hasRepairLinks?'LEFT JOIN verification_repairs r ON r.id=v.id':''}
         ${this.hasWithoutListener?'LEFT JOIN verification_without_listener n ON n.id=v.id':''}
         LEFT JOIN verification_policies p ON p.id=v.id WHERE v.id=?`).get(Number(includeGuard),id);
       if(!link)return;
       if(!link.withoutListener)delete link.withoutListener;
+      if(link.repairSide)link.repairRetry={side:link.repairSide,files:link.repairCount};
+      delete link.repairSide;
+      delete link.repairCount;
       for(const key of ['versions','writers','guard'])if(link[key])link[key]=JSON.parse(link[key]);
       // Read-only status can run against a store created by older workers.
       if(this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_listeners'").get()){
@@ -2020,9 +2030,24 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.sql('INSERT OR REPLACE INTO migration_pauses VALUES(?,?)').run(id,at);
       this.#resetMigrationPass(id);
     }
+    // Only an untouched, same-owner guarded successor can be nominated.
+    // Never transfer an active preparation or a previously rebound test.
+    pendingRepairTest(parent,id,mask){
+      if(!this.hasRepairLinks||![1,2].includes(mask))return;
+      return this.sql(`SELECT j.seq,p.guard,p.files,p.allowed FROM jobs j
+        JOIN verification_links v ON v.id=j.id JOIN verification_policies p ON p.id=j.id
+        JOIN jobs m ON m.id=v.parent AND m.seq=v.seq AND m.owner=j.owner
+        WHERE m.id=? AND m.kind='migration' AND m.state='finishing' AND m.requested='final'
+          AND m.mask=3 AND j.id=? AND j.owner=? AND j.seq>m.seq AND j.mask=3 AND j.state='queued'
+          AND j.started IS NULL AND j.child IS NULL AND j.requested IS NULL AND j.finished IS NULL
+          AND v.mask=3 AND v.versions IS NULL AND (p.allowed & ?)<>0 AND p.guard IS NOT NULL AND p.adopted IS NULL
+          AND NOT EXISTS(SELECT 1 FROM test_preparations t WHERE t.id=j.id AND t.began IS NOT NULL)
+          AND NOT EXISTS(SELECT 1 FROM verification_repairs r WHERE r.id=j.id)`)
+        .get(parent,id,owner,mask);
+    }
     // Continue the same final request without exposing held or resetting
-    // the writable-time clock. No successor may inherit the failed pass.
-    retryMigration(id,token,retries){
+    // the writable-time clock. Never assign a failed pass's compiled inputs.
+    retryMigration(id,token,retries,retained){
       return this.transaction(()=>{
         if(!this.sql(`SELECT 1 FROM jobs JOIN migration_pauses USING(id)
             WHERE id=? AND proof=? AND owner=? AND pid=? AND kind='migration' AND mask=3
@@ -2038,7 +2063,19 @@ export function createStore(directory,allMask,roots={},presentJobs){
             WHERE id=? AND side=? AND pass=? AND state='applied' AND pid IS NULL AND guard=?`)
             .get(id,r.side,r.pass,JSON.stringify(r.guard))||r.guard.recompile!==true))
           throw Error('Repair authorization changed before automatic recompile.');
-        this.settleVerification(id,'failed pass before repair recompile');
+        let keep;
+        const repair=retries.length===1&&retries[0].guard;
+        if(retained&&repair?.keepVerify){
+          const nominated=repair.keepVerify;
+          const test=this.pendingRepairTest(id,nominated.id,repair.mask);
+          if(test&&test.seq===nominated.seq&&test.guard===retained.original&&digest(test.guard)===nominated.policy){
+            this.sql('UPDATE verification_policies SET guard=? WHERE id=?').run(retained.next,nominated.id);
+            this.sql('INSERT INTO verification_repairs VALUES(?,?,?)').run(nominated.id,retries[0].side,repair.files.length);
+            keep=nominated.id;
+          }
+        }
+        this.settleVerification(id,'failed pass before repair recompile'+(repair?.keepVerify&&!keep?
+          ', could not confirm the nominated test and protected inputs':''),undefined,keep);
         this.#resetMigrationPass(id,true);
         this.sql("UPDATE jobs SET reason='Private repair verified. Recompiling.' WHERE id=?").run(id);
         return true;
@@ -2063,7 +2100,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
     }
     // Resolve every still-queued child inside its parent's transaction.
     // A failed pass going back to held must never lend its tests to a retry.
-    settleVerification(parent,state,versions){
+    settleVerification(parent,state,versions,keep=null){
       if(state==='succeeded'&&versions){
         this.sql(`UPDATE verification_links SET versions=? WHERE parent=? AND versions IS NULL
           AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=verification_links.id AND j.state='queued')`)
@@ -2071,8 +2108,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
       }else{
         this.sql(`UPDATE jobs SET state='stale',code=1,finished=?,
           reason='Cannot verify finish #'||(SELECT seq FROM jobs WHERE id=?)||' ('||?||'). No test dispatched.'
-          WHERE state='queued' AND id IN (SELECT id FROM verification_links WHERE parent=? AND versions IS NULL)`)
-          .run(Date.now(),parent,state,parent);
+          WHERE state='queued' AND id IS NOT ? AND id IN (SELECT id FROM verification_links WHERE parent=? AND versions IS NULL)`)
+          .run(Date.now(),parent,state,keep,parent);
       }
     }
     resumeMigration(id,token,{code,output,reason}){

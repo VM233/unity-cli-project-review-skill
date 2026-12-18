@@ -13907,13 +13907,19 @@ test('private batch repair finishes before the other Editor leaves its reload: '
 });
 
 for(const mode of ['once','deferred root','failed again','both repaired','peer failed','peer changed','late source','late meta',
-  'changed scene','changed pid','lost manual','legacy worker','old pass','unknown peer'])
+  'changed scene','changed pid','lost manual','legacy worker','old pass','unknown peer',
+  'keep','keep later edit','keep cancelled','keep changed policy','keep peer meta','keep retry failed','keep section','keep wrong hash',
+  'keep no peer','keep wrong child','keep old worker','keep original only','keep peer stamp','keep late meta','keep both repaired'])
 test('automatic repair recompile stays on the verified migration: '+mode,async t=>{
   const {api,db,id,other,spec,left,right,projects,files,original,runtime,calls,run}=patchFixture(t,true);
   const pathName='Assets/Scripts/One.cs',target=path.join(projects.left,pathName);
   files.set(target,original);
   const gate=Promise.withResolvers(),inspect=runtime.inspectEditors,pause=runtime.pause;
-  const both=mode==='both repaired',next=Promise.withResolvers(),reported=Promise.withResolvers();
+  const both=mode==='both repaired'||mode==='keep both repaired',next=Promise.withResolvers(),reported=Promise.withResolvers();
+  const keep=mode.startsWith('keep'),survives=mode==='keep'||mode==='keep later edit',retained=survives||mode==='keep retry failed';
+  const reject=['keep section','keep wrong hash','keep no peer','keep wrong child','keep old worker','keep original only'].includes(mode);
+  const failAgain=mode==='failed again'||mode==='keep retry failed';
+  let sibling,initial;
   let held=0,child,attempts=0,paused=false,pass,offer,expectedPause,second,watch,leftReports=0;
   const launches=[],messages=[],manual=[],out=[];
   const edit={path:pathName,find:'class A',replace:'class Fixed'};
@@ -13934,7 +13940,18 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
     if(++held>2)throw Error('Repeated without a new request.');
     if(held===2)messages.push(row.reason);
     db.requestMigration(id,'final');
-    if(held===1){expectedPause=pausedSince();child=follow(db);}
+    if(held!==1)return;
+    expectedPause=pausedSince();
+    if(!keep||mode==='keep original only'){child=follow(db);return;}
+    const entries=[{side:'left',path:pathName,reviewLines:mode==='keep section'}];
+    if(mode!=='keep no peer')entries.push({side:'right',path:'Assets/A.cs'});
+    const guard=captureManifest(projects,{left:1,right:2},3,1,entries,
+      side=>runtime.revision({kind:'compile',mask:side==='left'?1:2}));
+    if(mode==='keep wrong hash')guard.files[0].hash='b'.repeat(64);
+    if(mode==='keep peer stamp')guard.versions.right='other';
+    child=follow(db,{...followSpec,latest:id,guard});
+    initial=db.read(child);
+    if(mode==='keep')sibling=follow(db,{...followSpec,kind:'census'});
   };
   runtime.revision=task=>{
     if(task.kind!=='compile')return null;
@@ -13952,7 +13969,7 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
     const states=await inspect(mask,step,options);
     if(mask===3&&!step&&attempts===1&&held===1&&db.read(id).state==='finishing'){
       if(mode==='late source')files.set(target,'replacement was changed');
-      if(mode==='late meta')files.set(target+'.meta','guid: changed');
+      if(mode==='late meta'||mode==='keep late meta')files.set(target+'.meta','guid: changed');
       if(mode==='changed scene')states[1].scene='Assets/Other.unity';
       if(mode==='changed pid')states[1].pid++;
     }
@@ -13964,7 +13981,14 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
     ++attempts;
     if(budget.requireManual){
       assert.equal(pausedSince(),expectedPause);
-      assert.equal(db.read(child).state,'stale');
+      assert.equal(db.read(child).state,retained?'queued':mode==='keep cancelled'?'cancelled':'stale',db.read(child).reason);
+      if(retained){
+        assert.equal(db.verification(child).versions,null);
+        assert.deepEqual(api.info(db,db.read(child)).after.repairRetry,{side:'left',files:1});
+        assert.equal(db.read(child).seq,initial.seq);
+        assert.equal(db.read(child).started,null);
+      }
+      if(sibling)assert.equal(db.read(sibling).state,'stale');
       assert.equal(db.claim(other,token),false);
       assert.equal(db.writeBlocker(3).id,id);
       assert.equal(db.read(id).state,'finishing');
@@ -13984,7 +14008,7 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
       launch(_,args){
         const first=args.includes(projects.left);
         launches.push([attempts,first?'left':'right']);
-        const error=attempts===1&&(first||both||mode==='peer failed')||attempts===2&&mode==='failed again'&&first;
+        const error=attempts===1&&(first||both||mode==='peer failed')||attempts===2&&failAgain&&first;
         return fakeProcess(first?23:24,error?failed:{...good,data:{...good.data,status:first||both?'completed':'up_to_date'}});
       }});
   };
@@ -14001,6 +14025,7 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
     assert.equal(paused,true,db.read(id).reason);
     assert.equal(db.claim(other,token),false);
     if(mode==='legacy worker')db.sql('UPDATE migration_repairs SET guard=? WHERE id=?').run('{"batch":true}',id);
+    if(mode==='keep old worker')db.sql('UPDATE migration_repairs SET guard=? WHERE id=?').run('{"batch":true,"recompile":true}',id);
     [offer]=api.info(db,db.read(child)).after.repairs;
     if(mode==='deferred root'){
       assert.equal(offer.state,'needs-root');
@@ -14017,8 +14042,16 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
     }else{
       if(mode==='failed again')watch=api.main(['wait',id,'3'],db);
       assert.deepEqual(offer.recompileCommand,['repair',id,pass,'--recompile']);
-      assert.equal(await api.main(offer.recompileCommand,db),0);
+      const requested=[...offer.recompileCommand,'--keep-verify',mode==='keep wrong child'?other:child];
+      if(keep&&!reject)assert.deepEqual(offer.keepVerifyCommand,requested);
+      if(reject){
+        await assert.rejects(api.main(requested,db),/No patch applied/);
+        assert.equal(files.get(target),original);
+      }
+      assert.equal(await api.main(keep&&!reject?requested:offer.recompileCommand,db),0);
       const receipt=out.pop();
+      assert.equal(receipt.keepVerifyRequested,keep&&!reject?child:undefined);
+      if(keep&&!reject)assert.deepEqual(receipt.checkSections,['files','check','left',pathName]);
       assert.equal(receipt.recompileRequested,true);
       assert.deepEqual(receipt.wait,['wait',id,'--until-repair']);
       assert.equal(api.info(db,db.read(id)).repairs[0].recompileRequested,true);
@@ -14030,6 +14063,9 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
       assert.deepEqual(calls,['stop']);
       await assert.rejects(api.main(offer.recompileCommand,db),/No matching/);
       if(mode==='peer changed')files.set(path.join(projects.right,'Assets/A.cs'),'changed');
+      if(mode==='keep cancelled')db.cancel(child);
+      if(mode==='keep changed policy')db.sql("UPDATE verification_policies SET guard=json_set(guard,'$.mask',0) WHERE id=?").run(child);
+      if(mode==='keep peer meta')files.set(path.join(projects.right,'Assets/A.cs.meta'),'guid: changed');
       if(mode==='old pass')db.sql("UPDATE migration_repairs SET state='interrupted' WHERE id=?").run(id);
     }
     if(both){
@@ -14045,9 +14081,16 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
       assert.equal(leftReports,2);
     }
   }finally{gate.resolve();next.resolve();await work;await watch;}
-  const blocked=['peer changed','late source','late meta','changed scene','changed pid','lost manual','old pass','unknown peer'].includes(mode);
+  const blocked=['keep late meta','peer changed','late source','late meta','changed scene','changed pid','lost manual','old pass','unknown peer'].includes(mode);
   assert.equal(db.read(id).state,blocked?'review':'succeeded',db.read(id).reason);
-  assert.equal(db.read(child).state,'stale');
+  assert.equal(db.read(child).state,survives?'queued':mode==='keep cancelled'?'cancelled':'stale',db.read(child).reason);
+  if(survives){
+    const link=db.verification(child,true);
+    assert.deepEqual(link.versions,link.guard.versions);
+    assert.equal(link.guard.files[0].hash,createHash('sha256').update(files.get(target)).digest('hex'));
+    assert.equal(manifestIssue(projects,{left:1,right:2},3,link.guard),'');
+    assert.equal(db.blocker(db.read(child)).id,other);
+  }
   assert.deepEqual(calls,blocked?['stop']:['stop','play']);
   assert.equal(db.claim(other,token),!blocked);
   if(blocked){
@@ -14064,13 +14107,25 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
     assert.deepEqual(manual,[]);
     if(mode==='peer failed')assert.match(messages[0],/Not every failed side/);
   }else{
-    assert.equal(held,mode==='failed again'?2:1);
-    assert.equal(attempts,mode==='failed again'?3:2);
-    assert.deepEqual(manual,mode==='failed again'?['left','right']:both?['left','left','right','right']:['left','left','right']);
+    assert.equal(held,failAgain?2:1);
+    assert.equal(attempts,failAgain?3:2);
+    assert.deepEqual(manual,failAgain?['left','right']:both?['left','left','right','right']:['left','left','right']);
     assert.equal(launches.length,attempts*2);
     if(second)assert.ok(db.verification(second).versions);
-    if(mode==='failed again')assert.match(messages[0],/Repair and retry/);
+    if(failAgain)assert.match(messages[0],/Repair and retry/);
     assert.equal(right.playing,true);
+  }
+  if(survives){
+    assert.equal(db.complete(other,'succeeded',{code:0},['checking']),true);
+    if(mode==='keep later edit')files.set(target,files.get(target)+'// unexpected');
+    const ran=[];
+    await api.work(db,child,token,{...followSpec,latest:id},{...runtime,
+      pause:async()=>assert.fail('Unexpected delay on retained test'),
+      compile:async mask=>{ran.push(mask);return {code:0,output:'compiled'};},
+      execute:async()=>{ran.push('script');return {code:0,output:'passed'};}
+    });
+    assert.equal(db.read(child).state,mode==='keep'?'succeeded':'stale',db.read(child).reason);
+    assert.deepEqual(ran,mode==='keep'?[1,'script']:[]);
   }
 });
 

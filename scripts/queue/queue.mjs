@@ -26,7 +26,7 @@ import {errorReceipt} from './compiler-errors.mjs';
 import {acceptedDrift,callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,requesterInspections,sectionPreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,restorationProgress,testProgressSnapshot,testProgressMessage,startRunnerHeartbeat} from './hold-progress.mjs';
-import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
+import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry,retainedVerification} from './migration-repair.mjs';
 import {startEvidence,finishEvidence,scriptWaitMonitor,scriptWaitDiagnostic} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {inputTrace,inputChanges,beforeTestChanges} from './test-inputs.mjs';
@@ -335,6 +335,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const candidate=writer?.plannedListener&&writer.plannedListener===link.listener.side&&!link.listener.choice;
     const offer=mine&&candidate&&db.canSuggestListener(row,link,writer.seq);
     const after=verificationInfo(link,terminal(row.state)||!mine||candidate&&!offer);
+    if(mine&&link?.repairRetry)after.repairRetry=link.repairRetry;
     return {after,followLatest:mine?followSummary(after,{ticket:offer?row.id:undefined}):undefined};
   }
 
@@ -784,7 +785,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           after.errorPreview=errorPreview(parent,db.compilers(parent.id),paired);
         if(paired){
           after.repairWait=['wait',row.id,'--until-repair'];
-          after.repairs=repairInfo(db,parent);
+          after.repairs=repairInfo(db,parent,link.mask===3&&!link.repairRetry?{id:row.id,allowed:link.allowed,masks}:null);
         }
       }
     }
@@ -1739,7 +1740,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           previousFinal=result.code===1?repairInputs:undefined;
           repairInputs=undefined;
           if(changed(written,job.mask&~repaired,final))throw Error('Inputs changed during migration compile.');
-          if(retries?.length&&db.retryMigration(id,token,retries)){
+          if(retries?.length&&db.retryMigration(id,token,retries,retainedVerification(db,id,roots,masks,written,retries))){
             const versions={...written};
             for(const {side,version} of retries)versions[side]=version;
             repairRetry={versions,retries};
@@ -2459,7 +2460,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if((!r.command&&!r.declare)||reported.has(key))continue;
         reported.add(key);
         console.error('Editor queue',summary.after?.repairs?summary.after.id:id,r.declare?'Only declare a directory verified private to this side. No write permission yet.':
-          r.recompileCommand?'optional private repair batch, --recompile retries once and retires prior tests':'optional private repair batch',JSON.stringify(r));
+          r.recompileCommand?'optional private repair batch, --recompile retires prior tests unless one is explicitly protected with --keep-verify':'optional private repair batch',JSON.stringify(r));
       }
       const credit=summary.admission?.progressMs;
       const activity=summary.compilation??summary.blockingCompilation;
@@ -2621,7 +2622,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'resolve <id> --verified [--closed [role] | --reopened <role> | --stable-peer <role> | --restored-edit <role>] (partial recovery only for your exited test, no replay)\n'+
         'recover-listener <review id> [--peer <original PID> Assets/...unity] --verified (owner only, failed idle startup)\n'+
         'finish <migration id> compile --until-repair | repair-root <id> <candidate> <role> Assets/<private directory> (only for needs-root on this pass)\n'+
-        'repair <migration id> <open pass> [--recompile] (private C# JSON on stdin, opt in on each failed side for one final retry)\n'+
+        'repair <migration id> <open pass> [--recompile [--keep-verify <queued test id>]] (private C# JSON on stdin, keep one protected test only on a single-side repair)\n'+
         'plan patch [scope] | plan begin <scope> --exclusive|--migration [options] --wait (local listener history only)\n'+
         '[plan] replace <own pending write id> patch <scope> | begin <scope> --exclusive|--migration [options] --wait (new FIFO position)\n'+
         'run|submit patch <role> --after-section <reviewed id> --lines <selection> (one file, original owner after the first separate commit)\n'+
@@ -3183,11 +3184,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           break;
         }
         case 'repair':{
-          const recompile=args.length===2&&args[1]==='--recompile';
+          const keepVerify=args.length===4&&args[2]==='--keep-verify'&&args[3]||undefined;
+          const recompile=(args.length===2||!!keepVerify)&&args[1]==='--recompile';
           if(!id||args.length!==1&&!recompile||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
-            throw Error('Use repair <migration id> <open pass> [--recompile] from the owning conversation.');
+            throw Error('Use repair <migration id> <open pass> [--recompile [--keep-verify <queued test id>]] from the owning conversation.');
           db.mine(id);
-          print(await repairSource(db,id,args[0],await readPatch(process.stdin),{roots,masks,recompile},services));
+          print(await repairSource(db,id,args[0],await readPatch(process.stdin),{roots,masks,recompile,keepVerify},services));
           break;
         }
         case 'checkpoint':
