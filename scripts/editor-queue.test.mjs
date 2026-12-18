@@ -11785,6 +11785,46 @@ test('worker update keeps the original paired patch and publishes it once',async
   assert.deepEqual([...files.values()],[expected,expected]);
 });
 
+for(const change of ['stable','cancel','pid','policy','continuous'])
+test('a sealed take can survive an update after two earlier reloads: '+change,async t=>{
+  const {api,db,id,other,spec,runtime,right,events,calls}=listenerFixture(t,undefined,undefined,true);
+  const before=db.read(id);
+  let replaced=0;
+  async function work(nonce,_,confirmation){
+    const generation=replaced;
+    await api.work(db,id,token,spec,runtime,{
+      nonce,confirmation,policyChanged:generation===3&&change==='policy',
+      changed:()=>generation<2||events.includes('ready')&&(generation===2||change==='continuous')?'changed.mjs':null,
+      async settle(live){
+        assert.equal(db.db.isTransaction,false);
+        assert.equal(live(),true);
+        if(generation===2&&change==='cancel')db.cancel(id);
+      },
+      async reload(...args){
+        assert.equal(db.read(id).started,null);
+        assert.equal(db.claim(other,token),false);
+        assert.deepEqual(calls,[]);
+        if(++replaced===3){
+          assert.equal(args[2].length,2);
+          if(change==='pid')right.pid++;
+        }
+        await work(...args);
+      }
+    });
+  }
+  await work();
+  const row=db.read(id);
+  assert.equal(row.seq,before.seq);
+  assert.equal(row.created,before.created);
+  assert.equal(replaced,change==='cancel'?2:3);
+  assert.equal(row.state,change==='stable'?'succeeded':change==='cancel'?'cancelled':change==='pid'?'failed':'stale',row.reason);
+  if(change==='pid')assert.match(row.reason,/Editor instance or scene changed/);
+  if(change!=='stable')assert.equal(row.started,null);
+  assert.deepEqual(events,change==='stable'?['ready','held']:['ready']);
+  assert.deepEqual(calls,change==='stable'?['stop','play']:[]);
+  assert.equal(db.claim(other,token),true);
+});
+
 test('repeated tool replacement is bounded without reordering or granting a partially validated edit',async t=>{
   const {db,api,create,runtime}=fixture(t);
   const id=create('edit'),next=create('compile','another');
@@ -13265,6 +13305,22 @@ test('a test awaiting a corrected product reserves nothing and can still be with
   assert.equal(preparationProgress(db,id,'building','Renderer'),false);
   assert.throws(()=>db.create({kind:'compile',mask:1,token,version:null,preparingFor:id}),/No active/);
   assert.equal(db.read(other).state,'checking');
+});
+
+test('a failed preparation before any lock or child shows a local tool error only to the original owner',t=>{
+  const {api,db}=fixture(t,true);
+  const id=preparingProduct(db),error='DatabaseSync is not defined';
+  db.complete(id,'failed',{reason:'No preparation ticket recorded.',errors:error+'\r\nnode warning'},['waiting']);
+  const row=db.read(id);
+  const own=api.info(db,row);
+  assert.equal(own.preparation.startupError,error);
+  assert.match(own.reason,/before the first recorded step.*DatabaseSync is not defined/);
+  assert.equal(own.preparation.ticket,undefined);
+  for(const summary of [api.info(db,row,false),api.info(db,{...row,owner:'other'})])
+    assert.doesNotMatch(JSON.stringify(summary),/DatabaseSync|node warning/);
+  const another=preparingProduct(db);
+  db.complete(another,'failed',{reason:'Setup failed.',errors:'sensitive output\n'+error},['waiting']);
+  assert.equal(api.info(db,db.read(another)).preparation.startupError,undefined);
 });
 
 test('preparation diagnostics highlight the offline failure only for the ticket owner',t=>{

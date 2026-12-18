@@ -6,7 +6,8 @@ import {lineChanges} from './queue/verification-inputs.mjs';
 import {fileCommand,retainedClaims} from './queue/file-claims.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import {closedSections,fileOverlaps,releasedSections,checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
+import {pendingSections,sectionReminder} from './queue/review-progress.mjs';
+import {sectionPreview,closedSections,fileOverlaps,releasedSections,checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
 import {planSectionPatch,sectionPatchView,pollSectionPatch,checkSectionPatch} from './queue/section-patch.mjs';
 import {publicationCommand} from './queue/publication.mjs';
 
@@ -902,6 +903,70 @@ async function handoffFixture(t){
   const claims=()=>db.sql('SELECT side,owner FROM file_claims ORDER BY side').all().map(c=>[c.side,c.owner]);
   return {db,ask,ids,roots,claims,sources};
 }
+
+for(const mode of ['accept','missing','meta','overlap','full','ownership','drift','individual','peer unavailable'])
+test('paired split requests and decisions remain atomic: '+mode,async t=>{
+  const {db,ask,ids,roots,sources}=await handoffFixture(t);
+  for(const id of ids)await ask(mover,'close',id);
+  const both=Object.keys(roots);
+  const right=sources.get(roots.right);
+  right.binding='c'.repeat(64); // Separate repository, identical source.
+  right.commit='4'.repeat(40);
+  const read=async root=>{assert.equal(db.db.isTransaction,false);return sources.get(root);};
+  const preview=()=>sectionPreview(db,roots,mover,['both',file,'4,6'],read);
+  const command=['claim','both','--tag','sync','--lines','4,6',file];
+  if(mode==='missing')await fileCommand(db,roots,existing,['release','right',file]);
+  if(mode==='meta')right.meta='different';
+  if(mode==='overlap')await ask('third','propose','right',file,'6','--tag','other');
+  if(mode==='full'){
+    const expires=Date.now()+60000;
+    for(let i=0;i<63;i++)db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)')
+      .run('r'+i,'left','assets/other'+i,'other',expires,'{}');
+  }
+  if(mode==='meta'){
+    await assert.rejects(preview(),/identical/);
+    await assert.rejects(ask(mover,...command),/identical/);
+    return;
+  }
+  const seen=await preview();
+  if(['missing','overlap','full'].includes(mode)){
+    assert.equal(seen.canRequest,false);
+    await assert.rejects(ask(mover,...command),/owners|Overlapping|outstanding/);
+    assert.equal(db.sql('SELECT COUNT(*) AS n FROM file_sections WHERE requester=?').get(mover).n,0);
+    return;
+  }
+  assert.equal(seen.canRequest,true);
+  const conflicts=await fileCommand(db,roots,mover,['claim','both','--tag','sync',file]);
+  assert.deepEqual(conflicts.pairedOptions[0].request.slice(1).map(x=>x==='<lines>'?'4,6':x),command);
+  const result=await ask(mover,...command);
+  const pair=result.sections.map(s=>s.id);
+  assert.deepEqual(result.recheck,['files','recheck',...pair]);
+  assert.ok(result.pair&&result.sections.every(s=>s.state==='pending'&&s.pair===result.pair));
+  const pending=()=>pendingSections(db,existing,both);
+  assert.deepEqual(pending()[0].paired.accept,['files','accept',...pair]);
+  assert.match(sectionReminder(pending()),/paired review/);
+  assert.equal(pendingSections(db,'other',both),undefined);
+  if(mode==='individual'){
+    await ask(existing,'accept',pair[0]);
+    assert.equal(pending().length,1);
+    assert.equal(pending()[0].paired,undefined);
+    return;
+  }
+  if(mode==='ownership')db.sql("UPDATE file_claims SET expires=expires+1 WHERE side='right'").run();
+  if(mode==='drift')right.bytes=Buffer.from('changed');
+  if(mode==='peer unavailable')await ask(mover,'close',pair[1]);
+  if(mode!=='accept'){
+    await assert.rejects(ask(existing,'accept',...pair),/changed|closed|expired/);
+    assert.equal(sectionList(db,mover).find(s=>s.side==='left').state,'pending');
+    return;
+  }
+  await assert.rejects(ask(mover,'accept',...pair),/participant/);
+  await assert.rejects(ask(existing,'accept',pair[0],pair[0]),/paired request/);
+  const receipt=await ask(existing,'accept',...pair);
+  assert.deepEqual(receipt.sections.map(s=>s.state),['accepted','accepted']);
+  assert.equal(pending(),undefined);
+  assert.equal(db.sql('SELECT COUNT(*) AS n FROM jobs').get().n,0);
+});
 
 test('publish cleanup suggests paired handoff, returns only the original claims and leaves adoption to the requester',async t=>{
   const {db,ask,ids,roots,claims}=await handoffFixture(t);

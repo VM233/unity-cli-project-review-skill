@@ -6,7 +6,7 @@ import {createStore} from './queue/store.mjs';
 import {sectionCommand} from './queue/file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './queue/publication.mjs';
 import {checkPublicationBlobs,parseChanges} from './queue/publication-git.mjs';
-import {fileCommand} from './queue/file-claims.mjs';
+import {fileCommand,retainedClaims} from './queue/file-claims.mjs';
 
 const roots={first:'checkout-a',second:'checkout-b'};
 const pick=['both','--module','Assets/Common'];
@@ -47,6 +47,78 @@ function fixture(t){
   };
   return context;
 }
+
+for(const fault of ['none','stranger','renew','dirty-meta','unmerged','busy','section','other owner','wrong tag','partial'])
+test('verified clean release rechecks exactly the owner task and both copies: '+fault,async t=>{
+  const {db}=fixture(t),expires=Date.now()+60000;
+  const add=(side,file,owner,tag='completed')=>db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)')
+    .run(side,file.toLowerCase(),file,owner,tag,null,expires);
+  const a='Assets/Paired.cs',b='Assets/Unfinished.cs',c='Assets/C.cs';
+  for(const side of Object.keys(roots)){
+    add(side,a,'one');
+    add(side,b,'one');
+  }
+  add('first',c,'one');
+  add('first','Assets/Other.cs','one','later');
+  add('first','Assets/Shared.cs','one');
+  add('first','Assets/Shared.cs','two');
+  t.mock.method(fs,'lstatSync',name=>name.endsWith(path.sep+'.git')?{isDirectory:()=>true}:undefined);
+  let changed=false;
+  const run=async(cmd,args,{cwd})=>{
+    assert.equal(cmd,'git');
+    assert.equal(db.db.isTransaction,false);
+    if(cwd===roots.first)return {stdout:''};
+    if(changed){
+      if(fault==='renew')db.sql("UPDATE file_claims SET expires=expires+1 WHERE owner='one' AND side='first' AND path=?").run(a);
+      if(fault==='busy')throw Error('unavailable');
+      if(fault==='section')db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)')
+        .run('pending','first',a.toLowerCase(),'third',expires,'{}');
+      if(fault==='other owner')add('first',a,'three');
+    }
+    return {stdout:' M '+b+'\0'+(changed?(fault==='dirty-meta'?'M  '+a+'.meta\0':fault==='unmerged'?'UU '+a+'\0':''):'')};
+  };
+  const view=await retainedClaims(db,roots,'one',Object.keys(roots),run);
+  const group=view.releaseGroups.find(g=>g.tag==='completed');
+  assert.deepEqual(group.entries.map(i=>view.clean[i].path),[c,a,a]);
+  const args=group.command.slice(1);
+  if(fault==='wrong tag')args[3]='later';
+  if(fault==='partial')args[1]='first';
+  const participant=fault==='stranger'?'two':'one';
+  const files=()=>db.sql("SELECT side,path,owner FROM file_claims WHERE owner IN ('one','two') ORDER BY side,path,owner").all();
+  const before=files();
+  await assert.rejects(fileCommand(db,roots,'one',args.slice(0,-1),{run}),/Confirm delivery/);
+  changed=true;
+  const release=()=>fileCommand(db,roots,participant,args,{run});
+  if(fault==='none'){
+    const receipt=await release();
+    assert.equal(receipt.changed.length,3);
+    assert.deepEqual(files(),before.filter(row=>![a,c].includes(row.path)));
+    await assert.rejects(release(),/Recheck files retained/);
+  }else{
+    await assert.rejects(release(),/Recheck files retained/);
+    assert.deepEqual(files(),before);
+  }
+});
+
+test('a new retained task reminder does no Git work for the old task or repeated tags',async t=>{
+  const {db}=fixture(t);
+  t.mock.method(fs,'lstatSync',name=>name.endsWith(path.sep+'.git')?{isDirectory:()=>true}:undefined);
+  let calls=0;
+  const run=async(_cmd,args)=>{
+    assert.ok(args.includes('Assets/A.cs'));
+    assert.equal(args.includes('Assets/B.cs'),false);
+    calls++;
+    return {stdout:''};
+  };
+  db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)')
+    .run('second','assets/b.cs','Assets/B.cs','one','previous',null,Date.now()+60000);
+  const claim=()=>fileCommand(db,roots,'one',['claim','first','--tag','new','Assets/A.cs'],{run});
+  const first=await claim();
+  assert.equal(first.otherTasks,1);
+  assert.deepEqual(first.inspectRetained,['files','retained']);
+  assert.equal((await claim()).inspectRetained,undefined);
+  assert.equal(calls,2);
+});
 
 async function agreed(db,who,owner,side,file){
   await fileCommand(db,roots,owner,['claim',side,file]);

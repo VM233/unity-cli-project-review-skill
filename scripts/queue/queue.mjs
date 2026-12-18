@@ -22,7 +22,7 @@ import {waitForFiles} from './file-wait.mjs';
 import {toolActivity,warnToolActivity,warnToolPlans,guardEntry,releaseEntry} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
-import {callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,inspectLines,linePreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
+import {callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,sectionPreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,restorationProgress,testProgressSnapshot,testProgressMessage,startRunnerHeartbeat} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
@@ -425,6 +425,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       inbox=store.snapshot?store.snapshot(read):read(store);
     }catch{console.error('Could not read the file inbox. Inspect with files pending.');}
     const review=result.claimReview;
+    if(result?.otherTasks)console.error('Still registered under '+result.otherTasks+' other task tag(s). Review finished work with files retained.');
+    if(review?.releaseGroups?.length)console.error('Review claimReview.releaseGroups by task. Only confirm completed work after checking delivery.');
     if(review?.clean?.length)console.error('Git reports no changes on '+review.clean.length+
       ' of your registered paths. Inspect claimReview.clean and outstanding sections before releasing finished work.');
     if(review?.handoffs?.length)console.error('Accepted sections awaiting handoff. After publishing your work, review claimReview.handoffs. No claims were released.');
@@ -564,12 +566,21 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
     }
     const prepared=preparationView(db,row);
-    if(prepared?.phase==='failed'&&details&&row.owner===owner&&prepareTest?.diagnose){
-      const cause=preparation.diagnose(db.result(row.id).errors,prepared.issues);
+    if(prepared?.phase==='failed'&&details&&row.owner===owner){
+      const errors=db.result(row.id).errors;
+      const cause=preparation.diagnose(errors,prepared.issues);
       if(cause){
         prepared.failure=cause;
         diagnostic.reason=cause.stage+' '+cause.code+' '+cause.path+'('+cause.line+','+cause.column+'): '+
           cause.message+'. '+row.reason;
+      }else if(!prepared.ticket&&!prepared.product&&errors){
+        // A local startup failure can precede both a lock report and the
+        // first queued step. Never infer successful work or retry it.
+        const first=errors.split(/\r?\n/,1)[0];
+        if(/^(?:(?:Reference|Type)Error: )?[a-zA-Z_$][\w$.]{0,95} is (?:not defined|not a function|not a constructor)\.?$/.test(first)){
+          prepared.startupError=first;
+          diagnostic.reason='Preparation tool error before the first recorded step. '+first+' — '+row.reason;
+        }
       }
     }
     const exclusiveListener=row.kind==='migration'&&db.exclusiveListener(row.id)||undefined;
@@ -716,11 +727,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const notStarted=['queued','waiting','checking'];
     async function reload(source){
       replacing=true;
+      // A burst of saves is one update. Hold no SQL transaction, and
+      // abandon the reload if the owner cancelled in the meantime.
+      await worker.settle?.(()=>!!db.reloadable(id,token));
+      if(!db.reloadable(id,token))return;
       if(confirmedOffer&&!sealedConfirmation(confirmedOffer)){
         db.complete(id,'stale',{reason:'Cannot preserve a confirmed offer without the same sealed, saved Editors. No dispatch.'},notStarted);
         return;
       }
-      const next=db.reserveReload(id,token,source);
+      const next=db.reserveReload(id,token,source,!!confirmedOffer);
       if(!next)return;
       if(next.limit){
         db.complete(id,'stale',{reason:'Queue tools changed repeatedly. No dispatch. Check the installation and resubmit.'},notStarted);
@@ -2242,7 +2257,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'latest pins the last intervening listener writer at submission, including a paired exclusive update. With no intervening writer the original listener stays exact.\n'+
         'accept-listener <own queued verification id> <migration seq|latest> (same choice in place before admission, no change to order or protected files)\n'+
         'plan [verify <scope>] <test action> [args...] (offline, includes registered scripts, no ticket)\n'+
-        'files retained [scope] (read-only review of your registrations and outstanding section requests)\n'+
+        'files retained [scope] (review releaseGroups) | files release-clean <scope> --tag <task> <digest> --verified (only your confirmed clean set)\n'+
         'publish status | scan|begin [scope] [--module <path>] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
         '  check/verify options: [--core <role> | --pin <commit> [--consumer <role> <path> | --no-consumer <role>]...] [--separate <section id>]... [--reviewed-shared]\n'+
         '  Declare changed consumers that remain after the commit. Omit deleted paths and use the new path for a rename.\n'+
@@ -2263,8 +2278,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'files impact <role> <Tools/file...> (read-only script dependencies before saving, no Git or Editor calls)\n'+
         'files guard-entry <role> <Tools/script.mjs|ps1> <SHA256> [wait seconds] | files release-entry <own guard id> (60s, pauses only admissions using this entry)\n'+
         'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
-        'files claim <role> --tag <task> --lines <selection> <file> [--existing] (request a split only, awaits owners)\n'+
-        'files lines <role> <file> <lines,after:N+K,after:M-K> [--existing] | files propose <role> <file> <lines> --tag <task> [--existing] | files accept|review|callers|separate <section id> | files close <section id> [--reason "short reason"] | files closed [section id] | files recheck <section ids...> | files handoff <accepted id> [peer id] | files adopt <accepted id> <preview hash> --verified\n'+
+        'files claim <role|both> --tag <task> --lines <selection> <file> [--existing] (two matching tracked files for both, awaits owners)\n'+
+        'files lines <role|both> <file> <lines,after:N+K,after:M-K> [--existing] | files propose <role|both> <file> <lines> --tag <task> [--existing] | files accept <section id> [paired id] | files review|callers|separate <section id> | files close <section id> [--reason "short reason"] | files closed [section id] | files recheck <section ids...> | files handoff <accepted id> [peer id] | files adopt <accepted id> <preview hash> --verified\n'+
         'Select replacements 12,20-22 or anchored whole-line edits after:12+2,after:90-3 (insert 2, delete 3).\n'+
         'begin both --migration [--idle-listener <role> Assets/...unity] [--repair-root <role> Assets/<private sources>] [--wait]\n'+
         'handoff park <held migration> --verified (owner only, after settled pass)\n'+
@@ -2390,8 +2405,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return 0;
     }
     if(action==='files'&&id==='lines'){
-      const plan=await inspectLines(roots,args);
-      printCoordination(store??Queue,await linePreview(store??Queue,owner,plan));
+      printCoordination(store??Queue,await sectionPreview(store??Queue,roots,owner,args));
       return 0;
     }
     if(action==='handoff'&&id==='plan'){

@@ -1125,12 +1125,18 @@ export function createStore(directory,allMask,roots={},presentJobs){
       return this.sql("SELECT 1 FROM jobs WHERE id=? AND pid=? AND owner=? AND proof=? AND started IS NULL "+
         "AND child IS NULL AND requested IS NULL AND state IN ('queued','waiting','checking')").get(id,process.pid,owner,digest(token));
     }
-    reserveReload(id,token,source){
+    reserveReload(id,token,source,confirmed=false){
       return this.transaction(()=>{
         if(!this.reloadable(id,token))return;
         const current=this.reloadInfo(id);
         if(current?.pending)throw Error('A replacement worker already owns this handoff.');
-        if(current?.generation>=2)return {limit:true};
+        // One last bounded handoff for a taken offer. The caller checks
+        // the original Editor identities and the replacement checks again.
+        if(current?.generation>=2){
+          const row=this.read(id);
+          if(current.generation!==2||!confirmed||row.state!=='checking'||!['edit','migration'].includes(row.kind)||
+             this.window(id)?.loaded!==null||this.writer(row.mask)||this.listener(id))return {limit:true};
+        }
         const nonce=randomUUID();
         this.sql('INSERT OR REPLACE INTO worker_reloads(id,generation,source,at,nonce) VALUES(?,?,?,?,?)')
           .run(id,(current?.generation??0)+1,source.slice(0,128),Date.now(),digest(nonce));

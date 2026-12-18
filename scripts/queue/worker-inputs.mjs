@@ -7,6 +7,7 @@ import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {registerHooks} from 'node:module';
 import {Worker,workerData} from 'node:worker_threads';
+import {setTimeout as delay} from 'node:timers/promises';
 
 export const preload=import.meta.url;
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -36,7 +37,26 @@ export function inputTracker(){
     }
     return null;
   }
-  return {record,changed};
+  // Pace an already required replacement only. Consecutive module saves
+  // can straddle a new isolate's import. Stat times can group those saves
+  // but never validate module contents or authorize dispatch.
+  async function settle(live,sleep=delay,now=Date.now){
+    const start=now();
+    for(let sample=0;sample<12&&live();sample++){
+      const at=now();
+      let latest=0;
+      for(const file of loaded.keys()){
+        try{
+          const stat=fs.lstatSync(file);
+          latest=Math.max(latest,Math.min(at,stat.mtimeMs));
+        }catch{latest=Math.max(latest,start);}
+      }
+      const remaining=Math.min(latest+1000-at,start+3000-at);
+      if(!(remaining>0))return;
+      await sleep(Math.min(250,Math.ceil(remaining)));
+    }
+  }
+  return {record,changed,settle};
 }
 
 let inputs,hook;
@@ -58,7 +78,7 @@ export function workerContext(entry,entryArgs,id,token,payload){
   return {
     nonce:restart?.nonce,
     bytes:restart?.bytes,confirmation:restart?.confirmation,
-    changed:inputs.changed,
+    changed:inputs.changed,settle:inputs.settle,
     reload:(nonce,bytes,confirmation)=>restartWorker({entry,entryArgs,id,token,payload,nonce,bytes,confirmation})
   };
 }

@@ -375,8 +375,14 @@ export function incomingSections(db,who,sides,now,includeAcknowledged=false){
   const rows=db.sql(`SELECT s.side,s.name,s.body FROM file_sections s JOIN file_claims c USING(side,name)
     WHERE c.owner=? AND s.requester<>? AND c.expires>? AND s.expires>? AND json_extract(s.body,'$.state')='pending'
     ORDER BY s.rowid`).all(who,who,now,now);
-  return sectionViews(db,who,now,rows.filter(r=>sides.includes(r.side)))
+  const pending=sectionViews(db,who,now,rows.filter(r=>sides.includes(r.side)))
     .filter(item=>item.awaitingMe&&(includeAcknowledged||!item.acknowledgements?.length));
+  for(const item of pending){
+    if(!item.pair||item.paired)continue;
+    const peer=pending.find(p=>p.pair===item.pair&&p.requester===item.requester&&p.tag===item.tag&&sameSelection(item,p));
+    if(peer)item.paired=peer.paired={inspect:['files','check','both',item.path],accept:['files','accept',item.id,peer.id]};
+  }
+  return pending;
 }
 
 function sectionViews(db,who,now,rows,targets){
@@ -1005,6 +1011,68 @@ export async function callerPreview(store,roots,who,id,{read=observe,scan=scanCa
   return {...reference,status:'incomplete',reason};
 }
 
+// One convenience request, two independently bound proposals. Never copy
+// an observation, Git binding or approval from the other checkout.
+function sameSelection(a,b){
+  return a.side!==b.side&&a.binding&&b.binding&&a.route==='split'&&b.route==='split'&&
+    ['path','base','mode','version','meta','selection','existing','lines','span'].every(k=>a[k]===b[k])&&
+    stringify(a.mapping)===stringify(b.mapping);
+}
+
+async function sectionPlans(roots,[scope,...args],read){
+  const roles=Object.keys(roots);
+  if(scope!=='both'||roles.length!==2)return [await inspectLines(roots,[scope,...args],read)];
+  const plans=await Promise.all(roles.map(side=>inspectLines(roots,[side,...args],read)));
+  if(plans.every(p=>p.route==='direct'))return plans;
+  if(!sameSelection(...plans))throw Error('A paired request needs identical tracked files, working metadata and independent sections. Inspect files lines on each role separately.');
+  return plans;
+}
+
+export async function sectionPreview(store,roots,who,args,read=observe,now=Date.now){
+  const plans=await sectionPlans(roots,args,read);
+  const sides=await Promise.all(plans.map(plan=>linePreview(store,who,plan,now)));
+  if(sides.length===1)return sides[0];
+  if(sides[0].route==='direct')return {route:'direct',sides};
+  const count=db=>db&&table(db,'file_sections')?db.sql('SELECT COUNT(*) AS n FROM file_sections WHERE expires>?').get(now()).n:0;
+  const capacity=(store?.snapshot?store.snapshot(count):count(store))<=62;
+  const canRequest=capacity&&sides.every(s=>s.canRequest);
+  return {scope:'both',route:canRequest?'split':'blocked',canRequest,sides,...(!capacity?{reason:'request-limit'}:{})};
+}
+
+async function proposeSections(db,roots,who,plans,tag,splitOnly,now){
+  const paired=plans.length===2;
+  if(plans[0].route==='direct')return paired?{route:'direct',sides:plans}:plans[0];
+  const checks=await Promise.all(plans.map(async plan=>{
+    const {side,path:file,selection,existing}=plan;
+    if(splitOnly&&plan.route!=='split')
+      throw Error('Cannot split this selection ('+plan.reason+') on '+side+'/'+file+' at working lines '+
+        (plan.blockedLines?.join(',')??selection)+'. Check files lines before coordinating with the owner. No request created.');
+    if(existing&&plan.route!=='split')throw Error('An existing split requires only one-for-one replacements on tracked lines.');
+    const expected=plan.binding&&existing?plan.project(plan):undefined;
+    const checkOthers=await checkOtherSections(db,who,plan,now);
+    return {plan,expected,checkOthers};
+  }));
+  if(paired)await Promise.all(plans.map(plan=>plan.confirm()));
+  return db.transaction(()=>{
+    const at=now(),pair=paired?randomUUID():undefined;
+    db.sql('DELETE FROM file_sections WHERE expires<=?').run(at);
+    const sections=checks.map(({plan,expected,checkOthers})=>{
+      const {side,path:file}=plan,name=key(file),owners=contacts(db,side,name,who,at);
+      const block=requestBlock(db,who,plan,owners,at);
+      if(block)throw Error((paired?side+': ':'')+block.message);
+      const mappedSections=checkOthers(at);
+      const expires=Math.min(at+86400000,...owners.map(c=>c.expires));
+      const item={...plan,id:randomUUID(),requester:who,tag,owners,accepted:[],expires,pendingSince:at,state:'pending',
+        ...(pair?{pair}:{})};
+      if(plan.route==='split'&&plan.binding)item.pendingProof={contacts:registrationKeys(db,item,true),expected};
+      db.sql('INSERT INTO file_sections(id,side,name,requester,expires,body) VALUES(?,?,?,?,?,?)')
+        .run(item.id,side,name,who,expires,stringify(item));
+      return {...display(item,who),mappedSections};
+    });
+    return paired?{scope:'both',pair,sections,recheck:['files','recheck',...sections.map(s=>s.id)]}:sections[0];
+  });
+}
+
 export async function sectionCommand(db,roots,who,[action,...args],{read=observe,now=Date.now,scan}={}){
   if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
     throw Error('Coordinate file sections outside Editor jobs.');
@@ -1033,28 +1101,8 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     const [side,file,selection,flag,tag]=args;
     if(args.length!==5||flag!=='--tag'||!/^[\p{L}\p{N}_.-]{1,48}$/u.test(tag))
       throw Error('Use files propose <role> <file> <lines> --tag <short task>.');
-    const plan=await inspectLines(roots,[side,file,selection,...(existing?['--existing']:[])],read);
-    if(plan.route==='direct')return plan;
-    if(splitOnly&&plan.route!=='split')
-      throw Error('Cannot split this selection ('+plan.reason+') on '+side+'/'+file+' at working lines '+
-        (plan.blockedLines?.join(',')??selection)+'. Check files lines before coordinating with the owner. No request created.');
-    if(existing&&plan.route!=='split')throw Error('An existing split requires only one-for-one replacements on tracked lines.');
-    const name=key(file);
-    const expected=plan.binding&&existing?plan.project(plan):undefined;
-    const checkOthers=await checkOtherSections(db,who,plan,now);
-    return db.transaction(()=>{
-      const at=now(),owners=contacts(db,side,name,who,at);
-      const block=requestBlock(db,who,plan,owners,at);
-      if(block)throw Error(block.message);
-      const mappedSections=checkOthers(at);
-      db.sql('DELETE FROM file_sections WHERE expires<=?').run(at);
-      const expires=Math.min(at+86400000,...owners.map(c=>c.expires));
-      const item={...plan,id:randomUUID(),requester:who,tag,owners,accepted:[],expires,pendingSince:at,state:'pending'};
-      if(plan.route==='split'&&plan.binding)item.pendingProof={contacts:registrationKeys(db,item,true),expected};
-      db.sql('INSERT INTO file_sections(id,side,name,requester,expires,body) VALUES(?,?,?,?,?,?)')
-        .run(item.id,side,name,who,expires,stringify(item));
-      return {...display(item,who),mappedSections};
-    });
+    const plans=await sectionPlans(roots,[side,file,selection,...(existing?['--existing']:[])],read);
+    return proposeSections(db,roots,who,plans,tag,splitOnly,now);
   }
   const [id]=args;
   let reason;
@@ -1062,9 +1110,9 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     if(args.length!==3||args[1]!=='--reason'||!shortNote(args[2]))
       throw Error('Use files close <section id> --reason "one short line" (up to 120 characters).');
     reason=args[2].trim();
-  }else if(!['accept','review','close'].includes(action)||args.length!==1)
+  }else if(!['accept','review','close'].includes(action)||args.length!==1&&!(action==='accept'&&args.length===2))
     throw Error('Use files accept|review|close <section id>.');
-  function lookup(){
+  function lookup(id){
     const row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,now());
     if(!row){
       if(closedSections(db,who,now(),undefined,id).length)throw Error('Request closed. See files closed '+id+'.');
@@ -1078,7 +1126,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     return item;
   }
   if(action==='close')return db.transaction(()=>{
-    const item=lookup(),at=now();
+    const item=lookup(id),at=now();
     if(!db.sql('DELETE FROM file_sections WHERE id=? AND expires>?').run(id,at).changes)
       throw Error('Request expired before closure.');
     if(!reason)return {id,closed:true};
@@ -1088,7 +1136,26 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
       (SELECT rowid FROM section_closures ORDER BY rowid DESC LIMIT 64)`).run(at-closureLifetime);
     return {id,closed:true,reason};
   });
-  const original=lookup();
+  const checks=await Promise.all(args.map(id=>prepareDecision(db,roots,who,action,id,lookup,read,now)));
+  if(checks.length===1&&checks[0].route==='direct')return checks[0];
+  if(checks.length===2){
+    const [a,b]=checks.map(c=>c.original);
+    if(!a?.pair||a.pair!==b?.pair||a.tag!==b.tag||a.requester!==b.requester||!sameSelection(a,b))
+      throw Error('Accept only the two matching proposals from one paired request. Inspect files pending.');
+    await Promise.all(checks.map(c=>c.current.confirm()));
+    return db.transaction(()=>({scope:'both',pair:a.pair,sections:checks.map(c=>c.apply())}));
+  }
+  const {apply,provider}=checks[0];
+  const result=db.transaction(apply);
+  if(action==='review'&&result.callerPreview){
+    const observed=provider.refresh?async()=>provider:read;
+    result.consumerReview=await callerPreview(db,roots,who,id,{read:observed,scan,now,review:result});
+  }
+  return result;
+}
+
+async function prepareDecision(db,roots,who,action,id,lookup,read,now){
+  const original=lookup(id);
   if(action==='review'&&original.state==='accepted'&&original.route==='split'){
     const at=now(),name=key(original.path);
     if(!contacts(db,original.side,name,who,at).length){
@@ -1115,8 +1182,8 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
       return observed;
     });
   const checkOthers=action==='accept'?await checkOtherSections(db,who,current,now,id):null;
-  const result=db.transaction(()=>{
-    const item=lookup();
+  function apply(){
+    const item=lookup(id);
     if(item.requester!==original.requester||item.selection!==original.selection||item.version!==original.version||
        item.revision!==original.revision)
       throw Error('Section identity changed during inspection.');
@@ -1161,12 +1228,8 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     }
     db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
     return display(item,who);
-  });
-  if(action==='review'&&result.callerPreview){
-    const observed=provider.refresh?async()=>provider:read;
-    result.consumerReview=await callerPreview(db,roots,who,id,{read:observed,scan,now,review:result});
   }
-  return result;
+  return {apply,original,current,provider};
 }
 
 // Bind only a proposer's opt-in split to its exact projected Git object.

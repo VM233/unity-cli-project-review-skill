@@ -59,6 +59,29 @@ if(!isMainThread&&workerData?.queueRestart){
     await restartWorker({entry:fileURLToPath(import.meta.url),entryArgs:['--project','fixture'],id:'test-id',
       nonce:'one-use',token:'fixture',payload:{pid:process.pid},bytes:Buffer.from('fixture body')});
   });
+  test('a burst of saves is coalesced before replacement without trusting timestamps for execution',async t=>{
+    const tracker=inputTracker();
+    tracker.record(import.meta.url,'old');
+    let time=10000,modified=time,checks=0;
+    const now=()=>time;
+    t.mock.method(fs,'lstatSync',()=>({isFile:()=>true,mtimeMs:modified,size:3}));
+    t.mock.method(fs,'readFileSync',()=>Buffer.from('new'));
+    await tracker.settle(()=>true,async ms=>{
+      time+=ms;
+      if(time>=10642)modified=10642;
+      if(time>=11294)modified=11294;
+    },now);
+    assert.equal(time,12294);
+    assert.equal(tracker.changed(),'worker-inputs.test.mjs');
+    await tracker.settle(()=>true,assert.fail,now);
+    const steady=time;
+    modified=time;
+    await tracker.settle(()=>true,async ms=>{modified=time+=ms;},now);
+    assert.equal(time-steady,3000);
+    await tracker.settle(()=>++checks<2,async ms=>{time+=ms;},now);
+    assert.equal(checks,2);
+  });
+
   test('worker inputs compare bytes, detect removed modules and ignore built-in and unrelated files',t=>{
     const tracker=inputTracker();
     tracker.record('node:fs',null);

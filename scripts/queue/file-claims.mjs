@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {promisify} from 'node:util';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {readManifest} from './verification-inputs.mjs';
 import {sourceDigest} from './source-patch.mjs';
@@ -48,7 +48,14 @@ function sectionOptions(conflicts,tag,metadata){
       preview:['files','lines',side,file,'<lines>'],
       request:['files','claim',side,'--tag',tag??'<task>','--lines','<lines>',file]});
   }
-  return byFile.size?{sectionOptions:[...byFile.values()]}:{};
+  const paired=[];
+  const seen=new Set();
+  for(const {path:file} of byFile.values()){
+    if(seen.has(file))paired.push({path:file,preview:['files','lines','both',file,'<lines>'],
+      request:['files','claim','both','--tag',tag??'<task>','--lines','<lines>',file]});
+    seen.add(file);
+  }
+  return byFile.size?{sectionOptions:[...byFile.values()],...(paired.length?{pairedOptions:paired}:{})}:{};
 }
 
 export function pathsFor(input){
@@ -346,23 +353,75 @@ export async function gitState(root,files,run=promisify(execFile),metadata=new S
   return result;
 }
 
+// A green status is only a suggestion. The owner must explicitly confirm
+// the exact clean set for a finished tag. Never include shared files, live
+// requests or just one half of a pair whose peer is still being edited.
+function releaseGroups(who,sides,active,clean){
+  const scope=sides.length===2?'both':sides[0];
+  const indexes=new Map(clean.map((c,i)=>[slot(c.side,c.path),i]));
+  const keep=new Set(),groups=new Map();
+  for(const row of active){
+    const {side,path,tag,shared,sections,shareHistory}=row;
+    if(!tag||shared||sections||shareHistory||!indexes.has(slot(side,path)))keep.add(tag+'\0'+key(path));
+    if(!tag)continue;
+    if(!groups.has(tag))groups.set(tag,[]);
+    groups.get(tag).push(row);
+  }
+  const result=[];
+  for(const [tag,rows] of groups){
+    const targets=rows.filter(row=>!keep.has(tag+'\0'+key(row.path)));
+    if(!targets.length)continue;
+    const entries=targets.map(row=>indexes.get(slot(row.side,row.path)));
+    const digest=createHash('sha256').update(JSON.stringify([who,scope,tag,rows,targets.map(t=>t.entry)])).digest('hex');
+    result.push({tag,entries,digest,command:['files','release-clean',scope,'--tag',tag,digest,'--verified']});
+  }
+  return result;
+}
+
+async function releaseClean(db,roots,who,sides,args,run){
+  const [option,tag,digest,confirmed]=args;
+  if(args.length!==4||option!=='--tag'||!tag||!/^[a-f0-9]{64}$/.test(digest)||confirmed!=='--verified')
+    throw Error('Review files retained first. Confirm delivery and use the exact releaseGroups command.');
+  if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+    throw Error('Release claims from the owning conversation.');
+  const changed=()=>{throw Error('Clean selection or registrations changed. Recheck files retained before release.');};
+  const review=await retainedClaims(db,roots,who,sides,run,tag);
+  const select=groups=>groups?.find(g=>g.tag===tag&&g.digest===digest);
+  if(!select(review.releaseGroups))changed();
+  return db.transaction(()=>{
+    const active=retainedRows(db,who,sides,tag);
+    const group=select(releaseGroups(who,sides,active,review.clean));
+    if(!group)changed();
+    const released=group.entries.map(i=>{
+      const {side,path}=review.clean[i];
+      if(db.sql('DELETE FROM file_claims WHERE owner=? AND side=? AND name=? AND tag=?')
+        .run(who,side,key(path),tag).changes!==1)changed();
+      return {side,path};
+    });
+    return {owner:who,action:'release-clean',tag,changed:released,conflicts:[]};
+  });
+}
+
+function retainedRows(db,who,sides,tag){
+  const at=Date.now();
+  return db.sql(`SELECT c.rowid AS entry,c.side,c.path,c.tag,c.seq,c.expires,
+      b.observed,json_extract(b.baseline,'$.metaOnly') AS metaOnly,
+      EXISTS(SELECT 1 FROM file_shares h WHERE h.owner=c.owner AND h.side=c.side AND h.name=c.name) AS shareHistory,
+      EXISTS(SELECT 1 FROM file_claims other WHERE other.side=c.side AND other.name=c.name
+        AND other.owner<>c.owner AND other.expires>?) AS shared,
+      (SELECT COUNT(*) FROM file_sections s WHERE s.side=c.side AND s.name=c.name AND s.expires>?) AS sections
+    FROM file_claims c LEFT JOIN claim_baselines b USING(side,name,owner)
+    WHERE c.owner=? AND c.expires>? ORDER BY c.side,c.name`).all(at,at,who,at)
+    .filter(row=>sides.includes(row.side)&&!directPath(row.path)&&(tag===undefined||row.tag===tag));
+}
+
 // A publication lock has already been returned when this runs. Only
 // compare the caller's live registrations, with no database snapshot or
 // Git reservation held across a status read. A clean path can still have
 // an outstanding collaboration or work which has not started.
-export async function retainedClaims(store,roots,who,sides,run){
+export async function retainedClaims(store,roots,who,sides,run,tagFilter){
   const claims=()=>{
-    const query=db=>{
-      const at=Date.now();
-      return db.sql(`SELECT c.rowid AS entry,c.side,c.path,c.tag,c.seq,c.expires,
-          b.observed,json_extract(b.baseline,'$.metaOnly') AS metaOnly,
-          EXISTS(SELECT 1 FROM file_claims other WHERE other.side=c.side AND other.name=c.name
-            AND other.owner<>c.owner AND other.expires>?) AS shared,
-          (SELECT COUNT(*) FROM file_sections s WHERE s.side=c.side AND s.name=c.name AND s.expires>?) AS sections
-        FROM file_claims c LEFT JOIN claim_baselines b USING(side,name,owner)
-        WHERE c.owner=? AND c.expires>? ORDER BY c.side,c.name`).all(at,at,who,at)
-        .filter(row=>sides.includes(row.side)&&!directPath(row.path));
-    };
+    const query=db=>retainedRows(db,who,sides,tagFilter);
     return store.snapshot?store.snapshot(query):query(store);
   };
   const before=claims(),measured=new Map();
@@ -407,7 +466,9 @@ export async function retainedClaims(store,roots,who,sides,run){
     };
     handoffs.push(...(store.snapshot?store.snapshot(candidates):candidates(store)));
   }
-  return {active:active.length,changed,unconfirmed,clean,...(handoffs.length?{handoffs}:{})};
+  const groups=releaseGroups(who,sides,active,clean);
+  return {active:active.length,changed,unconfirmed,clean,...(handoffs.length?{handoffs}:{}),
+    ...(groups.length?{releaseGroups:groups}:{})};
 }
 
 // A claim records contact information. Even the sole claimant cannot
@@ -521,6 +582,7 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
   if(independent)args.shift();
   const sides=scope==='both'&&Object.keys(roots).length===2?Object.keys(roots):
     scope&&Object.hasOwn(roots,scope)?[scope]:[];
+  if(sides.length&&action==='release-clean')return releaseClean(db,roots,who,sides,args,run);
   if(!sides.length||!['check','claim','share','release','written'].includes(action))
     throw Error('Use files [check|claim|share|release <scope> <path...|->] or files written <held id> <scope> <sources...|->.');
   let tag;
@@ -560,8 +622,15 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
     const [samples,snapshots]=await Promise.all([sampleChanges(roots,targets,run,observe),
       action==='share'?observe(roots,targets,repository):undefined]);
     const at=now(),shared=snapshots?{targets,snapshots}:undefined;
+    const newTask=tag&&action==='claim'&&!db.sql(
+      'SELECT 1 FROM file_claims WHERE owner=? AND tag=? AND expires>? LIMIT 1').get(who,tag,at);
     const result=register(db,who,action,sides,paths,tag,at,shared,samples,observed);
-    return {...result,...advisory,...(action==='claim'?sectionOptions(result.conflicts,tag,metadata):{}),
+    // Remind a returning owner once when registering a different task.
+    // A local count is enough. Never invoke Git for unrelated paths here.
+    const otherTasks=newTask&&result.changed.length&&db.sql(
+      'SELECT count(DISTINCT tag) AS n FROM file_claims WHERE owner=? AND expires>? AND tag<>?').get(who,at,tag).n;
+    return {...result,...advisory,...(otherTasks?{otherTasks,inspectRetained:['files','retained']}:{}),
+      ...(action==='claim'?sectionOptions(result.conflicts,tag,metadata):{}),
       ...observations(db,who,targets,samples,at)};
   }
   const [states,report]=await Promise.all([Promise.all(sides.map(side=>gitState(roots[side],paths,run,metadata))),notices()]);
