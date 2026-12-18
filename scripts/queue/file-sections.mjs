@@ -10,7 +10,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {pathsFor,repository,directEdit,directPath,sectionContacts as contacts,registrationKeys,sectionOwnersMatch,claimReleased} from './file-claims.mjs';
 import {initialGuid,lineChanges} from './verification-inputs.mjs';
 import {oid} from './publication-git.mjs';
-import {anchoredEdits,appliedSelection} from './section-anchors.mjs';
+import {anchoredEdits,appliedSelection,mixedContext} from './section-anchors.mjs';
 import {checkTaskTag} from './task-tag.mjs';
 import {sectionChecks} from './section-mapping.mjs';
 import {hasCallerCheck,scanCallers,selectedMethods} from './section-callers.mjs';
@@ -197,7 +197,39 @@ export async function inspectLines(roots,[side,file,selection,...extra],read=obs
   }
   if(anchored){
     if(!base||!commit)throw Error('Anchors require a tracked file and a known HEAD.');
-    const plan=anchoredEdits(head,working,selection,existing,priorMapping);
+    let plan;
+    try{plan=anchoredEdits(head,working,selection,existing,priorMapping);}
+    catch(error){
+      if(!error.anchorMismatch||priorMapping)throw error;
+      const mixed=mixedContext(selection,existing,working.length);
+      if(!mixed)throw error;
+      // Use the same immutable read and both real split checks. Pure
+      // groups cannot recurse here. Do not infer changes from an envelope.
+      const snapshot=async()=>({base,mode,original,bytes,meta,commit,binding});
+      const valid=[];
+      for(const part of mixed.groups){
+        let view;
+        try{view=await inspectLines(roots,[side,file,part,...extra],snapshot);}
+        catch{continue;}
+        if(view.route!=='split')continue;
+        valid.push(part);
+        if(view.changes){
+          const conflicts=[];
+          for(const {newStart,newCount,oldStart,oldCount} of view.changes){
+            if(newCount!==oldCount)continue;
+            for(const line of mixed.context){
+              const i=line-newStart;
+              if(i>=0&&i<newCount&&normalized(head[oldStart+i-1])!==normalized(working[line-1]))conflicts.push(line);
+            }
+          }
+          if(conflicts.length)error.message+=' Changes on neighboring working lines '+conflicts.sort((a,b)=>a-b).join(', ')+'.';
+        }
+      }
+      if(valid.length)error.message+=' The following groups passed separate previews on this snapshot. '+
+        valid.map(part=>part+(existing?' --existing':'')).join(' | ')+
+        '. Coordinate one group at a time and recheck positions after publication. No approval granted.';
+      throw error;
+    }
     const {mapping,lines,outside}=plan,version=sha(bytes);
     const expected=existing?blob(plan.bytes,base.length):undefined;
     if(existing&&expected===base)throw Error('No independent anchored change to publish.');
@@ -418,7 +450,11 @@ function sectionViews(db,who,now,rows,targets){
     if(directPath(name))return [];
     if(targets&&!targets.some(f=>f.side===side&&key(f.path??f.relative)===name))return [];
     const item=JSON.parse(body);
-    if(!sectionOwnersMatch(db,item,now))item.state='recheck-owners';
+    if(!sectionOwnersMatch(db,item,now)){
+      if(item.state==='reviewed'&&item.route==='split'&&item.owners.length===1&&
+         (item.requester===who||item.owners[0].owner===who))item.recheck=['files','recheck',item.id];
+      item.state='recheck-owners';
+    }
     return [{...display(item,who),...acknowledgementView(db,item,who)}];
   });
 }
@@ -562,15 +598,33 @@ function checkBase(item,current){
   if(item.meta!==current.meta)throw Error('Working metadata changed. Review and propose again.');
 }
 
-function renewedOwners(db,item,at,keys,reviewed=false){
-  // Only a fully reviewed split may refresh a display tag. The registration
-  // UUID survives an in-place tag edit, never a release and reclaim.
-  const allowTag=reviewed&&item.state==='reviewed'&&item.route==='split'&&item.binding&&item.expected&&
+// A patch updates the ticket number on a continuing file registration.
+// The number alone cannot identify its writer or prove the resulting bytes.
+function ownerPatch(db,item,claim,confirmed){
+  if(item.owners.length!==1||!db.hasPatchReceipts||!Number.isSafeInteger(claim.seq)||
+     claim.seq<1||!item.accepted.includes(claim.owner)||confirmed&&confirmed.seq!==claim.seq)return false;
+  const proof=db.sql(`SELECT r.guard,j.mask FROM patch_receipts r JOIN jobs j ON j.id=r.id
+    WHERE j.seq=? AND j.owner=? AND j.kind='patch' AND j.state='succeeded' AND j.code=0
+      AND j.started IS NOT NULL AND j.finished IS NOT NULL AND r.binding=?`)
+    .get(claim.seq,claim.owner,db.constructor.projectBinding);
+  if(!proof)return false;
+  const guard=JSON.parse(proof.guard);
+  if(guard?.mask!==proof.mask||!Array.isArray(guard.files)||guard.files.length>128)return false;
+  const matches=guard.files.filter(f=>f.side===item.side&&f.path===item.path);
+  return matches.length===1&&matches[0].meta===item.meta&&/^[0-9a-f]{64}$/.test(matches[0].hash)&&
+    (!confirmed||matches[0].hash===confirmed.version);
+}
+
+function renewedOwners(db,item,at,keys,reviewed=false,confirmed){
+  // A display tag or verified patch may move within one continuous
+  // registration. The UUID never survives release and reclaim.
+  const renewable=reviewed&&item.state==='reviewed'&&item.route==='split'&&item.binding&&item.expected&&
     item.approval?.lines&&keys?.length===item.owners.length&&keys.every(Boolean);
   const owners=contacts(db,item.side,key(item.path),item.requester,at);
   if(owners.length!==item.owners.length||!owners.every((c,i)=>{
     const prior=item.owners[i];
-    return c.owner===prior.owner&&(c.tag===prior.tag||allowTag)&&c.seq===prior.seq&&c.expires>=prior.expires;
+    return c.owner===prior.owner&&c.expires>=prior.expires&&(c.tag===prior.tag||renewable)&&
+      (c.seq===prior.seq||renewable&&ownerPatch(db,item,c,confirmed));
   })||stringify(registrationKeys(db,item,false))!==stringify(keys))
     throw Error('File registration changed. Obtain new approval.');
   return owners;
@@ -922,7 +976,11 @@ async function recheckOne(db,roots,who,id,read,now,detail){
     if(owner)requestInspection(db,item,who,saved,now(),'recheck',detail);
     throw error;
   }
-  if(owner){
+  // Either participant must prove an intervening patch against a second
+  // working-file and index read. Never accept a new ticket during that read.
+  const live=contacts(db,side,key(file),item.requester,now());
+  const seq=live.length===1&&live[0].seq!==item.owners[0].seq?live[0].seq:null;
+  if(owner||seq!==null){
     const fresh=await (snapshot.refresh?snapshot.refresh(true):read(roots[side],file));
     checkBase(item,fresh);
     if(sha(fresh.bytes)!==current.version)throw Error('Working file changed during recheck. Inspect the diff again.');
@@ -930,14 +988,15 @@ async function recheckOne(db,roots,who,id,read,now,detail){
   return db.transaction(()=>{
     const at=now(),row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
     if(row?.body!==saved.body)throw Error('The original request changed or expired during review.');
-    const owners=renewedOwners(db,item,at,approval.contacts,true);
+    const owners=renewedOwners(db,item,at,approval.contacts,true,{seq,version:current.version});
     const retagged=owners.some((c,i)=>c.tag!==item.owners[i].tag);
+    const patchSeq=owners.length===1&&owners[0].seq!==item.owners[0].seq?owners[0].seq:null;
     const previous=item.selection;
     Object.assign(item,current,{owners});
     db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
     db.sql('DELETE FROM section_rechecks WHERE section=?').run(id);
     return {id,side,path:file,previous,selection:item.selection,expected:item.expected,expires:item.expires,
-      ...(retagged?{retagged:true}:{}),
+      ...(retagged?{retagged:true}:{}),...(patchSeq?{patchSeq}:{}),
       ...(owner?{next:'files separate '+id}:{})};
   });
 }

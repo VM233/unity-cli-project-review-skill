@@ -713,6 +713,27 @@ test('one mixed request projects replacements, adjacent inserts, deletes and bot
   assert.doesNotMatch(db.sql('SELECT body FROM file_sections WHERE id=?').get(id).body,/new first|replacement 9/);
 });
 
+for(const both of [true,false])
+test('mixed anchor failure explains neighboring replacements and only valid standalone previews: '+both,async t=>{
+  const {source,db,read}=await fixture(t);
+  const current=textRows.slice();
+  for(const line of [4,7,11,12,18,19])current[line-1]='edit '+line;
+  if(both)current.splice(26,0,'inserted row');
+  Object.assign(source,{original:encode(textRows),base:blob(encode(textRows)),commit:'1'.repeat(40),bytes:encode(current)});
+  let reads=0;
+  await assert.rejects(inspectLines(roots,[side,file,'4,7,12,19,after:26+1','--existing'],async()=>{
+    reads++;return read();
+  }),error=>{
+    assert.match(error.message,/neighboring working lines.*11, 18/);
+    assert.match(error.message,/4,7,12,19 --existing/);
+    assert.equal(error.message.includes('after:26+1 --existing'),both);
+    assert.doesNotMatch(error.message,/inserted row|edit 11/);
+    return true;
+  });
+  assert.equal(reads,1);
+  assert.equal(db.sql('SELECT count(*) AS n FROM file_sections').get().n,0);
+});
+
 test('mixed preview, pending shift and review preserve every gap and refuse an ambiguous or foreign edit',async t=>{
   const {source,ask,read}=await fixture(t),base=encode(textRows);
   Object.assign(source,{original:base,base:blob(base),commit:'1'.repeat(40),binding:'a'.repeat(64),bytes:base});
@@ -2285,6 +2306,72 @@ async function reviewed(t){
   f.source.bytes=Buffer.from(edited.toString().replace('new color','new line\r\nnew color'));
   return {...f,id,expires,renew:async()=>{f.now+=1000;await f.files(existing,'claim');}};
 }
+
+function recordOwnerPatch(f,modify=()=>{}){
+  const {db,source}=f;
+  const patch=db.create({kind:'patch',mask:1,who:existing,token:'writer',version:'source'});
+  db.register(patch,'writer');
+  assert.ok(db.claim(patch,'writer'));
+  assert.ok(db.start(patch,'writer',null));
+  const hash=createHash('sha256').update(source.bytes).digest('hex');
+  const publication={mask:1,files:[{side,path:file,hash,meta:source.meta}]};
+  modify(publication.files[0],publication);
+  db.complete(patch,'succeeded',{code:0,publication,published:[{side,relative:file,published:hash}]});
+  return db.read(patch);
+}
+
+for(const actor of [existing,mover])for(const plain of [false,true])for(const late of [true,false])
+test('reviewed split survives a verified disjoint patch by the same owner '+[actor,plain,late],async t=>{
+  const f=await sharedReview(t,{plain,late}),before=f.readSection();
+  f.combined.unshift('unrelated earlier patch');
+  f.source.bytes=encode(f.combined);
+  const patch=recordOwnerPatch(f);
+  const stale=f.list(actor)[0];
+  assert.equal(stale.state,'recheck-owners');
+  assert.deepEqual(stale.recheck,['files','recheck',f.id]);
+  await assert.rejects(f.ask(actor,'separate',f.id),/registration/);
+  const {checked,conflicts}=await f.ask(actor,'recheck',f.id);
+  assert.deepEqual(conflicts,[]);
+  assert.equal(checked[0].patchSeq,patch.seq);
+  assert.equal(checked[0].selection,plain?'10':'10,after:10+1');
+  const after=f.readSection();
+  assert.deepEqual(after.approval,before.approval);
+  assert.equal(after.owners[0].seq,patch.seq);
+  assert.equal(after.expires,before.expires);
+  assert.equal(after.expected,before.expected);
+  assert.equal(f.list(mover)[0].state,'reviewed');
+  assert.equal((await f.ask(actor,'recheck',f.id)).checked[0].patchSeq,undefined);
+  assert.ok(await f.ask(actor,'separate',f.id));
+});
+
+for(const scenario of ['missing','failed','wrong writer','other repository','wrong path','wrong side','wrong mask','different hash',
+  'metadata','duplicate','overlap','anchor','other work','owner replaced','concurrent patch','not reviewed'])
+test('ticket number does not authorize a split recheck: '+scenario,async t=>{
+  const f=await sharedReview(t,{acceptOnly:scenario==='not reviewed'}),{db,id,source,combined}=f;
+  const before=f.readSection();
+  combined.unshift('early line');
+  if(scenario==='overlap')combined[9]='changed inside';
+  if(scenario==='anchor')combined[11]='changed immediately after the insertion';
+  source.bytes=encode(combined);
+  const patch=recordOwnerPatch(f,(entry,guard)=>{
+    if(scenario==='wrong path')entry.path='Assets/Other.shader';
+    if(scenario==='wrong side')entry.side='other';
+    if(scenario==='wrong mask')guard.mask=3;
+    if(scenario==='different hash')entry.hash='f'.repeat(64);
+    if(scenario==='metadata')entry.meta=null;
+    if(scenario==='duplicate')guard.files.push(entry);
+  });
+  if(scenario==='missing')db.sql('DELETE FROM patch_receipts').run();
+  if(scenario==='failed')db.sql("UPDATE jobs SET state='failed' WHERE id=?").run(patch.id);
+  if(scenario==='wrong writer')db.sql("UPDATE jobs SET owner='other' WHERE id=?").run(patch.id);
+  if(scenario==='other repository')db.sql("UPDATE patch_receipts SET binding='other'").run();
+  if(scenario==='other work')source.bytes=encode([...combined,'another unrecorded change']);
+  if(scenario==='owner replaced')db.sql("UPDATE section_registrations SET identity='different'").run();
+  if(scenario==='concurrent patch')source.refresh=async()=>{recordOwnerPatch(f);return source;};
+  const result=await f.ask(mover,'recheck',id);
+  assert.equal(result.conflicts.length,1,JSON.stringify(result));
+  assert.deepEqual(f.readSection(),before);
+});
 
 for(const actor of [existing,mover])test('reviewed split survives a task label change by the same continuous registrant: '+actor,async t=>{
   const f=await sharedReview(t),{db,id,ask,list}=f;

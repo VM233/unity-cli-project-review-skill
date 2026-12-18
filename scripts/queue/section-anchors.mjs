@@ -58,6 +58,21 @@ export function appliedSelection(mapping){
   }).join(',');
 }
 
+// These are working coordinates, only for explaining a failed initial
+// mixed preview. Never use the alternatives as an approval or a mapping.
+export function mixedContext(selection,existing,count){
+  const edits=parse(selection),rows=edits.filter(replacement),gaps=edits.filter(e=>!replacement(e));
+  if(!rows.length||!gaps.length)return;
+  const context=new Set();
+  for(const {after,span} of intervals(edits,existing)){
+    for(let n=0;n<radius;n++){
+      if(after>n)context.add(after-n);
+      if(after+span+n<count)context.add(after+span+n+1);
+    }
+  }
+  return {context,groups:[rows,gaps].map(part=>part.map(coordinate).join(','))};
+}
+
 // Locate each flank independently. A pair alone could misidentify a run
 // of identical lines as an already-applied deletion in a clean file.
 function flank(source,start,length,target,boundary){
@@ -68,7 +83,7 @@ function flank(source,start,length,target,boundary){
     if(found!==undefined)throw Error('Ambiguous anchor context. Review the repeated blocks.');
     found=i;
   }
-  if(found===undefined)throw Error('Anchor context changed or is not present on both sides.');
+  if(found===undefined)throw Object.assign(Error('Anchor context changed or is not present on both sides.'),{anchorMismatch:true});
   return found;
 }
 
