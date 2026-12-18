@@ -483,6 +483,116 @@ test('a shared path requires explicit hunk review, and an ordinary publication c
   assert.equal((await mine('verify',id,checked.review,'--reviewed-shared')).verified,true);
 });
 
+const ledger='Docs/Status.md',evidence='Docs/Evidence.json';
+const notesPatch='@@ -2,0 +3,2 @@\n+**[写入](Design.md)和[资源](Plan.md)** 私有细节\n+\n'+
+  '@@ -97,0 +100,3 @@\n+**画面** 次要内容\n+\n+私有细节\n';
+const dataPatch='@@ -2,0 +3 @@\n+  "writes": "private value",\n'+
+  '@@ -17057,0 +17059 @@\n+        "split": {"observed":23},\n';
+function docCheck(f,read){
+  return (...args)=>publicationCommand(f.db,roots,'one',args,f.read,undefined,undefined,undefined,read);
+}
+
+test('unclaimed documents remain directly editable but unrelated staged sections require a publisher review',async t=>{
+  const f=fixture(t),{db,a,mine,commit}=f;
+  const {id}=await mine('begin','first');
+  const calls=[];
+  const run=docCheck(f,async(cwd,args)=>{
+    calls.push([cwd,args]);
+    return args.at(-2)===sha(4)?notesPatch:dataPatch;
+  });
+  a.staged=[change(ledger),change(evidence,sha(5),sha(6))];
+  const first=await run('check',id,'--reviewed-shared');
+  assert.equal(first.review,undefined);
+  assert.equal(first.conflicts[0].reason,'review-document-hunks');
+  const {digest,files,partial}=first.documentReview;
+  assert.ok(!partial);
+  assert.deepEqual(files.map(x=>x.count),[2,2]);
+  assert.deepEqual(files[0].hunks.map(h=>h.after),[[3,2],[100,3]]);
+  assert.deepEqual(files[1].hunks.map(h=>h.before),[[2,0],[17057,0]]);
+  assert.deepEqual(files.flatMap(x=>x.hunks.map(h=>h.addedLabel)),['写入','画面','writes','split']);
+  assert.doesNotMatch(JSON.stringify(first),/私有细节|次要内容|private value/);
+  for(const [cwd,args] of calls){
+    assert.equal(cwd,roots.first);
+    assert.ok(args.includes('--no-ext-diff')&&args.includes('--no-textconv')&&args.includes('--unified=0'));
+  }
+  assert.deepEqual(calls.map(c=>c[1].slice(-3)),[[sha(3),sha(4),'--'],[sha(5),sha(6),'--']]);
+  assert.equal(db.sql('SELECT count(*) n FROM file_claims').get().n,0);
+  assert.equal(db.sql('SELECT count(*) n FROM jobs').get().n,0);
+  const check=await run('check',id,'--doc-review',digest);
+  assert.ok(check.review);
+  const size=calls.length;
+  commit(a);
+  assert.ok((await run('verify',id,check.review)).verified);
+  assert.ok((await run('verify',id,check.review,'--doc-review',digest)).verified);
+  assert.equal(calls.length,size);
+  a.committed[1].to=sha(500);
+  const changed=await run('verify',id,check.review,'--doc-review',digest);
+  assert.equal(changed.verified,undefined);
+  assert.deepEqual(changed.conflicts.map(c=>c.reason),['document-review-changed','review-mismatch']);
+});
+
+test('removing unrelated document hunks needs no extra flag and an old approval cannot authorize a changed index',async t=>{
+  const f=fixture(t),{a,mine}=f;
+  const {id}=await mine('begin','first');
+  const run=docCheck(f,async(_,argv)=>argv.at(-2)===sha(4)?notesPatch:
+    '@@ -79 +79 @@\n-# Before\n+# After\n');
+  a.staged=[change(ledger)];
+  const {digest}=(await run('check',id)).documentReview;
+  a.staged=[change(ledger,sha(3),sha(9))];
+  const stale=await run('check',id,'--doc-review',digest);
+  assert.equal(stale.review,undefined);
+  assert.equal(stale.conflicts[0].reason,'document-review-changed');
+  const {documentReview,review}=await run('check',id);
+  assert.ok(review);
+  assert.deepEqual(documentReview.files[0].hunks,[{before:[79,1],after:[79,1],addedLabel:'After',removedLabel:'Before'}]);
+  a.staged=[change(consumer),change('Assets/Docs/Note.md'),change('Tools/Config.json')];
+  assert.equal((await run('check',id,'--doc-review',digest)).review,undefined);
+  assert.equal((await run('check',id)).documentReview,undefined);
+  await assert.rejects(run('check',id,'--doc-review','yes'),/documentReview.digest/);
+});
+
+test('no document digest replaces independent consumer, file-owner or index checks',async t=>{
+  const f=fixture(t),{db,b,stage,begin}=f;
+  const {id}=await begin();
+  stage();
+  b.staged.push(change(ledger));
+  await fileCommand(db,roots,'two',['claim','second',consumer]);
+  const run=docCheck(f,async()=>notesPatch);
+  const {digest}=(await run('check',id,...plan)).documentReview;
+  const scoped=(...args)=>run('check',id,...args,'--doc-review',digest);
+  assert.ok((await scoped(...plan)).conflicts.some(c=>c.reason==='review-shared-hunks'));
+  assert.ok((await scoped(...plan,'--reviewed-shared')).review);
+  b.staged.shift();
+  assert.ok((await scoped(...plan,'--reviewed-shared')).conflicts.some(c=>c.reason==='parent-gitlink-mismatch'));
+});
+
+test('unavailable, truncated and excessive document diffs are explicit and bound to the entire change list',async t=>{
+  const f=fixture(t),{a,mine}=f;
+  const {id}=await mine('begin','first');
+  a.staged=Array.from({length:13},(_,i)=>change('Docs/Log'+i+'.md',sha(2),sha(4+i)));
+  let reads=0;
+  const run=docCheck(f,async()=>{
+    const i=reads++%12;
+    if(i===0)throw Error('private');
+    if(i===1)return '@@ -1 +1,2 @@\n-one\n+two\n';
+    return i===2?'@@ -1 +1 @@\n-one\n+two\n'.repeat(25):'Binary files differ';
+  });
+  const blocked=await run('check',id);
+  const {total,files,partial,digest}=blocked.documentReview;
+  assert.ok(!blocked.review&&partial);
+  assert.equal(total,13);
+  assert.equal(files.length,12);
+  assert.equal(reads,12);
+  assert.ok(files[0].unavailable&&files[1].unavailable&&files[3].unavailable);
+  assert.equal(files[2].hunks.length,24);
+  assert.equal(files[2].count,25);
+  assert.ok(files[2].truncated);
+  assert.doesNotMatch(JSON.stringify(blocked),/private/);
+  assert.ok((await run('check',id,'--doc-review',digest)).review);
+  a.staged[12].to=sha(96);
+  assert.equal((await run('check',id,'--doc-review',digest)).review,undefined);
+});
+
 test('scopes, module paths and consumer declarations are explicit and exact',async t=>{
   const {mine,begin}=fixture(t);
   for(const args of [['first','--module','Assets/Common'],['both','--module','../../x'],['bad'],['both','--module','C:/x']])

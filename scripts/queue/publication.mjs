@@ -4,7 +4,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {patchConflicts,sharedNotices,hasReviewFiles,retainedClaims} from './file-claims.mjs';
 import {recordSecondCommit} from './section-patch.mjs';
 import {publicationSections,publicationBindings,sectionList,separateSection} from './file-sections.mjs';
-import {oid,readPublication} from './publication-git.mjs';
+import {oid,readPublication,publicationDocuments} from './publication-git.mjs';
 
 const fingerprint=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const links=row=>row.mode==='160000'||row.fromMode==='160000';
@@ -95,7 +95,7 @@ function intent({sides,submodule},argv){
   return {pin:value,consumers,noConsumer,...flags};
 }
 
-function assess(db,who,lock,repos,plan,expected,bindings,separate){
+function assess(db,who,lock,repos,plan,expected,bindings,separate,documents,doc){
   const conflicts=[],changes=[],files=[];
   for(const row of repos){
     const {side,nested,head,staged,ref,key,pin}=row;
@@ -141,6 +141,14 @@ function assess(db,who,lock,repos,plan,expected,bindings,separate){
     }
   }
   if(!changes.length)conflicts.push({reason:'no-changes'});
+  const mismatch=doc!==undefined&&doc!==documents?.digest;
+  if(mismatch||!doc&&(documents?.multiple||documents?.partial)){
+    conflicts.push({reason:mismatch?'document-review-changed':'review-document-hunks',
+      advice:expected?'Use the original review and verify the committed document objects.':
+        'Review git diff --cached --unified=0 for the documents. Keep only your changes in the index. '+
+        (documents?'If every hunk is intentional, repeat check with --doc-review <documentReview.digest> last.':
+          'No modified documents remain. Remove the stale --doc-review after inspection.')});
+  }
   const otherOwners=patchConflicts(db,who,files);
   const sections=publicationSections(db,who,files,conflicts,bindings,separate);
   if(!plan.shared&&(otherOwners.length||sections.some(s=>s.route==='split')))
@@ -197,7 +205,7 @@ async function suggestSeparate(db,roots,who,lock,args,expected,bindings,result,r
 
 const list=db=>db.sql('SELECT id,owner,started,mask,scope,submodule,base IS NOT NULL AS prepared FROM git_publications ORDER BY started').all();
 
-export async function publicationCommand(db,roots,who,[action='status',...args],read=readPublication,observe,readSection,runGit){
+export async function publicationCommand(db,roots,who,[action='status',...args],read=readPublication,observe,readSection,runGit,readDocDiff){
   if(action==='status'&&!args.length)return {owner:who,active:list(db),...publicationOrder(db,who)};
   if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
     throw Error('Coordinate Git publication outside Editor jobs.');
@@ -281,22 +289,29 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
   if(!lock.base)throw Error('Publication inspection is still pending.');
   const expected=action==='verify'?args.shift():undefined;
   if(action==='verify'&&!/^[a-f0-9]{64}$/.test(expected??''))throw Error('Verify against the original review digest.');
+  // A publisher reviews disjoint document edits at check time only. The
+  // existing verify digest already covers all paths, modes and both blobs.
+  const doc=args.at(-2)==='--doc-review'?args.splice(-2)[1]:undefined;
+  if(doc!==undefined&&!/^[a-f0-9]{64}$/.test(doc))throw Error('Use --doc-review <documentReview.digest> last.');
   const plan=intent(lock,args);
   // During adoption, nested checkouts are read-only inputs. Their exact
   // target is verified independently of how many upstream commits arrived.
   const [repos,report]=await Promise.all([read(roots,{...lock,adopt:plan.pin,checkObjects:true},!!expected),
     sharedNotices(db,roots,who,{sides:lock.sides,observe})]);
+  const documents=!expected||doc?await publicationDocuments(roots,id,repos,!!expected,readDocDiff):undefined;
   const bindings=await publicationBindings(db,who,roots,lock,repos,!!expected);
   const separate=plan.separate&&[];
   for(const section of plan.separate??[])
     separate.push(await separateSection(db,roots,who,section,lock,readSection));
   if(!db.sql('SELECT 1 FROM git_publications WHERE id=? AND owner=?').get(id,who))throw Error('Lost Git reservation.');
-  const result=assess(db,who,lock,repos,plan,expected,bindings,separate);
+  const result=assess(db,who,lock,repos,plan,expected,bindings,separate,documents,doc);
   if(result.conflicts.length&&result.sections){
     try{await suggestSeparate(db,roots,who,lock,args,expected,bindings,result,read,readSection);}
     catch{/* Missing proof must leave the original refusal intact. */}
     if(!db.sql('SELECT 1 FROM git_publications WHERE id=? AND owner=?').get(id,who))throw Error('Lost Git reservation.');
   }
+  if(documents&&!expected)result.documentReview=documents;
+  if(result.retry&&doc)result.retry.push('--doc-review',doc);
   recordSecondCommit(db,lock,result);
   return {...result,...report,...publicationOrder(db,who,lock)};
 }

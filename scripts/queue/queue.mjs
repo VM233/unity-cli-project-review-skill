@@ -2363,6 +2363,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'files retained [scope] (review releaseGroups) | files release-clean <scope> --tag <task> <digest> --verified (only your confirmed clean set)\n'+
         'publish status | scan|begin [scope] [--module <path>] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
         '  check/verify options: [--core <role> | --pin <commit> [--consumer <role> <path> | --no-consumer <role>]...] [--separate <section id>]... [--reviewed-shared]\n'+
+        '  For multiple staged edits to one document, inspect documentReview. Append --doc-review <digest> to check only after reviewing all hunks.\n'+
         '  Declare changed consumers that remain after the commit. Omit deleted paths and use the new path for a rename.\n'+
         'reviews | reviews watch <id>|--mine [seconds] (read-only, --mine watches all your tickets and incoming file requests) | reviews ack <id> (owner response, no release)\n'+
         'memory status | enable | disable (local group only, idle Windows worker working sets)\n'+
@@ -2721,6 +2722,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       if(action==='publish'){
         const result=await publicationCommand(db,roots,owner,id?[id,...args]:[]);
+        const docs=result.conflicts?.find(c=>c.reason==='review-document-hunks'||c.reason==='document-review-changed');
+        if(docs)console.error(docs.reason,docs.advice);
         if(result.retry?.[0]==='publish'){
           for(const c of result.conflicts)if(c.publish)
             console.error(c.firstCommitted?'Owner-only change already committed at the reserved base.':'Owner-only first change matches.',

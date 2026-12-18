@@ -11,9 +11,9 @@ export const oid=value=>typeof value==='string'&&/^[a-f0-9]{40}(?:[a-f0-9]{24})?
 const execute=promisify(execFile);
 const raw=['--raw','-z','--no-abbrev','--no-renames','--no-ext-diff','--ignore-submodules=none'];
 const git=(cwd,...args)=>readGit(cwd,args);
-async function readGit(cwd,args,input){
+async function readGit(cwd,args,input,timeout=10000){
   const operation=execute('git',['--no-optional-locks','--literal-pathspecs','--no-replace-objects',
-    '-c','core.fsmonitor=false',...args],{cwd,windowsHide:true,timeout:10000,maxBuffer:1024*1024,
+    '-c','core.fsmonitor=false',...args],{cwd,windowsHide:true,timeout,maxBuffer:1024*1024,
     encoding:'buffer',env:{...process.env,GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'}});
   if(input&&operation.child.stdin){
     const sent=finished(operation.child.stdin);
@@ -55,6 +55,76 @@ export async function checkPublicationBlobs(cwd,changes,read=readGit){
   for(const [id,file] of blobs)if(records[i++]!==id+' blob')
     throw Error('Missing or invalid blob '+id+' for '+file+' in '+cwd+
       '. Write and verify the blob in that repository before updating its index. Recheck the staged diff.');
+}
+
+// Inspect the actual object pair, not the shared working file. A different
+// conversation may edit that file throughout the publication. Labels are
+// only navigation aids; never echo prose, JSON values or raw Git failures.
+function documentHunks(text,json){
+  const hunks=[];
+  let h,removed=0,added=0;
+  function finish(){
+    if(h&&(removed!==h.before[1]||added!==h.after[1]))throw Error('Incomplete document hunk.');
+  }
+  for(const line of text.split('\n')){
+    const header=/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if(header){
+      finish();
+      h={before:[+header[1],+(header[2]??1)],after:[+header[3],+(header[4]??1)]};
+      hunks.push(h);
+      removed=added=0;
+      continue;
+    }
+    if(!h||line[0]!=='+'&&line[0]!=='-')continue;
+    const next=line[0]==='+',field=next?'addedLabel':'removedLabel';
+    if(next)added++;else removed++;
+    if(h[field])continue;
+    const sample=line.slice(1,257).trim();
+    const title=json?/^"([^"\\]{1,80})"\s*:/.exec(sample)?.[1]:
+      /^(?:\*\*)?\[([^\]]{1,80})\]\(/.exec(sample)?.[1]??
+      /^(?:#{1,6}\s+|\*\*)(.{1,80}?)(?:\*\*|$)/.exec(sample)?.[1];
+    if(title)h[field]=title.replace(/[\p{Cc}\p{Cf}]/gu,'');
+  }
+  finish();
+  if(!hunks.length)throw Error('Document diff unavailable.');
+  return {count:hunks.length,hunks:hunks.slice(0,24),...(hunks.length>24?{truncated:true}:{})};
+}
+
+// Only existing, directly editable documents. Untracked additions and
+// removals remain visible in the normal whole-file publication inventory.
+export async function publicationDocuments(roots,id,repos,committed,read=readGit){
+  const docs=[];
+  for(const {side,nested,staged,committed:done} of repos){
+    if(nested)continue;
+    for(const e of committed?done??[]:staged){
+      if(e.kind!=='M'||e.from===e.to||!/^100(?:644|755)$/.test(e.mode)||
+          !/^(?:(?:Docs\/.+|[^/]+)\.(?:mdx?|markdown|rst|txt)|Docs\/.+\.json)$/i.test(e.path))continue;
+      docs.push({side,path:e.path,from:e.from,to:e.to,fromMode:e.fromMode,mode:e.mode});
+    }
+  }
+  if(!docs.length)return;
+  const digest=createHash('sha256').update(JSON.stringify({id,docs})).digest('hex');
+  if(committed)return {digest};
+  const files=[],until=performance.now()+3000;
+  let multiple=false,partial=docs.length>12;
+  for(const {side,path:file,from,to} of docs.slice(0,12)){
+    const entry={side,path:file};
+    files.push(entry);
+    try{
+      const timeout=Math.floor(until-performance.now());
+      if(timeout<1||!oid(from)||!oid(to))throw Error('Incomplete document review.');
+      const patch=await read(roots[side],['diff','--no-color','--no-textconv','--no-ext-diff','--unified=0',
+        '--inter-hunk-context=0','--no-indent-heuristic','--diff-algorithm=myers',
+        '--output-indicator-new=+','--output-indicator-old=-',from,to,'--'],undefined,timeout);
+      Object.assign(entry,documentHunks(patch,/\.json$/i.test(file)));
+      multiple||=entry.count>1;
+      partial||=!!entry.truncated;
+    }catch{
+      entry.unavailable=true;
+      partial=true;
+    }
+  }
+  return {digest,total:docs.length,files,multiple,partial};
 }
 
 async function identity(cwd){
