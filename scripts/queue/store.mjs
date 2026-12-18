@@ -856,6 +856,28 @@ export function createStore(directory,allMask,roots={},presentJobs){
       const {seq,state,confirmed,pid,scene,version,assemblies}=selected;
       return {id:selected.id,seq,state,confirmed:!!confirmed,...(details&&confirmed?{pid,scene,version,assemblies}:{})};
     }
+    // A test can yield both Editors for an offline build. Only the current
+    // restored listener started during that yield may be proposed. Do not
+    // reinterpret latest, walk past a writer, or change an existing pin.
+    preparedListener(id,link){
+      const host=link?.listener,guard=link?.guard,roles=Object.keys(roots);
+      if(!host?.allowHost||host.choice||!['original','latest'].includes(host.request?.value)||
+         link.mask!==3||!roles.includes(host.side)||host.build!==(3&~(1<<roles.indexOf(host.side)))||
+         link.allowed!==host.build||guard?.mask!==host.build||!protectsPair(guard)||listenerWriter(link)||
+         !roles.every(side=>guard.versions[side]===link.versions?.[side]))return;
+      const target=this.#listenerRecord(link,true,`SELECT m.id AS migration,m.seq,plan.binding
+        FROM jobs j JOIN test_preparations p ON p.id=j.id
+        JOIN listener_origins o ON o.side=? JOIN jobs m ON m.id=o.id
+        JOIN listener_plans plan ON plan.id=m.id AND plan.side=o.side AND plan.scene=o.scene
+        JOIN listener_plans original ON original.id=? AND original.binding=plan.binding
+          AND original.side=plan.side AND original.scene=plan.scene
+        JOIN listener_handoffs h ON h.id=m.id AND h.editor_pid=o.editor_pid AND h.scene=o.scene
+        WHERE j.id=? AND j.mask=3 AND j.started IS NULL AND j.finished IS NULL
+          AND p.phase='returned' AND m.seq>j.seq AND m.started BETWEEN p.began AND p.ended`,[host.side,link.id,id]);
+      if(!target?.confirmed||!target.version||!target.assemblies)return;
+      const listener={side:host.side,fromSeq:link.seq,requested:host.request.value,...target};
+      return {listener,files:[],digest:digest(JSON.stringify([Queue.projectBinding,id,link.id,guard,listener]))};
+    }
     // Record only a verified final compile. Never hold a transaction while
     // hashing DLLs, and never make restoring Play depend on the optional proof.
     captureListener(parent,read){
@@ -871,7 +893,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         JOIN verification_listeners l USING(id) JOIN verification_policies p USING(id) JOIN jobs j USING(id)
         JOIN jobs m ON m.id=? LEFT JOIN listener_choices c ON c.id=j.id
         LEFT JOIN verification_listener_requests r ON r.id=j.id
-        WHERE m.seq<j.seq AND j.finished IS NULL AND v.mask=3
+        WHERE j.finished IS NULL AND v.mask=3 AND (m.seq<j.seq OR
+          (m.seq>j.seq AND c.id IS NULL AND r.requested IN ('original','latest') AND
+            EXISTS(SELECT 1 FROM test_preparations t WHERE t.id=j.id AND m.started>=t.began
+              AND (t.ended IS NULL OR m.started<=t.ended))))
         AND p.allowed=l.build AND l.build IN (1,2) AND l.allow_host=1 AND l.side=?
         AND ((v.seq<m.seq AND (c.id IS NULL OR c.migration=m.id))
           OR (r.requested='latest' AND c.binding=? AND c.seq>m.seq AND
@@ -1973,11 +1998,15 @@ export function createStore(directory,allMask,roots={},presentJobs){
           WHERE v.id=? AND v.versions IS NOT NULL AND p.guard=? AND p.allowed=? AND p.adopted IS NULL`)
           .get(id,JSON.stringify(guard),guard.mask);
         if(!ready||!this.#currentSections(id,guard,proposal.files))return false;
+        const listener=proposal.listener;
+        if(listener&&this.preparedListener(id,this.verification(id,true))?.digest!==proposal.digest)return false;
+        const details=listener?{listener}:proposal.files;
         this.sql('INSERT INTO verification_input_reviews VALUES(?,?,?,?,?,?,NULL)')
-          .run(id,Queue.projectBinding,proposal.digest,JSON.stringify(proposal.files),now,deadline);
+          .run(id,Queue.projectBinding,proposal.digest,JSON.stringify(details),now,deadline);
         this.unseal(id);
         this.sql("UPDATE jobs SET state='waiting',requested='input-review',reason=? WHERE id=?")
-          .run(proposal.files[0].guid?'New C# metadata. Check the initial GUID and source in inputReview before dispatch.':
+          .run(listener?'Listener changed during preparation. Owner review of migration #'+listener.seq+' required in inputReview.':
+            proposal.files[0].guid?'New C# metadata. Check the initial GUID and source in inputReview before dispatch.':
             'Protected C# inputs changed. Waiting for the owner to inspect inputReview before dispatch.',id);
         return deadline;
       });
@@ -1988,7 +2017,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
         FROM verification_input_reviews r JOIN jobs j USING(id)
         WHERE j.id=? AND j.owner=? AND r.binding=?`).get(id,owner,Queue.projectBinding);
       if(!review)return;
-      review.files=JSON.parse(review.files);
+      const details=JSON.parse(review.files);
+      review.files=Array.isArray(details)?details:[];
+      if(details.listener)review.listener=details.listener;
       const row=this.mine(id);
       if(!review.confirmed&&Date.now()<review.deadline&&row.requested==='input-review'&&row.state==='waiting'&&
          row.started===null&&row.child===null&&alive(row.pid))
@@ -2000,10 +2031,19 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // guard and the worker. The worker repeats normal admission afterwards.
       this.transaction(()=>{
         const row=this.mine(id),review=this.inputReview(id);
-        if(!review?.confirm||review.digest!==proposal.digest||row.pid!==pid||this.window(id)||
-           !this.#currentSections(id,guard,proposal.files)||
-           !this.sql('UPDATE verification_policies SET guard=? WHERE id=? AND guard=? AND allowed=? AND adopted IS NULL')
-             .run(JSON.stringify(proposal.next),id,JSON.stringify(guard),guard.mask).changes)
+        if(!review?.confirm||review.digest!==proposal.digest||row.pid!==pid||this.window(id))
+          throw Error('Input review changed or expired. Inspect status again.');
+        if(review.listener){
+          const link=this.verification(id,true),fresh=this.preparedListener(id,link);
+          if(!fresh||fresh.digest!==review.digest||link.adopted!=null||
+             JSON.stringify(link.guard)!==JSON.stringify(guard))
+            throw Error('Listener restoration changed. No consent recorded. Inspect status again.');
+          const {id:migration,seq}=fresh.listener;
+          this.sql('INSERT INTO listener_choices VALUES(?,?,?,?)').run(id,migration,seq,Queue.projectBinding);
+          this.#listenerRequest(id,seq,'preparation-review');
+        }else if(proposal.listener||!this.#currentSections(id,guard,proposal.files)||
+            !this.sql('UPDATE verification_policies SET guard=? WHERE id=? AND guard=? AND allowed=? AND adopted IS NULL')
+              .run(JSON.stringify(proposal.next),id,JSON.stringify(guard),guard.mask).changes)
           throw Error('Input review changed or expired. Inspect status again.');
         this.sql('UPDATE verification_input_reviews SET confirmed=? WHERE id=?').run(Date.now(),id);
         this.sql("UPDATE jobs SET state='queued',requested=NULL,reason='' WHERE id=?").run(id);

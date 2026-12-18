@@ -74,8 +74,8 @@ function fixture(t,paired=false,options={},files){
   return {api,db,root,runtime,create,projects};
 }
 
-function listenerFixture(t,inspectHost=async()=>true,files,exclusive=false,actions){
-  const f=fixture(t,true,{inspectHost,actions},files);
+function listenerFixture(t,inspectHost=async()=>true,files,exclusive=false,actions,prepareTest){
+  const f=fixture(t,true,{inspectHost,actions,prepareTest},files);
   const {api,db,runtime,create}=f;
   const scene='Assets/Listening.unity';
   const spec=api.services.describe(exclusive?'edit':'migration',['both','--idle-listener','right',scene]);
@@ -854,6 +854,144 @@ async function sharedInputFixture(t,{db,api,files,projects,writer,mode,stamp}){
     }
   }};
 }
+
+for(const mode of ['latest','original','auto','exclusive','two writers','decline','lost proof','peer unverified',
+  'entry drift','source drift','assembly drift','another listener','meta','late meta','expired','unrelated turn','single guard',
+  'proof replaced','lost consent','different project','same input','rollback','lost receipt'])
+test('listener replacement during offline preparation needs the original owner and one current proof: '+mode,async t=>{
+  const files=new Map(),original=stamp(),current=stamp('a','c'),assembly='c'.repeat(64);
+  let dirty=true,child,writer,seq,left=original,rightVersion=original,confirmations=0,starts=0,builds=0;
+  const hook={
+    check:()=>dirty?{ready:false,issues:[{side:'left',product:'Renderer',reason:'inputs-changed'}]}:true,
+    async prepare(){
+      assert.equal(db.window(child),undefined);
+      assert.equal(db.read(child).requested,'preparing');
+      for(let i=0;i<(mode==='two writers'?2:1);i++){
+        const paired=mode==='exclusive'?api.services.describe('edit',['both','--idle-listener','right',right.scene]):spec;
+        writer=db.create({...paired,token,version:null,who:'other'});
+        seq=db.read(writer).seq;
+        assert.ok(seq>db.read(child).seq);
+        db.sql('UPDATE jobs SET owner=? WHERE id=?').run(api.owner,writer);
+        await api.work(db,writer,token,paired,{...runtime,
+          pause:async()=>{
+            const row=db.read(writer);
+            if(row.state==='ready')db.take(writer);
+            else if(row.state==='held'){
+              left=rightVersion=mode==='same input'?original:mode==='two writers'&&!i?stamp('a','e'):current;
+              db.requestMigration(writer,'final');
+            }else assert.fail(row.reason);
+          },
+          listenerClient:()=>({
+            async automation(name,{action}){return {polling:{command:'read',arguments:{action}}};},
+            async poll({arguments:{action}}){
+              right.playing=right.idleHost=action==='play';
+              return {status:'succeeded'};
+            },
+            close(){}
+          })
+        });
+        db.sql('UPDATE jobs SET owner=? WHERE id=?').run('other',writer);
+        assert.equal(db.read(writer).state,'succeeded',db.read(writer).reason);
+      }
+      if(mode==='unrelated turn')db.sql('UPDATE jobs SET started=created-10000 WHERE id=?').run(writer);
+      if(mode==='different project')db.sql("UPDATE listener_plans SET binding='other' WHERE id=?").run(id);
+      if(mode==='rollback')rightVersion=original;
+      if(mode==='another listener')db.sql('DELETE FROM listener_origins').run();
+      if(mode==='meta')files.set(meta,'other');
+      if(mode==='source drift')rightVersion=stamp('b','a');
+      dirty=false;
+    }
+  };
+  const {api,db,id,other,run,spec,right,runtime,projects}=listenerFixture(t,undefined,files,false,undefined,hook);
+  const meta=path.join(projects.right,'Assets','Retired.cs.meta');
+  const guard={mask:1,versions:{left:original,right:original},files:['left','right'].map(side=>
+    ({side,path:'Assets/Retired.cs',hash:null,meta:null}))};
+  if(mode==='single guard'){guard.files.pop();delete guard.versions.right;}
+  const request={...followSpec,latest:id,...(mode==='auto'?{autoListener:true}:{}),
+    ...(['original','single guard'].includes(mode)?{}:{acceptListener:'latest'})};
+  const pause=runtime.pause;
+  runtime.pause=async()=>{
+    if(db.read(id).state!=='held')return pause();
+    child=follow(db,{...request,guard,finishWith:id,trackPreparation:true});
+  };
+  runtime.revision=task=>task.kind==='migration'?null:task.kind==='compile'?(task.mask===1?left:rightVersion):original;
+  runtime.assemblies=()=>mode==='assembly drift'&&!dirty?'e'.repeat(64):assembly;
+  runtime.compile=async(mask,record)=>{
+    assert.equal(mask,3);
+    for(const side of ['left','right']){
+      const incomplete=writer&&mode==='peer unverified'&&side==='left';
+      record(null,{side,phase:'succeeded',timing:{...(!incomplete?{verifiedAt:50}:{}),exitToResultMs:1}});
+    }
+    return {code:0,output:'paired'};
+  };
+  t.mock.method(console,'log',()=>{});
+  await run();
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  db.cancel(other,'other');
+  const position=db.read(child).seq;
+  assert.match(api.info(db,db.read(child)).followLatest.summary,/offline preparation/);
+  await api.work(db,child,token,request,{...runtime,
+    pause:async()=>{
+      assert.equal(++confirmations,1);
+      const row=db.read(child),review=api.info(db,row).inputReview;
+      assert.equal(row.requested,'input-review',row.reason);
+      assert.equal(db.window(child),undefined);
+      assert.equal(builds+starts,0);
+      assert.equal(api.info(db,{...row,owner:'other'}).inputReview,undefined);
+      assert.equal(review.listener.seq,seq);
+      assert.equal(review.listener.id,writer);
+      assert.equal(review.listener.version,current);
+      assert.equal(review.listener.assemblies,assembly);
+      assert.equal(review.listener.requested,request.acceptListener??'original');
+      assert.deepEqual(review.files,[]);
+      db.sql("UPDATE jobs SET owner='another' WHERE id=?").run(child);
+      await assert.rejects(api.main(review.confirm,db),/another conversation/);
+      db.sql('UPDATE jobs SET owner=? WHERE id=?').run(api.owner,child);
+      assert.equal(db.verification(child).listener.choice,undefined);
+      const otherWork=db.create({kind:'compile',who:'neighbour',token,mask:3,version:null});
+      db.register(otherWork,token);
+      assert.ok(db.claim(otherWork,token));
+      db.start(otherWork,token,null);
+      db.complete(otherWork,'succeeded',{code:0});
+      await assert.rejects(api.main(['review-inputs',child,'7'.repeat(64),'--verified'],db),/No matching/);
+      if(mode==='expired'){
+        t.mock.method(Date,'now',()=>review.deadline+1);
+        await assert.rejects(api.main(review.confirm,db),/No matching/);
+        return;
+      }
+      if(mode==='late meta'||mode==='lost proof'){
+        if(mode==='late meta')files.set(meta,'other');
+        else db.sql('DELETE FROM listener_builds WHERE id=?').run(writer);
+        await assert.rejects(api.main(review.confirm,db),/changed again/);
+        assert.equal(db.verification(child).listener.choice,undefined);
+      }
+      if(['lost proof','late meta','decline'].includes(mode))return void db.cancel(child);
+      await api.main(review.confirm,db);
+      assert.equal(db.read(child).seq,position);
+      const link=db.verification(child,true);
+      assert.equal(link.listener.choice.id,writer);
+      assert.equal(link.listener.request.via,'preparation-review');
+      assert.equal(link.allowed,1);
+      assert.deepEqual(link.guard,guard);
+      if(mode==='entry drift')rightVersion=stamp('a','d');
+      if(mode==='lost receipt')db.sql('DELETE FROM verification_input_reviews WHERE id=?').run(child);
+      if(mode==='lost consent')db.sql('DELETE FROM verification_listener_requests WHERE id=?').run(child);
+      if(mode==='proof replaced'){
+        rightVersion=stamp('b','d');
+        db.sql('UPDATE listener_builds SET version=? WHERE id=?').run(rightVersion,writer);
+      }
+    },
+    compile:async mask=>{assert.equal(mask,1);builds++;return {code:0,output:'peer'};},
+    execute:async task=>{assert.equal(task.build,1);starts++;return {code:0};}
+  });
+  const row=db.read(child),ok=['original','latest','auto','exclusive','two writers','same input'].includes(mode);
+  const cancelled=['lost proof','late meta','decline'].includes(mode);
+  assert.equal(row.state,ok?'succeeded':cancelled?'cancelled':'stale',row.reason);
+  const reviewed=ok&&mode!=='same input'||cancelled||['expired','entry drift','lost receipt','lost consent','proof replaced'].includes(mode);
+  assert.equal(confirmations,Number(reviewed),row.reason);
+  assert.equal(builds,Number(ok));
+  assert.equal(starts,Number(ok));
+});
 
 for(const mode of ['explicit','auto','during wait','after restore','unchanged policy','no proof','unverified peer',
   'protected','metadata','third revision','old revision','different scene','different pid','origin','edit','busy',

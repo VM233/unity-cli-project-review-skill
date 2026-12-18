@@ -527,6 +527,8 @@ $check.followLatest
 
 - 联合提交时可用 `finish <编辑票 id> compile --submit-verify client --follow-latest --accept-listener <迁移序号> script Tools/Check.mjs`。也可选 `auto`。最终编译期间追加测试用 `submit verify client --follow-latest <编辑票 id> --accept-listener <迁移序号> script Tools/Check.mjs`。仍从标准输入传清单。
 - 已排队且未改选时，看本人回执的 `followLatest.listenerCandidateSeq`。这是提交时看到的候选。`followLatest.selectListener` 给出可用的命令参数，形如 `accept-listener <验收票 id> <候选序号>`。确认接受该版本后，原申请人可在准备和准入前执行一次，保留验收票、顺位、脚本和原保护清单。也可填 `latest`，只在最初登记的写者中选择。候选已取消、结束却缺少恢复证明或验收已开始准备时，不再提示执行。已失效的验收票不能追认。
+- 离线准备会让出 Editor。后排写票可能在这时换掉监听版本。提交时无中间监听端写者的 `original` 和 `latest` 都保留原精确要求。若有双端迁移在让位期间开始，且正是它恢复了当前监听，队列沿用双端编译证明和限时输入复核。只有两端普通源码保护齐全、清单完全匹配、新监听输入与程序集均核实的未开测原票才可申请改选。已指定某张票、发生保护冲突或无法核实来源时不改选。
+- 在 `status <id>` 或 `wait <id>` 中查看本人的 `inputReview.listener`，核对原票、候选序号、PID、场景、输入和程序集。此时 `files` 为空，未申请更新任何保护文件。明确接受这张迁移的监听后，在期限内执行 `inputReview.confirm` 给出的 `review-inputs <id> <摘要> --verified`，再 `wait <id>`。等待期间不占 Editor，最多五分钟且与其他输入复核共用一次机会。确认后 `listenerRequest.via` 为 `preparation-review`，仍按原顺位重查入口、保护清单、产物、当前空闲监听和版本，再编译对端。若证明丢失或再次换版，停止派工。拒绝时可取消本人未开测的票。
 - `after.listenerDependency.migrationSeq` 和 `migrationState` 指明唯一依据，`assemblyProof` 在指定票结束后显示是否有匹配的证明。指定票必须完成双端最终编译和稳定复核，并在同项目、同 PID、同场景恢复原空闲监听。独占更新仍封住两端普通写入，选择它不授予写入或停止监听的权限。仅在有相应候选验收票时采集额外的程序集摘要。旧工具缺少证明时不能补认。
 - 仅在已选 `latest` 的候选后来取消时，从登记时的监听端写者末尾，逐票核实是否在执行前取消。须有同组同场景的借用计划，未启动、未获写权，也没有借用监听、编译或原生作业记录。仅跳过连续满足条件的票，遇到第一张其他监听端写票就停。该票必须有匹配的双端最终编译和恢复证明。若已无中间写者，要求原票也有完整证明。不能越过未核实的写者向前找。成功时 `followLatest.listenerRequest.resolution` 为 `restored-before-cancellation`，`followLatest.cancelledBeforeStart` 列出跳过的序号，`exactFromSeq` 标明实际依据。验收票和顺位不变。
 - 到号后核对登记保护项、监听端的输入和 DLL、当前监听来源及空闲状态。对端按原保护清单重编，开测前再复核。忙碌时等待，不停止监听。明确指定序号的迁移取消、恢复失败、证明缺失、监听退出或换版时不启动测试。需要双端重新编译时仍按上文使用 `--require-all`。

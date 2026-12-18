@@ -90,13 +90,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   function reviewInputs(db,id,args){
     if(!id||args.length!==2||args[1]!=='--verified'||!/^[a-f0-9]{64}$/.test(args[0])||
        process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
-      throw Error('Use review-inputs <own ticket> <observed digest> --verified only after inspecting every proposed source or initial .meta GUID.');
+      throw Error('Use review-inputs <own ticket> <observed digest> --verified only after inspecting the proposed listener or every proposed source or initial .meta GUID.');
     const row=db.mine(id),review=db.inputReview(id);
     if(!review?.confirm||review.digest!==args[0])throw Error('No matching pending input review. Inspect status again.');
-    const {guard}=db.verification(id,true);
-    const {proposal}=checkProtected(row.mask,guard,'admission',id,db);
+    const link=db.verification(id,true),{guard}=link;
+    const check=checkProtected(row.mask,guard,'admission',id,db);
+    const proposal=review.listener?!check.conflict&&db.preparedListener(id,link):check.proposal;
     if(!proposal||proposal.digest!==review.digest)
-      throw Error('Protected files or metadata changed again. No consent recorded. Restore the inspected version or cancel and resubmit.');
+      throw Error(review.listener?'Protected inputs or listener restoration changed again. No consent recorded. Inspect status or resubmit.':
+        'Protected files or metadata changed again. No consent recorded. Restore the inspected version or cancel and resubmit.');
     db.confirmInputs(id,row.pid,guard,proposal);
   }
   function reviewEntry(db,id,args){
@@ -316,6 +318,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         ' inputs and invalidate the entire test even if all protected paths match.':'')+
       (selected?' Requires verified restoration by #'+selected+'.':
         candidate&&!missing?' Candidate #'+candidate+' is not selected.'+(plan?' With protected sources on both sides, --accept-listener latest checks the last writer again at submission.':''):'')+
+      (host&&exactEditors&&!selected&&!last&&!missing?' Later writers can change the listener during offline preparation. '+
+        'With protected sources on both sides, check inputReview for a verified replacement before dispatch.':'')+
       (after.listenerConflict?' Waiting for '+after.listenerConflict.side+' to leave Play is required.':'');
     return {...preview,summary,finishSeq:after.seq,latestEditors,exactEditors,exactFromSeq:source,
       exactWriters,listenerRequest,listenerCandidateSeq:candidate,selectListener,
@@ -969,12 +973,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         .map(role=>[role,compileStamp(role,content)]));
       const changed=(versions,mask,content=true)=>roles.find(role=>
         (masks[role]&mask)&&versions[role]!==compileStamp(role,content));
-      let before,loaded,link,protection,edited,repairInputs,reusing,admissionTrace,adopted=0;
-      function sameAssembly(parts){
-        if(!reusing)return true;
+      let before,loaded,link,protection,edited,repairInputs,reusing,offeredListener,admissionTrace,adopted=0;
+      function sameAssembly(parts,side=reusing?.side,expected=reusing?.reuse.assemblies){
+        if(!side)return true;
         try{
-          const proof=parts?.get(roots[reusing.side])?.assemblies??runtime.assemblies(masks[reusing.side]);
-          return proof===reusing.reuse.assemblies;
+          const proof=parts?.get(roots[side])?.assemblies??runtime.assemblies(masks[side]);
+          return proof===expected;
         }catch{return false;}
       }
       let version;
@@ -1007,7 +1011,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const choice=link?.listener?.choice;
           const wanted=spec.acceptListener==='latest'?listenerWriter(link)?.seq:spec.acceptListener;
           const nominated=spec.acceptListener==='latest'?choice?.skipped?.[0]??choice?.seq:choice?.seq;
-          if(spec.acceptListener&&wanted!==nominated){
+          // A post-preparation pin needs its own recorded consent. It cannot
+          // override an explicit nomination or a writer in the FIFO snapshot.
+          const request=link?.listener?.request;
+          const reviewed=request?.via==='preparation-review';
+          const receipt=reviewed&&db.inputReview(id);
+          const validSelection=reviewed?
+            receipt?.confirmed&&receipt.listener?.fromSeq===link.seq&&receipt.listener.side===link.listener.side&&
+            choice?.seq>job.seq&&choice.seq===request.value&&Object.entries(choice).every(([k,v])=>receipt.listener[k]===v)&&
+            !listenerWriter(link)&&(!spec.acceptListener||spec.acceptListener==='latest'&&receipt.listener.requested==='latest'):
+            !(choice?.seq>job.seq)&&(!spec.acceptListener||wanted===nominated);
+          if(!validSelection){
             db.complete(id,'stale',{reason:'Missing or changed listener selection. Test not started.'},['checking']);
             return;
           }
@@ -1029,6 +1043,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             return listenerOrigin?{...s,listenerOrigin}:s;
           });
           reusing=undefined;
+          offeredListener=undefined;
+          if(!choice&&link?.listener&&spec.latest&&spec.allowHost&&!spec.retryCases&&spec.mask===3){
+            const host=link.listener,current=before.find(s=>s.side===host.side);
+            if(current?.stable&&current.playing&&current.idleHost===true&&current.dirty===false&&
+               current.listenerOrigin?.seq>job.seq&&(spec.autoListener||spec.build===host.build)){
+              const offer=db.preparedListener(id,link),candidate=offer?.listener;
+              if(candidate&&current.listenerOrigin.id===candidate.id&&current.pid===candidate.pid&&current.scene===candidate.scene)
+                offeredListener=offer;
+            }
+          }
           if(!choice&&spec.autoListener){
             const host=link?.listener,mask=masks[host?.side],current=before.find(s=>s.side===host?.side);
             if(!link||link.mask!==3||host&&(!host.reuse||!host.allowHost||!mask||host.build!==(3&~mask)||link.allowed&mask)){
@@ -1040,12 +1064,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             // If it has since returned to Edit, both sides must compile.
             spec={...spec,build:3};
             if(current?.playing&&current.idleHost&&current.stable){
-              if(!host.reuse.assemblies||current.dirty!==false||current.listenerOrigin?.id!==link.id){
+              if(!offeredListener&&(!host.reuse.assemblies||current.dirty!==false||current.listenerOrigin?.id!==link.id)){
                 db.complete(id,'stale',{reason:'Cannot confirm the original '+host.side+
                   ' listener and final compile from #'+link.seq+'. Test not started.'},['checking']);
                 return;
               }
-              reusing=host;
+              if(!offeredListener)reusing=host;
               spec={...spec,build:host.build};
             }
           }
@@ -1133,7 +1157,23 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const observedVersion=role=>admission?.perRoot?.get(roots[role])?.version??compileStamp(role,true);
         adopted=0;
         if(protection){
-          const {conflict,protectedReport,proposal}=checkProtected(job.mask,protection,'admission',spec.latest?id:undefined,db);
+          let {conflict,protectedReport,proposal}=checkProtected(job.mask,protection,'admission',spec.latest?id:undefined,db);
+          if(offeredListener){
+            const {side,seq,version:stamp,assemblies}=offeredListener.listener;
+            // Never combine consent for a file change with consent for a
+            // listener. No candidate grants admission before owner review.
+            if(conflict)proposal=undefined;
+            else{
+              const actual=observedVersion(side);
+              if(blockedInputs||actual!==stamp||!sameAssembly(admission.perRoot,side,assemblies))
+                conflict='Cannot verify '+side+' listener from migration #'+seq+' against current inputs and assemblies';
+              else if(spec.autoListener||actual!==link.versions[side]){
+                conflict=side+' listener changed during preparation since finish #'+link.seq+
+                  '. Owner approval required for migration #'+seq;
+                proposal=offeredListener;
+              }
+            }
+          }
           if(conflict){
             // An owner can approve one exact set of edits before dispatch.
             // Let other work run while waiting. Reacquire and repeat all
@@ -2353,7 +2393,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       console.log('Scopes: '+Object.keys(masks).join(', ')+' (default '+defaultScope+')\n'+
         'run|submit compile [scope] [--isolated] | probe [scope] | [verify <scope>] script <Tools file> [args...] '+Object.keys(actions).filter(k=>k!=='script').join(' ')+'\n'+
         'During your final compile or listener restoration, queue distinct tests separately. Each keeps its own position and checks.\n'+
-        'review-inputs <own ticket> <observed digest> --verified (reviewChanges or verified C# splits, inspect inputReview first)\n'+
+        'review-inputs <own ticket> <observed digest> --verified (protected changes or listener replacement, inspect inputReview first)\n'+
         'review-entry <own ticket> <queued SHA256> <observed SHA256> --verified (inspect status first, keep position, then wait)\n'+
         'link-cases <own failed ticket> <role> <Assets/file.cs> <current owner> <cases...> --verified | link-cases <id> --remove <cases...> --verified\n'+
         'cases <own ticket id> [--load [reported keys...] | --wait-report <role> <run subfolder> <case>] | run|submit verify <scope> --retry-cases <own failed id> script <file> [setup...] <retryKeys...> (same load only)\n'+
