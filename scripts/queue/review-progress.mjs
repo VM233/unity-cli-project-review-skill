@@ -71,11 +71,12 @@ export function sectionReminder(items,now=Date.now()){
 
 export function pendingSections(db,who,sides,now=Date.now(),includeAcknowledged=false){
   const pending=incomingSections(db,who,sides,now,includeAcknowledged)
-    .map(({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision,pendingSince,acknowledge,acknowledgements,paired})=>{
+    .map(({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision,pendingSince,acknowledge,acknowledgements,closeWithReason,paired})=>{
       // An owner's earlier expiry may cap the lifetime. It cannot date the request.
       const pendingMs=requestAge(pendingSince,now);
       return {id,side,path,selection,route,tag,requester,anchored,existing,expires,revision,pendingSince,
-        pendingMs,longPending:pendingMs>=delay||undefined,inspect:['files','check',side,path],acknowledge,acknowledgements,...(paired?{paired}:{})};
+        pendingMs,longPending:pendingMs>=delay||undefined,inspect:['files','check',side,path],acknowledge,acknowledgements,
+        closeWithReason,...(paired?{paired}:{})};
     });
   for(const notice of requesterInspections(db,who,sides,now)){
     const pendingMs=requestAge(notice.pendingSince,now);

@@ -517,13 +517,36 @@ function sectionInbox(t,db){
     db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run(side,name,source,owner,'held',expires);
   const ask=()=>{
     for(const side of roles){
-      const item={id:'ask-'+side,side,path:source,requester:'worker',selection:'78,237,244',route:'split',
+      const item={id:'ask-'+side,side,path:source,requester:'worker',tag:'pending-edit',selection:'78,237,244',route:'split',
         state:'pending',owners:[{owner,tag:'held',seq:null,expires}],accepted:[],expires,pendingSince:Date.now()};
       db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(item.id,side,name,item.requester,expires,JSON.stringify(item));
     }
   };
   return {output,errors,ask};
 }
+
+test('the owner gets a close reason command before acting and help cannot close a request',async t=>{
+  const {db,api,id}=fixture(t);
+  const {output,ask}=sectionInbox(t,db);
+  ask();
+  const before=db.read(id);
+  for(const args of [['files','close','--help'],['files','close','ask-one','--help']]){
+    assert.equal(await api.main(args,db),0);
+    const help=output.pop();
+    assert.match(help.usage,/--reason/);
+    assert.equal(help.maxCharacters,120);
+  }
+  assert.equal(await api.main(['files','pending'],db),0);
+  const [one,two]=output.pop();
+  assert.deepEqual(one.closeWithReason,['files','close',one.id,'--reason']);
+  assert.deepEqual(api.info(db,db.read(id)).sectionRequests[0].closeWithReason,one.closeWithReason);
+  await assert.rejects(api.main(one.closeWithReason,db),/--reason/);
+  assert.equal(await api.main([...one.closeWithReason,'Already fixing the same scan'],db),0);
+  assert.equal(output.pop().closed,true);
+  assert.equal(await api.main(['files','pending'],db),0);
+  assert.deepEqual(output.pop().map(r=>r.id),[two.id]);
+  assert.deepEqual(db.read(id),before);
+});
 
 test('a local acknowledgement suppresses only its repeated alert and stays visible in explicit pending',async t=>{
   const {db,api,id}=fixture(t);

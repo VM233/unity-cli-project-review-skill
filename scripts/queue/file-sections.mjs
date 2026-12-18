@@ -340,6 +340,13 @@ export function closedSections(db,who,now,targets,id){
   return targets?rows.filter(r=>targets.some(f=>f.side===r.side&&key(f.path??f.relative)===key(r.path))):rows;
 }
 
+// A new task may have a different label or target different lines. This
+// private, path-scoped hint must never flow into the next agreement.
+function lastFileClosure(db,who,at,plan){
+  const note=db&&closedSections(db,who,at,[plan]).find(r=>r.closedBy!==who);
+  return note?{lastFileClosure:note}:{};
+}
+
 // Bind the note to one actual proposal. A different owner's vote need not
 // interrupt this participant, but a remap, transfer or new proposal must.
 const ackStamp=item=>digest([item.id,item.requester,item.revision,item.pendingSince,item.tag,
@@ -358,7 +365,8 @@ export function acknowledgementView(db,item,who,at){
       WHERE section=? AND stamp=? AND (? OR owner=?) ORDER BY owner`)
       .all(item.id,stamp,Number(requester),who).filter(row=>!item.accepted.includes(row.owner)):[];
   return {...(receipts.length?{acknowledgements:receipts}:{}),
-    ...(!requester?{acknowledge:['files','ack',item.id,stamp,'--until','<condition>']}:{})};
+    ...(!requester?{acknowledge:['files','ack',item.id,stamp,'--until','<condition>'],
+      closeWithReason:['files','close',item.id,'--reason']}:{})};
 }
 
 const shortNote=value=>typeof value==='string'&&value.trim()&&[...value].length<=120&&
@@ -483,18 +491,18 @@ export async function linePreview(store,who,plan,now=Date.now){
     const read=db=>{
       const owners=db&&table(db,'file_claims')?contacts(db,plan.side,key(plan.path),who,at):[];
       const sections=db?sectionList(db,who,at,[plan]):[];
-      return {owners,sections,block:requestBlock(db,who,plan,owners,at)};
+      return {owners,sections,block:requestBlock(db,who,plan,owners,at),prior:lastFileClosure(db,who,at,plan)};
     };
     if(!store?.snapshot)return read(store);
     const result=store.snapshot(read);
     return Array.isArray(result)?read(null):result;
   }
   const initial=sample(),check=await sectionChecks(plan,initial.sections);
-  const {owners,sections,block}=initial.sections.some(s=>s.base!==plan.base)?sample():initial;
+  const {owners,sections,block,prior}=initial.sections.some(s=>s.base!==plan.base)?sample():initial;
   const {conflicts,mappedSections}=check(sections);
   if(block)conflicts.unshift(block);
   const {outside,project,...summary}=plan;
-  return {...summary,owners,sections,conflicts,mappedSections,canRequest:!conflicts.length&&plan.route==='split',
+  return {...prior,...summary,owners,sections,conflicts,mappedSections,canRequest:!conflicts.length&&plan.route==='split',
     ...(owners.length&&plan.route==='owner'?{waitForRelease:['files','wait',plan.side,plan.path]}:{}),
     ...(conflicts.length&&plan.route==='split'?{route:'blocked',reason:conflicts[0].reason}:{})};
 }
@@ -1242,7 +1250,7 @@ async function proposeSections(db,roots,who,plans,tag,splitOnly,now){
       if(plan.route==='split'&&plan.binding)item.pendingProof={contacts:registrationKeys(db,item,true),expected};
       db.sql('INSERT INTO file_sections(id,side,name,requester,expires,body) VALUES(?,?,?,?,?,?)')
         .run(item.id,side,name,who,expires,stringify(item));
-      return {...display(item,who),mappedSections};
+      return {...lastFileClosure(db,who,at,plan),...display(item,who),mappedSections};
     });
     return paired?{scope:'both',pair,sections,recheck:['files','recheck',...sections.map(s=>s.id)]}:sections[0];
   });

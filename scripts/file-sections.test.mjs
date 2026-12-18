@@ -86,6 +86,35 @@ test('a close reason stays with the requester, outside active claims and publica
   assert.deepEqual(notes(),[]);
 });
 
+test('a private close note follows the requester and path across tags without entering the next agreement',async t=>{
+  const f=await fixture(t),{db,ask,list,read}=f;
+  const preview=(who=mover,path=file)=>sectionPreview(db,roots,who,[side,path,'4,6'],read,()=>f.now);
+  const reason='Same fix already in progress';
+  const first=await ask(mover,...args);
+  const command=list(existing)[0].closeWithReason;
+  assert.deepEqual(command,['files','close',first.id,'--reason']);
+  await assert.rejects(ask(existing,...command.slice(1)),/reason/);
+  assert.equal(list(existing)[0].id,first.id);
+  await ask(existing,...command.slice(1),reason);
+  const seen=await preview();
+  assert.equal(seen.lastFileClosure.reason,reason);
+  assert.equal(seen.canRequest,true);
+  assert.equal((await preview('stranger')).lastFileClosure,undefined);
+  assert.equal((await preview(mover,'Assets/Other.shader')).lastFileClosure,undefined);
+  const repeat=await ask(mover,'claim',side,'--tag','other-task','--lines','4,6',file);
+  assert.equal(repeat.state,'pending');
+  assert.equal(repeat.lastFileClosure.id,first.id);
+  assert.equal(list(existing)[0].lastFileClosure,undefined);
+  assert.equal(db.sql('SELECT body FROM file_sections').get().body.includes(reason),false);
+  await ask(mover,'close',repeat.id,'--reason','cancelled by requester');
+  const later=await ask(mover,...args);
+  assert.equal(later.lastFileClosure.id,first.id);
+  await ask(existing,'close',later.id,'--reason','verified');
+  assert.equal((await preview()).lastFileClosure.id,later.id);
+  f.now+=86400000;
+  assert.equal((await preview()).lastFileClosure,undefined);
+});
+
 test('closing and saving a note are atomic, bounded and compatible with an older read-only queue',async t=>{
   const {db,ask,list,now}=await fixture(t);
   const {id}=await ask(mover,...args);

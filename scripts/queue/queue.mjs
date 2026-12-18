@@ -2597,12 +2597,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
         'files pending | files overlaps | files watch [seconds] (read-only incoming requests and shared registrations)\n'+
         'files wait <scope> [--seconds 0..86400] [--or-commit] [--on-ack] <file...|-> (read-only, first file without other owners across selected roles, optional local blob or acknowledgement)\n'+
-        'files ack <pending id> <stamp> --until "one short condition" (use files pending, no approval or release)\n'+
+        'files ack <pending id> <stamp> --until "one short condition" (keep pending, no approval or release)\n'+
+        'files close <section id> [--reason "short reason"] | files closed [section id] (private to requester, one line, up to 120 characters)\n'+
         'files impact <role> <Tools/file...> (read-only script dependencies before saving, no Git or Editor calls)\n'+
         'files guard-entry <role> <Tools/script.mjs|ps1> <SHA256> [wait seconds] | files release-entry <own guard id> (60s, pauses only admissions using this entry)\n'+
         'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
         'files claim <role|both> --tag <task> --lines <selection> <file> [--existing] (two matching tracked files for both, awaits owners)\n'+
-        'files lines <role|both> <file> <lines,after:N+K,after:M-K> [--existing] | files propose <role|both> <file> <lines> --tag <task> [--existing] | files accept <section id> [paired id] | files review|callers|separate <section id> | files close <section id> [--reason "short reason"] | files closed [section id] | files recheck <section ids...> | files handoff <accepted id> [peer id] | files adopt <accepted id> <preview hash> --verified\n'+
+        'files lines <role|both> <file> <lines,after:N+K,after:M-K> [--existing] | files propose <role|both> <file> <lines> --tag <task> [--existing] | files accept <section id> [paired id] | files review|callers|separate <section id> | files recheck <section ids...> | files handoff <accepted id> [peer id] | files adopt <accepted id> <preview hash> --verified\n'+
         'Select replacements 12,20-22 or anchored whole-line edits after:12+2,after:90-3 (insert 2, delete 3).\n'+
         'begin both --migration [--idle-listener <role> Assets/...unity] [--repair-root <role> Assets/<private sources>] [--wait]\n'+
         'handoff park <held migration> --verified (owner only, after settled pass)\n'+
@@ -2709,6 +2710,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const sides=roles.filter(role=>masks[role]&masks[scope]);
       const claimReview=await retainedClaims(store??Queue,roots,owner,sides);
       printCoordination(store??Queue,{owner,scope,claimReview});
+      return 0;
+    }
+    if(action==='files'&&id==='close'&&args.length<=2&&args.at(-1)==='--help'){
+      print({usage:'files close <section id> [--reason "one short line"]',maxCharacters:120,
+        recipient:'Only the original requester can read the optional note with files closed [section id].',
+        pending:'Use files ack to keep a request open while coordinating a handoff.'});
       return 0;
     }
     if(action==='files'&&id==='closed'){
