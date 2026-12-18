@@ -143,6 +143,31 @@ export function recentReloadPressure(db,roles,now=Date.now()){
   return best;
 }
 
+// Read-only PID existence is a hint. It cannot establish identity, progress
+// or permission to reap a worker. Never consult historical CLI PIDs after exit.
+export function workerObservation(row,compilers,freeMiB,present){
+  function state(pid){
+    if(!Number.isSafeInteger(pid)||pid<=0)return 'unknown';
+    try{return present(pid)?'present':'missing';}
+    catch{return 'unknown';}
+  }
+  const commands=[];
+  for(const {pid,side,phase,timing} of compilers){
+    if(!pid||!(phase==='compiling'||phase==='confirming'&&timing?.step==='recompile_status'))continue;
+    commands.push({side,state:state(pid)});
+  }
+  const pressure=freeMiB==null?'unknown':freeMiB<reserveMiB?'critical':freeMiB<minimumFree/MiB?'low':'normal';
+  return {seq:row.seq,pressure,freeMiB,worker:state(row.pid),...(row.child?{child:state(row.child)}:{}),
+    ...(commands.length?{commands}:{})};
+}
+
+export function workerLabel(observed){
+  if(!observed)return '';
+  const {pressure,worker,child,commands=[]}=observed;
+  return ['pressure='+pressure,'worker='+worker,child&&'child='+child,
+    ...commands.map(c=>c.side+'-cli='+c.state)].filter(Boolean).join(' ');
+}
+
 // Live display only. Never turn a historical admission reason or a low
 // physical memory sample into a new dependency on the peer.
 export function compilerActivity(seq,compilers){

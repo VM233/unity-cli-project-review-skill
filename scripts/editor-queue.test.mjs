@@ -6033,6 +6033,54 @@ test('a resource dip between sampling and actual dispatch preserves serializatio
   right.resolve(good);
 });
 
+test('an anonymous compile waiter reads live scalars only, with no inferred process ownership',async t=>{
+  const {api,db,create}=fixture(t,true),id=create('compile','foreign'),waiting=create('script');
+  assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,null));
+  db.register(waiting,token);
+  const timing={step:'recompile',stepSince:Date.now(),cliPid:12123,spentMs:{},
+    admission:{recoveryFloorMiB:5395},physicalMemory:{private:'do not read'}};
+  db.child(id,12123,{phase:'compiling',side:'left',timing});
+  db.child(id,null,{phase:'waiting',side:'right',reason:'Paired reload pressure #1 (400 MiB low).'});
+  db.sql("UPDATE compiler_times SET previous=? WHERE id=?").run(JSON.stringify({private:'history'}),id);
+  const query=db.compilers.bind(db),reads=[],out=[];
+  t.mock.method(db,'compilers',(target,...args)=>{
+    assert.notEqual(target,id,'waiting on another owner must not load its full compiler history');
+    return query(target,...args);
+  });
+  t.mock.method(console,'log',text=>out.push(JSON.parse(text)));
+  t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>545*MiB);
+  t.mock.method(process,'kill',(pid,signal)=>{
+    reads.push([pid,signal]);
+    if(pid===12123)throw Object.assign(Error('Exited'),{code:'ESRCH'});
+    if(pid===73512)throw Object.assign(Error('Cannot inspect'),{code:'EPERM'});
+    return true;
+  });
+  const view=()=>api.info(db,db.read(waiting));
+  const current=view();
+  assert.equal(current.blockingCompilation.recoveryFloorMiB,5395);
+  assert.equal(current.blockingCompilation.steps[1].waitingFor,'memory-or-peer');
+  assert.deepEqual(current.workerObservation,{seq:1,pressure:'critical',freeMiB:545,worker:'present',
+    commands:[{side:'left',state:'missing'}]});
+  assert.deepEqual(reads,[[12123,0],[process.pid,0]]);
+  assert.equal(db.read(id).state,'running');
+  assert.equal(db.read(waiting).state,'queued');
+  db.child(id,73512,{phase:'confirming',side:'left',timing:{...timing,step:'recompile_status'}});
+  assert.equal(view().workerObservation.commands[0].state,'unknown');
+  // Historical IDs and a stale column from an earlier worker must not cause a probe.
+  db.child(id,12123,{phase:'confirming',side:'left',timing:{...timing,step:'status'}});
+  reads.length=0;
+  const count=db.sql('SELECT total_changes() AS n').get().n;
+  db.db.exec('PRAGMA query_only=ON');
+  await api.main(['list'],db);
+  const listing=out.at(-1);
+  assert.deepEqual(reads,[[process.pid,0]]);
+  assert.equal(listing[0].workerObservation.commands,undefined);
+  assert.deepEqual(listing[0].compilation,JSON.parse(JSON.stringify(view().blockingCompilation)));
+  assert.equal(listing[1].workerObservation,undefined);
+  assert.doesNotMatch(JSON.stringify(listing),/pid|private|history|foreign|12123|73512/i);
+  assert.equal(db.sql('SELECT total_changes() AS n').get().n,count);
+});
+
 test('compiler activity shows only live steps and current physical memory to a queued owner',async t=>{
   const {api,db,create}=fixture(t,true),id=create('compile','different-owner'),waiting=create('script');
   assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,null));
@@ -8014,6 +8062,36 @@ test('case exit rejects missing and unexpected reports even with a zero exit or 
   }
 });
 
+test('a memory change during a quiet case updates the wait display without satisfying --until-progress',async t=>{
+  const {api,db,id,report}=progressFixture(t);
+  const waiting=db.create({kind:'compile',mask:1,token,version:null});
+  db.register(waiting,token);
+  report('private-name');
+  db.child(id,process.pid);
+  const out=[],messages=[];
+  let now=0,free=4300;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>free*MiB);
+  t.mock.method(console,'log',text=>out.push(JSON.parse(text)));
+  t.mock.method(console,'error',(...args)=>{
+    const line=args.join(' ');
+    if(!line.includes('cases='))return;
+    messages.push(line);
+    if(messages.length===1){free=418;now+=16000;}
+    else report('private-next');
+  });
+  assert.equal(await api.main(['wait',waiting,'4','--until-progress'],db),3);
+  assert.equal(messages.length,2);
+  assert.match(messages[0],/pressure=normal/);
+  assert.match(messages[1],/pressure=critical worker=present child=present/);
+  assert.doesNotMatch(messages.join(' '),/private-/);
+  assert.equal(out[0].waitReason,'test-progress');
+  assert.equal(out[0].previousTestProgress.completed,1);
+  assert.equal(out[0].blockingTest.completed,2);
+  assert.equal(db.read(id).state,'running');
+  assert.equal(db.read(waiting).state,'queued');
+});
+
 test('a waiting owner sees current physical pressure without advancing a case or reading its private receipt',async t=>{
   const {api,db,id,changes}=progressFixture(t);
   db.sql('UPDATE jobs SET owner=? WHERE id=?').run('another-owner',id);
@@ -8032,6 +8110,8 @@ test('a waiting owner sees current physical pressure without advancing a case or
     const view=snapshot();
     assert.deepEqual(view.blockingTest,original);
     assert.deepEqual(view.testPhysicalMemory,expected);
+    assert.equal(view.workerObservation.pressure,
+      free==null?'unknown':free<1024?'critical':free<4096?'low':'normal');
     await api.main(['list'],db);
     const rows=log.at(-1);
     assert.deepEqual(rows.find(x=>x.id===id).testPhysicalMemory,expected);

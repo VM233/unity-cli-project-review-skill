@@ -427,13 +427,13 @@ export function createStore(directory,allMask,roots={},presentJobs){
     }
     // Only public polling needs the caller's live file inbox. Admission
     // must never depend on reading file agreements or blocker projections.
-    list(){
-      const rows=this.jobRows();
+    list(activeOnly=false){
+      const rows=this.jobRows(activeOnly);
       presentJobs?.(this,rows);
       return rows;
     }
-    jobRows(){
-      return this.sql(`SELECT ${fields} FROM jobs ORDER BY seq`).all();
+    jobRows(activeOnly=false){
+      return this.sql(`SELECT ${fields} FROM jobs ${activeOnly?'WHERE finished IS NULL ':''}ORDER BY seq`).all();
     }
     read(id){
       const row=this.sql(`SELECT ${fields} FROM jobs WHERE id=?`).get(id);
@@ -1095,7 +1095,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
     #pendingBlocker(row){
       // A blocked multi-Editor request must not reserve the unused side.
       // Inspect at most the active set, never history or result payloads.
-      const active=this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.owner,j.reason,w.id AS sealed
+      const active=this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.owner,j.reason,j.pid,j.child,w.id AS sealed
         ${this.hasEntryGuards?`,EXISTS(SELECT 1 FROM job_tools jt JOIN entry_guards g USING(tool)
           WHERE jt.id=j.id AND g.expires>unixepoch('subsec')*1000) AS saving`:''}
         ${this.hasTurns?',origin.seq AS inheritedSeq':''}
@@ -1433,6 +1433,17 @@ export function createStore(directory,allMask,roots={},presentJobs){
         AND json_extract(pe.context,'$.binding')=json_extract(e.context,'$.binding')
         AND length(json_extract(e.context,'$.signature'))=64
         AND json_extract(pe.context,'$.signature')=json_extract(e.context,'$.signature')`).get(id,Queue.projectBinding)?.seq;
+    }
+    // Waiters need the current activity only. Extract scalars in SQLite so
+    // previous passes, compiler diagnostics and sample histories stay out
+    // of the half-second polling path.
+    compilerSteps(id){
+      return this.sql(`SELECT c.side,c.phase,c.pid,c.reason,
+        json_extract(t.timing,'$.step') AS step,json_extract(t.timing,'$.peerCheck.step') AS peer,
+        json_extract(t.timing,'$.admission.recoveryFloorMiB') AS floor
+        FROM editor_compilers c LEFT JOIN compiler_times t USING(id,side)
+        WHERE c.id=? ORDER BY c.side`).all(id).map(({step,peer,floor,...row})=>({...row,
+          timing:{step,peerCheck:peer?{step:peer}:undefined,admission:floor!=null?{recoveryFloorMiB:floor}:undefined}}));
     }
     compilers(id,details=true){
       const rows=this.sql(`SELECT c.side,c.phase,c.pid,c.started AS startedAt,c.finished AS finishedAt,

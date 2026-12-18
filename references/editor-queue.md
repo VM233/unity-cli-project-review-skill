@@ -754,7 +754,9 @@ const result = await nativeJob(async settled => {
 
 持票人查看已结束或待复核测试的 `testMemory`，可对照准入、脚本派发前、脚本退出和整票归还时的 `admitted`、`armed`、`scriptExit`、`released`。各时点的 `availableMiB` 取系统与进程可用内存的较小值。旧票或未完成的阶段可能缺少读数。
 
-有测试执行时，`list` 的测试行和 `status <票 id>` 的运行票或直接等待票用 `testPhysicalMemory` 显示查询当时的系统可用物理内存 `freeMiB`。低于 `belowMiB`（当前 4096 MiB）时 `low=true`，`wait` 在原有进度提示中标出低余量。读数变化不会触发 `--until-progress`，也不会停止测试、回收在用进程或改变验收阈值。
+有测试执行时，`list` 的测试行和 `status <票 id>` 的运行票或直接等待票用 `testPhysicalMemory` 显示查询当时的系统可用物理内存 `freeMiB`。低于 `belowMiB`（当前 4096 MiB）时 `low=true`。读数变化不会触发 `--until-progress`，也不会停止测试、回收在用进程或改变验收阈值。
+
+`list` 和 `status` 在编译、重载核验或测试期间显示 `workerObservation`。单票查询也可看直接阻塞自己的任务，按 `seq` 区分。`pressure` 以可用物理内存分级，低于 1 GiB 为 `critical`，1 GiB 到不足 4 GiB 为 `low`，其余为 `normal`，取值失败为 `unknown`。`worker`、`child` 和 `commands` 分别对应队列进程、已登记的子进程和分端编译命令。只检查当前登记的进程号，结果为 `present`、`missing` 或 `unknown`。进程号可能复用，存在不代表任务推进，缺失也不授权接管或放票。`wait` 在例行检查间复用进程读数。即使用例进度未变，进程状态或内存等级有变化也会在约 15 秒的提示周期内显示。
 
 持票人用 `testMemory.physicalMemory`，有分项的测试也可用 `cases <本人票 id> --load` 的 `load.memory.physicalMemory`。看派发前的 `startMiB`、最低值与时刻 `minimumMiB`、`minimumAt`，再对照 `byPhase.script` 和 `byPhase.restoring`。队列在脚本执行和恢复复核期间约每 2 秒采样，阶段边界另采样。沿用编译的 `lowWindows` 分段规则，最多保留 8 段，缺读会断开。汇总在终态或转入复核时随票保存，进程中断可能缺失。采样会漏掉间隔内的低谷。低余量可与等待时间对照，不能据此推断特定进程的占用、换页或卡顿原因。
 
@@ -813,7 +815,7 @@ const result = await nativeJob(async settled => {
 
 若首端已成功编译，手动刷新和原实例已核对，且程序集更新或重载信号正在推迟首个状态查询，后发端余量低于本轮并行门槛时显示 `waitingFor=memory-or-reload`。沿用本轮恢复门槛连续 3 次的条件，也可在首端结束这段有界等待、开始第一次正式查询时继续派工，无需等待查询返回。超过 5 秒的手动刷新基线须重读，重新派工前复查内存。首端失败、没有重载信号或后发端符合下文的同票未变端增量检查条件时不增加这段等待。用 `admission.reloadWait.ms` 查看实际等候时间，`end` 为 `headroom` 或 `probe`。`wait` 同步显示 `reload-wait`。若首端在第一次查询前观察到同一日志中 Pipeline 停止后重启，原 PID 仍在，域尚未完成重置，另一端尚未派发，且当前可用余量低于预留的 1 GiB，`reloadProgress.criticalAtRestart=true`。首端最多再观察 20 秒，仍受原 80 秒总窗口限制。对端达到连续恢复条件时可独立开工。首端不会因首次查询卡住而一直占用编译名额。错开部分重载与后发编译可能增加整票时间，不能保证内存峰值。
 
-`status <id>` 查看本票 `compilation` 或直接挡住本票的 `blockingCompilation`。`seq` 为实际执行票号，`steps` 只列仍在工作的端。等待端的 `waitingFor=memory-or-peer` 表示等待内存恢复或首端让出编译机会。两种内存等待期间，有派发回执时可从 `recoveryFloorMiB` 或 `wait` 的 `recovery-floor` 查看恢复门槛。后续的 `confirming` 核对矛盾的编译回执，`verifying` 核对首次稳定状态，`rechecking` 表示此前已稳定、正在与对端共同复核。`freePhysicalMiB` 和 `wait` 的 `physical-free` 是查询时的物理余量，未扣预留，供排查用。派工时的 `admission.reason` 只解释当时的决策，不能据此断定仍在等内存。
+`list` 显示正在执行的 `compilation`。`status <id>` 查看本票 `compilation` 或直接挡住本票的 `blockingCompilation`。等待者只读取当前编译阶段、在途命令和恢复门槛。需要本票的逐项耗时时查 `status <id>` 的 `compilers`。`seq` 为实际执行票号，`steps` 只列仍在工作的端。等待端的 `waitingFor=memory-or-peer` 表示等待内存恢复或首端让出编译机会。两种内存等待期间，有派发回执时可从 `recoveryFloorMiB` 或 `wait` 的 `recovery-floor` 查看恢复门槛。后续的 `confirming` 核对矛盾的编译回执，`verifying` 核对首次稳定状态，`rechecking` 表示此前已稳定、正在与对端共同复核。`freePhysicalMiB` 和 `wait` 的 `physical-free` 是查询时的物理余量，未扣预留，供排查用。派工时的 `admission.reason` 只解释当时的决策，不能据此断定仍在等内存。
 
 仅因低内存串行时，两端已绑定原实例，首端编译进程正常退出且回报 `completed`、零错误，但仍有 `compilationFailed=true` 待核实，首端确认原实例空闲进入新域核验时，后发端即可并行读取手动刷新基线。这里只提前读取计数，编译仍等原准入条件。计数读完后等候超过 5 秒则在派发前重读，重读后再核对内存。后发端 `timing.admission.preflight.overlapMs` 是读取与等待准入重叠的时间，包含可能的读取重试，不能当作整票节省的时间。`expired=true` 表示已重读。提前读取不代替原实例、实际编译、新域和最终恢复检查。
 

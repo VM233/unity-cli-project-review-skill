@@ -35,7 +35,7 @@ import {editorPreflight,burstSince,burstMessage,afterCompileBurst,noticeTestBurs
   testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
-import {compilerActivity,compilerActivityLabel,recentReloadPressure,testPhysicalReading} from './compile-budget.mjs';
+import {compilerActivity,compilerActivityLabel,recentReloadPressure,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure} from './test-preparation.mjs';
 import {nativeView,requestNativeCancel} from './native-operation.mjs';
@@ -505,7 +505,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(failures.length)return {id:row.id,seq:row.seq,stage:row.requested,readOnly:true,failures,
       resume:['wait',row.id,...(canRepair?['--until-repair']:[])]};
   }
-  function info(db,row,details=true,includeNotices=details,progress,inbox=requestsForMe,overlaps=overlapsForMe){
+  function info(db,row,details=true,includeNotices=details,present=alive,progress,inbox=requestsForMe,overlaps=overlapsForMe){
     const blocking=terminal(row.state)?null:db.blocker(row);
     if(row.state==='running'||blocking?.state==='running')progress??=testProgressSnapshot(db);
     const window=db.window(row.id),link=db.verification(row.id),report=db.testReport(row.id);
@@ -519,8 +519,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const compilation=['running','finishing'].includes(row.state)?compilerActivity(row.seq,compilers):undefined;
     // The unfiltered listing already includes the active ticket. Only the
     // single-ticket view needs a separate, anonymous blocker projection.
-    const blockingCompilation=details&&['running','finishing'].includes(blocking?.state)?
-      compilerActivity(blocking.seq,db.compilers(blocking.id,false)):undefined;
+    const steps=details&&['running','finishing'].includes(blocking?.state)?db.compilerSteps(blocking.id):undefined;
+    const blockingCompilation=steps?compilerActivity(blocking.seq,steps):undefined;
+    const testPhysicalMemory=progress?.has(row.id)||progress?.has(blocking?.id)?testPhysicalReading():undefined;
+    const observing=compilation||progress?.has(row.id)?row:
+      details&&(blockingCompilation||progress?.has(blocking?.id))?blocking:undefined;
+    const observed=observing&&workerObservation(observing,observing===row?compilers:steps??[],
+      testPhysicalMemory?.freeMiB??(compilation??blockingCompilation)?.freePhysicalMiB,present);
     // Same bounded read, independent diagnostics. A clean Burst verdict
     // says nothing about runtime waits. Both details stay owner-only.
     const burst=details&&row.owner===owner?db.burst(row.id):undefined;
@@ -540,7 +545,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
          parent.state==='finishing'&&parent.requested==='final'){
         const paired=parent.mask===3&&!db.exclusiveListener(parent.id);
         after.errorWait=['wait',row.id,'--until-errors'];
-        after.errorPreview=errorPreview(parent,db.compilers(parent.id),paired);
+        // A successful or still-running parent has no error preview. Only
+        // fetch private diagnostics once a failure is actually reported.
+        const parentSteps=steps&&parent.id===blocking.id?steps:db.compilerSteps(parent.id);
+        if(parentSteps.some(c=>c.phase==='failed'&&!c.pid))
+          after.errorPreview=errorPreview(parent,db.compilers(parent.id),paired);
         if(paired){
           after.repairWait=['wait',row.id,'--until-repair'];
           after.repairs=repairInfo(db,parent);
@@ -563,7 +572,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       blockingHold:blocking?.state==='held'?heldView(db,blocking.id):undefined,
       testProgress:row.state==='running'?progress.get(row.id):undefined,
       blockingTest:blocking?.state==='running'?progress.get(blocking.id):undefined,
-      testPhysicalMemory:progress?.has(row.id)||progress?.has(blocking?.id)?testPhysicalReading():undefined,
+      testPhysicalMemory,workerObservation:observed,
       sourceWindow:details&&blocking?db.sourceWindow(row,blocking):undefined,
       after,afterPatch,afterSection:details&&row.kind==='patch'&&row.owner===owner?sectionPatchView(db,row.id):undefined,
       preparation:preparationView(db,row),
@@ -1952,13 +1961,20 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(!Number.isInteger(seconds)||seconds<0||seconds>86400)throw Error('Wait seconds must be in 0..86400.');
     const until=Date.now()+seconds*1000;
     const reported=new Set(),reminders=new Map();
-    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap,initialProgress;
+    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap,initialProgress,lastWorker;
+    // Only the display can reuse a PID observation between regular checks.
+    // Reaping, ownership and recovery always consult their own live evidence.
+    const seen=new Map();
+    function present(pid){
+      if(!seen.has(pid))seen.set(pid,alive(pid));
+      return seen.get(pid);
+    }
     for(;;){
-      if(polls++%10===0)db.reap();
+      if(polls++%10===0){db.reap();seen.clear();}
       const row=db.mine(id),done=terminal(row.state)||['review','held','ready'].includes(row.state);
       const current=db.sql('PRAGMA data_version').get().data_version;
       const include=done||polls%10===1||Date.now()>=until;
-      const summary=info(db,row,true,include);
+      const summary=info(db,row,true,include,present);
       if(!include&&current!==lastVersion){
         summary.burstNotices=burstInbox(db,row.mask);
         summary.testNotices=testInbox(db);
@@ -2093,10 +2109,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             'last unmet: '+c.timing.peerCheck.lastUnmet:''].filter(Boolean).join(' '))].filter(Boolean).join(' ');
       const now=clockMs();
       const activity=summary.compilation??summary.blockingCompilation;
-      if(progress!==last||now>=nextTiming&&activity){
+      const worker=workerLabel(summary.workerObservation);
+      if(progress!==last||now>=nextTiming&&(activity||worker!==lastWorker)){
         const times=summary.compilers.filter(c=>c.timing).map(c=>c.side+' '+compilerDurations(c.timing));
         if(activity?.freePhysicalMiB!=null)times.push('physical-free='+activity.freePhysicalMiB+'MiB');
         else if(summary.testPhysicalMemory?.low)times.push('low physical memory '+summary.testPhysicalMemory.freeMiB+'MiB');
+        if(worker)times.push(worker);
+        lastWorker=worker;
         const reminder=sectionReminder(summary.sectionRequests);
         if(reminder)times.push(reminder);
         console.error('Editor queue',id,progress.trim(),...times);
@@ -2147,14 +2166,19 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       // A read-only poll can outlast any worker. No reap, creation of an
       // absent database, compiler payloads or reminder on a second stream.
       const read=db=>{
-        const rows=db.list().filter(row=>row.finished==null);
+        const rows=db.list(true);
         const progress=rows.some(row=>row.state==='running')?testProgressSnapshot(db):new Map();
         const physical=progress.size?testPhysicalReading():undefined;
-        return rows.map(({id,seq,kind,state,mask,owner:who,sectionRequests,fileOverlaps})=>({
-          id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,testProgress:progress.get(id),
-          testPhysicalMemory:progress.has(id)?physical:undefined,
-          entryGuard:['queued','waiting'].includes(state)?db.entryGuard(id):undefined
-        }));
+        return rows.map(row=>{
+          const {id,seq,kind,state,mask,owner:who,sectionRequests,fileOverlaps}=row;
+          const test=progress.has(id);
+          const steps=!test&&['running','finishing'].includes(state)?db.compilerSteps(id):[];
+          const compilation=compilerActivity(seq,steps);
+          return {id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,
+            testProgress:progress.get(id),testPhysicalMemory:test?physical:undefined,compilation,
+            workerObservation:test||compilation?workerObservation(row,steps,test?physical?.freeMiB:compilation.freePhysicalMiB,alive):undefined,
+            entryGuard:['queued','waiting'].includes(state)?db.entryGuard(id):undefined};
+        });
       };
       print(store?read(store):Queue.snapshot(read));
       return 0;
@@ -2775,8 +2799,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const progress=testProgressSnapshot(db);
           const shared=overlapsForMe(db);
           warnOverlaps(shared);
-          const rows=db.jobRows().filter(row=>id==='--recent'?row.owner===owner:!row.finished)
-            .map(row=>info(db,row,false,false,progress,()=>requests,()=>shared));
+          const rows=db.jobRows(id!=='--recent').filter(row=>id!=='--recent'||row.owner===owner)
+            .map(row=>info(db,row,false,false,alive,progress,()=>requests,()=>shared));
           // A single fallback covers waiting, held and historical lists
           // without copying the private inbox onto every queued job.
           const target=rows.find(r=>r.mine&&!terminal(r.state))??rows.findLast(r=>r.mine);
