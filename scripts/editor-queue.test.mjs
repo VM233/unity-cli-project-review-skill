@@ -2183,6 +2183,252 @@ test('the last host read can veto stopping when a session opens during the peer 
   assert.equal(right.playing,true);
 });
 
+// Load the real detached adapter and exchange channel against a private
+// memory database. A second process cannot find the submitted row there,
+// so only the controlled runtime below can admit it, never a live Editor.
+const exchangeAdapter=`
+  import {createEditorQueue} from '${new URL('./editor-queue.mjs',import.meta.url).href}';
+  import fs from 'node:fs';
+  import path from 'node:path';
+  const projects={left:path.resolve('single-project-fixture'),right:path.resolve('second-project-fixture')};
+  const dirs=Object.values(projects),real=fs.realpathSync.native,stat=fs.lstatSync;
+  fs.realpathSync.native=(name,...args)=>dirs.includes(name)?name:real(name,...args);
+  fs.lstatSync=(name,...args)=>dirs.includes(path.dirname(name))?
+    {isDirectory:()=>true,isSymbolicLink:()=>false}:stat(name,...args);
+  const entryArgs=[process.execArgv[process.execArgv.indexOf('-e')+1],'--'];
+  const api=createEditorQueue({projects,entry:'-e',entryArgs,inspectHost:async()=>false});
+  const db=new api.Queue(':memory:');
+  try{await api.main(process.argv.slice(-2),db);}finally{db.close();}
+`;
+
+for(const mode of ['paired offer','worker failed','contract drift','owner took first','missing wait','nested','preparation','bad patch'])
+test('replacement command exchanges only after a matching replacement worker is ready: '+mode,async t=>{
+  const entryArgs=[mode==='worker failed'?'process.exit(11)':exchangeAdapter,'--'];
+  const {api,db}=fixture(t,true,{entry:'-e',entryArgs,inspectHost:mode==='contract drift'?undefined:assert.fail});
+  const old=db.create({kind:'edit',mask:1,version:null,token});
+  assert.ok(db.register(old,token));
+  const before=db.jobRows();
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  if(['nested','preparation'].includes(mode)){
+    const key=mode==='nested'?'UNITY_QUEUE_TICKET':'UNITY_QUEUE_PREPARING_TEST';
+    const saved=process.env[key];
+    process.env[key]='1';
+    t.after(()=>{if(saved===undefined)delete process.env[key];else process.env[key]=saved;});
+  }
+  if(mode==='bad patch'){
+    await assert.rejects(api.main(['replace',old,'patch','both','--after-section','bad'],db),/Select patch/);
+    assert.deepEqual(db.jobRows(),before);
+    return;
+  }
+  const cmd=['replace',old,'begin','both','--exclusive'];
+  if(mode!=='contract drift')cmd.push('--idle-listener','right','Assets/Scene.unity');
+  if(mode!=='missing wait')cmd.push('--wait');
+  else cmd.splice(4,Infinity,'--exclusive');
+  const submission=api.main(cmd,db);
+  if(mode==='owner took first'){
+    assert.ok(db.claim(old,token));
+    assert.ok(db.seal(old,token));
+    assert.ok(db.offer(old,token,Date.now()+30000));
+    db.take(old);
+    const taken=db.jobRows();
+    await assert.rejects(submission,/Cannot exchange/);
+    assert.deepEqual(db.jobRows(),taken);
+  }else if(mode!=='paired offer'){
+    await assert.rejects(submission,/Replacement worker|outside an Editor job|Use --wait/);
+    assert.deepEqual(db.jobRows(),before);
+  }else{
+    assert.equal(await submission,0);
+    const receipt=output.at(-1);
+    assert.equal(receipt.replaced,old);
+    assert.equal(receipt.position,'tail');
+    assert.equal(receipt.kind,'migration');
+    assert.equal(receipt.editors,'both');
+    assert.equal(db.read(old).state,'cancelled');
+    assert.equal(db.read(receipt.id).state,'queued');
+    assert.equal(db.exclusiveListener(receipt.id),true);
+    assert.deepEqual(receipt.next,['wait',receipt.id]);
+  }
+});
+
+for(const mode of ['verified bytes','missing context','changed during launch','invalid json'])
+test('replacement command validates both patch sides before giving up the old ticket: '+mode,async t=>{
+  const {api,db,edits,files,plan,projects,original}=patchFixture(t,false,
+    {entry:'-e',entryArgs:[exchangeAdapter,'--'],inspectHost:assert.fail});
+  const old=db.create({kind:'migration',mask:1,version:null,token});
+  assert.ok(db.register(old,token));
+  const before=db.jobRows();
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',()=>{});
+  const input=structuredClone(edits);
+  input[0].replace='// 双端管道 '+('x'.repeat(196608))+'\nclass B {}\n';
+  if(mode==='missing context')input[1].find='class Unknown {}';
+  const bytes=Buffer.from(mode==='invalid json'?'{':JSON.stringify(input));
+  t.mock.getter(process,'stdin',()=>({async *[Symbol.asyncIterator](){
+    yield bytes.subarray(0,512);
+    yield bytes.subarray(512);
+  }}));
+  if(mode==='changed during launch')fs.readFileSync.mock.mockImplementationOnce(file=>{
+    assert.equal(file,path.join(projects.left,'Assets','A.cs'));
+    files.set(file,original.replace('测试','变化'));
+    return Buffer.from(original);
+  });
+  const submit=api.main(['replace',old,'patch','both'],db);
+  if(mode!=='verified bytes'){
+    await assert.rejects(submit,mode==='changed during launch'?/changed before exchange/:/missing|JSON|patch/i);
+    assert.deepEqual(db.jobRows(),before);
+    return;
+  }
+  assert.equal(await submit,0);
+  const view=output.at(-1);
+  assert.equal(view.replaced,old);
+  assert.equal(view.kind,'patch');
+  assert.equal(view.editors,'both');
+  assert.equal(db.read(old).state,'cancelled');
+  assert.equal(db.read(view.id).version,plan(input).version);
+  assert.doesNotMatch(JSON.stringify(view),/双端管道/);
+  assert.ok([...files.values()].every(value=>value===original));
+});
+
+for(const mode of ['expand','patch','waiting','ready','wrong owner','checking','taken','held','expired','review',
+  'follower','invited','preparation','locked','native','dead','section','insertion failure','scope conflict','duplicate','stale worker'])
+test('pending writer exchange is atomic at the new FIFO position: '+mode,async t=>{
+  const {api,db,create}=fixture(t,true,{inspectHost:assert.fail});
+  const oldPatch=['follower','invited','section','waiting'].includes(mode);
+  const prior=db.create({kind:oldPatch?'patch':'migration',who:mode==='wrong owner'?'someone':api.owner,
+    mask:1,token,version:oldPatch?stamp():null});
+  const first=db.create({kind:'edit',mask:2,token,who:mode==='scope conflict'?api.owner:'peer',version:null});
+  const listener={side:'right',scene:'Assets/Scenes/Host.unity'};
+  for(const id of [prior,first])assert.ok(db.register(id,token));
+  const patch=mode==='patch';
+  const spec=patch?{kind:'patch',mask:3,version:stamp()}:{kind:'migration',mask:3,offer:true,exclusiveListener:true,listener,version:null};
+  const next='e65d8967-1258-4759-9e25-26fb7f74481a';
+  const exchange=()=>db.create({...spec,token:'replacement',exchange:{previous:prior,next}});
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  if(!['wrong owner','scope conflict'].includes(mode)){
+    const before=db.jobRows();
+    await api.main(['plan','replace',prior,...(patch?['patch','both']:['begin','both','--exclusive','--idle-listener','right',listener.scene,'--wait'])],db);
+    assert.deepEqual(db.jobRows(),before);
+    assert.equal(output.at(-1).previous.seq,1);
+    assert.equal(output.at(-1).expands,true);
+    assert.equal(output.at(-1).position,'tail');
+  }
+  if(['ready','expired','taken','held','waiting','checking','review'].includes(mode)){
+    assert.ok(db.claim(prior,token));
+    if(mode==='waiting')assert.ok(db.park(prior,token,'Waiting'));
+    else if(mode!=='checking'){
+      assert.ok(db.seal(prior,token));
+      assert.ok(db.offer(prior,token,Date.now()+(mode==='expired'?-1:60000)));
+      if(['taken','held','review'].includes(mode))db.take(prior);
+      if(['held','review'].includes(mode))assert.ok(db.start(prior,token,null));
+      if(mode==='review')db.complete(prior,'review',{reason:'check'},['held']);
+    }
+  }
+  if(mode==='follower')db.create({kind:'play',mask:1,token,test:true,build:1,afterPatch:prior,version:stamp()});
+  if(mode==='invited')db.sql("INSERT INTO patch_batches VALUES(?,?,'offered')").run(prior,first);
+  if(mode==='section')db.sql("INSERT INTO section_patches(id,section,plan) VALUES(?,'file','{}')").run(prior);
+  if(mode==='preparation')db.sql('INSERT INTO test_preparations(id,ticket) VALUES(?,?)').run(first,prior);
+  if(mode==='native')db.sql("INSERT INTO native_operations VALUES(?,'one','left',0,0,0,NULL,'running',1,NULL)").run(prior);
+  if(mode==='dead')db.sql('UPDATE jobs SET pid=NULL WHERE id=?').run(prior);
+  if(mode==='locked')db.sql('INSERT INTO refresh_windows(id,loaded) VALUES(?,?)').run(prior,'loaded');
+  if(mode==='stale worker')db.sql("INSERT INTO worker_reloads VALUES(?,1,'file',?,'nonce')").run(prior,Date.now());
+  if(mode==='insertion failure')db.db.exec("CREATE TRIGGER broken BEFORE INSERT ON jobs BEGIN SELECT RAISE(ABORT,'insertion failed'); END;");
+  if(mode==='duplicate')db.cancel(prior);
+  const before=db.jobRows();
+  if(!['expand','patch','waiting','ready'].includes(mode)){
+    assert.throws(exchange,/exchange|another conversation|existing edit batch|insertion failed/i);
+    assert.deepEqual(db.jobRows(),before);
+    return;
+  }
+  assert.equal(exchange(),next);
+  assert.equal(db.read(prior).state,'cancelled');
+  assert.match(db.read(prior).reason,new RegExp(next));
+  assert.equal(db.read(next).seq,3);
+  assert.equal(db.read(next).state,'queued');
+  assert.equal(db.read(next).mask,3);
+  assert.equal(db.read(next).kind,spec.kind);
+  assert.equal(db.exclusiveListener(next),!patch);
+  assert.equal(db.sql('SELECT scene FROM listener_plans WHERE id=?').get(next)?.scene,patch?undefined:listener.scene);
+  assert.equal(db.claim(prior,token),false);
+  assert.equal(db.start(prior,token,null),false);
+  assert.throws(()=>db.take(prior),/ready/);
+  assert.equal(db.register(next,token),false);
+  assert.ok(db.register(next,'replacement'));
+  assert.equal(db.claim(next,'replacement'),false);
+  assert.equal(db.blocker(db.read(next)).id,first);
+  assert.deepEqual(db.read(first),before[1]);
+  assert.throws(exchange,/exchange/i);
+  db.cancel(first,'peer');
+  assert.ok(db.claim(next,'replacement'));
+  assert.equal(db.read(next).state,'checking');
+});
+
+test('replacement command previews the exact pending restoration without reading patch text or an Editor',async t=>{
+  const {api,db}=fixture(t,true,{inspectHost:assert.fail});
+  const prior=db.create({kind:'migration',mask:3,version:null,token,who:'previous owner'});
+  db.sql("UPDATE jobs SET state='finishing',started=created WHERE id=?").run(prior);
+  const scene="Assets/Scenes/Host's Lobby.unity";
+  db.sql("INSERT INTO listener_handoffs VALUES(?,'right',100,?,'stopped')").run(prior,scene);
+  const old=db.create({kind:'migration',mask:1,version:null,token});
+  assert.ok(db.register(old,token));
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.getter(process,'stdin',()=>assert.fail('planning read stdin'));
+  const before=db.jobRows();
+  await api.main(['plan','replace',old,'patch','both'],db);
+  const view=output.at(-1);
+  assert.equal(view.previous.editors,'left');
+  assert.equal(view.expands,true);
+  assert.equal(view.listenerHints.length,1);
+  const [hint]=view.listenerHints;
+  assert.equal(hint.action,'wait-for-edit');
+  assert.match(hint.advice,/Ticket #1 must restore.*patch needs Edit Mode.*cannot borrow/);
+  assert.deepEqual(hint.ifAuthorized,['replace',old,'begin','both','--exclusive','--idle-listener','right',scene,'--wait']);
+  await api.main(['plan',...hint.ifAuthorized],db);
+  assert.equal(output.at(-1).listenerHints[0].action,'verify-idle-at-admission');
+  await api.main(['plan',...hint.ifAuthorized.slice(0,-2),'Assets/Scenes/Another.unity','--wait'],db);
+  assert.equal(output.at(-1).listenerHints[0].action,'check-scene');
+  await api.main(['plan','replace',old,'begin','both','--migration','--wait'],db);
+  assert.match(output.at(-1).listenerHints[0].advice,/--migration --idle-listener right 'Assets\/Scenes\/Host''s Lobby.unity'/);
+  await api.main(['plan','replace',old,'patch','left'],db);
+  assert.deepEqual(output.at(-1).listenerHints,[]);
+  assert.throws(()=>db.create({kind:'patch',mask:3,token,version:stamp()}),new RegExp('plan replace '+old+' patch both'));
+  assert.deepEqual(db.jobRows(),before);
+});
+
+test('an upcoming listener restoration is visible before replacing a queued write with a patch',async t=>{
+  const {api,db,id,run,runtime}=listenerFixture(t);
+  const plans=[];
+  t.mock.method(console,'log',s=>plans.push(JSON.parse(s)));
+  const pause=runtime.pause;
+  let inspected=false;
+  runtime.pause=async ms=>{
+    if(!inspected&&db.read(id).state==='held'){
+      inspected=true;
+      // Planning makes no new Editor call or source read while the holder
+      // still owes the original listener restoration.
+      const before=db.jobRows();
+      await api.main(['plan','begin','both','--exclusive','--wait'],db);
+      const view=plans.at(-1);
+      assert.equal(view.listenerHints[0].source,'pending-restoration');
+      assert.equal(view.listenerHints[0].seq,db.read(id).seq);
+      assert.equal(view.listenerHints[0].action,'wait-for-edit');
+      assert.match(view.listenerHints[0].advice,/--exclusive --idle-listener right/);
+      await api.main(['plan','begin','both','--migration','--idle-listener','right',view.listenerHints[0].scene,'--wait'],db);
+      assert.equal(plans.at(-1).listenerHints[0].action,'verify-idle-at-admission');
+      await api.main(['plan','patch','left'],db);
+      assert.deepEqual(plans.at(-1).patchListeners,[]);
+      assert.deepEqual(db.jobRows(),before);
+    }
+    return pause(ms);
+  };
+  await run();
+  assert.ok(inspected,db.read(id).reason);
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+});
+
 test('patch preflight reports only matching local listener history and cannot acquire or stop an Editor',async t=>{
   const {api,db,runtime,create}=fixture(t,true,{inspectHost:assert.fail});
   const host={...ready,side:'right',scene:'Assets/Scenes/Waiting Host.unity',dirty:false,playing:true,idleHost:true};
@@ -2221,7 +2467,7 @@ test('patch preflight reports only matching local listener history and cannot ac
   assert.equal(db.listenerOrigin(host).id,opening);
   assert.equal(db.list().length,2);
   const obstacle=s=>api.services.obstacle({kind:'patch',mask:3},[left,s]);
-  assert.match(obstacle(host),/A patch needs Edit Mode.*confirm cancellation.*--idle-listener/);
+  assert.match(obstacle(host),/A patch needs Edit Mode.*plan replace.*replace <id> begin both --exclusive --idle-listener/);
   assert.doesNotMatch(obstacle({...host,dirty:true}),/--idle-listener/);
   assert.doesNotMatch(obstacle({...host,idleHost:false}),/--idle-listener/);
   assert.doesNotMatch(obstacle({...host,scene:'Assets/../Unsafe.unity'}),/--idle-listener/);

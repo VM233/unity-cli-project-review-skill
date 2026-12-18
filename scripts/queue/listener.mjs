@@ -14,7 +14,7 @@ export function patchAdvice(side,scene){
      scene.split('/').some(p=>!p||/^[. ]|[. ~]$|[\\:*?"<>|\x00-\x1f]/.test(p)))return;
   const target=/^[\w./-]+$/.test(scene)?scene:"'"+scene.replaceAll("'","''")+"'";
   return 'A patch needs Edit Mode and cannot borrow a listener. Wait for normal exit. '+
-    'To replace your own unstarted patch, confirm cancellation first. If authorized, use begin both --exclusive --idle-listener '+
+    'For your unstarted independent patch, check plan replace <id> patch both. If authorized, use replace <id> begin both --exclusive --idle-listener '+
     side+' '+target+' --wait, take <id> when ready, recheck the original source and apply only while held, then finish <id> compile.';
 }
 

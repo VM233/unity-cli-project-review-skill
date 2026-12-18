@@ -347,7 +347,7 @@ node $q --project $p progress $edit.id reviewing
 
 双端项目可先用 `plan patch <范围>` 查看受影响端的监听记录，无需提供补丁正文。提交回执和等待时也会提示 `patchListeners`。其中 `last-observation` 是队列上次核实的监听，`pending-restoration` 表示另有票借用监听、尚需恢复。预检只查本机队列，当前会话、保存状态和实际 Play 以准入复核为准。
 
-普通补丁须在所选端都处于 Edit 时落盘，不能自行借走监听。可以等正常退出。若确需在已授权的空闲监听期间更新，先确认本人尚未执行的补丁已撤销，再按[借用监听的独占流程](#双端迁移时临时归还空闲监听)取双端票。取得写权后重新核对原文并自行应用改动，最后用 `finish <id> compile` 编译并恢复监听。旧票不会把补丁内容转交给新票。
+普通补丁须在所选端都处于 Edit 时落盘，不能自行借走监听。可以等正常退出。若确需在已授权的空闲监听期间更新，用下方的 `plan replace` 检查未执行的本人补丁，再用 `replace` 换成[带监听的双端独占票](#双端迁移时临时归还空闲监听)。取得写权后重新核对原文并自行应用改动，最后用 `finish <id> compile` 编译并恢复监听。旧票不会把补丁内容转交给新票。
 
 ```powershell
 $edits = @(@{path='Assets/Scripts/Example.cs'; find='int retries = 2;'; replace='int retries = 3;'})
@@ -391,6 +391,22 @@ node $q --project $p wait $test.id
 ## 两阶段迁移
 
 独占和迁移默认遇忙即返回。希望排队时用 `begin both --migration --wait` 或 `begin --exclusive --wait`。到号的 `ready` 只保留 60 秒，原对话须在期内执行 `take <id>` 并确认已变为 `held` 后才能动笔。无人领取会自动取消，无需其他对话解锁。
+
+**已排队的写票变更范围**
+
+`plan replace <本人原票 id> patch both` 或 `plan replace <本人原票 id> begin both --exclusive --wait` 只读查看换票条件、作用端和监听记录。新开票可先用 `plan begin <范围> --exclusive --wait` 或 `plan patch <范围>`。记录可能过时，不能当作停止许可。普通补丁不能借用监听。若前票正在恢复同端监听，核对授权与场景后，可将未领取的本人写票一次换为带监听的双端写票。
+
+```powershell
+node $q --project $p plan replace $old patch both
+$new = node $q --project $p replace $old begin both --exclusive --idle-listener $role $scene --wait | ConvertFrom-Json
+node $q --project $p wait $new.id
+# 只在 ready 时领取，核到 held 再动笔
+node $q --project $p take $new.id
+```
+
+- 也可换成 `begin <范围> --migration --wait` 或通过标准输入将完整 JSON 数组交给 `replace <本人原票 id> patch <范围>`。换票立即返回新票，补丁到号自动执行。旧申请的正文、监听选项和权限都不沿用。换成手动写票后须重新核对全部待写内容，原有分段审批规则照常执行。
+- 沿用现有取消和排队规则，支持本人 `queued`、`waiting` 或尚未领取的 `ready` 独占、迁移和普通补丁。若正处于 `checking`，先检查本票状态，等检查完成。新票重新按队尾排队，扩大范围不能越过另一端先到的申请。新工作进程先就绪，再在同一事务内复查原票、取消原票并登记新票。启动、复查或登记失败不会撤掉原票。若原票先被领取或派工，按原票继续。换票成功后即使新票失败也不会恢复旧票。
+- 已开始领取确认、存在原生操作、前置准备子票、分段后续补丁、已关联其他工作或进入复核的票不换。等待期间用 `status` 核对原票与新票，不能把已取消的原票当作已写入。带监听写票照常核对两端身份、场景、空闲与手动刷新，完成后用 `finish <id> compile`。
 
 分析和准备先在票外完成。需要先删除旧接口、用编译器定位调用者、再迁移时，先确认手动刷新，使用 `begin --migration`。涉及多端显式选 `begin both --migration`。只在拿到 held 后删除旧入口，立即执行 `checkpoint <id>`，有文件登记时加 [`--until-request`](#同文件分段与交接)。它在原票中编译每个目标并保留结果，预期的编译错误会返回非零，状态仍为 held。等待时可用 [errors 按端和轮次读取编译错误位置](#读取各轮编译错误位置)，在可导入目录外准备修改。检查点期间必须等本票重新回到 `held` 并核对 `output` 后才能落盘。迁完消费者再 `finish <id> compile`。最后一次编译失败仍保留票，修复后再次 finish。成功才归还。
 

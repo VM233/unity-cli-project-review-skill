@@ -1,5 +1,6 @@
 // Shared cross-process queue. A binding describes one project or a group of Editors.
-import {randomBytes} from 'node:crypto';
+import {randomBytes,randomUUID} from 'node:crypto';
+import {exchangeKey,commitWhenReady,awaitExchange} from './write-exchange.mjs';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {finished} from 'node:stream/promises';
@@ -470,6 +471,43 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
   function patchHints(db,mask){
     return inspectHost&&roles.length===2?patchListeners(db,masks,mask):undefined;
+  }
+  function queuedWrite([action,scope,flag,...flags]){
+    if(!Object.hasOwn(masks,scope))throw Error('Choose a write scope from '+Object.keys(masks).join(', ')+'.');
+    if(action==='patch'&&flag===undefined)return {kind:'patch',args:[scope]};
+    if(action!=='begin'||!['--exclusive','--migration'].includes(flag))
+      throw Error('Select patch <scope> or begin <scope> --exclusive|--migration [options] --wait.');
+    const kind=flag==='--exclusive'?'edit':'migration',args=[scope,...flags];
+    const spec=describe(kind,args);
+    if(!spec.offer)throw Error('Use --wait for a new write offer. Never replace a ticket with an immediate grant.');
+    return {kind,args};
+  }
+  function writePlan(db,spec,previous){
+    const old=previous&&db.exchangeable(previous,spec.mask);
+    const requested=spec.kind==='patch'?'patch':spec.kind==='edit'||spec.exclusiveListener?'exclusive':'migration';
+    const hints=(db&&patchHints(db,spec.mask)||[]).map(item=>{
+      const {scene,side}=item;
+      const match=spec.listener?.side===side&&spec.listener?.scene===scene;
+      const action=match?'verify-idle-at-admission':spec.listener?'check-scene':'wait-for-edit';
+      const route=requested==='migration'?'--migration':'--exclusive';
+      const command=['begin','both',route,'--idle-listener',side,scene,'--wait'];
+      const target=/^[\w./-]+$/.test(scene)?scene:"'"+scene.replaceAll("'","''")+"'";
+      const why=item.source==='pending-restoration'?'Ticket #'+item.seq+' must restore this listener. ':
+        'Listener last observed by #'+item.seq+'. ';
+      const advice=match?'Admission must verify both saved Editors and the idle listener.':
+        spec.listener?'The planned listener differs. Check the project, role and saved scene.':
+        requested==='patch'?item.advice:'This write needs Edit Mode. If authorized, use begin both '+route+
+          ' --idle-listener '+side+' '+target+' --wait.';
+      return {...item,action,advice:why+'Current state not checked. '+advice,
+        ...(action==='wait-for-edit'?{ifAuthorized:previous?['replace',previous,...command]:command}:{})};
+    });
+    return {kind:spec.kind,mode:requested,editors:scopeName(spec.mask),listenerHints:hints,
+      ...(old?{previous:{id:old.id,seq:old.seq,kind:old.kind,editors:scopeName(old.mask),state:old.state},
+        expands:!!(spec.mask&~old.mask),position:'tail',discardPreviousPatch:old.kind==='patch'}:{})};
+  }
+  function warnWritePlan(plan){
+    for(const item of plan.listenerHints)if(item.action!=='verify-idle-at-admission')
+      console.error('Editor queue',item.side,item.advice,item.ifAuthorized?JSON.stringify(item.ifAuthorized):'');
   }
   function risksFor(db,row,context){
     if(row.owner!==owner||terminal(row.state))return;
@@ -2008,9 +2046,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
 
   async function enqueue(db,kind,args,finishWith,preparingFor=process.env.UNITY_QUEUE_PREPARING_TEST?
-      process.env.UNITY_QUEUE_PREPARATION_ID:undefined){
+      process.env.UNITY_QUEUE_PREPARATION_ID:undefined,previous){
     if(process.env.UNITY_QUEUE_TICKET)throw Error('Nested tickets would deadlock. Use the owned script directly.');
     let spec=dispatchSpec(kind,args);
+    if(previous||!preparingFor&&['edit','migration','patch'].includes(kind)){
+      const plan=writePlan(db,spec,previous);
+      warnWritePlan(plan);
+    }
     if(spec.retryCases){
       if(finishWith)throw Error('Use --retry-cases independently after the previous ticket has finished.');
       retryScope(db,spec,binding);
@@ -2047,7 +2089,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       db.heldFinish(finishWith,spec.mask);
     }
     if(Buffer.byteLength(JSON.stringify({kind,args}))>16384)throw Error('Use a project test script for large requests.');
-    const payload=JSON.stringify({kind,args,contract:contract(spec)});
+    const payload=JSON.stringify({kind,args,contract:contract(spec),...(previous?{exchange:true}:{})});
     // The worker re-parses the requested policy. The guarded manifest may
     // adopt only the role guaranteed to compile, even if Play later ends.
     if(spec.autoListener)spec={...spec,build:db.autoBuild(finishWith)};
@@ -2101,7 +2143,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         follow.selectListener?'Optional before admission: '+follow.selectListener.join(' '):after.warning??'');
       else if(after?.warning)console.error('Editor queue',follower,after.warning);
     }
-    if(!follower)db.reap();
+    if(!follower&&!previous)db.reap();
     if(spec.test&&!follower&&!spec.afterPatch&&!spec.retryCases){
       const patches=db.sql(`SELECT seq FROM jobs WHERE owner=? AND kind='patch' AND finished IS NULL
         AND (mask & ?)<>0 ORDER BY seq`).all(owner,spec.mask);
@@ -2122,6 +2164,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     const sectionPlan=spec.afterSection?await planSectionPatch(db,roots,owner,spec,patch):undefined;
     const version=patch?.version??(spec.test?input:spec.kind==='compile'?entryRevision(spec):revision(spec));
+    if(previous){
+      const next=randomUUID();
+      const worker=startWorker(next,token,payload,bytes,true);
+      return commitWhenReady(worker,bytes,exchangeKey(next,token,owner,contract(spec),bytes),()=>{
+        if(bytes&&preparePatch(roots,masks,spec.mask,bytes).version!==version)
+          throw Error('Patch inputs changed before exchange. Recheck the original ticket.');
+        return db.create({...spec,token,version,exchange:{previous,next}});
+      });
+    }
     const id=follower??db.create({...spec,token,version,trackPreparation,preparingFor,sectionPlan});
     await launchWorker(db,id,token,payload,bytes,finishWith);
     if(follower){
@@ -2139,12 +2190,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     return id;
   }
 
+  function startWorker(id,token,payload,bytes,exchange=false){
+    const stdio=[bytes?'pipe':'ignore','ignore','ignore'];
+    if(exchange)stdio.push('ipc');
+    return spawn(process.execPath,['--import',preload,entry,...entryArgs,'_worker',id],{
+      windowsHide:true,detached:true,stdio,
+      env:{...process.env,UNITY_QUEUE_WORK:payload,UNITY_QUEUE_PROOF:token}
+    });
+  }
+
   async function launchWorker(db,id,token,payload,bytes,finishWith,recovery=false){
     try{
-      const worker=spawn(process.execPath,['--import',preload,entry,...entryArgs,'_worker',id],{
-        windowsHide:true,detached:true,stdio:bytes?['pipe','ignore','ignore']:'ignore',
-        env:{...process.env,UNITY_QUEUE_WORK:payload,UNITY_QUEUE_PROOF:token}
-      });
+      const worker=startWorker(id,token,payload,bytes);
       const spawned=once(worker,'spawn');
       if(bytes){
         const sent=finished(worker.stdin);
@@ -2512,7 +2569,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'recover-listener <review id> [--peer <original PID> Assets/...unity] --verified (owner only, failed idle startup)\n'+
         'finish <migration id> compile --until-repair | repair-root <id> <candidate> <role> Assets/<private directory> (only for needs-root on this pass)\n'+
         'repair <migration id> <open pass> [--recompile] (private C# JSON on stdin, opt in on each failed side for one final retry)\n'+
-        'plan patch [scope] (read-only local listener history, no patch body or Editor probe)\n'+
+        'plan patch [scope] | plan begin <scope> --exclusive|--migration [options] --wait (local listener history only)\n'+
+        '[plan] replace <own pending write id> patch <scope> | begin <scope> --exclusive|--migration [options] --wait (new FIFO position)\n'+
         'run|submit patch <role> --after-section <reviewed id> --lines <selection> (one file, original owner after the first separate commit)\n'+
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
@@ -2549,6 +2607,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return 0;
     }
     if(action==='plan'){
+      if(id==='begin'||id==='replace'){
+        const previous=id==='replace'?args.shift():undefined;
+        if(id==='replace'&&!previous)throw Error('Use plan replace <own id> <write request>.');
+        const request=queuedWrite(id==='begin'?[id,...args]:args);
+        const spec=dispatchSpec(request.kind,request.args);
+        const read=db=>writePlan(db,spec,previous);
+        const result=store?read(store):Queue.snapshot(read);
+        if(previous&&Array.isArray(result))throw Error('No local queue for this exchange.');
+        print(Array.isArray(result)?writePlan(null,spec):result);
+        return 0;
+      }
       const spec=describe(id,args);
       if(spec.kind==='patch'){
         const query=db=>patchHints(db,spec.mask);
@@ -2935,6 +3004,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const worker=spec.recovery?undefined:workerContext(entry,entryArgs,id,token,payload);
         if(worker)worker.policyChanged=payload.contract!==contract(spec);
         if(spec.kind==='patch')spec.bytes=worker?.bytes?Buffer.from(worker.bytes):await readPatch(process.stdin);
+        if(payload.exchange&&!worker?.nonce){
+          if(!worker||worker.policyChanged||worker.changed())throw Error('Queue changed before replacement.');
+          const key=exchangeKey(id,token,owner,payload.contract,spec.bytes);
+          const committed=()=>db.sql('SELECT 1 FROM jobs WHERE id=? AND proof=?').get(id,digest(token));
+          await awaitExchange(key,committed);
+          if(!committed())return 0;
+        }
         await work(db,id,token,spec,undefined,worker);
         return 0;
       }
@@ -2972,6 +3048,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         print(info(db,db.mine(id)));
         return 0;
       }
+      if(action==='replace'){
+        if(!id||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST||preparation.inside())
+          throw Error('Use replace <own pending write id> outside an Editor job.');
+        const request=queuedWrite(args);
+        const ticket=await enqueue(db,request.kind,request.args,undefined,undefined,id);
+        const summary=info(db,db.read(ticket));
+        printTicket(db,{...summary,replaced:id,position:'tail',next:[summary.state==='ready'?'take':'wait',ticket]});
+        return 0;
+      }
       if(action==='source-only'){
         if(args.length!==2||!args[0]||args[1]!=='--verified'||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
           throw Error('Use source-only <pending edit id> <held migration id> --verified outside an Editor job.');
@@ -3000,7 +3085,6 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(action==='run')return await wait(db,ticket,waitSeconds,{raw:true});
           const summary=info(db,db.read(ticket));
           warnRisks(summary.playRisks);
-          warnPatchListeners(summary.patchListeners);
           printTicket(db,summary);
           break;
         }

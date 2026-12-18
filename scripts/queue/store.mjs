@@ -12,7 +12,7 @@ import {recordPublication,sectionOwnersMatch} from './file-claims.mjs';
 import {toolKey} from './tool-activity.mjs';
 import {compilerSites,recordNotice} from './compile-notices.mjs';
 import {recordCompilerErrors} from './compiler-errors.mjs';
-import {startHold,returnHold,holdLimit,offerWindow,trackReviewWait,endReviewWait,advanceAdmissions} from './hold-progress.mjs';
+import {startHold,returnHold,holdLimit,offerWindow,automaticWindow,trackReviewWait,endReviewWait,advanceAdmissions} from './hold-progress.mjs';
 
 export const digest=text=>createHash('sha256').update(text).digest('hex');
 export const terminal=state=>['succeeded','failed','cancelled','stale'].includes(state);
@@ -915,7 +915,34 @@ export function createStore(directory,allMask,roots={},presentJobs){
         AND id IN (SELECT id FROM verification_links WHERE parent=? AND versions IS NULL)`).run(hash,parent);
       if(paired)return {side:host.side,assemblies:hash};
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,requireAll,trackPreparation=false,preparingFor,prepare,offer,exclusiveListener=false,listener,replaceEdit}){
+    // Preview and commit use the same conditions. Only commit holds the
+    // writer lock, including the loss of the old worker's dispatch grant.
+    exchangeable(id,mask){
+      const row=this.mine(id),ready=row.state==='ready',at=Date.now(),seal=this.window(id);
+      if(!['edit','migration','patch'].includes(row.kind)||row.started!==null||row.child!==null||
+         row.finished!==null||!['queued','waiting','ready'].includes(row.state)||
+         seal?.pending||seal?.loaded!=null||!alive(row.pid)||this.reloadInfo(id)?.pending||
+         (ready?(row.kind==='patch'||!seal||!(Number(row.requested)>at)):row.requested!==null))
+        throw Error('Cannot exchange this ticket. Check status. Use only your unstarted queued, waiting or untaken ready write request.');
+      const budget=row.kind==='patch'?automaticWindow(this,row,at):offerWindow(this,row,at);
+      if(!ready&&at>=(budget?.deadline??row.created+holdLimit))
+        throw Error('The exchange window expired. Check the original ticket.');
+      if(this.sql(`SELECT 1 FROM test_preparations WHERE ticket=$id
+          UNION ALL SELECT 1 FROM preparation_turns WHERE ticket=$id
+          UNION ALL SELECT 1 FROM native_operations WHERE id=$id
+          UNION ALL SELECT 1 FROM listener_handoffs WHERE id=$id
+          UNION ALL SELECT 1 FROM patch_batches WHERE id=$id OR parent=$id
+          UNION ALL SELECT 1 FROM section_patches WHERE id=$id
+          UNION ALL SELECT 1 FROM patch_dependencies d JOIN jobs j USING(id) WHERE d.parent=$id AND j.finished IS NULL
+          UNION ALL SELECT 1 FROM verification_links v JOIN jobs j USING(id) WHERE v.parent=$id AND j.finished IS NULL
+          UNION ALL SELECT 1 FROM listener_choices c JOIN jobs j USING(id) WHERE c.migration=$id AND j.finished IS NULL`).get({$id:id}))
+        throw Error('Cannot exchange a linked ticket. Check its preparation, listener, section or dependent verification first.');
+      const conflict=this.sql("SELECT seq FROM jobs WHERE id<>? AND owner=? AND finished IS NULL "+
+        "AND kind IN ('write','edit','migration') AND (mask & ?)<>0 ORDER BY seq LIMIT 1").get(id,owner,mask);
+      if(conflict)throw Error('Cannot exchange into the scope of existing edit batch #'+conflict.seq+'.');
+      return row;
+    }
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,requireAll,trackPreparation=false,preparingFor,prepare,offer,exclusiveListener=false,listener,replaceEdit,exchange}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -926,8 +953,17 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // different test. Keep only the digest, never its private arguments.
       const signature=followFinish?digest(JSON.stringify([kind,file,args])):undefined;
       const tool=typeof file==='string'&&path.isAbsolute(file)?toolKey(file):undefined;
-      const id=randomUUID();
+      const id=exchange?.next??randomUUID();
       return this.transaction(()=>{
+        if(exchange){
+          if(who!==owner||!exchange.previous||!exchange.next||exchange.previous===id||replaceEdit||
+             test||followFinish||finishWith||afterPatch||afterSection||sectionPlan||preparingFor||prepare||
+             !(kind==='patch'&&!offer&&version&&!listener||['edit','migration'].includes(kind)&&offer===true))
+            throw Error('Exchange only into an independent patch or a new edit offer.');
+          const old=this.exchangeable(exchange.previous,mask);
+          if(!this.complete(old.id,'cancelled',{code:130,reason:'Replaced before dispatch by '+kind+' ticket '+id+'.'},[old.state]))
+            throw Error('Ticket changed during exchange. Check the original ticket.');
+        }
         let patch;
         if(afterPatch!==undefined){
           patch=this.mine(afterPatch,who);
@@ -996,7 +1032,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const parent=earlierTest?undefined:edits[0];
         if(parent){
           if(!followFinish||edits.length!==1||test!==true||!build||!this.finalizing(parent))
-            throw Error('Finish your existing edit batch before starting another job.');
+            throw Error('Finish your existing edit batch before starting another job.'+
+              (['queued','waiting','ready'].includes(parent.state)&&!parent.started&&['patch','edit','migration'].includes(kind)?
+                ' Check plan replace '+parent.id+' patch '+(mask===3?'both':Object.keys(roots)[Math.log2(mask)])+' before exchanging an unstarted write.':''));
           const siblings=this.sql(`SELECT v.id,r.signature FROM verification_links v JOIN jobs j ON j.id=v.id
             LEFT JOIN verification_requests r ON r.id=v.id WHERE v.parent=? AND j.finished IS NULL`).all(parent.id);
           const duplicate=siblings.find(r=>r.signature===signature);
