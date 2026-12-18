@@ -1,6 +1,7 @@
 // An owner can ask for a smaller, separate run. Never convert evidence
 // from a different load (or an interrupted suite) into a passing result.
 import {caseResults} from './test-notices.mjs';
+import {signalsDuring} from './graphics-load.mjs';
 import {protocolFailure} from './native-review.mjs';
 import {casePollDetails} from './case-polls.mjs';
 import {forcedWait,runtimeWait} from './test-evidence.mjs';
@@ -336,6 +337,7 @@ export function caseLoad(db,id,binding,keys,scopeName,verificationInfo,partial){
     const active=c.peers&&JSON.parse(c.peers).map(([seq,kind,mask,state,preparing])=>
       ({seq,kind,editors:scopeName(mask),state,...(preparing?{preparing:true}:{})}));
     observations.push({key:c.name,passed:!!c.passed,reportedAt:c.observed,retainedInterval:interval(prior,c.observed),
+      graphicsSignals:signalsDuring(entry.testEnvironment,prior?.observed??row.started,c.observed),
       ...(polls.has(c.name)?{polling:polls.get(c.name)}:{}),
       sample:active?{availableMiB:mib(c.available),runnerRssMiB:mib(c.rss),recentOfflineGrantMiB:mib(c.offline),active,
         sincePrevious:sameRunner?{elapsedMs:Math.round(c.at-prior.at),

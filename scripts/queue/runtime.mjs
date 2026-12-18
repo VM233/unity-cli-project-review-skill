@@ -13,6 +13,7 @@ import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait,statusTime
 import {listenerIssue,outsidePlay,idlePlay,patchAdvice} from './listener.mjs';
 import {alive} from './store.mjs';
 import {casePlan} from './test-notices.mjs';
+import {observeGraphics} from './graphics-load.mjs';
 import {collectCompilerErrors,pipelineStamp} from './compiler-errors.mjs';
 
 // A launch guard, not a measurement of Unity's peak RSS. The cap is always
@@ -177,6 +178,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       throw Error('Register Play notices for a tested role within the action scope.');
     const plan=casePlan(key,contract.caseSources,roots,masks,mask,contract.caseKeys);
     return {kind,mask,file,args,release,watch,...(play?{playMask:masks[play]}:{}),...(plan?{casePlan:plan}:{}),...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
+      ...(action.untrackedPlayer?.(args)===true?{untrackedPlayer:true}:{}),
       allowHost:action.allowHost?.(args)===true,releaseHost:action.releaseHost?.(args)===true};
   }
 
@@ -1070,6 +1072,6 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   const manualRequested=mask=>selected(mask).every(root=>fs.existsSync(path.join(root,'ProjectSettings','VMUnityManualRefresh.enabled')));
   const listenerClient=side=>createUnityCliClient({commandMode:'oneshot',projectPath:roots[side],executablePath:unity});
   return {describe,revision,entryRevision,assemblies,loadedRevision,pendingSources,manualRequested,refreshState,inspectEditors,
-    obstacle,compile,execute,pause,compilationPassed,compilationOutput,rejectedResult,pendingEditor,listenerClient,
+    obstacle,compile,execute,observeGraphics,pause,compilationPassed,compilationOutput,rejectedResult,pendingEditor,listenerClient,
     counterSnapshot,statusSession,verifyClosed};
 }

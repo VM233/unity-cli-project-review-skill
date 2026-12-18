@@ -889,6 +889,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       fatalExceptions:fatal?.length?fatal:undefined,
       errorPreview:details?errorPreview(row,compilers,row.requested==='final'&&row.mask===3&&!exclusiveListener):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
+      testEnvironment:entry?.testEnvironment,
       editorCrashes:ownTest?editorCrashes(roots,row,entry,burst):undefined,
       burst:burst?.map(({waits,crash,...result})=>result),editorWaits:editorWaits?.length?editorWaits:undefined,
       testMemory:entry&&(terminal(row.state)||row.state==='review')?testMemory(db,row.id,undefined,entry):undefined,
@@ -1987,7 +1988,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const waits=scriptWaitMonitor(spec),scriptStart=Date.now();
           if(spec.kind==='open')budget.onScriptError=openingMonitor(db,id,job.mask);
           else if(waits)budget.onScriptError=waits.write;
-          if(spec.test)monitor=watchTest(db,id,burst,masks,shared?.sourceNames,shared?.trace);
+          if(spec.test)monitor=watchTest(db,id,burst,masks,shared?.sourceNames,shared?.trace,
+            ()=>runtime.observeGraphics?.(budget.guard.initialEditors,spec.untrackedPlayer));
           let executed;
           try{executed=await runtime.execute(spec,id,token,child,budget);}
           finally{monitor?.returned(executed);}
@@ -2026,7 +2028,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       // Keep ownership until the same Editor instances finish importing and
       // the runner's own Play / profiling cleanup has actually taken effect.
       const restored=await awaitStable('Restoring',spec.test);
-      if(monitor)outcome.testPhysicalMemory=monitor.memory();
+      if(monitor){
+        outcome.testPhysicalMemory=monitor.memory();
+        outcome.testEnvironment=monitor.environment();
+      }
       if(spec.kind==='open'&&outcome.code===0){
         for(const s of restored){
           if(s.playing)db.rememberListener(id,token,s);
@@ -2108,7 +2113,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       recordBurst(row.mask);
       db.complete(id,row.started?'review':'failed',{...outcome,output:redact(outcome?.output),errors:redact(outcome?.errors),
-        testPhysicalMemory:monitor?.memory(),code:1,reason:messages(error)},[row.state]);
+        testPhysicalMemory:monitor?.memory(),testEnvironment:monitor?.environment(),code:1,reason:messages(error)},[row.state]);
     }finally{monitor?.stop();timer?.save();}
   }
 
@@ -2409,6 +2414,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(summary.reason)console.error(summary.reason);
           if(summary.after?.listenerFailure)console.error('Finish needs review',JSON.stringify(summary.after.listenerFailure));
           if(summary.caseReview)console.error('Review individual cases with',...summary.caseReview);
+          if(summary.testEnvironment)console.error('Performance context',JSON.stringify({testEnvironment:summary.testEnvironment}));
           if(summary.editorCrashes)console.error(JSON.stringify({editorCrashes:summary.editorCrashes}));
           if(summary.entryChange)console.error(JSON.stringify({entryChange:summary.entryChange}));
           if(summary.inputChanges)console.error(JSON.stringify({inputChanges:summary.inputChanges}));
@@ -2854,7 +2860,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         throw Error('Use cases <own ticket id> [--load [reported keys...] | --wait-report <role> <run subfolder> <case>].');
       const query=db=>{
         const view=caseReview(db,id,binding,true);
-        view.loadId=loadId(db.testEntry(id)?.signature);
+        const entry=db.testEntry(id);
+        view.loadId=loadId(entry?.signature);
+        if(entry?.testEnvironment)view.testEnvironment=entry.testEnvironment;
         if(args.length)view.load=caseLoad(db,id,binding,args.slice(1),scopeName,verificationInfo,view.partial);
         return view;
       };

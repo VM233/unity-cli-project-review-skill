@@ -34,6 +34,8 @@ description: "Operate Unity through official CLI/Pipeline, repair CLI faults, ad
 
 ## 缺陷与收尾
 
+向用户反馈性能测试时，按[其他游戏与图形负载](references/editor-queue.md#其他游戏与图形负载)核对本票 `testEnvironment`，标注可能同时运行的其他游戏、实际负载和采样缺口。保留原判，避免把同一时段的活动直接说成卡顿原因。
+
 保持既有用户改动，不编辑 PackageCache，不顺带升级未授权的消费项目。修复或补齐后必须恢复原任务，用正式 CLI 证明原失败请求或原缺失能力已经可用；改代码、单元测试或登记问题均不能单独证明闭环。
 
 交付说明实际改变、已采用 revision、完成的检查及剩余问题。区分静态、编译、正式 CLI 调用与运行画面证据。目录报告需列出真正扫描的范围、配置来源、超限计数及分类依据；未完成、被截断或尚未检查的部分不能报为通过。

@@ -174,26 +174,37 @@ export function previousStartup(db,id,signature,entry,playMask){
 // Tests with an exception reader already need a one-second heartbeat.
 // Share it until script return, then sample only memory during restoration.
 // No per-tick persistence, no CLI calls and no extra timer for case suites.
-export function watchTest(db,id,logs,masks,sourceNames,trace){
+export function watchTest(db,id,logs,masks,sourceNames,trace,observe){
   const errors=watchExceptions(db,id,logs,masks,sourceNames,trace);
   const timing={},physical=physicalSamples(timing,Date.now,step=>step);
   const data=timing.physicalMemory;
   let step='script',ticks=0;
   physical.sample(step,Date.now());
   if(data.samples)data.startMiB=data.latestMiB;
+  const graphics=observe?.();
+  let environment;
+  function endScript(){
+    environment??=graphics?.finish();
+  }
   const timer=setInterval(()=>{
-    if(!errors||++ticks%2===0)physical.sample(step,Date.now());
+    if(!errors||++ticks%2===0){
+      physical.sample(step,Date.now());
+      if(step==='script')graphics?.sample();
+    }
     if(step==='script')errors?.observe();
   },errors?data.intervalMs/2:data.intervalMs);
   timer.unref?.();
   function stop(){
     if(!step)return;
     clearInterval(timer);
+    endScript();
     physical.sample(step,Date.now());
     step=undefined;
   }
   return {
+    environment:()=>environment,
     returned(result){
+      endScript();
       if(result?.code==null||result.interrupted)stop();
       else{
         const at=Date.now();

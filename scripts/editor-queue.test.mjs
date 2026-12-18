@@ -8,6 +8,7 @@ import {promisify} from 'node:util';
 import {setImmediate as flush} from 'node:timers/promises';
 import {standalone,bind,createEditorQueue} from './editor-queue.mjs';
 import {createRuntime,serialReason} from './queue/runtime.mjs';
+import {graphicsSummary} from './queue/graphics-load.mjs';
 import {reserveRecovery,failedListenerMessage} from './queue/listener-recovery.mjs';
 import {compilerTiming,timingView,compilerDurations,recheckTail,editorChecks} from './queue/compiler-timing.mjs';
 import {testPreparation,preparationProgress,preparationLabel,preparationTiming} from './queue/test-preparation.mjs';
@@ -9819,6 +9820,58 @@ test('physical pressure between reports is observational and retires with the te
     await api.main(['cases',row.id,'--load'],db);
     assert.deepEqual(log.at(-1).load.memory.physicalMemory,memory);
   }
+});
+
+for(const mode of ['pass','fail','interrupted','throw','stale'])
+test('external graphics feedback stays on the owning test and its original verdict: '+mode,async t=>{
+  const {api,db,runtime,run,suite,log}=retryFixture(t);
+  const start=Date.now(),clock=memoryClock(t,start);
+  t.mock.method(Date,'now',clock.now);
+  let polls=0,returned=0,restoring=false;
+  runtime.observeGraphics=editors=>{
+    assert.deepEqual(Object.values(editors).map(e=>e.pid),[4]);
+    const timing=graphicsSummary(clock.now());
+    timing.sample(start,0,-1,-1,0);
+    return {sample(){
+      assert.equal(restoring,false);
+      const at=clock.now();
+      const pct=++polls===2?71:4;
+      timing.sample(at,at-2000,pct,pct,0);
+    },finish(){returned++;return timing.finish(clock.now());}};
+  };
+  const inspect=runtime.inspectEditors;
+  runtime.inspectEditors=async(...args)=>{
+    if(restoring)clock.tick(6000);
+    return inspect(...args);
+  };
+  const row=await run(suite,publish=>{
+    const reports=['alpha','beta','gamma'].map((key,i)=>{
+      clock.tick(6200);
+      const passed=i!==1||mode!=='fail';
+      publish(key,passed);
+      return {key,passed};
+    });
+    restoring=true;
+    if(mode==='interrupted')return {code:null,interrupted:true};
+    if(mode==='throw')throw Error('test failed');
+    if(mode==='stale')runtime.revision=()=>stamp('a','c');
+    return {code:mode==='fail'?1:0,output:JSON.stringify({passed:mode!=='fail',reports})};
+  });
+  assert.equal(row.state,({pass:'succeeded',fail:'failed',stale:'stale'})[mode]??'review',row.reason);
+  const view=api.info(db,row);
+  assert.equal(view.testEnvironment.classification,'possible-game');
+  assert.equal(view.testEnvironment.peakForeground3DPct,71);
+  assert.equal(view.testEnvironment.endedAt,start+6000);
+  assert.equal(polls,3);
+  assert.equal(returned,1);
+  assert.equal(api.info(db,row,false).testEnvironment,undefined);
+  assert.equal(api.info(db,{...row,owner:'other'}).testEnvironment,undefined);
+  assert.equal(clock.timers.size,0);
+  await api.main(['cases',row.id,'--load','alpha','beta','gamma'],db);
+  assert.deepEqual(log.at(-1).testEnvironment,view.testEnvironment);
+  assert.deepEqual(log.at(-1).load.observations.map(o=>o.graphicsSignals),[undefined,['foreground-3d'],undefined]);
+  await api.main(['wait',row.id,'0'],db);
+  assert.deepEqual(log.at(-1).testEnvironment,view.testEnvironment);
 });
 
 test('case load distinguishes script exit, restoration and the next overlapping grant under pressure',async t=>{
