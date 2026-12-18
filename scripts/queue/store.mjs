@@ -1941,7 +1941,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         .run(history);
     }
     // Only the owner who accepted this exact split before submitting can
-    // review its replacement. A listener proof covers one nominated build,
+    // review its change. A listener proof covers one nominated build,
     // never the latest arbitrary bytes on the non-compiling side.
     reviewedInput(id,file,to){
       const row=this.mine(id),link=this.verification(id),side=file.side;
@@ -1963,18 +1963,31 @@ export function createStore(directory,allMask,roots={},presentJobs){
       for(const candidate of candidates){
         const {seq,body,requester}=candidate;
         if(listener&&choice.seq!==seq||!link.writers?.some(w=>w.seq===seq&&(w.mask&mask)))continue;
-        const item=JSON.parse(body),proof=item.approval?.replacement;
+        const item=JSON.parse(body),proof=item.anchored?item.approval?.anchoredChange:item.approval?.replacement;
+        // Only anchored review stores the post-edit mapping. A proposal
+        // submitted as --existing never receives a pre-edit proof.
         if(!proof||item.id!==candidate.id||item.side!==side||item.path!==file.path||item.requester!==requester||
-           item.state!=='reviewed'||item.route!=='split'||item.anchored||item.existing||!item.binding||
+           item.state!=='reviewed'||item.route!=='split'||!item.binding||
            !item.expected||proof.from!==file.hash||proof.to!==to||item.version!==to||item.meta!==file.meta||
            !Number.isSafeInteger(proof.acceptedThrough)||proof.acceptedThrough>=row.seq||
            !Number.isSafeInteger(proof.reviewedAt)||!candidate.started||proof.reviewedAt<candidate.started||
            proof.reviewedAt>candidate.finished||
-           item.selection!==proof.selection||item.outside!==proof.outside||
+           item.outside!==proof.outside||!proof.selection||
            !item.owners.some(c=>c.owner===row.owner)||!item.owners.every(c=>item.accepted.includes(c.owner))||
            !sectionOwnersMatch(this,item,now))continue;
+        if(item.anchored){
+          if(!item.existing||item.selection!==proof.appliedSelection||!proof.ranges?.length||
+             item.mapping.length!==proof.ranges.length)continue;
+          let shift=0;
+          if(item.mapping.some(({after,insert,remove},i)=>{
+            const r=proof.ranges[i],before=after-shift;
+            shift+=insert-remove;
+            return !r||r.oldStart!==before+1||r.oldCount!==remove||r.newStart!==after+1||r.newCount!==insert;
+          }))continue;
+        }else if(item.existing||item.selection!==proof.selection)continue;
         if(found)return; // No unique association with a preceding writer.
-        found={id:item.id,selection:item.selection,writerSeq:seq,proof:digest(body),
+        found={id:item.id,selection:proof.selection,writerSeq:seq,proof:digest(body),
+          ...(item.anchored?{appliedSelection:proof.appliedSelection,ranges:proof.ranges}:{}),
           ...(listener?{listenerSeq:seq}:{})};
       }
       return found;

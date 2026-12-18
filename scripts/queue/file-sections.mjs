@@ -1362,7 +1362,7 @@ async function prepareDecision(db,roots,who,action,id,lookup,read,now){
       item.accepted.push(who);
       if(item.accepted.length===item.owners.length){
         item.state=item.route==='split'?'accepted':'assigned';
-        if(item.state==='accepted'&&item.pendingProof&&!item.anchored&&!item.existing&&/\.cs$/i.test(file))
+        if(item.state==='accepted'&&item.pendingProof&&!item.existing&&/\.cs$/i.test(file))
           item.pendingProof.acceptedThrough=db.sql('SELECT coalesce(max(seq),0) AS seq FROM jobs').get().seq;
       }
     }else{
@@ -1376,13 +1376,20 @@ async function prepareDecision(db,roots,who,action,id,lookup,read,now){
       if(item.commit&&sameBase(item,current)){
         item.commit=current.commit;
         item.approval={commit:current.commit,lines:current.lines,contacts:registrationKeys(db,item,true)};
-        // project() just proved the identical outside bytes, BOM, endings,
-        // HEAD mapping and metadata. Bind the exact two worktree versions.
-        if(Number.isSafeInteger(item.pendingProof?.acceptedThrough)&&!item.anchored&&!item.existing&&item.binding&&
-           item.mapping.every(m=>m.baseLine&&!m.changed)&&item.outside===current.outside)
-          item.approval.replacement={acceptedThrough:item.pendingProof.acceptedThrough,reviewedAt:now(),
-            from:original.version,to:current.version,
-            selection:item.selection,outside:item.outside};
+        // project() proved unchanged outside bytes and the HEAD mapping.
+        // Anchored review moves item to the post-edit coordinates. Use the
+        // original proposal for the approval time, offsets and pre-image.
+        if(Number.isSafeInteger(original.pendingProof?.acceptedThrough)&&!original.existing&&original.binding&&
+           original.outside===current.outside&&original.version!==current.version){
+          const proof={acceptedThrough:original.pendingProof.acceptedThrough,reviewedAt:now(),
+            from:original.version,to:current.version,selection:original.selection,outside:original.outside};
+          if(applied){
+            const ranges=original.mapping.map(({after,remove,insert},i)=>({
+              oldStart:after+1,oldCount:remove,newStart:current.mapping[i].after+1,newCount:insert
+            }));
+            item.approval.anchoredChange={...proof,appliedSelection:current.selection,ranges};
+          }else if(original.mapping.every(m=>m.baseLine&&!m.changed))item.approval.replacement=proof;
+        }
       }
       delete item.pendingProof;
       item.state='reviewed';

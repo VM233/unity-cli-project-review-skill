@@ -814,7 +814,12 @@ async function sharedInputFixture(t,{db,api,files,projects,writer,mode,stamp}){
   // from the original owner's worktree, which includes a prior insertion.
   const original=Buffer.from(Array.from({length:3200},(_,i)=>'// row '+(i+1)+'\n').join(''));
   const before='// local insert\r\n'+original.toString().replaceAll('\n','\r\n');
-  const after=before.replace('// row 1531\r','// separate change\r');
+  const anchored=mode.startsWith('split anchor'),retroactive=['split anchor existing','split anchor pending'].includes(mode);
+  const selection=anchored?'900,after:1532+2,after:1581-1':'1532';
+  const applied='900,after:1532+2,after:1583-1';
+  const after=anchored?before.replace('// row 899\r','// separate change\r')
+    .replace('// row 1532\r','// new first\r\n// new second\r\n// row 1532\r')
+    .replace('// row 1581\r\n',''):before.replace('// row 1531\r','// separate change\r');
   const hash=s=>createHash('sha256').update(s).digest('hex');
   const readFile=fs.readFileSync;
   t.mock.method(fs,'readFileSync',(p,...args)=>{
@@ -834,26 +839,33 @@ async function sharedInputFixture(t,{db,api,files,projects,writer,mode,stamp}){
     files.set(full,before);
     files.set(full+'.meta',meta);
     db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)').run(side,file.toLowerCase(),file,api.owner,'task',null,Date.now()+600000);
-    const proposed=await command(side,writer,'propose',side,file,'1532','--tag','filter');
+    if(retroactive)continue;
+    const proposed=await command(side,writer,'propose',side,file,selection,'--tag','filter');
     assert.equal(proposed.route,'split');
     sections[side]=proposed.id;
-    if(mode!=='split late')await command(side,api.owner,'accept',proposed.id);
+    if(!mode.endsWith(' late'))await command(side,api.owner,'accept',proposed.id);
   }
   const guard=captureManifest(projects,{left:1,right:2},3,1,entries,()=>stamp);
   assert.ok(Buffer.byteLength(JSON.stringify(guard))<1024);
-  return {guard,sections,file,async replace(){
+  return {guard,sections,file,selection,applied,anchored,async replace(){
     for(const [side,root] of Object.entries(projects)){
       const full=path.join(root,file);
-      if(mode==='split late')await command(side,api.owner,'accept',sections[side]);
+      if(mode.endsWith(' late'))await command(side,api.owner,'accept',sections[side]);
       files.set(full,after);
-      if(mode==='split unreviewed'&&side==='right')continue;
+      if(retroactive){
+        sections[side]=(await command(side,writer,'propose',side,file,applied,'--tag','filter','--existing')).id;
+        if(mode==='split anchor pending')continue;
+        await command(side,api.owner,'accept',sections[side]);
+      }
+      if(mode.endsWith(' unreviewed')&&side==='right')continue;
       const result=await command(side,writer,'review',sections[side]);
       assert.equal(result.state,'reviewed');
       if(side==='right'){
-        if(mode==='split outside')files.set(full,after+'// new change\n');
-        if(mode==='split meta')files.set(full+'.meta','guid: other');
-        if(mode==='split closed')await command(side,writer,'close',sections[side]);
-        if(mode==='split identity')db.sql("UPDATE section_registrations SET identity='replaced' WHERE side=?").run(side);
+        if(mode.endsWith(' outside'))files.set(full,after+'// new change\n');
+        if(mode.endsWith(' meta'))files.set(full+'.meta','guid: other');
+        if(mode.endsWith(' closed'))await command(side,writer,'close',sections[side]);
+        if(mode.endsWith(' identity'))db.sql("UPDATE section_registrations SET identity='replaced' WHERE side=?").run(side);
+        if(mode==='split anchor wrong offset')db.sql("UPDATE file_sections SET body=json_set(body,'$.approval.anchoredChange.ranges[1].oldStart',40) WHERE id=?").run(sections[side]);
       }
     }
   }};
@@ -1004,6 +1016,8 @@ for(const mode of ['explicit','auto','during wait','after restore','unchanged po
   'exclusive cancelled','exclusive metadata','exclusive DLL','exclusive no proof','lost selection',
   'latest tail','latest tail no proof',
   'split latest','split late','split unreviewed','split outside','split meta','split closed','split identity',
+  'split anchor latest','split anchor existing','split anchor pending','split anchor unreviewed','split anchor outside','split anchor meta',
+  'split anchor identity','split anchor closed','split anchor late','split anchor wrong offset',
   'split changed after','split missing proof','split no choice','split DLL','split version','split revoke'])
 test('nominated listener migration keeps FIFO, two-sided protection and one exact build: '+mode,async t=>{
   const files=new Map(),{api,db,id,other,run,spec,right,runtime,projects,calls}=listenerFixture(t,undefined,files);
@@ -1163,6 +1177,27 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
     assert.equal(info.selectListener,undefined);
     assert.notEqual(info.exactFromSeq,seq);
   }
+  if(split?.anchored){
+    const prior=db.read(child);
+    await assert.rejects(api.main(['inspect-inputs',next],db),/another conversation/);
+    await api.main(['inspect-inputs',child],db);
+    const inspection=output.at(-1);
+    assert.equal(inspection.seq,position);
+    assert.equal(inspection.advisory,true);
+    assert.equal(inspection.result,mode==='split anchor latest'?'review-candidate':'blocked');
+    assert.doesNotMatch(JSON.stringify(inspection),/local insert|separate change|new second|--verified/);
+    if(mode==='split anchor latest'){
+      assert.ok(inspection.files.every(f=>f.section.selection===split.selection&&f.section.appliedSelection===split.applied));
+      assert.equal(inspection.files[1].section.listenerSeq,seq);
+    }
+    if(mode==='split anchor unreviewed')assert.equal(inspection.files[1].reason,'awaiting-section-review');
+    if(mode==='split anchor existing')assert.ok(inspection.files.every(f=>!f.section));
+    if(mode==='split anchor pending')assert.ok(inspection.files.every(f=>!f.section&&
+      f.reason==='existing-without-preapproval'&&f.sections[0].existing&&f.sections[0].state==='pending'));
+    assert.deepEqual(db.read(child),prior);
+    assert.deepEqual(db.verification(child,true).guard,guard);
+    assert.equal(db.inputReview(child),undefined);
+  }
   if(mode==='protected'||mode.endsWith('metadata'))files.set(path.join(projects.right,'Assets','Retired.cs'+(mode.endsWith('metadata')?'.meta':'')),'new');
   if(mode==='origin')db.sql('DELETE FROM listener_origins').run();
   if(mode==='binding')db.sql("UPDATE listener_builds SET binding='another pair'").run();
@@ -1181,7 +1216,14 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
         assert.equal(db.window(child),undefined);
         const review=api.info(db,db.read(child)).inputReview;
         assert.equal(review.files.length,2);
-        assert.ok(review.files.every(f=>f.section.id===split.sections[f.side]&&f.section.selection==='1532'&&f.section.writerSeq===seq));
+        assert.ok(review.files.every(f=>f.section.id===split.sections[f.side]&&f.section.selection===split.selection&&f.section.writerSeq===seq));
+        if(split.anchored)for(const {section} of review.files){
+          assert.equal(section.appliedSelection,split.applied);
+          assert.deepEqual(section.ranges,[
+            {oldStart:900,oldCount:1,newStart:900,newCount:1},
+            {oldStart:1533,oldCount:0,newStart:1533,newCount:2},
+            {oldStart:1582,oldCount:1,newStart:1584,newCount:0}]);
+        }
         assert.equal(review.files[0].section.listenerSeq,undefined);
         assert.equal(review.files[1].section.listenerSeq,seq);
         assert.doesNotMatch(JSON.stringify(review),/local insert|separate change/);
@@ -1223,8 +1265,8 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
     }
   });
   const ok=['explicit','auto','during wait','after restore','history','latest','auto latest','exclusive latest',
-    'explicit exclusive','choose latest','split latest','latest tail'].includes(mode),row=db.read(child);
-  if(split)assert.equal(reviews,Number(['split latest','split changed after','split revoke'].includes(mode)),row.reason);
+    'explicit exclusive','choose latest','split latest','split anchor latest','latest tail'].includes(mode),row=db.read(child);
+  if(split)assert.equal(reviews,Number(['split latest','split anchor latest','split changed after','split revoke'].includes(mode)),row.reason);
   if(['cancelled','no proof','old worker','unverified peer','binding','different scene','different pid',
     'exclusive no proof','latest tail no proof','lost selection'].includes(mode))
     assert.equal(inspections,0);
@@ -14845,6 +14887,33 @@ test('a migration sees later protected registrations before editing and current 
   assert.equal((await inspect(writer)).risks.files[1].tests[0].worktree,'same');
   db.complete(test,'cancelled',{code:130},['queued']);
   assert.deepEqual((await inspect(writer)).risks.files.map(c=>c.path),[consumer]);
+});
+
+test('inspect-inputs reads no source under a queue snapshot and rejects a moving manifest',async t=>{
+  const {db,api,enqueue,parent,versions,files}=guardedFollow(t);
+  const child=enqueue();
+  db.complete(parent,'succeeded',{code:0,compiled:versions});
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(api.Queue,'snapshot',read=>db.transaction(()=>read(db)));
+  const observe=['inspect-inputs',child];
+  const sample=file=>{
+    assert.equal(db.db.isTransaction,false);
+    return Buffer.from(files.get(file));
+  };
+  fs.readFileSync.mock.mockImplementation(sample);
+  assert.equal(await api.main(observe),0);
+  assert.equal(output.pop().result,'matched');
+  fs.readFileSync.mock.mockImplementationOnce(file=>{
+    db.sql("UPDATE verification_policies SET guard=json_set(guard,'$.files[0].hash','different') WHERE id=?").run(child);
+    return sample(file);
+  });
+  await assert.rejects(api.main(observe),/changed during inspection/);
+  assert.equal(output.length,0);
+  assert.equal(db.read(child).state,'queued');
+  assert.equal(db.inputReview(child),undefined);
+  db.cancel(child);
+  await assert.rejects(api.main(observe),/before dispatch/);
 });
 
 test('the waiting owner can see drift on registered inputs before dispatch without changing the verdict',async t=>{

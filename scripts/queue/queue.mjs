@@ -87,6 +87,59 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }catch{/* A save or rename in progress is not approval to run new bytes. */}
     return null;
   }
+  // Compare explicitly on demand. Read files outside the database and
+  // check the entire guard again before reporting an advisory projection.
+  function inspectInputs(store,id){
+    const sample=read=>store?read(store):Queue.snapshot(read);
+    const context=db=>{
+      const row=db.mine(id),link=db.verification(id,true);
+      if(!link?.allowed||!link.guard||row.started!==null||!['queued','waiting','checking'].includes(row.state))
+        throw Error('Use inspect-inputs for your waiting --follow-latest verification before dispatch.');
+      return {row,link};
+    };
+    const initial=sample(context);
+    if(!initial.link)throw Error('No pending verification.');
+    const {guard}=initial.link,changes=[],updates=new Map();
+    manifestIssue(roots,masks,initial.row.mask,guard,changes,updates);
+    const result=sample(db=>{
+      const {row,link}=context(db);
+      if(row.seq!==initial.row.seq||row.mask!==initial.row.mask||JSON.stringify(link.guard)!==JSON.stringify(guard))
+        throw Error('Verification changed during inspection. Read status and compare again.');
+      const items=changes.slice(0,32);
+      const view=items.map(({index,metadata})=>{
+        const file=guard.files[index];
+        return {side:file.side,path:file.path+(metadata?'.meta':'')};
+      });
+      const registrations=items.length?sectionList(db,owner,Date.now(),view):[];
+      const matches=new Map();
+      const reviewed=(old,to)=>{
+        if(!matches.has(old))matches.set(old,db.reviewedInput(id,old,to));
+        return matches.get(old);
+      };
+      const candidate=inputProposal(id,guard,changes,updates,reviewed);
+      const files=items.map(({index,metadata,change,lines},i)=>{
+        const old=guard.files[index],fresh=updates.get(index);
+        const sections=metadata?[]:registrations.filter(s=>s.side===old.side&&s.path===old.path&&
+          s.owners.some(c=>c.owner===owner)).map(s=>({id:s.id,state:s.state,selection:s.selection,
+            ...(s.state!=='reviewed'&&s.existing?{existing:true}:{})}));
+        const detail=candidate?.files[i]??(!metadata&&fresh?.hash?{from:old.hash,to:fresh.hash,
+          section:!old.rows?reviewed(old,fresh.hash):undefined}:undefined);
+        return {...view[i],change,...detail,...(sections.length?{sections}:{}),
+          ...(lines&&!detail?.ranges?{lines}:{}),
+          ...(!candidate&&!detail?.section?{reason:metadata?'metadata-requires-independent-check':
+            sections.some(s=>s.existing)?'existing-without-preapproval':
+            sections.some(s=>s.state==='pending'||s.state==='accepted')?'awaiting-section-review':
+            old.rows&&!old.reviewChanges?'review-lines-only':'no-eligible-proof'}:{})};
+      });
+      const prior=db.inputReview(id);
+      return {id,seq:row.seq,state:row.state,advisory:true,count:changes.length,omitted:changes.length-files.length,
+        result:!changes.length?'matched':candidate&&!prior?.confirmed&&(!prior||prior.digest===candidate.digest)?
+          'review-candidate':'blocked',files,
+        advice:'Check all changes, earlier writers and the selected listener. Only confirm with inputReview.confirm from status at admission.'};
+    });
+    if(!result.seq)throw Error('Verification no longer available.');
+    return result;
+  }
   function reviewInputs(db,id,args){
     if(!id||args.length!==2||args[1]!=='--verified'||!/^[a-f0-9]{64}$/.test(args[0])||
        process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
@@ -437,7 +490,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       (c.compilerLines?' lines '+c.compilerLines.join(','):'')+
       (c.tests?' '+c.tests.slice(0,5).map(t=>ownTest?t.worktree:'#'+t.seq+' '+t.worktree).join(', '):''));
     console.error('Registered file check.',JSON.stringify(preview),
-      ownTest?'Protected inputs changed or could not be verified. Check the working diff. No writer inferred.':
+      ownTest?'Protected inputs changed or could not be verified. Use inspect-inputs <ticket id> and check the working diff. No writer inferred.':
       beforeFinish?'A queued test may be invalidated. Check the diff and existing sections. No writer inferred.':
       'Run files check and files lines before editing. Coordinate the affected sections first.');
   }
@@ -544,10 +597,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const sides=[...new Set(sites.map(s=>s.side))];
       ticket={...ticket,fileNotice:fileNotice(db,owner,sides,{sites})};
     }else if(ownTest)ticket={...ticket,fileNotice:fileNotice(db,owner,roles,{roots,testId:id})};
+    if(ownTest)ticket={...ticket,inspectInputs:['inspect-inputs',id]};
     const missingMetadata=ticket.followLatest&&!terminal(state)&&!ticket.startedAt?
       missingSourceMetadata(db.verification(id,true)?.guard):undefined;
     print({id,state,followLatest:ticket.followLatest,missingMetadata,waitReason,blockingReview:ticket.blockingReview,fileWatch,sectionWait,sectionRequests,fileOverlaps:ticket.fileOverlaps,
-      acceptedDrift:ticket.acceptedDrift,fileNotice:ticket.fileNotice,releasedSections,...ticket});
+      acceptedDrift:ticket.acceptedDrift,inspectInputs:ticket.inspectInputs,fileNotice:ticket.fileNotice,releasedSections,...ticket});
     warnFileRisks(ticket.fileNotice?.risks,{ownTest});
     warnOverlaps(ticket.fileOverlaps);
     if(sectionRequests?.length&&waitReason!=='section-request')console.error(sectionReminder(sectionRequests));
@@ -2406,6 +2460,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       console.log('Scopes: '+Object.keys(masks).join(', ')+' (default '+defaultScope+')\n'+
         'run|submit compile [scope] [--isolated] | probe [scope] | [verify <scope>] script <Tools file> [args...] '+Object.keys(actions).filter(k=>k!=='script').join(' ')+'\n'+
         'During your final compile or listener restoration, queue distinct tests separately. Each keeps its own position and checks.\n'+
+        'inspect-inputs <own ticket> (read-only pre-dispatch protection and section comparison)\n'+
         'review-inputs <own ticket> <observed digest> --verified (protected changes or listener replacement, inspect inputReview first)\n'+
         'review-entry <own ticket> <queued SHA256> <observed SHA256> --verified (inspect status first, keep position, then wait)\n'+
         'link-cases <own failed ticket> <role> <Assets/file.cs> <current owner> <cases...> --verified | link-cases <id> --remove <cases...> --verified\n'+
@@ -2515,6 +2570,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         ...(spec.autoListener?{requiresPairedFinish:true}:{}),
         listenerCandidates:roles.filter(role=>inspectHost&&spec.allowHost&&(masks[role]&spec.mask&~(spec.autoListener?0:spec.build??0))),
         releasable:spec.release,watch:spec.watch});
+      return 0;
+    }
+    if(action==='inspect-inputs'){
+      if(!id||args.length)throw Error('Use inspect-inputs <own ticket>.');
+      print(inspectInputs(store,id));
       return 0;
     }
     if(action==='files'&&id==='wait'){
