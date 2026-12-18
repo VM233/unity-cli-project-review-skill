@@ -11,6 +11,7 @@ import {pathsFor,repository,directEdit,directPath,sectionContacts as contacts,re
 import {initialGuid,lineChanges} from './verification-inputs.mjs';
 import {oid} from './publication-git.mjs';
 import {anchoredEdits,appliedSelection} from './section-anchors.mjs';
+import {checkTaskTag} from './task-tag.mjs';
 import {sectionChecks} from './section-mapping.mjs';
 import {hasCallerCheck,scanCallers,selectedMethods} from './section-callers.mjs';
 
@@ -1267,8 +1268,8 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
       args=[role,relative,range,option,task];
     }
     const [side,file,selection,flag,tag]=args;
-    if(args.length!==5||flag!=='--tag'||!/^[\p{L}\p{N}_.-]{1,48}$/u.test(tag))
-      throw Error('Use files propose <role> <file> <lines> --tag <short task>.');
+    if(args.length!==5||flag!=='--tag')throw Error('Use files propose <role> <file> <lines> --tag <short task>.');
+    checkTaskTag(tag);
     const plans=await sectionPlans(roots,[side,file,selection,...(existing?['--existing']:[])],read);
     return proposeSections(db,roots,who,plans,tag,splitOnly,now);
   }

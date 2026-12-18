@@ -36,6 +36,22 @@ async function fixture(t){
   return result;
 }
 
+test('task tag limits and invalid positions count Unicode code points before any paired claim',async t=>{
+  const {db,ask}=await fixture(t);
+  const valid='𠀀'.repeat(45)+'_7-';
+  const invalid=valid+'中';
+  const claim=tag=>ask(mover,'claim','both','--tag',tag,'--lines','4',file);
+  await assert.rejects(claim(invalid),/49.*1.*48/);
+  await assert.rejects(claim('𠀀 /'),/U\+0020.*position 2/);
+  await assert.rejects(claim(''),/0.*1.*48/);
+  await assert.rejects(ask(mover,'propose',...plan,'--tag','甲🙂'),/U\+1F642.*position 2/);
+  await assert.rejects(fileCommand(db,roots,mover,['share',side,'--tag',invalid,file]),/49.*1.*48/);
+  await assert.rejects(fileCommand(db,roots,mover,['plan',side,'Tools/Route.mjs','1','--tag',invalid]),/49.*1.*48/);
+  assert.equal(db.sql('SELECT count(*) AS n FROM file_sections').get().n,0);
+  const out=await ask(mover,'claim',side,'--tag',valid,'--lines','4',file);
+  assert.equal(out.tag,valid);
+});
+
 test('a close reason stays with the requester, outside active claims and publication',async t=>{
   const f=await fixture(t),{db,ask,list}=f;
   const {id}=await ask(mover,...args);

@@ -2,6 +2,7 @@
 // Editor admission or version decision ever reads a planned line range.
 import fs from 'node:fs';
 import path from 'node:path';
+import {checkTaskTag} from './task-tag.mjs';
 import {isUtf8} from 'node:buffer';
 import {createHash,randomUUID} from 'node:crypto';
 
@@ -210,8 +211,9 @@ export function planTool(db,roots,who,target,args,now){
     const cleared=db.sql('DELETE FROM tool_plans WHERE tool=? AND owner=?').run(tool,who).changes;
     return {...target,cleared};
   }
-  if(args.length!==3||flag!=='--tag'||!/^[\p{L}\p{N}_.-]{1,48}$/u.test(tag))
+  if(args.length!==3||flag!=='--tag')
     throw Error('Use files plan <role> <Tools/file> <lines> --tag <task> or --clear.');
+  checkTaskTag(tag);
   const selected=ranges(lines);
   const {version,count}=snapshot(file,{remaining:limit},true);
   if(selected.at(-1)[1]>count)throw Error('Planned line outside the working file.');

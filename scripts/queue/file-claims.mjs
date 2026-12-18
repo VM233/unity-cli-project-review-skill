@@ -8,6 +8,7 @@ import {execFile} from 'node:child_process';
 import {protectedWorktree,readManifest} from './verification-inputs.mjs';
 import {sourceDigest} from './source-patch.mjs';
 import {observeShares,saveShares,sharedReview} from './shared-files.mjs';
+import {checkTaskTag} from './task-tag.mjs';
 import {planTool,toolActivity} from './tool-activity.mjs';
 
 const lifetime=24*60*60*1000;
@@ -640,7 +641,7 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
   if(['claim','share'].includes(action)&&args[0]==='--tag'){
     args.shift();
     tag=args.shift();
-    if(!tag||!/^[\p{L}\p{N}_.-]{1,48}$/u.test(tag))throw Error('Use a short task tag without spaces.');
+    checkTaskTag(tag);
   }
   const supplied=args.length===1&&args[0]==='-'?await readManifest(input,'files'):args;
   const {paths:all,metadata}=fileSelection(supplied);

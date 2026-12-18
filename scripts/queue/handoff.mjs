@@ -2,6 +2,7 @@
 // deliberate local handover, never a timeout-based takeover or a Git grant.
 import {randomUUID} from 'node:crypto';
 import {digest,owner} from './store.mjs';
+import {checkTaskTag} from './task-tag.mjs';
 import {directPath} from './file-claims.mjs';
 import {resumeCandidate} from './listener-recovery.mjs';
 
@@ -10,9 +11,10 @@ const key=(side,name)=>side+'\0'+name;
 const uuid=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 export function handoff(db,roles,[action,id,previous,tag,review,flag,...extra]){
   if(!uuid.test(previous)||!uuid.test(process.env.CODEX_THREAD_ID)||!id||!tag||
-     tag!=='--ticket-only'&&!/^[\p{L}\p{N}_.-]{1,48}$/u.test(tag)||extra.length||
+     extra.length||
      !(action==='plan'&&review===undefined||action==='accept'&&flag==='--verified'&&review)||
      process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)throw Error(usage);
+  if(tag!=='--ticket-only')checkTaskTag(tag);
   const from=digest(previous).slice(0,16),to=owner;
   if(from===to)throw Error('Already the original owner. Check reviews.');
   function inspect(){
