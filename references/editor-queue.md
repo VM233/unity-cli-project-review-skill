@@ -92,7 +92,10 @@ if ($LASTEXITCODE) { throw '查看 changed 与 conflicts，分开处理已登记
 # 交付后另行执行 node $q --project $p files release $scope @paths
 ```
 
-- `files` 列出有效登记，含对话的 `owner` 摘要、`mine`、可选任务名 `tag`、最近自动登记的票序号 `seq` 和到期时间 `expires`（UTC 毫秒）。摘要沿用票的标识。未提供 `CODEX_THREAD_ID` 的普通终端共用本机终端身份。写票收到 `fileNotice` 时，可查同端其他对话的登记。
+- `files` 列出有效登记，含对话的 `owner` 摘要、`mine`、可选任务名 `tag`、最近自动登记的票序号 `seq` 和到期时间 `expires`（UTC 毫秒）。摘要沿用票的标识。未提供 `CODEX_THREAD_ID` 的普通终端共用本机终端身份。独占编辑和迁移在 `ready`、`held` 的 `fileNotice.registered` 中列出同端其他对话已登记的路径。取票后重新核对，尤其要查排队期间新增的登记。
+- **迁移发现新调用点时，先核对文件，再改动。** 查看 `fileNotice.risks.files`，其中 `compilerLines` 提示本轮报错在他人已登记文件中的行号，`tests` 提示登记者已有哪几张待派发的验证在保护该文件。检查点、最终编译或关联验证用 `--until-errors` 提前返回时，按当前错误预览提示，仍只能在导入目录之外准备。回到 `held` 后按各端当前轮保留的前 512 个位置核对，每份文件至多显示 8 行。完整位置仍用 `errors` 查。对新涉及的路径运行 `files check`，有独立区段时先用 `files lines` 预览，再按[同文件分段与交接](#同文件分段与交接)申请。即使 `files pending` 为空，也只说明当前没有待本人确认的申请。
+- 写票、`files check` 和整文件 `files claim` 的冲突提示仅关联同端、同路径、同一登记者的待派发保护项。`files check` 和 `files claim` 看 `claimRisks.files`。本人提交 `--follow-latest` 时已有前方写票，可用 `status <验证票 id>` 查看本人仍有登记的保护项。计划让多人改同一份 C# 时，在提交验证前确认分段或对该项选用 [`reviewChanges`](#一次查看保护清单中的全部差异)。提交后才批准的分段无法追溯为提交前的凭据。
+- `tests[].worktree` 按保护范围核对文件和导入信息，`same` 表示本次匹配，`changed` 表示有变化，`unverified` 表示无法可靠比较。取票前和编译中预览只查登记，显示 `unchecked`。每次比较最多查 128 个文件（含 `.meta`），共 16 MiB。清单最多列 128 项，留意 `omitted`，其余按路径查。提交 `checkpoint` 或 `finish` 前会再次提示已变化或无法核对的项。提示只供协调，不判定改动人，不改变申请、排位、编译和正式验证。
 - 要接续别人正在改的行时，在票外运行 `node $q --project $p files wait $scope --seconds 3600 @paths`。不必先登记。默认等一小时，可选 0 到 86400 秒，0 只查当前状态。多个文件中任一文件在指定各端都没有其他有效登记就返回，剩余路径按 `waitForRelease` 继续等。双端共用文件选 `both`。可用 `-` 输入 JSON 路径数组。收到本人写票或取得发布权后停止等待。普通文档和工具直接编辑。
   - 默认只在开始与返回时查 Git。加 `--or-commit` 后，观察到相关发布权归还时复查，另约每 30 秒复查一次。文件或对应 `.meta` 的本地 HEAD 对象改变时也会提醒，仍有登记的路径继续保留。看 `files[].repo`、`head`、`initialHead`、`headChanges` 和 `changes`。无关提交、仅暂存和登记续期不触发提交提醒。此命令不能确认远端推送或作者。
   - 退出码 0 表示至少有一项在 `clean`，只供复核。退出码 3 时看 `waitReason` 和 `files[].review`。`needs-review` 表示其他登记已解除或到期，但仍有分段、文件差异或基线未核实。`local-commit` 表示仅看到本地文件提交变化。`timeout`、`own-reservation`、`no-history` 分别表示等候时间用尽、本人须先处理持票或发布权、没有队列记录。返回后按 `inspect` 重查并核对行号，再登记和取票。等待不占位、不续期、不释放任何登记。

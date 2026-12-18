@@ -17,7 +17,7 @@ import {reviewView,reviews,watchMine,watchFiles,watchesFiles,acknowledge,pending
 import {preload,workerContext} from './worker-inputs.mjs';
 import {sectionPatch,sectionPatchView,planSectionPatch,pollSectionPatch,checkSectionPatch} from './section-patch.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
-import {directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,retainedClaims} from './file-claims.mjs';
+import {claimRisks,directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,retainedClaims} from './file-claims.mjs';
 import {waitForFiles} from './file-wait.mjs';
 import {toolActivity,warnToolActivity,warnToolPlans,guardEntry,releaseEntry} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notices.mjs';
@@ -399,6 +399,36 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     return pendingSections(db,owner,roles.filter(role=>masks[role]&mask));
   }
   const overlapsForMe=db=>fileOverlaps(db,owner,roles);
+  function warnFileRisks(risks,{beforeFinish=false,ownTest=false}={}){
+    if(!risks)return;
+    const files=risks.files.filter(c=>!beforeFinish||c.tests?.some(t=>t.worktree!=='same'));
+    if(!files.length)return;
+    const preview=files.slice(0,5).map(c=>c.side+'/'+c.path+
+      (c.compilerLines?' lines '+c.compilerLines.join(','):'')+
+      (c.tests?' '+c.tests.slice(0,5).map(t=>'#'+t.seq+' '+t.worktree).join(', '):''));
+    console.error('Registered file check.',JSON.stringify(preview),
+      ownTest?'Earlier writers may affect your protected files. Check files pending and the working diff.':
+      beforeFinish?'A queued test may be invalidated. Check the diff and existing sections. No writer inferred.':
+      'Run files check and files lines before editing. Coordinate the affected sections first.');
+  }
+  function writingNotice(db,row,compilers=[]){
+    if(row.owner!==owner||!['ready','held'].includes(row.state)||!['write','edit','migration'].includes(row.kind))return;
+    const sites=compilers.filter(c=>c.phase==='failed').flatMap(({side,diagnostics})=>{
+      const set=diagnostics?.locations;
+      let items;
+      if(set?.available&&row.state==='held')try{
+        items=errorReceipt(db,row.id,[side,'--pass',String(set.pass),'--limit','512']).items;
+      }catch{/* An older or retired set may still have a current preview. */}
+      items??=compilerSites(roots[side],diagnostics);
+      return items.map(({path,line})=>({side,path,line}));
+    });
+    return fileNotice(db,owner,roles.filter(role=>masks[role]&row.mask),{
+      roots:row.state==='held'?roots:undefined,sites,exclusive:row.kind!=='write'});
+  }
+  // A reminder, never a lock or a reason to strand the caller's edit.
+  function beforeFinish(db,row){
+    warnFileRisks(writingNotice(db,row)?.risks,{beforeFinish:true});
+  }
   function warnOverlaps(view){
     if(view)console.error('Shared file registrations on '+view.count+' path(s), '+view.withoutSections+
       ' without sections. Coordinate before editing or staging. Inspect with files overlaps.');
@@ -462,7 +492,20 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         ...(throughReview?['--through-review']:[])];
     }
     const releasedSections=!terminal(state)?releasedForMe(db):undefined;
-    print({id,state,followLatest:ticket.followLatest,waitReason,blockingReview:ticket.blockingReview,fileWatch,sectionWait,sectionRequests,fileOverlaps:ticket.fileOverlaps,releasedSections,...ticket});
+    // This is the caller's own receipt, not a poll of every waiting job.
+    const preview=ticket.errorPreview??ticket.after?.errorPreview;
+    const ownTest=!preview&&ticket.after?.mode==='latest'&&ticket.after.writersAtSubmit.length>0&&
+      ['queued','waiting','checking'].includes(state);
+    if(preview){
+      // Only published error sites, no source reads while an Editor is
+      // reloading. The caller may prepare a patch but cannot write yet.
+      const sites=preview.failures.flatMap(({side,sites})=>sites.map(({path,line})=>({side,path,line})));
+      const sides=[...new Set(sites.map(s=>s.side))];
+      ticket={...ticket,fileNotice:fileNotice(db,owner,sides,{sites})};
+    }else if(ownTest)ticket={...ticket,fileNotice:fileNotice(db,owner,roles,{roots,testId:id})};
+    print({id,state,followLatest:ticket.followLatest,waitReason,blockingReview:ticket.blockingReview,fileWatch,sectionWait,sectionRequests,fileOverlaps:ticket.fileOverlaps,
+      fileNotice:ticket.fileNotice,releasedSections,...ticket});
+    warnFileRisks(ticket.fileNotice?.risks,{ownTest});
     warnOverlaps(ticket.fileOverlaps);
     if(sectionRequests?.length&&waitReason!=='section-request')console.error(sectionReminder(sectionRequests));
   }
@@ -615,8 +658,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       prerequisites:details&&row.owner===owner&&['stale','failed'].includes(row.state)?db.prerequisiteReport(row.id):undefined,
       protectedChanges:details&&row.owner===owner&&(link?.allowed||afterPatch)&&['stale','review'].includes(row.state)?
         db.protectedChanges(row.id):undefined,
-      fileNotice:details&&row.owner===owner&&['ready','held'].includes(row.state)?
-        fileNotice(db,owner,roles.filter(role=>masks[role]&row.mask)):undefined,
+      fileNotice:details?writingNotice(db,row,compilers):undefined,
       review:reviewView(db,row,roles,owner),
       compileNotices:includeNotices&&row.owner===owner?notices(db,row.mask):undefined,
       burstNotices:includeNotices&&row.owner===owner?burstInbox(db,row.mask):undefined,
@@ -2665,6 +2707,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           return 0;
         }
         if(['claim','share','written'].includes(id)&&result.changed?.length)result.fileWatch=['files','watch'];
+        if(id==='check'||id==='claim'){
+          const claims=id==='check'?result.files.flatMap(f=>f.claims):result.conflicts;
+          const risks=claimRisks(db,claims,{roots});
+          if(risks){
+            result.claimRisks=risks;
+            warnFileRisks(risks);
+          }
+        }
         const sections=sectionList(db,owner,Date.now(),result.files);
         if(id==='check')checkPendingFiles(roots,sections);
         if(sections.length){
@@ -2812,6 +2862,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         case 'checkpoint':
           if(new Set(args).size!==args.length||args.some(a=>!['--until-request','--until-errors'].includes(a)))
             throw Error('Use checkpoint <migration id> [--until-request] [--until-errors].');
+          beforeFinish(db,db.mine(id));
           db.requestMigration(id,'checkpoint');
           return await wait(db,id,waitSeconds,{untilRequest:args.includes('--until-request'),untilErrors:args.includes('--until-errors')});
         case 'finish':{
@@ -2823,6 +2874,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             // supplied once and manifest data never travels in arguments.
             const policy=verify[1]==='--unless-repeat'?3:1;
             if(verify[policy]==='--follow-latest')verify.splice(policy+1,0,id);
+            beforeFinish(db,db.mine(id));
             const ticket=await enqueue(db,'verify',verify,id);
             const summary=info(db,db.mine(ticket));
             warnRisks(summary.playRisks);
@@ -2835,6 +2887,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             new Set(flags).size!==flags.length)
             throw Error('Use finish <id> [compile [--until-request] [--until-errors] [--until-repair]] or finish <id> compile --submit-verify <scope> [--follow-latest] <test>.');
           const parent=db.mine(id);
+          beforeFinish(db,parent);
           const options={untilRequest:flags.includes('--until-request'),untilRepair:flags.includes('--until-repair'),
             untilErrors:flags.includes('--until-errors')};
           if(options.untilErrors&&parent.kind!=='migration')throw Error('Use --until-errors for migrations.');

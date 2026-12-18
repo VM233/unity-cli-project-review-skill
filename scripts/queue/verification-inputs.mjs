@@ -127,8 +127,32 @@ function readInput(root,relative,budget){
   }
   if(!stat.isFile()||stat.nlink!==1||stat.size>8*1024*1024||fs.realpathSync.native(file)!==file)
     throw Error('Expected a canonical single-link file of at most 8 MiB.');
+  if(budget.limit&&budget.bytes+stat.size>budget.limit)throw Error('Display read budget exhausted.');
   if((budget.bytes+=stat.size)>128*1024*1024)throw Error('Protected inputs exceed 128 MiB.');
   return fs.readFileSync(file);
+}
+
+// One optional display pass. Share reads across waiting tests, never across
+// commands or with admission. Return no bytes, line inventories or digests.
+export function protectedWorktree(roots){
+  const budget={bytes:0,limit:16*1024*1024},seen=new Map();
+  function compare(side,file,expected){
+    const name=side+'\0'+file;
+    if(!seen.has(name)){
+      if(seen.size>=128||!Object.hasOwn(roots,side))return;
+      try{seen.set(name,digest(readInput(roots[side],file,budget)));}
+      catch{seen.set(name,undefined);}
+    }
+    const current=seen.get(name);
+    if(current!==undefined)return current===expected;
+  }
+  return ({side,path,hash,meta,hashOnly=false})=>{
+    try{checkPath(path,hashOnly);}catch{return 'unverified';}
+    const file=compare(side,path,hash);
+    const metadata=hashOnly||compare(side,path+'.meta',meta);
+    if(file===false||metadata===false)return 'changed';
+    return file&&metadata?'same':'unverified';
+  };
 }
 
 export function captureManifest(roots,masks,scope,build,items,stamp){

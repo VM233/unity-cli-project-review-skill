@@ -5,7 +5,7 @@ import path from 'node:path';
 import {promisify} from 'node:util';
 import {createHash,randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
-import {readManifest} from './verification-inputs.mjs';
+import {protectedWorktree,readManifest} from './verification-inputs.mjs';
 import {sourceDigest} from './source-patch.mjs';
 import {observeShares,saveShares,sharedReview} from './shared-files.mjs';
 import {planTool,toolActivity} from './tool-activity.mjs';
@@ -237,11 +237,62 @@ function written(db,roots,who,id,sides,paths,now,independent){
   });
 }
 
-export function fileNotice(db,who,sides,now=Date.now()){
-  let others=0;
-  for(const side of sides)others+=db.sql('SELECT path FROM file_claims WHERE side=? AND owner<>? AND expires>?')
-    .all(side,who,now).filter(c=>!directPath(c.path)).length;
-  if(others)return {others,inspect:'files'};
+// Only join a public registration to its own owner's waiting verification.
+// Never publish other manifest paths or use these observations as write permits.
+export function claimRisks(db,claims,{roots,testId,sites=[]}={}){
+  const contacts=new Map(),byPath=new Map();
+  for(const {side,path,owner,tag} of claims){
+    if(directPath(path))continue;
+    const name=slot(side,path),contact={side,path,owner,tag};
+    contacts.set(owner+'\0'+name,contact);
+    if(!byPath.has(name))byPath.set(name,[]);
+    byPath.get(name).push(contact);
+  }
+  if(!contacts.size)return;
+  for(const {side,path,line} of sites)for(const contact of byPath.get(slot(side,path))??[]){
+    const lines=contact.compilerLines??=[];
+    if(lines.length<8&&!lines.includes(line))lines.push(line);
+  }
+  const compare=roots&&protectedWorktree(roots);
+  // Finish the database read before any filesystem I/O. Select active
+  // jobs only, including a test that queued after the writer requested entry.
+  const pending=db.sql(`SELECT j.seq,j.owner,p.guard FROM jobs j JOIN verification_policies p ON p.id=j.id
+    WHERE j.finished IS NULL AND j.started IS NULL AND p.guard IS NOT NULL
+      AND (? IS NULL OR j.id=?) ORDER BY j.seq`).all(testId??null,testId??null);
+  const rank={changed:0,unverified:1,unchecked:2,same:3};
+  for(const {seq,owner,guard} of pending){
+    for(const entry of JSON.parse(guard).files){
+      const contact=contacts.get(owner+'\0'+slot(entry.side,entry.path));
+      if(!contact)continue;
+      const tests=contact.tests??=[],worktree=compare?compare(entry):'unchecked';
+      // A separate .meta veto and its asset share a single registration.
+      if(tests.at(-1)?.seq!==seq)tests.push({seq,worktree});
+      else if(rank[worktree]<rank[tests.at(-1).worktree])tests.at(-1).worktree=worktree;
+    }
+  }
+  const files=[...contacts.values()].filter(c=>c.tests||c.compilerLines);
+  if(!files.length)return;
+  const priority=c=>c.tests?.some(t=>t.worktree==='changed')?0:c.compilerLines?1:
+    c.tests.some(t=>t.worktree==='unverified')?2:3;
+  files.sort((a,b)=>priority(a)-priority(b));
+  return {count:files.length,files:files.slice(0,128),omitted:Math.max(0,files.length-128)};
+}
+
+export function fileNotice(db,who,sides,{roots,testId,sites,exclusive=false}={}){
+  const now=Date.now();
+  const claims=sides.flatMap(side=>db.sql('SELECT '+columns+' FROM file_claims WHERE side=? AND owner'+
+    (testId?'=':'<>')+'? AND expires>? ORDER BY name,owner').all(side,who,now)).filter(c=>!directPath(c.path));
+  if(!claims.length)return;
+  const risks=claimRisks(db,claims,{roots,testId,sites});
+  if(testId)return risks?{risks,inspect:'files check'}:undefined;
+  const notice={others:claims.length,inspect:'files'};
+  if(risks)notice.risks=risks;
+  if(exclusive){
+    const paths=[...new Set(claims.map(c=>c.side+'/'+c.path))];
+    notice.registered=paths.slice(0,128);
+    if(paths.length>128)notice.omitted=paths.length-128;
+  }
+  return notice;
 }
 
 export function patchConflicts(db,who,files,now=Date.now()){

@@ -13,7 +13,7 @@ import {compilerTiming,timingView,compilerDurations,recheckTail,editorChecks} fr
 import {testPreparation,preparationProgress,preparationLabel} from './queue/test-preparation.mjs';
 import {MiB,minimumFree,recoveredFree,recentReloadPressure} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
-import {fileCommand,patchConflicts} from './queue/file-claims.mjs';
+import {claimRisks,fileCommand,patchConflicts} from './queue/file-claims.mjs';
 import {warnToolPlans,guardEntry,releaseEntry} from './queue/tool-activity.mjs';
 import {planSectionPatch} from './queue/section-patch.mjs';
 import {sectionCommand} from './queue/file-sections.mjs';
@@ -12213,6 +12213,7 @@ for(const stage of ['checkpoint','final','followed']){
   test('read-only migration diagnostics before either Editor verifies: '+stage,async t=>{
     const {api,db,projects,id,runtime,run,calls,other}=patchFixture(t,true);
     const first=Promise.withResolvers(),second=Promise.withResolvers(),logs=[];
+    await fileCommand(db,projects,'peer',['claim','left','Assets/Scripts/F1.cs']);
     const inspect=runtime.inspectEditors,pause=runtime.pause;
     t.mock.method(console,'log',s=>logs.push(JSON.parse(s)));
     t.mock.method(console,'error',()=>{});
@@ -12252,6 +12253,8 @@ for(const stage of ['checkpoint','final','followed']){
       assert.equal(await waiter,3);
       const ticket=logs.pop(),view=child?ticket.after:ticket;
       assert.equal(ticket.waitReason,'compiler-errors');
+      assert.deepEqual(ticket.fileNotice.risks.files.map(c=>[c.path,c.compilerLines]),
+        [['Assets/Scripts/F1.cs',[43,46,49]]]);
       assert.equal(view.repairs,undefined);
       assert.equal(view.errorPreview.readOnly,true);
       assert.deepEqual(view.errorPreview.resume,stage==='checkpoint'?['wait',id]:['wait',id,'--until-repair']);
@@ -13984,6 +13987,112 @@ test('tracked preparation has a bounded publisher slot at capacity without jumpi
   assert.equal(db.endPreparation(id,token),false);
   db.complete(sub,'succeeded',{code:0});
   assert.equal(db.read(id).state,'cancelled');
+});
+
+test('a migration sees later protected registrations before editing and current compiler consumers after checkpoint',async t=>{
+  const {api,db,projects,create,files}=patchFixture(t);
+  const claimant='parts',file='Assets/A.cs',consumer='Assets/Other.cs';
+  const target=path.join(projects.left,file);
+  const extra='Assets/NotRegistered.cs';
+  const entries=[{side:'left',path:file},{side:'left',path:extra,absent:true},{side:'right',path:file}];
+  const parent=create('migration',claimant);
+  db.register(parent,token);db.claim(parent,token);db.start(parent,token,null);
+  db.requestMigration(parent,'final',claimant);
+  const writer=db.create({kind:'migration',mask:1,token,version:null});
+  // These registrations and the follow-up did not exist when the writer queued.
+  await fileCommand(db,projects,claimant,['claim','both','--tag','parts',file+'.meta']);
+  await fileCommand(db,projects,'peer',['claim','left',consumer,extra]);
+  const guard=captureManifest(projects,{left:1,right:2},3,1,entries,()=>stamp());
+  const test=follow(db,{...followSpec,latest:parent,guard},claimant);
+  db.complete(parent,'succeeded',{code:0,compiled:{left:stamp(),right:stamp()}});
+  const proof=db.verification(test,true);
+  assert.equal(proof.writers[0].seq,db.read(writer).seq);
+  db.register(writer,token);db.claim(writer,token);db.offer(writer,token,Date.now()+60000);
+  const output=[],messages=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',(...args)=>messages.push(args.join(' ')));
+  const inspect=async id=>{await api.main(['status',id],db);return output.pop().fileNotice;};
+  const before=fs.readFileSync.mock.callCount();
+  const offer=await inspect(writer);
+  assert.equal(fs.readFileSync.mock.callCount(),before);
+  assert.deepEqual(offer.risks.files,[{side:'left',path:file,owner:claimant,tag:'parts',tests:[{seq:3,worktree:'unchecked'}]}]);
+  assert.deepEqual(offer.registered,['left/'+file,'left/'+extra,'left/'+consumer]);
+  assert.match(messages.join('\n'),/left\/Assets\/A.cs #3 unchecked.*files lines/);
+  db.take(writer);db.start(writer,token,null);
+  const ticket=await inspect(writer);
+  assert.equal(ticket.risks.files[0].tests[0].worktree,'same');
+  assert.ok(!JSON.stringify(ticket).includes(guard.files[0].hash));
+  assert.equal((await inspect(test)),undefined);
+  assert.equal(api.info(db,db.read(writer),false).fileNotice,undefined);
+  assert.equal(api.info(db,{...db.read(writer),owner:'third'}).fileNotice,undefined);
+  assert.equal(await api.main(['files','claim','left',file],db),3);
+  assert.deepEqual(output.pop().claimRisks,ticket.risks);
+  files.set(target,'class A { void Changed(){} }');
+  const run=api.main(['checkpoint',writer],db);
+  assert.equal(db.read(writer).state,'finishing');
+  db.child(writer,null,{side:'left',phase:'failed',diagnostics:{messages:[consumer+'(79,2): error CS0117: private']}});
+  db.resumeMigration(writer,token,{code:1,output:'compile errors',reason:'repair'});
+  await run;
+  assert.match(messages.join('\n'),/A.cs #3 changed.*may be invalidated/);
+  const repaired=output.pop().fileNotice;
+  assert.deepEqual(repaired.risks.files.map(c=>[c.path,c.compilerLines,c.tests?.[0].worktree]),
+    [[file,undefined,'changed'],[consumer,[79],undefined]]);
+  assert.equal(db.read(writer).state,'held');
+  assert.equal(db.read(test).state,'queued');
+  assert.deepEqual(db.verification(test,true),proof);
+  assert.equal(db.sql('SELECT count(*) AS n FROM file_sections').get().n,0);
+  files.set(target,files.get(path.join(projects.right,file)));
+  assert.equal((await inspect(writer)).risks.files[1].tests[0].worktree,'same');
+  db.complete(test,'cancelled',{code:130},['queued']);
+  assert.deepEqual((await inspect(writer)).risks.files.map(c=>c.path),[consumer]);
+});
+
+test('the waiting owner can see drift on registered inputs before dispatch without changing the verdict',async t=>{
+  const {api,db,projects,first,parent,entries,target,files,versions,enqueue}=guardedFollow(t);
+  const file=entries.at(-1).path;
+  await fileCommand(db,projects,api.owner,['claim','left',file]);
+  const id=enqueue();
+  db.complete(parent,'succeeded',{code:0,compiled:versions});
+  const original=db.verification(id,true);
+  db.register(first,token);db.claim(first,token);db.start(first,token,null);
+  const rows=[];
+  t.mock.method(console,'log',s=>rows.push(JSON.parse(s)));
+  t.mock.method(console,'error',()=>{});
+  const inspect=async()=>{await api.main(['status',id],db);return rows.pop().fileNotice;};
+  const before=fs.readFileSync.mock.callCount();
+  for(let i=0;i<5;i++)api.info(db,db.read(id));
+  assert.equal(fs.readFileSync.mock.callCount(),before);
+  assert.equal((await inspect()).risks.files[0].tests[0].worktree,'same');
+  files.set(target+'.meta','guid: replaced');
+  assert.equal((await inspect()).risks.files[0].tests[0].worktree,'changed');
+  assert.equal(db.read(id).state,'queued');
+  assert.deepEqual(db.verification(id,true),original);
+  db.sql('UPDATE file_claims SET expires=0').run();
+  assert.equal(await inspect(),undefined);
+  assert.match(manifestIssue(projects,{left:1,right:2},3,original.guard),/Protected metadata changed/);
+});
+
+test('registered input comparisons share reads across tests and keep budget failures inconclusive',async t=>{
+  const {api,db,projects,entries,files,manifest,spec}=guardedFollow(t);
+  const paths=Array.from({length:70},(_,i)=>'Assets/Source'+i+'.cs');
+  for(const file of paths.slice(entries.length)){
+    entries.push({side:'left',path:file});
+    files.set(path.join(projects.left,file),'// extra');
+  }
+  await fileCommand(db,projects,api.owner,['claim','left',...paths]);
+  const guard=manifest(entries);
+  follow(db,{...spec,guard,args:['a']});
+  follow(db,{...spec,guard,args:['b']});
+  const claims=db.sql('SELECT * FROM file_claims').all();
+  const before=fs.readFileSync.mock.callCount();
+  const view=claimRisks(db,claims,{roots:projects});
+  assert.equal(fs.readFileSync.mock.callCount()-before,65); // 64 distinct sources and one existing sidecar
+  assert.deepEqual(view.files[0].tests,[{seq:3,worktree:'unverified'},{seq:4,worktree:'unverified'}]);
+  assert.equal(view.files.filter(c=>c.tests.every(x=>x.worktree==='same')).length,64);
+  const last=claims.find(c=>c.path===paths.at(-1));
+  assert.equal(claimRisks(db,[last],{roots:projects}).files[0].tests[0].worktree,'same');
+  fs.lstatSync.mock.mockImplementationOnce(()=>({isSymbolicLink:()=>true}));
+  assert.equal(claimRisks(db,[last],{roots:projects}).files[0].tests[0].worktree,'unverified');
 });
 
 function guardedFollow(t,combined=false,options={}){
