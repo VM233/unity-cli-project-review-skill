@@ -37,16 +37,21 @@ function firstStack(text,root,side){
   if(frames.length)return {side,type,frames,...(truncated?{truncated}:{})};
 }
 
-// A second, unrelated ticket may have the same case name. Accept only a
-// fresh regular file in this native operation's interval and registered run.
-function failedReport(db,id,key,root,{file,start,end}){
+// The requested destination identifies a case even when a project job
+// throws before writing its report. It never grants permission to read it.
+function matchesCase(db,id,key,root,file){
   if(typeof file!=='string'||file.length>1024||!path.isAbsolute(file))return;
   const relative=path.relative(root,file);
   const [logs,folder,run,...parts]=relative.split(path.sep);
   if(logs!=='Logs'||folder!=='Verification'||!/^run-[a-f0-9]{32}$/.test(run)||
      parts.length>8||parts.at(-1)!==key+'.json'||!parts.every(p=>/^[\w.-]+$/.test(p)&&!p.endsWith('.'))||
      path.join(root,relative)!==file||!db.sql('SELECT 1 FROM job_runs WHERE id=? AND run=?').get(id,run))return;
-  return readFailedReport(file,start,end,1048576n);
+  return true;
+}
+
+// Only the native result can authorize reading a fresh regular file.
+function failedReport(db,id,key,root,{file,start,end}){
+  if(matchesCase(db,id,key,root,file))return readFailedReport(file,start,end,1048576n);
 }
 
 function readFailedReport(file,start,end,limit){
@@ -129,14 +134,23 @@ export function waitReportStage(db,id,root,args,{wait,text},start,end){
 export function caseEvidence(dispatch,roots,masks){
   let last;
   async function nativeJob(action,store,id=process.env.UNITY_QUEUE_TICKET,token){
-    last=undefined;
+    const hint=last={id};
     const start=Date.now();
-    const result=await dispatch(action,store,id,token);
+    const result=await dispatch(action,store,id,token,(side,file,error)=>{
+      // The runner may settle the job and rethrow. Keep the sanitized
+      // frames from the original terminal poll, never the thrown message.
+      if(last!==hint||error?.success!==false||error.errorCode!=='project_tool_exception'||
+         typeof error.exceptionType!=='string'||!/^(?:[A-Za-z_][\w.]{0,120}Exception|Exception)$/.test(error.exceptionType))return;
+      const stack=firstStack(error.stackTrace,roots[side],side);
+      if(!stack||stack.type&&stack.type!==error.exceptionType)return;
+      hint.stack={...stack,type:error.exceptionType};
+      hint.file=file;
+    });
     // Keep only a pointer to the immediate reply, never an argument path
     // chosen before dispatch. Native settlement and the result are final.
     try{
       const reply=result?.passed===false?result:result?.result;
-      if(reply?.passed===false&&typeof reply.reportPath==='string')
+      if(last===hint&&!hint.stack&&reply?.passed===false&&typeof reply.reportPath==='string')
         last={id,file:reply.reportPath,start,end:Date.now()};
     }catch{/* Optional diagnostics cannot change a settled native job. */}
     return result;
@@ -147,10 +161,16 @@ export function caseEvidence(dispatch,roots,masks){
     if(passed!==false||!id||!token)return;
     try{
       if(text===undefined){
-        if(report?.id!==id||typeof key!=='string')return;
+        if(report?.id!==id||!report.file||typeof key!=='string')return;
         const entry=db.testEntry(id),plan=entry?.casePlan;
         if(!plan||entry.binding!==db.constructor.projectBinding||
            !(Object.hasOwn(plan.cases,key)||plan.keys?.includes(key)))return;
+        if(report.stack){
+          const role=report.stack.side;
+          if(side!==undefined&&side!==role||!db.owns(id,token,masks[role])||
+             !matchesCase(db,id,key,roots[role],report.file))return;
+          return {mask:masks[role],stack:report.stack};
+        }
         side=Object.keys(roots).find(s=>report.file.startsWith(roots[s]+path.sep));
         if(!side||!db.owns(id,token,masks[side]))return;
         text=readReport(db,id,key,roots[side],report);

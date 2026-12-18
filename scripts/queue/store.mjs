@@ -2053,7 +2053,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
 
   // Mark the ticket *before* submission. Even a killed subprocess or a wrapper
   // that swallows a polling error cannot release the Editor for a new compile.
-  async function nativeJob(action,store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF){
+  async function nativeJob(action,store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF,onFailure){
     const db=store??new Queue();
     try{
       db.native(id,token,true);
@@ -2063,7 +2063,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(pending)db.native(id,token,false);
         pending=false;
       };
-      const operation=nativeOperation(db,id,token,roots,settled,polls);
+      const operation=nativeOperation(db,id,token,roots,settled,polls,onFailure);
       settled.waitForJob=operation.waitForJob;
       settled.cancelOnInvalidIL=operation.cancelOnInvalidIL;
       let dispatched=false;

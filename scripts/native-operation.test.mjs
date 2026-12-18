@@ -48,6 +48,73 @@ function fixture(t,{armed=true}={}){
   return {db,id,api,client,start,run,view,report,output,commands,reads,backend};
 }
 
+// A project tool can throw before creating its per-case report. The runner
+// settles the original poll, rethrows, then reports the failed case.
+for(const mode of ['failed','cleanup','other case','other run','other project','no report','no dispatch','receipt path','wrong role','new call',
+  'new boundary','unregistered','passed case','success','canceled','foreign error','invalid type','oversized','explicit'])
+test('native case exception before a report exists: '+mode,async t=>{
+  const {api,db,id,client,backend,run,report,view,commands,reads}=fixture(t);
+  const folder='run-'+'a'.repeat(32),key=mode==='unregistered'?'unknown':'A';
+  db.sql('INSERT INTO job_runs(id,run) VALUES(?,?)').run(id,folder);
+  const root=mode==='other project'?path.resolve('foreign'):projectPath;
+  const reportPath=mode==='no report'?undefined:path.join(root,'Logs','Verification',
+    mode==='other run'?'run-'+'b'.repeat(32):folder,'suite',(mode==='other case'?'B':key)+'.json');
+  const file='Assets/Editor/Fixture.cs';
+  const failure={success:false,errorCode:mode==='foreign error'?'unknown':'project_tool_exception',
+    exceptionType:mode==='invalid type'?'private details':'System.InvalidOperationException',
+    message:'private text',stackTrace:'  at Fixture.Require (System.String message) [0x00009] in '+
+      path.join(projectPath,file)+':29 \r\n  at Fixture.Contract () [0x00111] in '+path.join(projectPath,file)+':46 \r\n'+
+      '  at Runner.Run () in Assets/Editor/Runner.cs:51'+(mode==='oversized'?'x'.repeat(65536):'')};
+  backend.poll=()=>({status:mode==='success'?'succeeded':mode==='canceled'?'canceled':'failed',error:failure,
+    ...(mode==='cleanup'?{cleanupStatus:'failed'}:{})});
+  api.testBoundary(undefined,db,id,token);
+  const resumed=mode==='no dispatch'||mode==='receipt path';
+  const saved=structuredClone(polling);
+  if(mode==='receipt path'){
+    saved.arguments.reportPath=reportPath;
+    client.command.mock.mockImplementation(async(name,args)=>{
+      assert.equal(name,'vm_job_status');
+      assert.deepEqual(args,saved.arguments);
+      reads.push(name);
+      return {...identity,...backend.poll()};
+    });
+  }
+  const active=run(async settled=>{
+    const original=resumed?saved:(await client.automation('vm_pt_verify',{runAsJob:true,reportPath})).polling;
+    const job=await client.poll(original);
+    settled();
+    throw Error(job.status);
+  });
+  if(mode==='cleanup'){
+    await assert.rejects(active,{code:'native_cleanup_unconfirmed'});
+    assert.equal(view().nativePending,true);
+    assert.throws(()=>report(key,false),/settled case/);
+    assert.equal(db.sql('SELECT count(*) n FROM test_case_stacks').get().n,0);
+    return;
+  }
+  await assert.rejects(active,{message:mode==='success'?'succeeded':mode==='canceled'?'cancelled':'failed'});
+  assert.equal(view().nativePending,false);
+  if(mode==='new call')await run(async()=>true);
+  if(mode==='new boundary')api.testBoundary(undefined,db,id,token);
+  if(mode==='explicit')
+    api.reportCase(key,false,{firstException:'  at Supplied.First () in Assets/Explicit.cs:15'},db,id,token);
+  else if(mode==='wrong role')api.reportCase(key,false,{side:'right'},db,id,token);
+  else report(key,mode==='passed case');
+  const result=view().caseResults[0];
+  assert.equal(result.passed,mode==='passed case');
+  if(mode==='failed'){
+    assert.deepEqual(result.firstException,{side:'left',type:'System.InvalidOperationException',frames:[
+      {path:file,line:29,method:'Fixture.Require'},{path:file,line:46,method:'Fixture.Contract'},
+      {path:'Assets/Editor/Runner.cs',line:51,method:'Runner.Run'}]});
+    assert.doesNotMatch(JSON.stringify(result),/private|test-project|System.String|original-job|test-proof/);
+  }else if(mode==='explicit')assert.equal(result.firstException.frames[0].line,15);
+  else assert.equal(result.firstException,undefined);
+  report('B',false);
+  assert.equal(view().caseResults[1].firstException,undefined);
+  assert.equal(reads.length,1);
+  assert.equal(commands.length,resumed?0:1);
+});
+
 test('only failed case load exposes the existing scoped status calls, excluding arguments and other cases',async t=>{
   const {api,db,id,client,backend,run,start,report,output,commands,reads}=fixture(t);
   const boundary=()=>api.testBoundary(undefined,db,id,token);

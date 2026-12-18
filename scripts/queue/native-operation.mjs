@@ -65,12 +65,12 @@ function requireRetirement(c,snapshot){
      result.CleanupToken!==c.cleanupToken||result.ResourcesReleased!==true||result.Failure!=null)reject();
 }
 
-export function nativeOperation(db,id,token,roots,settled,polls){
+export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
   let current,last,limit,automatic=false,nextHeartbeat=0;
   // An explicit dependency belongs to this dispatch only. Bind its lower
   // log boundary before submission. A worker report can arrive much later
   // and still describe the previous case, even in the same Play session.
-  let watched;
+  let watched,submittedReport;
   function cancelOnInvalidIL(dependencies){
     if(current||watched||!dependencies||typeof dependencies!=='object'||Array.isArray(dependencies)||
         !Object.keys(dependencies).length||Object.entries(dependencies).some(([side,method])=>
@@ -113,9 +113,13 @@ export function nativeOperation(db,id,token,roots,settled,polls){
         !db.owns(id,token,c.mask)||db.read(id).requested!=='native')throw mismatch();
     return c;
   };
-  function admitted(client,command,receipt,requested){
+  function admitted(client,command,receipt,requested,reportPath){
     if(!receipt.polling||command===cancelTool)return;
     bind(client,receipt.polling,command,requested,receipt.result);
+    // Only a freshly bound test has a submitted report destination. Never
+    // open it here or associate an exception with a recovered receipt.
+    if(current.canCancel&&typeof reportPath==='string'&&reportPath.length<=1024)
+      submittedReport=reportPath;
   }
   function bind(client,p,command,requested,result){
     const a=p?.arguments;
@@ -153,6 +157,10 @@ export function nativeOperation(db,id,token,roots,settled,polls){
         throw error;
       }
       c.terminal=true;
+      if(state==='failed'&&submittedReport){
+        try{onFailure?.(c.side,submittedReport,snapshot.error);}
+        catch{/* Diagnostics cannot change an original terminal receipt. */}
+      }
       if(c.fatal){
         settled();
         throw new UnityCliError('native_job_terminal','Original job confirmed '+state+

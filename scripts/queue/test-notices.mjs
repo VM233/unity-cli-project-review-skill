@@ -438,6 +438,8 @@ export function testNotices(db,sides,who,now=Date.now()){
         if(ranByMe||claims.includes(who)){
           const {frameSide:side,framePath:path,frameLine:line}=row;
           detail.firstFrame={side,path,line};
+          if(row.callerPath===path&&row.callerLine&&row.callerLine!==line)
+            detail.firstFrame.callerLine=row.callerLine;
           if(claims.length&&!affected.some(f=>f.side===side&&f.path.toLowerCase()===path.toLowerCase()))
             affected.push({side,path,contacts:claims});
         }
@@ -451,7 +453,8 @@ export function testNotices(db,sides,who,now=Date.now()){
   const stacks=has(db,'test_case_stacks');
   for(const row of db.sql(`SELECT j.seq,j.owner,j.state,c.*${stacks?`,
     json_extract(s.evidence,'$.side') AS frameSide,json_extract(s.evidence,'$.frames[0].path') AS framePath,
-    json_extract(s.evidence,'$.frames[0].line') AS frameLine`:''}
+    json_extract(s.evidence,'$.frames[0].line') AS frameLine,
+    json_extract(s.evidence,'$.frames[1].path') AS callerPath,json_extract(s.evidence,'$.frames[1].line') AS callerLine`:''}
     FROM test_cases c JOIN jobs j USING(id) ${stacks?'LEFT JOIN test_case_stacks s USING(id,name)':''}
     WHERE c.observed>? AND c.files<>'[]' AND j.state IN ('running','failed','succeeded','review')
     ORDER BY c.observed DESC,j.seq DESC`).all(since)){

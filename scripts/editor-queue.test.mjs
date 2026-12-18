@@ -9040,6 +9040,23 @@ test('case stack keeps only the first project trace and routes its origin to liv
   assert.equal(inbox('new')[0].firstFrame,undefined);
 });
 
+test('an assertion shows its caller line only to contacts for the exact same source',t=>{
+  const {report,dependency,inbox}=caseStackFixture(t);
+  const firstException='  at Assert.Require () in '+dependency+':29\n  at Checks.Case () in '+dependency+':46\n'+
+    '  at Tools.Entry () in Assets/Other.cs:91';
+  report('beam',{side:'left',firstException});
+  assert.deepEqual(inbox('writer')[0].firstFrame,{side:'left',path:dependency,line:29,callerLine:46});
+  for(const owner of ['fixture','other','stranger']){
+    const [notice]=inbox(owner);
+    assert.equal(notice.firstFrame,undefined);
+    assert.doesNotMatch(JSON.stringify(notice),/Geometry|callerLine|Checks|Require|Other\.cs/);
+  }
+  report('next',{side:'left',firstException:'  at Assert.Require () in '+dependency+':29\n'+
+    '  at Other.Case () in Assets/Other.cs:77\n  at Checks.Case () in '+dependency+':46'});
+  const [latest]=inbox('writer');
+  assert.deepEqual(latest.firstFrame,{side:'left',path:dependency,line:29});
+});
+
 test('case stack respects phase, side, unregistered cases, retained roles and legacy readers',t=>{
   const {api,db,id,report,stack,results,inbox}=caseStackFixture(t);
   const detail={side:'left',firstException:stack};

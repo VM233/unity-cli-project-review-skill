@@ -265,13 +265,14 @@ export class UnityCliClient {
   }
 
   async automation(command, args = {}, options) {
-    const source = { arguments_json: JSON.stringify({ ...args, expectedProjectPath: this.projectPath }) };
+    const payload = { ...args, expectedProjectPath: this.projectPath };
+    const source = { arguments_json: JSON.stringify(payload) };
     // A native operation and an explicit caller deadline retain their original
     // single-call semantics. Guard only the script's ordinary initial read.
     const check = !dispatchObserver.getStore() && options?.timeoutMs === undefined &&
       testListener()?.take(this.projectPath,command,args);
     if (check) return check(() => this.#automation(command,source,options));
-    return this.#automation(command,source,options,args?.runAsJob === true);
+    return this.#automation(command,source,options,payload.runAsJob === true,payload.reportPath);
   }
 
   async contract(name, options) {
@@ -287,7 +288,7 @@ export class UnityCliClient {
     return this.#automation(command, { arguments_file: argumentsFile }, options);
   }
 
-  async #automation(command, source, options, requested = false) {
+  async #automation(command, source, options, requested = false, reportPath) {
     if (command === 'vm_auto_editor_play_mode' && process.env.UNITY_QUEUE_TEST_INPUTS) {
       const {checkPlayRequest,isPlayRequest} = await import('./queue/test-inputs.mjs');
       const guard = testListener();
@@ -313,7 +314,7 @@ export class UnityCliClient {
       throw new UnityCliError('automation_failed',
         `${command}: ${owner.error.code}: ${owner.error.message}`, { owner });
     }
-    dispatchObserver.getStore()?.operation?.admitted(this, command, owner, requested);
+    dispatchObserver.getStore()?.operation?.admitted(this, command, owner, requested, reportPath);
     return owner;
   }
 
