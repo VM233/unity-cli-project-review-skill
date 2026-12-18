@@ -1902,7 +1902,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.sql(`INSERT INTO burst_evidence VALUES(?,?,?) ON CONFLICT(id,side) DO UPDATE SET summary=excluded.summary
         WHERE json_extract(summary,'$.state')='clear' OR
           (json_extract(summary,'$.state')='unavailable' AND json_extract(excluded.summary,'$.stage')='during-test'
-           AND json_extract(excluded.summary,'$.state') IN ('observed','incomplete'))`).run(id,report.side,JSON.stringify(report));
+           AND (json_extract(excluded.summary,'$.state') IN ('observed','incomplete') OR
+                json_type(excluded.summary,'$.crash')='object'))`).run(id,report.side,JSON.stringify(report));
     }
     burst(id){
       const entries=this.sql('SELECT summary FROM burst_evidence WHERE id=? ORDER BY side').all(id);

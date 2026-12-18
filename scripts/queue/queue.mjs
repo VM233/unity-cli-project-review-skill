@@ -33,7 +33,7 @@ import {inputTrace,inputChanges,beforeTestChanges} from './test-inputs.mjs';
 import {caseEvidence,waitReportStage,caseWaitSource,caseWaitReport} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems,caseDetails,testMemory} from './case-retry.mjs';
 import {caseResults,recordCase,recordBoundary,startupIncident,previousStartup,exceptions,recordException,testNotices,warnTests,watchTest,playRisks,requestedPlay,requestedListener,caseListener,warnRisks,loadId} from './test-notices.mjs';
-import {editorPreflight,burstSince,burstMessage,afterCompileBurst,noticeTestBurst,repeatedBurst,burstNotices,
+import {editorPreflight,editorCrashes,burstSince,burstMessage,afterCompileBurst,noticeTestBurst,repeatedBurst,burstNotices,
   testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
@@ -889,7 +889,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       fatalExceptions:fatal?.length?fatal:undefined,
       errorPreview:details?errorPreview(row,compilers,row.requested==='final'&&row.mask===3&&!exclusiveListener):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
-      burst:burst?.map(({waits,...result})=>result),editorWaits:editorWaits?.length?editorWaits:undefined,
+      editorCrashes:ownTest?editorCrashes(roots,row,entry,burst):undefined,
+      burst:burst?.map(({waits,crash,...result})=>result),editorWaits:editorWaits?.length?editorWaits:undefined,
       testMemory:entry&&(terminal(row.state)||row.state==='review')?testMemory(db,row.id,undefined,entry):undefined,
       restoration:entry?.restoration,
       initialEditors:entry?.initialEditors,startupNotices:confirmedStartups(entry?.startupNotices)??prior,
@@ -1981,7 +1982,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(baseline.entry)budget.guard.expectedEntry=baseline.entry;
             budget.guard.initialEditors=entry.initialEditors;
             if(entry.startupNotices)budget.guard.startupNotices=entry.startupNotices;
-            db.armTest(id,token,plan,{...entry,binding,casePlan:spec.casePlan,retry,entrySha256:baseline.entry});
+            db.armTest(id,token,plan,{...entry,binding,crashWatch:true,casePlan:spec.casePlan,retry,entrySha256:baseline.entry});
           }
           const waits=scriptWaitMonitor(spec),scriptStart=Date.now();
           if(spec.kind==='open')budget.onScriptError=openingMonitor(db,id,job.mask);
@@ -2408,6 +2409,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(summary.reason)console.error(summary.reason);
           if(summary.after?.listenerFailure)console.error('Finish needs review',JSON.stringify(summary.after.listenerFailure));
           if(summary.caseReview)console.error('Review individual cases with',...summary.caseReview);
+          if(summary.editorCrashes)console.error(JSON.stringify({editorCrashes:summary.editorCrashes}));
           if(summary.entryChange)console.error(JSON.stringify({entryChange:summary.entryChange}));
           if(summary.inputChanges)console.error(JSON.stringify({inputChanges:summary.inputChanges}));
           if(summary.protectedChanges)console.error(JSON.stringify({protectedChanges:summary.protectedChanges}));

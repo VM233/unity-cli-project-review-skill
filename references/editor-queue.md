@@ -958,6 +958,8 @@ const result = await nativeJob(async settled => {
 
 ### 系统重启后逐端核验已退出的测试
 
+Editor 意外退出时，持票人先看 `status <id>` 或 `wait` 里的 `editorCrashes`，核对端、原 PID、日志名、崩溃位置和前六个项目栈帧。`test-delta` 来自本次已绑定的日志增量，只取 `Crash!!!` 后原生栈内的项目源码位置和可识别的释放调用。旧票仍在 `review` 且明确报 Editor 关闭时，若原日志不超过 1 MiB、启动路径、进程和时间均吻合，`instance-log` 可提供较弱的线索。旧日志轮转后可能无法再查。两种线索都不证明根因，不能代替原生任务和现场核验，也不会触发重启或放票。
+
 脚本退出后队列还要核验原实例、监听和版本。若 Editor 退出或机器重启，后面排队的 `open` 无法替原票收尾。原进程已退出且具备原始回执时，`review.hint=check-exited-test`，`recovery.originalPidGone` 标明原 PID 消失的端。只有持票人能看到候选命令。进程消失无法证明项目关闭、重开或原生任务结束。等待者用 `wait <id> --through-review` 可在复核进度或确认状态改变时收到本地提示。持票人先查 `reviews` 和 `status <id>`，对照原始报告核实原生任务、停止和清理回执。脚本返回 0 或系统重启都不能证明测试通过。
 
 确认原任务结束后，在作业外选择与现场相符的一条命令。以下用 `client` 与 `server` 举例，实际角色取自当前项目。

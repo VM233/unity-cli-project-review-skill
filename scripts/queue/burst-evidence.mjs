@@ -76,6 +76,86 @@ export function burstSite(line){
   return {code:hit[1],...(method?{method}:{}),...(field?{nonBlittable:field[1],type:field[2]}:{})};
 }
 
+// Observe the bounded, already-bound test delta. Native crash reports can
+// contain many module paths before the stack. Keep only known operations
+// and project-local source locations, never arguments or raw dump text.
+function crashTrace(root){
+  let found,stack=false,ended=false;
+  return {
+    line(text,offset){
+      if(ended)return;
+      if(text==='COMMAND LINE ARGUMENTS:'||text.startsWith('##utp:{"type":"ProjectInfo",')){
+        found=undefined;stack=false;ended=true;return;
+      }
+      if(!found){
+        if(text==='Crash!!!')found={offset,operations:[],frames:[]};
+        return;
+      }
+      if(!stack){
+        stack=/^=+ OUTPUTTING STACK TRACE =+$/.test(text);
+        return;
+      }
+      if(/^=+ END OF STACKTRACE =+$/.test(text)){ended=true;return;}
+      if(!/^0x[\da-f]+ \(/i.test(text))return;
+      const operation=/\bUnsafeUtility(?:_CUSTOM_|:{1,2})FreeTracked\b/.test(text)?'UnsafeUtility.FreeTracked':
+        /\bUnity\.Collections\.NativeArray[^ ]{0,256}:Dispose /.test(text)?'NativeArray.Dispose':null;
+      if(operation&&!found.operations.includes(operation))found.operations.push(operation);
+      if(found.frames.length===6)return;
+      const m=/^0x[\da-f]+ \([^\r\n)]{1,128}\) \[([^\]\r\n]{1,1024}\.cs):([1-9]\d{0,7})\] ([^\s]{1,512}) \(/i.exec(text);
+      if(!m)return;
+      const absolute=Buffer.from(m[1],'latin1').toString('utf8');
+      if(!path.isAbsolute(absolute)||absolute.split(/[\\/]/).includes('..'))return;
+      const file=path.relative(root,absolute).replaceAll('\\','/');
+      if(!/^Assets\/[\p{L}\p{N}_.() /-]{1,480}\.cs$/u.test(file))return;
+      const method=/>g__([A-Za-z_]\w{0,95})\|/.exec(m[3])?.[1]??/:([A-Za-z_]\w{0,95})$/.exec(m[3])?.[1];
+      found.frames.push({file,line:Number(m[2]),...(method?{method}:{})});
+    },
+    result:()=>stack&&found?.frames.length?found:undefined
+  };
+}
+
+// An earlier worker may have recorded the bound log but no crash frames.
+// A small closed log can give the owner a clue until the next launch.
+// Never use this weaker evidence for admission, recovery or a verdict.
+function closedLogTrace(root,row,entry,report,pid){
+  const {side,file}=report,until=entry.restoration?.finishedAt;
+  if(entry.crashWatch||row.state!=='review'||row.reason!==side+' Editor closed. Open the project first.'||
+     report.stage!=='during-test'||report.state!=='clear'||!Number.isSafeInteger(row.started)||
+     !Number.isSafeInteger(until)||until<row.started)return;
+  try{
+    return withLog(root,file,(fd,end)=>{
+      const modified=fs.fstatSync(fd).mtimeMs;
+      if(!Number.isFinite(modified)||modified<row.started||modified>until||end>1024*1024)return;
+      const data=bytes(fd,0,end);
+      if(data.indexOf('COMMAND LINE ARGUMENTS:')!==data.lastIndexOf('COMMAND LINE ARGUMENTS:')||
+         !logArguments(data,root,file).explicit)return;
+      const headers=[...data.matchAll(/^##utp:(\{"type":"ProjectInfo",.{1,8192}\})\r?$/gm)];
+      if(headers.length!==1)return;
+      const info=JSON.parse(headers[0][1]);
+      if(info.processId!==pid||!Number.isSafeInteger(info.time)||info.time<=0||info.time>row.started)return;
+      const markers=[...data.matchAll(/^Crash!!!\r?$/gm)];
+      if(markers.length!==1||markers[0].index<=headers[0].index)return;
+      const trace=crashTrace(root);
+      for(const line of data.slice(markers[0].index).split(/\r?\n/))trace.line(line.trimEnd(),markers[0].index);
+      const final=fs.fstatSync(fd);
+      if(final.size===end&&final.mtimeMs===modified)return trace.result();
+    });
+  }catch{/* The original instance log may already have rotated. */}
+}
+
+export function editorCrashes(roots,row,entry,reports){
+  if(!entry||!reports)return;
+  const results=[];
+  for(const report of reports){
+    const {side,file,crash}=report,pid=entry.initialEditors?.[side]?.pid;
+    if(!roots[side]||!Number.isSafeInteger(pid)||pid<1)continue;
+    const trace=crash??closedLogTrace(roots[side],row,entry,report,pid);
+    if(trace)results.push({side,pid,file,binding:crash?'test-delta':'instance-log',...trace,
+      advice:'Inspect the first project frame before restarting. Keep the original ticket and verify recovery.'});
+  }
+  return results.length?results:undefined;
+}
+
 function inspect(root,start,stage,onStartup){
   const {side,name}=start;
   const trace=onStartup&&startupTrace(root,side,start.observedAt??start.offset);
@@ -83,11 +163,13 @@ function inspect(root,start,stage,onStartup){
   // Only the final owner read (or an early release) observes waits. Never
   // copy a replayed partial line from the Burst cursor into this interval.
   const waitFrom=onStartup&&stage==='during-test'?start.waitFrom:undefined;
+  const crash=waitFrom===undefined?undefined:crashTrace(root);
   const sites=[];
   const descriptor=Buffer.from(path.join(root,'Library','Pipeline','.unity-pipeline-port')).toString('latin1');
   const delta=readLogDelta(root,start,(message,offset,_raw,complete)=>{
     const line=message.trimEnd();
     trace?.line(line,offset);
+    if(crash&&offset>=waitFrom&&complete)crash.line(line,offset);
     if(waitFrom!==undefined&&offset>=waitFrom&&complete&&line.startsWith('[ForcedWait] ')){
       const event=forcedWait(line,true);
       if(event){
@@ -114,7 +196,8 @@ function inspect(root,start,stage,onStartup){
   if(delta.state!=='clear'&&delta.reason!=='No new Editor log bytes.')
     return {side,file:name,stage,state:'incomplete',reason:delta.reason};
   if(trace?.result()&&delta.state==='clear')onStartup(trace.result());
-  return {side,file:name,stage,state:count?'observed':'clear',count,sites,...(waits?{waits}:{})};
+  return {side,file:name,stage,state:count?'observed':'clear',count,sites,...(waits?{waits}:{}),
+    ...(delta.state==='clear'&&crash?.result()?{crash:crash.result()}:{})};
 }
 
 export function editorPreflight(root,{side,pid},marker){

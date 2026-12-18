@@ -8522,7 +8522,7 @@ for(const problem of ['busy','stopped','dirty','pid','source','reload'])test('re
   assert.equal(db.read(id).state,['source','reload'].includes(problem)?'stale':'failed',db.read(id).reason);
 });
 
-function editorLog(t,name,initial){
+function editorLog(t,name,initial,mtime){
   const files=new Map(),handles=new Map();
   mockLstat(t,()=>({isSymbolicLink:()=>false,isFile:()=>true}));
   t.mock.method(fs,'openSync',file=>{
@@ -8533,7 +8533,7 @@ function editorLog(t,name,initial){
   t.mock.method(fs,'closeSync',()=>{});
   t.mock.method(fs,'fstatSync',(fd,opts)=>{
     const {content,inode}=handles.get(fd);
-    return {isFile:()=>true,ino:inode,dev:1n,birthtimeNs:1n,size:opts?.bigint?BigInt(content.length):content.length};
+    return {isFile:()=>true,ino:inode,dev:1n,birthtimeNs:1n,mtimeMs:mtime?.(),size:opts?.bigint?BigInt(content.length):content.length};
   });
   t.mock.method(fs,'readSync',(fd,buf,offset,n,at)=>handles.get(fd).content.copy(buf,offset,at,at+n));
   function add(name,initial){
@@ -8555,6 +8555,81 @@ const burstLine='(0,0): Burst error BC1063: Unsupported parameter in function Ex
   'Field \x60Input.Enabled\x60 of type \x60bool\x60 is not blittable. private-text\n';
 const domainLog=(root,extra='')=>'Begin MonoManager ReloadAssembly\nPipeline: Descriptor written to '+
   path.join(root,'Library','Pipeline','.unity-pipeline-port')+'\n'+extra+'Domain Reload Profiling: 132ms\n';
+
+function nativeCrash(root){
+  const local=path.join(root,'Assets','Runtime','Owner.cs');
+  return 'Crash!!!\n'+('private module\n'.repeat(270))+'========== OUTPUTTING STACK TRACE ==================\n'+
+    '0x0001 (Unity) UnsafeUtility_CUSTOM_FreeTracked\n'+
+    '0x0002 (Engine) Unity.Collections.NativeArray'+String.fromCharCode(96)+'1<single>:Dispose ()\n'+
+    '0x0003 (Other) ['+path.join(root+'2','Assets','Other.cs')+':1] Example:Other (private)\n'+
+    '0x0004 (Other) ['+root+'/Outside/../Assets/Secret.cs:1] Example:Other (private)\n'+
+    '0x0005 (Game) ['+local+':477] Example:Fit (private)\n'+
+    '0x0006 (Game) ['+local+':437] Example/<>c__DisplayClass30_0/<<Run>g__Prepare|0>d:MoveNext ()\n'+
+    '========== END OF STACKTRACE ===========\n'+
+    '0x0007 (Game) ['+local+':18] Example:Later (private)\n';
+}
+
+for(const mode of ['closed','old','partial','rotated','unbound','other instance','reopened'])
+test('native crash frames on the original owner receipt: '+mode,async t=>{
+  const {api,db,runtime,root,create}=fixture(t),id=create('script');
+  const filename='EditorCli.log',stack=nativeCrash(root);
+  const initial=(mode==='other instance'?burstHeader.replace('Upm-4','Upm-5'):burstHeader)+domainLog(root)+
+    (mode==='old'?stack:mode==='partial'?'Cra':'');
+  const log=editorLog(t,filename,initial);
+  if(mode==='unbound')log.add('Editor.log',initial);
+  runtime.execute=async()=>{
+    if(mode==='rotated')log.rotate();
+    if(mode==='reopened')log.append('COMMAND LINE ARGUMENTS:\nUnity.exe\n');
+    if(mode!=='old')log.append(mode==='partial'?stack.slice(3):stack);
+    runtime.inspectEditors=async()=>{throw Error('project Editor closed. Open the project first.');};
+    return {code:0};
+  };
+  await api.work(db,id,token,{kind:'script',mask:1,test:true},runtime);
+  const row=db.read(id),view=api.info(db,row);
+  assert.equal(row.state,'review',row.reason);
+  assert.equal(view.scriptExitCode,0);
+  if(mode!=='closed'){assert.equal(view.editorCrashes,undefined);return;}
+  const [result]=view.editorCrashes;
+  assert.equal(result.side,'project');
+  assert.equal(result.file,filename);
+  assert.equal(result.pid,4);
+  assert.equal(result.binding,'test-delta');
+  assert.equal(result.offset,Buffer.byteLength(initial));
+  assert.deepEqual(result.operations,['UnsafeUtility.FreeTracked','NativeArray.Dispose']);
+  assert.deepEqual(result.frames,[{file:'Assets/Runtime/Owner.cs',line:477,method:'Fit'},
+    {file:'Assets/Runtime/Owner.cs',line:437,method:'Prepare'}]);
+  assert.doesNotMatch(JSON.stringify(result),/private|Other|Secret|Later|fixture/);
+  log.rotate();
+  log.truncate();
+  assert.deepEqual(api.info(db,row).editorCrashes,[result]);
+  assert.equal(api.info(db,row,false).editorCrashes,undefined);
+  const other=api.info(db,{...row,owner:'other'});
+  assert.equal(other.editorCrashes,undefined);
+  assert.doesNotMatch(JSON.stringify(other),/Owner\.cs/);
+});
+
+test('native crash clues on older reviews require matching instance, project and time',async t=>{
+  const {editorCrashes}=await import('./queue/burst-evidence.mjs');
+  const root=path.resolve('fixture'),roots={project:root},file='EditorCli.log';
+  const launch='COMMAND LINE ARGUMENTS:\r\nUnity.exe\r\n-projectpath\r\n'+root+'\r\n-logFile\r\n'+
+    path.join(root,'Logs',file)+'\r\nSuccessfully changed project path to: '+root+'\r\n';
+  let modified=30;
+  const log=editorLog(t,file,launch+'##utp:{"type":"ProjectInfo","time":10,"processId":4}\r\n'+nativeCrash(root),()=>modified);
+  const row={state:'review',started:20,reason:'project Editor closed. Open the project first.'};
+  const entry={initialEditors:{project:{pid:4}},restoration:{finishedAt:40}};
+  const reports=[{side:'project',stage:'during-test',state:'clear',file}];
+  const read=(r={},e={},projects=roots)=>editorCrashes(projects,{...row,...r},{...entry,...e},reports);
+  assert.equal(read()[0].binding,'instance-log');
+  assert.equal(read({state:'failed'}),undefined);
+  assert.equal(read({reason:'Unconfirmed connection'}),undefined);
+  assert.equal(read({started:9}),undefined);
+  assert.equal(read({},{crashWatch:true}),undefined);
+  assert.equal(read({},{initialEditors:{project:{pid:5}}}),undefined);
+  assert.equal(read({},{},{project:root+'2'}),undefined);
+  modified=19;assert.equal(read(),undefined);
+  modified=41;assert.equal(read(),undefined);
+  modified=30;log.append(nativeCrash(root));assert.equal(read(),undefined);
+});
 
 function queuedEntry(t,{kind='script',linked=false}={}){
   const {api,db,root,runtime}=fixture(t,true,{actions:{suite:{test:true,file:'Suite.mjs',scope:'left'}}});
