@@ -782,7 +782,7 @@ const result = await nativeJob(async settled => {
 | `script-exited` | 已有退出码。仍需检查 `nativePending`、证据、版本和整票终态 |
 
 - `status` 查活动票，`status --recent` 找回自己的票，`wait <id> [秒数]` 取回结果。等待超时或遇到阻塞者处于 `review` 时返回 3，等待票保留原位置。后一种情况看 `blockingReview` 中的测试阶段、原生任务标记和分端编译检查进度，用 `status <blockedBy>` 核对阻塞票。解除阻塞后原工作进程继续排队，仍用原 id 取结果。
-- 合并验收后要撤回重复测试，先看 `list` 或 `status <id>` 中本人的 `withdrawTest` 命令。只有登记了测试准备、仍在普通排队或单纯等产物锁，且本人没有准备子票、未封闭输入、未派工的测试才提供 `withdraw-test <id>`。执行时原子重查，已转为构建者、正在准入或由别人持有就拒绝。不按产品或脚本名猜测重复项，不撤相邻票。锁内等待进程可能在锁归还后才退出，已取消的父票不能新建发布票。
+- 合并验收后要撤回重复测试，先看 `list` 或 `status <id>` 中本人的 `withdrawTest` 命令。只有登记了测试准备、仍在普通排队、单纯等产物锁或处于 `input-error` 等待输入修正，且本人没有准备子票、未封闭输入、未派工的测试才提供 `withdraw-test <id>`。执行时原子重查，已转为构建者、正在准入或由别人持有就拒绝。不按产品或脚本名猜测重复项，不撤相邻票。锁内等待进程可能在锁归还后才退出，已取消的父票不能新建发布票。
 - `cancel <id>` 仅能撤回自己未执行的排队或检查任务。等待准入默认 30 分钟。新提交的 `patch`、`compile` 和测试在正常排队时，可按早先票实际使用共同端并在到期前交还的时间补时，最多再加 30 分钟。仅统计已派工并以成功或失败结束的作业。重叠时段不重复计，未归还、进入过 `review`、普通并写、探测、顺位更晚和无关端均不补时。`admission.progressMs`、`lastCompleted` 和 `deadline` 显示补时、最近贡献票号和期限。独立准备开始后不再累计排队补时，准备时间另计。等待命令自身超时不会撤掉仍有效的票。已有票占用所需端时，普通等待与独占候选用只读查询判断阻塞。复核计时的直接阻塞票改变或可能取得使用权时，才在写事务里重新检查。仅 `begin --exclusive --wait` 和 `begin --migration --wait` 的等待票可扣除调度器实际观察到、被复核票直接挡住的时间，合计最多扣 30 分钟。见 `admission.reviewExcludedMs`、`deadline` 和 `latestDeadline`。到号后仍须 60 秒内本人 `take`。选择 `wait <id> [秒数] --through-review` 可继续等到号，不改变领取期限。旧工作进程和已结束的票不会补时。
 - 编辑票的可写期限为 30 分钟。迁移从申请检查点或最终编译至重新允许写入期间暂停计时，累计扣除已用编辑时间。各次编译不重置额度。派工中断或超时进入 `review` 时先查 [复核与交接](#对话迁移与超时复核)。只有已核实原进程、原生任务、源码和 Editor 都已停止或恢复，确需按失败结束时才 `resolve <id> --verified`。已交接的票只有现持有人可以结束。保留原原因和已有回执，不清库、不抢占。
 - 只有原对话空闲、末轮已中断、最后一条命令就是该次 begin，且发票晚于中断、没有后续操作，才可用 `recover-write <id> <owner摘要> <中断时UTC秒> --verified` 撤销迟到的普通写票。逐项核对原会话与 status。已开始写入的票不适用。接续者重新申请自己的票。
@@ -875,6 +875,8 @@ const result = await nativeJob(async settled => {
 原票按原顺位重新核对入口、前票、保护项和精确端。若已有同版成品则复用，否则只可为原产品和原因再准备一次。查看 `preparation.recheck` 中原导出子票的编号及耗时。再次发生同类变化则以 `stale` 结束。已经派工、回执不明、真正编译失败或发布异常均不自动重放。
 
 准备返回后，原票重新确认 Editor 状态并封闭写入，按原保护清单、原入口、原最终编译和完整测试范围复核。编译后进场前再次检查。仍失效时按 `stale` 退回，在本人详细回执的 `prerequisites.issues` 查完整清单。`prerequisites.stage` 区分到号时的 `admission`、准备期间的 `preparation` 和编译后的 `before-test`。源码冲突同时保留在 `protectedChanges`。构建器抛错时为 `failed`。最近子票编译成功只说明脚本已编译，继续核对本人回执 `errors` 末尾的导出、构建或发布错误，核清保护项后再重投。`plan` 不做准备。
+
+项目准备器可以用 `input-error` 表示同版输入已被编译器明确拒绝，正在等待修正。期间应先归还产品锁，不占用 Editor。修正后仍走正常编译、发布和测试准入，等待本身不能证明新版本可用。项目可选的同步只读函数 `prepareTest.diagnose({errors,issues})` 只能解析留存的脱敏错误，返回首错的 `stage, side, product, path, line, column, code, message`，可附 `endColumn, workspace, log`。路径用相对路径，日志相对工作目录。只有原申请人的失败票详情显示 `preparation.failure`，原子票和原错误照常保留。无法解析时用 `wait <id> 0` 查看本人 `errors`。该函数不参与排队、撤销、放行或重试。
 
 `check` 可在 `inputs-changed` 项附 `baseline: 'verified'` 和 `inputs: [{path,change}]`。路径相对该端项目，变化用 `added`、`changed` 或 `removed`，缺少逐文件依据时只给 `baseline: 'unavailable'`。本人详细回执的 `prerequisites.issues` 最多列 64 个变化，`omitted` 记录省略数。准备失败时，`inputs-changed` 描述的是最初检查与已安装产物的差异。要判断构建期间是否又有变动，应核对本次导出的摘要、后续步骤和本人 `errors`。路径取检查时的快照，`claims` 为查询时仍有效的文件登记，不据此认定实际修改人。公共状态与构建允许清单只用端、产品和原因码，逐文件明细不参与授权。
 

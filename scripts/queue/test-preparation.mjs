@@ -7,7 +7,7 @@ const code=value=>typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$/.t
 
 // Status is advisory. No progress report grants admission or changes a version.
 export function preparationProgress(db,id,phase,product,...counts){
-  if(!['waiting','building','publishing'].includes(phase)||!code(product)||
+  if(!['waiting','building','publishing','input-error'].includes(phase)||!code(product)||
      counts.length&&!(phase==='building'&&counts.length===2&&counts.every(n=>/^(0|[1-9]\d{0,8})$/.test(n))&&
        +counts[1]>0&&+counts[0]<=+counts[1]))throw Error('Invalid preparation progress.');
   return db.transaction(()=>{
@@ -83,7 +83,7 @@ export function preparationLabel(view){
   const limit=b&&b.grant===0&&Date.now()-b.at<15000&&
     [b.editorBusy&&'Editor compiling or reloading',b.shortfallMiB==null?'memory unknown':
       b.shortfallMiB>0&&b.freeMiB+' MiB available, '+b.shortfallMiB+' MiB short'].filter(Boolean).join(', ');
-  return [view.phase,view.product,view.recheck&&'rechecked after #'+view.recheck.seq,
+  return [view.phase,view.product,view.phase==='input-error'&&'waiting for corrected inputs',view.recheck&&'rechecked after #'+view.recheck.seq,
     view.relatedBuild&&'same product #'+p.seq+' '+p.phase,
     view.builder==='unreported'&&'no active builder reporting',view.builder==='ambiguous'&&'multiple possible builders',
     p?.total&&p.observed+'/'+p.total,
@@ -119,7 +119,8 @@ export function preparationFailure(db,id,blocked,error,redact){
   const step=ticket?' Last step #'+ticket.seq+' ('+ticket.kind+') '+ticket.state+'.':
     p&&!p.ticket?' No preparation ticket recorded.':'';
   const next=ticket?.kind==='compile'&&ticket.state==='succeeded'?
-    ' Compilation succeeded. Check the subsequent build or publication error.':' Check the failed step and its errors.';
+    ' Compilation succeeded. Check the subsequent build or publication error.':ticket?.state==='succeeded'?
+    ' Check the offline work after this successful step.':' Check the failed step and its errors.';
   // execFile includes progress before the actual failure. Redact before
   // slicing, including secrets that would straddle a truncation boundary.
   const text=redact(error?.stderr||error?.message||error).trim();
@@ -216,5 +217,23 @@ export function testPreparation(hook,projects,masks,actions){
     }catch{return unknown;}
     finally{clearTimeout(timer);}
   }
-  return {before,check,preview,scope,inside:()=>!!preparing.getStore()};
+  // Pure display adapter. Only the owner can request this projection of
+  // retained stderr. No I/O on the worker or any authority over admission.
+  function diagnose(errors,issues){
+    if(!errors||!hook?.diagnose)return;
+    const relative=s=>typeof s==='string'&&s.length<=384&&!/[\\:\x00-\x1f\x7f]/.test(s)&&
+      s.split('/').every(part=>part&&!part.startsWith('.')&&!/[. ]$/.test(part));
+    const positive=n=>Number.isSafeInteger(n)&&n>0;
+    try{
+      const result=hook.diagnose({errors,issues:structuredClone(issues)});
+      if(!result)return;
+      const {stage,side,product,path,line,column,endColumn,code:id,message,workspace,log}=result;
+      if(!issues.some(i=>i.side===side&&i.product===product)||!code(stage)||!code(id)||
+          !relative(path)||!positive(line)||!positive(column)||endColumn!=null&&(!positive(endColumn)||endColumn<column)||
+          typeof message!=='string'||!message.length||message.length>384||/[\x00-\x1f\x7f]/.test(message)||
+          workspace!=null&&!relative(workspace)||log!=null&&!relative(log))return;
+      return {stage,side,product,path,line,column,endColumn,code:id,message,workspace,log};
+    }catch{return;}
+  }
+  return {before,check,preview,scope,diagnose,inside:()=>!!preparing.getStore()};
 }

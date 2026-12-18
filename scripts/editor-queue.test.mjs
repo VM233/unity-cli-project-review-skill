@@ -13252,6 +13252,57 @@ function preparingProduct(db,options={}){
   return id;
 }
 
+test('a test awaiting a corrected product reserves nothing and can still be withdrawn before any child',t=>{
+  const {db,api,create}=fixture(t,true);
+  const id=preparingProduct(db),other=create('compile','another');
+  assert.ok(preparationProgress(db,id,'input-error','Renderer'));
+  const summary=api.info(db,db.read(id));
+  assert.equal(summary.preparation.phase,'input-error');
+  assert.match(preparationLabel(summary.preparation),/corrected inputs/);
+  assert.deepEqual(summary.withdrawTest,['withdraw-test',id]);
+  assert.ok(db.register(other,token)&&db.claim(other,token));
+  db.withdrawTest(id);
+  assert.equal(preparationProgress(db,id,'building','Renderer'),false);
+  assert.throws(()=>db.create({kind:'compile',mask:1,token,version:null,preparingFor:id}),/No active/);
+  assert.equal(db.read(other).state,'checking');
+});
+
+test('preparation diagnostics highlight the offline failure only for the ticket owner',t=>{
+  const site={side:'left',product:'Renderer',stage:'offline-compile',path:'Assets/Fx/Source.hlsl',line:72,
+    column:10,endColumn:13,code:'X3000',message:'unexpected identifier',workspace:'Logs/Run/abc',log:'parts/0.stderr'};
+  let calls=0,answer={...site,secret:'do not copy'};
+  const {api,db}=fixture(t,true,{prepareTest:{check(){return true;},prepare(){},diagnose({errors}){
+    assert.equal(errors,'private log');
+    calls++;
+    if(answer instanceof Error)throw answer;
+    return answer;
+  }}});
+  const id=preparingProduct(db);
+  preparationProgress(db,id,'building','Renderer');
+  const action=db.create({kind:'export',mask:1,version:null,token,preparingFor:id});
+  assert.ok(db.register(action,token)&&db.claim(action,token)&&db.start(action,token,null));
+  db.complete(action,'succeeded',{code:0});
+  db.complete(id,'failed',{reason:'Check previous success.',errors:'private log',
+    prerequisites:{stage:'preparation',issues:[{side:'left',product:'Renderer',reason:'inputs-changed'}]}},['waiting']);
+  const row=db.read(id),own=()=>api.info(db,row);
+  for(const summary of [api.info(db,row,false),api.info(db,{...row,owner:'foreign'})])
+    assert.doesNotMatch(JSON.stringify(summary),/Source\.hlsl|private log|unexpected identifier|parts\/0/);
+  assert.equal(calls,0);
+  const summary=own();
+  assert.equal(calls,1);
+  assert.deepEqual(summary.preparation.failure,site);
+  assert.equal(summary.preparation.ticket.state,'succeeded');
+  assert.match(summary.reason,/offline-compile.*X3000.*Source\.hlsl.*72.*Check previous/);
+  for(const bad of [{path:'../Private'}, {log:'C:/unrelated'}, {side:'right'}, {product:'Other'},
+      {message:'invalid\nline'},{line:0},{workspace:'./unsafe'}, {column:12,endColumn:11}, {stage:'bad text'}]){
+    answer={...site,...bad};
+    assert.equal(own().preparation.failure,undefined);
+  }
+  answer=Error('diagnostic unavailable');
+  assert.equal(own().reason,row.reason);
+  assert.equal(db.result(id).errors,'private log');
+});
+
 test('offline expansion refuses repeated requests without a writer and rechecks positive headroom under lock',async t=>{
   const {db,api}=fixture(t,true);
   const id=preparingProduct(db);

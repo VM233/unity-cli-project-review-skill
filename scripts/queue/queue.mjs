@@ -563,6 +563,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
       }
     }
+    const prepared=preparationView(db,row);
+    if(prepared?.phase==='failed'&&details&&row.owner===owner&&prepareTest?.diagnose){
+      const cause=preparation.diagnose(db.result(row.id).errors,prepared.issues);
+      if(cause){
+        prepared.failure=cause;
+        diagnostic.reason=cause.stage+' '+cause.code+' '+cause.path+'('+cause.line+','+cause.column+'): '+
+          cause.message+'. '+row.reason;
+      }
+    }
     const exclusiveListener=row.kind==='migration'&&db.exclusiveListener(row.id)||undefined;
     return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===owner,kind:row.kind,
       editors:scopeName(row.mask),state:row.state,code:row.code,followLatest,
@@ -582,7 +591,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       testPhysicalMemory,workerObservation:observed,
       sourceWindow:details&&blocking?db.sourceWindow(row,blocking):undefined,
       after,afterPatch,afterSection:details&&row.kind==='patch'&&row.owner===owner?sectionPatchView(db,row.id):undefined,
-      preparation:preparationView(db,row),withdrawTest:db.withdrawCommand(row),
+      preparation:prepared,withdrawTest:db.withdrawCommand(row),
       preparationForSeq:['queued','waiting','checking'].includes(row.state)?db.preparationOrder(row.id):undefined,
       exclusiveListener,
       inputReview:row.owner===owner&&(row.requested==='input-review'||ownTest&&link?.allowed&&terminal(row.state))?
@@ -2038,6 +2047,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(summary.entryChange)console.error(JSON.stringify({entryChange:summary.entryChange}));
           if(summary.inputChanges)console.error(JSON.stringify({inputChanges:summary.inputChanges}));
           if(summary.protectedChanges)console.error(JSON.stringify({protectedChanges:summary.protectedChanges}));
+          if(summary.preparation?.failure)console.error(JSON.stringify({preparationFailure:summary.preparation.failure}));
           if(summary.prerequisites)console.error(JSON.stringify({prerequisites:summary.prerequisites}));
           // A long raw script receipt can push earlier reminders out of
           // the terminal. Keep the command's output and exit code intact.

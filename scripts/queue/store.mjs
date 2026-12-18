@@ -1830,7 +1830,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
          !(row.state==='queued'&&row.requested==null||row.state==='waiting'&&row.requested==='preparing'))return;
       const p=this.preparation(row.id);
       if(!p||p.ticket||p.ended!=null||this.window(row.id)||
-         (row.state==='queued'?p.began!=null:p.phase!=='waiting'))return;
+         (row.state==='queued'?p.began!=null:!['waiting','input-error'].includes(p.phase)))return;
       return ['withdraw-test',row.id];
     }
     withdrawTest(id){
