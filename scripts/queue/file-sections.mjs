@@ -322,14 +322,61 @@ export function closedSections(db,who,now,targets,id){
   return targets?rows.filter(r=>targets.some(f=>f.side===r.side&&key(f.path??f.relative)===key(r.path))):rows;
 }
 
+// Bind the note to one actual proposal. A different owner's vote need not
+// interrupt this participant, but a remap, transfer or new proposal must.
+const ackStamp=item=>digest([item.id,item.requester,item.revision,item.pendingSince,item.tag,
+  item.side,item.path,item.route,item.selection,item.anchored,item.existing,item.base,item.meta,
+  item.version,item.owners,item.pendingProof?.contacts]);
+
+export function acknowledgementView(db,item,who,at){
+  if(item.state!=='pending'||directPath(item.path))return;
+  const requester=who===item.requester;
+  if(!requester&&(!item.owners.some(c=>c.owner===who)||item.accepted.includes(who)))return;
+  // A caller reading raw rows (files wait) must also verify live contacts.
+  if(at!==undefined&&!sectionOwnersMatch(db,item,at))return;
+  const stamp=ackStamp(item);
+  const receipts=table(db,'section_acknowledgements')?
+    db.sql(`SELECT owner,observed,condition FROM section_acknowledgements
+      WHERE section=? AND stamp=? AND (? OR owner=?) ORDER BY owner`)
+      .all(item.id,stamp,Number(requester),who).filter(row=>!item.accepted.includes(row.owner)):[];
+  return {...(receipts.length?{acknowledgements:receipts}:{}),
+    ...(!requester?{acknowledge:['files','ack',item.id,stamp,'--until','<condition>']}:{})};
+}
+
+const shortNote=value=>typeof value==='string'&&value.trim()&&[...value].length<=120&&
+  !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value);
+
+function acknowledgeSection(db,who,args,now){
+  const [id,stamp,option,note]=args;
+  if(args.length!==4||!/^[0-9a-f]{64}$/.test(stamp)||option!=='--until'||!shortNote(note))
+    throw Error('Use the acknowledge arguments in files pending with a one-line condition of up to 120 characters.');
+  return db.transaction(()=>{
+    const at=now();
+    const row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
+    if(!row)throw Error('Unknown, closed or expired section request.');
+    const item=JSON.parse(row.body);
+    if(item.state!=='pending'||directPath(item.path)||who===item.requester||
+       item.accepted.includes(who)||!item.owners.some(o=>o.owner===who))
+      throw Error('Only a named owner still awaiting a decision can acknowledge this request.');
+    if(ackStamp(item)!==stamp||!sectionOwnersMatch(db,item,at))
+      throw Error('Request scope or contacts changed. Check files pending and files check again.');
+    db.sql(`INSERT INTO section_acknowledgements(section,side,name,owner,stamp,observed,condition)
+      VALUES(?,?,?,?,?,?,?) ON CONFLICT(section,owner) DO UPDATE SET stamp=excluded.stamp,
+      observed=excluded.observed,condition=excluded.condition`)
+      .run(id,item.side,key(item.path),who,stamp,at,note.trim());
+    return {id,state:item.state,acknowledged:true,observed:at,condition:note.trim(),accepted:item.accepted};
+  });
+}
+
 // Poll only the inbox owner's active files. Approval, expiration and
 // registration identities are still checked against current contacts.
-export function incomingSections(db,who,sides,now){
+export function incomingSections(db,who,sides,now,includeAcknowledged=false){
   if(!table(db,'file_sections'))return [];
   const rows=db.sql(`SELECT s.side,s.name,s.body FROM file_sections s JOIN file_claims c USING(side,name)
     WHERE c.owner=? AND s.requester<>? AND c.expires>? AND s.expires>? AND json_extract(s.body,'$.state')='pending'
     ORDER BY s.rowid`).all(who,who,now,now);
-  return sectionViews(db,who,now,rows.filter(r=>sides.includes(r.side))).filter(item=>item.awaitingMe);
+  return sectionViews(db,who,now,rows.filter(r=>sides.includes(r.side)))
+    .filter(item=>item.awaitingMe&&(includeAcknowledged||!item.acknowledgements?.length));
 }
 
 function sectionViews(db,who,now,rows,targets){
@@ -340,7 +387,7 @@ function sectionViews(db,who,now,rows,targets){
     if(targets&&!targets.some(f=>f.side===side&&key(f.path??f.relative)===name))return [];
     const item=JSON.parse(body);
     if(!sectionOwnersMatch(db,item,now))item.state='recheck-owners';
-    return [display(item,who)];
+    return [{...display(item,who),...acknowledgementView(db,item,who)}];
   });
 }
 
@@ -965,6 +1012,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     if(args.length!==1)throw Error('Use files separate <reviewed section id>.');
     return separateSection(db,roots,who,args[0],undefined,read);
   }
+  if(action==='ack')return acknowledgeSection(db,who,args,now);
   if(action==='handoff')return handoffSections(db,roots,who,args,read,now);
   if(action==='recheck')return recheckSections(db,roots,who,args,read,now);
   if(action==='adopt'){
@@ -1011,8 +1059,7 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
   const [id]=args;
   let reason;
   if(action==='close'&&args.length>1){
-    if(args.length!==3||args[1]!=='--reason'||!args[2].trim()||[...args[2]].length>120||
-       /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(args[2]))
+    if(args.length!==3||args[1]!=='--reason'||!shortNote(args[2]))
       throw Error('Use files close <section id> --reason "one short line" (up to 120 characters).');
     reason=args[2].trim();
   }else if(!['accept','review','close'].includes(action)||args.length!==1)

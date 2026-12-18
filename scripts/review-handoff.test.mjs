@@ -435,6 +435,43 @@ function sectionInbox(t,db){
   return {output,errors,ask};
 }
 
+test('a local acknowledgement suppresses only its repeated alert and stays visible in explicit pending',async t=>{
+  const {db,api,id}=fixture(t);
+  const {output,errors,ask}=sectionInbox(t,db);
+  ask();
+  const before=db.read(id);
+  const claims=()=>db.sql('SELECT * FROM file_claims').all();
+  const sections=()=>db.sql('SELECT * FROM file_sections').all();
+  const registered=claims(),proposals=sections();
+  assert.equal(await api.main(['files','pending'],db),0);
+  const [one,two]=output.pop();
+  const reply=(request,condition)=>api.main([...request.acknowledge.slice(0,-1),condition],db);
+  await assert.rejects(reply(one,'bad\nnote'),/one-line/);
+  await assert.rejects(reply(one,' '.repeat(5)),/one-line/);
+  await assert.rejects(reply(one,'n'.repeat(121)),/one-line/);
+  assert.equal(await reply(one,'after checks and push'),0);
+  const receipt=output.pop();
+  assert.equal(receipt.state,'pending');
+  assert.deepEqual(receipt.accepted,[]);
+  assert.deepEqual(receipt.sectionRequests.map(r=>r.id),[two.id]);
+  assert.equal(await api.main(['files','watch','0'],db),3);
+  assert.deepEqual(output.pop().sectionRequests.map(r=>r.id),[two.id]);
+  errors.length=0;
+  assert.equal(await reply(two,'after shared file review'),0);
+  assert.equal(output.pop().sectionRequests,undefined);
+  assert.equal(await api.main(['files','watch','0'],db),3);
+  assert.equal(output.pop().waitReason,'timeout');
+  assert.equal(await api.main(['files','pending'],db),0);
+  const current=output.pop();
+  assert.deepEqual(current.map(r=>r.acknowledgements[0].condition),['after checks and push','after shared file review']);
+  assert.equal(await api.main(['status',id],db),0);
+  assert.equal(output.pop().sectionRequests,undefined);
+  assert.equal(errors.some(e=>e.includes('files pending')),false);
+  assert.deepEqual(db.read(id),before);
+  assert.deepEqual(claims(),registered);
+  assert.deepEqual(sections(),proposals);
+});
+
 for(const stage of ['checkpoint','final','final and repair'])
 test('section wake during '+stage+' does not replay or release either compiler',async t=>{
   const {db,api,id,next,advance}=fixture(t);

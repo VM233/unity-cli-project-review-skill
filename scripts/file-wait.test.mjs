@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {Readable} from 'node:stream';
 import {createStore} from './queue/store.mjs';
 import {waitForFiles} from './queue/file-wait.mjs';
-import {inspectLines,linePreview} from './queue/file-sections.mjs';
+import {inspectLines,linePreview,sectionCommand,sectionList,incomingSections} from './queue/file-sections.mjs';
 
 const roots={author:'one',peer:'two'},file='Assets/Shared/Code.cs',other='Assets/Other.cs';
 const before='1'.repeat(40),after='2'.repeat(40);
@@ -176,6 +176,56 @@ test('literal path validation, sidecar identity, JSON input and missing history'
   assert.equal(f.sleeps,0);
   f.queue.snapshot=()=>[];
   assert.equal((await f.wait('author',file)).waitReason,'no-history');
+});
+
+test('a read-only queue predating receipts still reports the request and cannot infer an answer',async t=>{
+  const f=setup(t);
+  f.claim();
+  const opts={now:f.opt.now,read:async()=>({
+    base:before,mode:'100644',original:Buffer.from('old\n'),bytes:Buffer.from('new\n'),meta:null
+  })};
+  const {id}=await sectionCommand(f.db,roots,'reader',['propose','author',file,'1','--tag','handoff'],opts);
+  f.db.db.exec('DROP TABLE section_acknowledgements');
+  const [request]=f.queue.snapshot(db=>incomingSections(db,'writer',['author'],f.at));
+  assert.equal(request.id,id);
+  assert.equal(request.acknowledgements,undefined);
+  const reply=await f.wait('author','--seconds','0','--on-ack',file);
+  assert.equal(reply.waitReason,'timeout');
+  assert.equal(reply.files[0].sections[0].id,id);
+  assert.equal(f.db.sql("SELECT 1 FROM sqlite_schema WHERE name='section_acknowledgements'").get(),undefined);
+});
+
+test('a requester can wait for an owner response and then wait for release without treating a reply as a vote',async t=>{
+  const f=setup(t);
+  f.claim();
+  const opts={now:f.opt.now,read:async()=>({
+    base:before,mode:'100644',original:Buffer.from('one\ntwo\n'),bytes:Buffer.from('one\nchanged\n'),meta:null
+  })};
+  const ask=(who,...cmd)=>sectionCommand(f.db,roots,who,cmd,opts);
+  const {id,route}=await ask('reader','propose','author',file,'2','--tag','next');
+  assert.equal(route,'owner');
+  const inbox=()=>incomingSections(f.db,'writer',['author'],f.at);
+  const ack=inbox()[0].acknowledge.slice(1,-1);
+  f.tick=async()=>{if(f.at===1000)await ask('writer',...ack,'after validation');};
+  const report=await f.wait('author','--on-ack','--seconds','5',file);
+  assert.equal(report.waitReason,'acknowledged');
+  assert.equal(report.elapsedMs,1000);
+  assert.deepEqual(report.unclaimed,[]);
+  assert.equal(report.files[0].sections[0].acknowledgements[0].condition,'after validation');
+  assert.deepEqual(inbox(),[]);
+  assert.equal((await f.wait('author','--seconds','1',file)).waitReason,'timeout');
+  await ask('writer',...ack,'after push');
+  assert.equal(sectionList(f.db,'reader',f.at)[0].acknowledgements[0].condition,'after push');
+  const observer=await waitForFiles(f.queue,roots,'third',['author','--seconds','0','--on-ack',file],f.opt);
+  assert.equal(observer.waitReason,'timeout');
+  assert.doesNotMatch(JSON.stringify(observer),/after push/);
+  f.release();
+  assert.equal(f.db.sql('SELECT count(*) AS n FROM section_acknowledgements').get().n,0);
+  await assert.rejects(ask('writer',...ack,'again'),/contacts changed/);
+  const released=await f.wait('author','--seconds','0',file);
+  assert.equal(released.waitReason,'needs-review');
+  assert.equal(released.files[0].sections[0].id,id);
+  assert.equal(released.files[0].sections[0].acknowledgements,undefined);
 });
 
 test('overlapping owner-only lines suggest waiting, without creating a request',async t=>{

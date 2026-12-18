@@ -61,13 +61,13 @@ export function sectionReminder(items,now=Date.now()){
     (long?' ('+long+' waiting at least 5 min)':'')+'. Inspect with files pending.';
 }
 
-export function pendingSections(db,who,sides,now=Date.now()){
-  const pending=incomingSections(db,who,sides,now)
-    .map(({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision,pendingSince})=>{
+export function pendingSections(db,who,sides,now=Date.now(),includeAcknowledged=false){
+  const pending=incomingSections(db,who,sides,now,includeAcknowledged)
+    .map(({id,side,path,selection,route,tag,requester,anchored,existing,expires,revision,pendingSince,acknowledge,acknowledgements})=>{
       // An owner's earlier expiry may cap the lifetime. It cannot date the request.
       const pendingMs=requestAge(pendingSince,now);
       return {id,side,path,selection,route,tag,requester,anchored,existing,expires,revision,pendingSince,
-        pendingMs,longPending:pendingMs>=delay||undefined,inspect:['files','check',side,path]};
+        pendingMs,longPending:pendingMs>=delay||undefined,inspect:['files','check',side,path],acknowledge,acknowledgements};
     });
   if(!pending.length)return;
   // Correlate only direct scheduler edges. An application never grants a

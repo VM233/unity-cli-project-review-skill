@@ -2221,7 +2221,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'files [check|claim|share|release <scope> [--tag <task>] <file...|->] (advisory, 24h, use - for JSON paths)\n'+
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
         'files pending | files overlaps | files watch [seconds] (read-only incoming requests and shared registrations)\n'+
-        'files wait <scope> [--seconds 0..86400] [--or-commit] <file...|-> (read-only, first file without other owners across selected roles, optional local blob change)\n'+
+        'files wait <scope> [--seconds 0..86400] [--or-commit] [--on-ack] <file...|-> (read-only, first file without other owners across selected roles, optional local blob or acknowledgement)\n'+
+        'files ack <pending id> <stamp> --until "one short condition" (use files pending, no approval or release)\n'+
         'files impact <role> <Tools/file...> (read-only script dependencies before saving, no Git or Editor calls)\n'+
         'files guard-entry <role> <Tools/script.mjs|ps1> <SHA256> [wait seconds] | files release-entry <own guard id> (60s, pauses only admissions using this entry)\n'+
         'files plan <role> <Tools/file> <lines> --tag <task> | files plan <role> <Tools/file> --clear (optional, one hour, inspect with files check)\n'+
@@ -2317,7 +2318,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     if(action==='files'&&id==='pending'){
       if(args.length)throw Error('Use files pending.');
-      const read=db=>requestsForMe(db)??[];
+      const read=db=>pendingSections(db,owner,roles,Date.now(),true)??[];
       print(store?read(store):Queue.snapshot(read));
       return 0;
     }
@@ -2532,7 +2533,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         print(id==='park'?parkForTransfer(db,args[0],roles,args.slice(1)):handoff(db,roles,[id,...args]));
         return 0;
       }
-      if(['progress','publish','submit','begin','finish','checkpoint','take','files'].includes(action)){
+      if(['progress','publish','submit','begin','finish','checkpoint','take','files'].includes(action)&&
+         !(action==='files'&&id==='ack')){
         const requests=requestsForMe(db);
         if(requests)console.error('Incoming file requests. Inspect with files pending.',JSON.stringify(requests));
         if(!['files','publish'].includes(action))warnOverlaps(overlapsForMe(db));
@@ -2578,7 +2580,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           print(result);
           return result.released?0:3;
         }
-        if(['propose','accept','review','separate','close','recheck','handoff','adopt'].includes(id)||id==='claim'&&args[3]==='--lines'){
+        if(['propose','ack','accept','review','separate','close','recheck','handoff','adopt'].includes(id)||id==='claim'&&args[3]==='--lines'){
           const result=await sectionCommand(db,roots,owner,[id,...args]);
           printCoordination(db,result);
           return result.conflicts?.length?3:0;

@@ -1803,6 +1803,39 @@ test('anchored edits span a large file without whole-file alignment and preserve
 });
 
 
+test('acknowledging one remappable request only silences the exact observed revision for that owner',async t=>{
+  const {db,files,ask,list,source,fixture:f}=await anchorFixture(t);
+  source.binding='a'.repeat(64);
+  await files('second','share');
+  const {id}=await ask(mover,'propose',side,file,'13','--tag','move');
+  const ack=list(existing)[0].acknowledge.slice(1,-1);
+  const note='after my test';
+  for(const who of [mover,'other'])await assert.rejects(ask(who,...ack,note),/named owner/);
+  await ask(existing,...ack,note);
+  assert.equal(list(existing)[0].awaitingMe,true);
+  assert.equal(list(mover)[0].acknowledgements[0].condition,note);
+  assert.equal(list('other')[0].acknowledgements,undefined);
+  assert.equal(list('second')[0].acknowledgements,undefined);
+  assert.equal((await ask('second','accept',id)).state,'pending');
+  assert.equal(list(mover)[0].acknowledgements[0].owner,existing);
+  assert.equal((await ask(existing,'recheck',id)).checked[0].changed,false);
+  assert.equal(list(mover)[0].acknowledgements.length,1);
+  f.now+=5000;
+  source.bytes=Buffer.from('inserted above\r\n'+source.bytes.toString());
+  const result=await ask(mover,'recheck',id);
+  assert.deepEqual(result.conflicts,[]);
+  assert.equal(result.checked[0].selection,'14');
+  const refreshed=list(existing)[0];
+  assert.equal(refreshed.acknowledgements,undefined);
+  assert.notDeepEqual(refreshed.acknowledge.slice(1,-1),ack);
+  assert.equal(list(mover)[0].acknowledgements,undefined);
+  await assert.rejects(ask(existing,...ack,note),/scope or contacts changed/);
+  assert.equal((await ask(existing,'accept',id)).state,'pending');
+  assert.equal((await ask('second','accept',id)).state,'accepted');
+  await ask(existing,'close',id);
+  assert.equal(db.sql('SELECT count(*) AS n FROM section_acknowledgements').get().n,0);
+});
+
 // A document's proposed line can be surrounded by edits from two unrelated
 // tasks and new lines above. Recheck may move the request, never accept it.
 for(const mode of ['before','existing','anchored','existing anchor','renewal','partial','unchanged']){
