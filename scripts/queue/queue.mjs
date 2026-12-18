@@ -31,7 +31,7 @@ import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './r
 import {inputTrace,inputChanges,beforeTestChanges} from './test-inputs.mjs';
 import {caseEvidence,waitReportStage,caseWaitSource,caseWaitReport} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems,caseDetails,testMemory} from './case-retry.mjs';
-import {caseResults,recordCase,recordBoundary,exceptions,recordException,testNotices,warnTests,watchTest,playRisks,requestedPlay,requestedListener,caseListener,warnRisks,loadId} from './test-notices.mjs';
+import {caseResults,recordCase,recordBoundary,startupIncident,previousStartup,exceptions,recordException,testNotices,warnTests,watchTest,playRisks,requestedPlay,requestedListener,caseListener,warnRisks,loadId} from './test-notices.mjs';
 import {editorPreflight,burstSince,burstMessage,afterCompileBurst,noticeTestBurst,repeatedBurst,burstNotices,
   testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
@@ -357,9 +357,33 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
   }
   function testInbox(db,files){
-    const found=testNotices(db,roles,owner).filter(n=>n.mine||n.ranByMe||
+    const found=testNotices(db,roles,owner).filter(n=>n.mine||n.ranByMe||n.writeReceipt?.recordedByMe||
       files?.some(f=>n.files.some(hit=>hit.side===f.side&&hit.path.toLowerCase()===f.path.toLowerCase())));
     return found.length?found:undefined;
+  }
+  // Poll only the worker's compact observation. Never rescan logs, issue
+  // Editor commands, consume case evidence or reset the polling interval.
+  function checkStartup(side,store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF){
+    if(!id||!token)return;
+    if(!Object.hasOwn(roots,side))throw Error('Expected an Editor role for startup.');
+    const read=db=>startupIncident(db,id,token,side,masks[side]);
+    const signal=store?read(store):Queue.snapshot(read);
+    if(!signal?.sha256)return;
+    const db=store??new Queue();
+    try{
+      const issue=db.transaction(()=>{
+        const current=read(db);
+        if(!current||current.sha256!==signal.sha256)return;
+        if(requestedPlay(db,id)&masks[side]){
+          const detail={side,location:exceptionLocation(current),count:current.count,exception:current.exception};
+          db.sql("UPDATE test_entries SET context=json_insert(context,'$.startupFailure',json(?)) WHERE id=?")
+            .run(JSON.stringify(detail),id);
+        }
+        return current;
+      });
+      if(issue)throw Object.assign(Error(exceptionMessage(issue)),
+        {code:issue.fatal?'fatal_editor_exception':'repeated_editor_exception'});
+    }finally{if(!store)db.close();}
   }
   const listenerCases=caseListener(roots,masks);
   function testBoundary(input,store,id=process.env.UNITY_QUEUE_TICKET,token=process.env.UNITY_QUEUE_PROOF){
@@ -663,7 +687,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       compileNotices:includeNotices&&row.owner===owner?notices(db,row.mask):undefined,
       burstNotices:includeNotices&&row.owner===owner?burstInbox(db,row.mask):undefined,
       testNotices:includeNotices&&row.owner===owner?testInbox(db):undefined,
-      loadId:loadId(entry?.signature),
+      loadId:loadId(entry?.signature),startupFailure:entry?.startupFailure,
       playRisks:ownTest&&includeNotices?risksFor(db,row,entry):undefined,
       patchListeners:row.kind==='patch'&&row.owner===owner&&!row.started&&!row.finished?
         patchHints(db,row.mask):undefined,
@@ -1654,7 +1678,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               noticeTestBurst(db,job,check,build,shared.trace);
               if(log)bindings.set(side,log);
               db.recordBurst(id,result?.report??{side,stage:'before-test',state:'unavailable'});
-              if(!result)continue;
+              if(!result){
+                if(check.tail)burst.push({root,cursor:check.tail,ticket:id});
+                continue;
+              }
               if(result.report.state==='observed')first??=result.report;
               else burst.push({root,cursor:result.cursor,ticket:id});
             }
@@ -1692,6 +1719,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
                 return;
               }
             }
+            const prior=previousStartup(db,id,entry.signature,shared.trace.entry,spec.playMask);
+            if(prior){
+              db.complete(id,'stale',{code:1,reason:'Queued before startup failure #'+prior.seq+
+                ' on the same load '+prior.loadId+' and test entry. '+prior.side+' '+prior.exception+' at '+
+                prior.location+' ('+prior.count+' observed). Test not started. Check the fix or resubmit for a deliberate retry.'});
+              return;
+            }
             entry.startupNotices=recentStartups(db,Object.keys(entry.initialEditors),masks,entry);
             baseline=shared.trace;
             if(baseline.entry)budget.guard.expectedEntry=baseline.entry;
@@ -1701,7 +1735,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
           const waits=scriptWaitMonitor(spec),scriptStart=Date.now();
           if(waits)budget.onScriptError=waits.write;
-          if(spec.test)monitor=watchTest(db,id,burst,masks,shared?.sourceNames);
+          if(spec.test)monitor=watchTest(db,id,burst,masks,shared?.sourceNames,shared?.trace);
           let executed;
           try{executed=await runtime.execute(spec,id,token,child,budget);}
           finally{monitor?.returned(executed);}
@@ -2541,10 +2575,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(files||ticket==='--mine'){
             const view=files?watchFiles(db,roles,owner):watchMine(db,roles,owner);
             if(files&&view.waitReason==='idle')return view;
-            const inbox=testInbox(db)?.filter(n=>n.mine)??[];
+            const inbox=testInbox(db)?.filter(n=>n.mine||n.writeReceipt?.recordedByMe||
+              !files&&n.ranByMe&&n.state==='running'&&['first-exception','exception','fatal-exception'].includes(n.kind))??[];
             const contact=n=>n.kind==='case'||n.kind==='paired-job-rejection'||n.kind==='fatal-exception';
-            const issues=files?[]:inbox.filter(n=>n.state==='running'&&!contact(n));
-            const linked=inbox.filter(contact);
+            const issues=files?[]:inbox.filter(n=>n.state==='running'&&(!contact(n)||n.kind==='fatal-exception'));
+            const linked=inbox.filter(n=>contact(n)&&!issues.includes(n));
             const burst=burstInbox(db)?.filter(n=>n.mine)??[];
             if(burst.length)view.burstNotices=burst;
             const keys=linked.map(n=>JSON.stringify([n.seq,n.kind,n.key,n.linkedAt]));
@@ -2563,11 +2598,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const sectionRequests=requestsForMe(db);
           const entryReview=row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(ticket):undefined;
           const inputReview=row.requested==='input-review'&&!terminal(row.state)?db.inputReview(ticket):undefined;
+          const issues=row.state==='running'?testInbox(db)?.filter(n=>n.seq===row.seq&&
+            ['first-exception','exception','fatal-exception'].includes(n.kind)):undefined;
           const waitReason=entryReview?'entry-review':inputReview?'input-review':row.state==='ready'?'ready':
+            issues?.length?'source-exception':
             sectionRequests&&!terminal(row.state)&&row.state!=='review'?'section-request':undefined;
           const failure=row.state==='stale'&&finishFailure(db,row,roles,owner,db.verification(ticket));
           return {id:ticket,seq:row.seq,state:row.state,entryReview,inputReview,review:reviewView(db,row,roles,owner),
-            after:failure?{listenerFailure:failure}:undefined,
+            testNotices:issues?.length?issues:undefined,after:failure?{listenerFailure:failure}:undefined,
             expiresAt:row.state==='ready'?Number(row.requested):undefined,sectionRequests,waitReason};
         };
         const poll=db=>{
@@ -2991,6 +3029,6 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     try{process.exitCode=await main(argv);}
     catch(error){console.error(messages(error));process.exitCode=1;}
   }
-  return {Queue,nativeJob,nativePending,releaseEditor,testBoundary,reportCase,initialEditors,startupNotices,
+  return {Queue,nativeJob,nativePending,releaseEditor,testBoundary,checkStartup,reportCase,initialEditors,startupNotices,
     services,queueEntry,work,beginWrite,run,main,owner,info,dispatchSpec};
 }

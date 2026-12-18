@@ -2318,6 +2318,9 @@ test('reload confirmation separates drained PIDs, unresolved conditions, nested 
 
 function memoryClock(t,start=10000){
   let time=start,free=6100;
+  // availableBytes takes the lower of two counters. Keep real host
+  // pressure out of the simulated normal and critical reload timelines.
+  t.mock.method(process,'availableMemory',()=>free*MiB);
   const timers=new Set();
   t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>{
     if(free==null)throw Error('no sample');
@@ -10191,6 +10194,163 @@ for(const repeat of [false,true])test('first project stack reaches only its runn
   assert.equal(report.timing.confirmed.nativePending,true);
   assert.ok(report.timing.scriptReturnedAt>=report.timing.confirmed.at);
   assert.ok(report.timing.finalCountAt>=report.timing.scriptReturnedAt);
+});
+
+for(const mode of ['blocked','retry','new load','new entry','other entry','no proof','case failure','different bytes'])
+test('owned startup check and queued same-load protection: '+mode,async t=>{
+  const {api,db,runtime,root}=fixture(t);
+  const spec={kind:'script',mask:1,test:true,playMask:1,file:path.join(root,'Tools','Startup.mjs')};
+  let body='original',tick;
+  const read=fs.readFileSync;
+  t.mock.method(fs,'statSync',()=>({size:body.length}));
+  t.mock.method(fs,'readFileSync',(name,...args)=>name===spec.file?Buffer.from(body):read(name,...args));
+  t.mock.method(globalThis,'setInterval',fn=>{tick=fn;return {unref(){}};});
+  t.mock.method(globalThis,'clearInterval',()=>{tick=null;});
+  const create=()=>db.create({...spec,version:api.services.entryRevision(spec),token});
+  const written=db.create({kind:'patch',who:'writer',mask:1,version:null,token});
+  db.sql("UPDATE jobs SET state='succeeded',finished=? WHERE id=?").run(Date.now()-10,written);
+  db.sql("INSERT INTO source_receipts VALUES('project','Assets/Drop.cs',?,?,'patch')").run(written,'a'.repeat(64));
+  const first=create();
+  let next=mode==='retry'?undefined:create();
+  const log=editorLog(t,'Editor.log',burstHeader+domainLog(root));
+  const stack=projectStack(root),out=[];
+  t.mock.method(console,'log',s=>out.push(JSON.parse(s)));
+  runtime.inspectEditors=async()=>[{...ready,scene:'Assets/Main.unity',dirty:false}];
+  runtime.revision=(s,shared)=>{
+    if(shared){
+      shared.metadata='c'.repeat(64);
+      shared.trace.entry=api.services.entryRevision(s);
+      shared.trace.files.set(path.join(root,'Assets/Drop.cs'),{root,digest:(mode==='different bytes'?'b':'a').repeat(64)});
+    }
+    return stamp();
+  };
+  runtime.execute=async()=>{
+    const startup=()=>api.checkStartup('project',db,first,token);
+    log.append(stack);tick();
+    assert.doesNotThrow(startup);
+    const [firstNotice]=testNotices(db,['project'],'writer');
+    assert.equal(firstNotice?.writeReceipt?.recordedByMe,mode==='different bytes'?undefined:true);
+    assert.equal(testNotices(db,['project'],'unrelated').length,0);
+    for(const key of [first,'--mine']){
+      await api.main(['reviews','watch',key,'0'],db);
+      assert.equal(out.at(-1).waitReason,'source-exception');
+      assert.equal(out.at(-1).testNotices[0].kind,'first-exception');
+    }
+    db.native(first,token,true);
+    log.append(stack.repeat(4));tick();
+    assert.doesNotThrow(startup);
+    assert.equal(db.testEntry(first).startupFailure,undefined);
+    db.native(first,token,false);
+    assert.doesNotThrow(()=>api.checkStartup('project',db,first,'wrong'));
+    const [notice]=testNotices(db,['project'],'writer');
+    assert.equal(notice.writeReceipt?.recordedByMe,mode==='different bytes'?undefined:true);
+    assert.equal(notice.mine,false);
+    assert.equal(testNotices(db,['project'],'unrelated')[0].writeReceipt,undefined);
+    if(mode!=='case failure')assert.throws(startup,{code:'repeated_editor_exception'});
+    assert.equal(db.writeBlocker(1).id,first);
+    return {code:1};
+  };
+  await api.work(db,first,token,spec,runtime);
+  const prior=db.read(first);
+  assert.equal(prior.state,'failed',prior.reason);
+  assert.equal(db.testReport(first).scriptExitCode,1,prior.reason);
+  assert.equal(!!db.testEntry(first).startupFailure,mode!=='case failure');
+  assert.equal(api.info(db,prior).startupFailure?.side,mode==='case failure'?undefined:'project');
+  if(next)assert.equal(api.info(db,db.read(next)).playRisks[0].stage,mode==='case failure'?undefined:'startup');
+  if(mode==='retry'){
+    db.sql('UPDATE jobs SET finished=? WHERE id=?').run(Date.now()-1,first);
+    next=create();
+  }
+  if(mode==='new load')runtime.assemblies=()=>stamp('e');
+  if(mode==='no proof')runtime.manualRequested=()=>false;
+  if(mode==='other entry'){
+    spec.file=path.join(root,'Tools','Other.mjs');
+    db.sql("UPDATE job_tools SET tool='other' WHERE id=?").run(next);
+  }
+  if(mode==='new entry'){
+    body='new';
+    db.sql('UPDATE jobs SET version=? WHERE id=?').run(api.services.entryRevision(spec),next);
+  }
+  let started=false;
+  runtime.execute=async()=>{started=true;return {code:0};};
+  await api.work(db,next,token,spec,runtime);
+  const result=db.read(next),blocked=['blocked','different bytes'].includes(mode);
+  assert.equal(result.state,blocked?'stale':'succeeded',result.reason);
+  assert.equal(started,!blocked);
+  if(blocked){
+    assert.match(result.reason,/startup failure #2 .*same load .*Assets\/Drop.cs:93.*resubmit/);
+    assert.equal(db.testEntry(next),undefined);
+  }
+});
+
+for(const mode of ['repeat','different caller','reload','too far','partial','different header'])
+test('alternating engine errors count only identical complete project stacks in one bounded interval: '+mode,async t=>{
+  const {api,db,runtime,root,create}=fixture(t),id=create('script');
+  const log=editorLog(t,'Editor.log',burstHeader+domainLog(root));
+  const stack=projectStack(root),cascade='InvalidOperationException: Job failed.\n  at Unity.Work ()\n\n';
+  const other=mode==='different caller'?stack.replace('\r\n\r\n','\r\n  at Other.Update ()\r\n\r\n'):
+    mode==='different header'?stack.replace('Private','Different'):mode==='partial'?stack.slice(0,-2):stack;
+  runtime.execute=async(_,ticket,proof,child,budget)=>{
+    const guard=JSON.stringify(budget.guard);
+    log.append(stack+cascade+stack+cascade);
+    api.testBoundary(guard);
+    if(mode==='reload')log.append(domainLog(root));
+    if(mode==='too far')log.append(('unrelated\n').repeat(14000));
+    log.append(other);
+    if(mode==='repeat'){
+      assert.throws(()=>api.testBoundary(guard),{code:'repeated_editor_exception'});
+      log.append((cascade+stack).repeat(12));
+    }else api.testBoundary(guard);
+    return {code:0};
+  };
+  await api.work(db,id,token,{kind:'script',mask:1,test:true},runtime);
+  const row=db.read(id);
+  assert.equal(row.state,mode==='repeat'?'failed':'succeeded',row.reason);
+  assert.equal(db.testReport(id).scriptExitCode,0,row.reason);
+  if(mode==='repeat'){
+    const report=JSON.parse(db.sql('SELECT summary FROM test_exceptions WHERE id=?').get(id).summary);
+    assert.equal(report.count,15);
+    assert.equal(report.interleaved,true);
+    assert.equal(report.sha256,createHash('sha256').update(stack).digest('hex'));
+  }
+});
+
+test('a long log cannot claim another launch by process ID alone',async t=>{
+  const {root}=fixture(t);
+  const {editorPreflight}=await import('./queue/burst-evidence.mjs');
+  const launch='COMMAND LINE ARGUMENTS:\nUnity.exe\n-projectPath\n'+root+'\nSuccessfully changed project path to: ';
+  const large=burstHeader+'x'.repeat(16*1024*1024)+'\n';
+  const log=editorLog(t,'Editor.log',launch+root+'-other\n'+large);
+  const editor={side:'project',pid:4};
+  assert.equal(editorPreflight(root,editor).tail,undefined);
+  log.add('EditorCli.log',launch.replace('Unity.exe','Unity.exe\n-logFile\n'+path.join(root,'Logs','EditorCli.log'))+root+'\n'+large);
+  const ambiguous=editorPreflight(root,editor,'[ForcedWait]');
+  assert.equal(ambiguous.tail,undefined);
+  assert.equal(ambiguous.binding,undefined);
+});
+
+test('a long default log still exposes fresh exceptions without asserting a clean historical domain',async t=>{
+  const {api,db,runtime,root,create}=fixture(t),id=create('script');
+  const launch='COMMAND LINE ARGUMENTS:\r\nUnity.exe\r\n-projectpath\r\n'+root+
+    '\r\nSuccessfully changed project path to: '+root+'\r\n';
+  const stack=projectStack(root);
+  const log=editorLog(t,'Editor.log',launch+burstHeader+domainLog(root)+'x'.repeat(16*1024*1024)+'\n'+stack.repeat(4));
+  runtime.execute=async(_,ticket,proof,child,budget)=>{
+    assert.equal(db.burst(id)[0].state,'unavailable');
+    assert.equal(budget.guard.burst[0].cursor.tailOnly,true);
+    const guard=JSON.stringify(budget.guard);
+    api.testBoundary(guard);
+    log.append(stack.repeat(3)+burstLine);
+    assert.throws(()=>api.testBoundary(guard),{code:'repeated_editor_exception'});
+    return {code:0};
+  };
+  await api.work(db,id,token,{kind:'script',mask:1,test:true},runtime);
+  const row=db.read(id);
+  assert.equal(row.state,'failed',row.reason);
+  assert.equal(db.testReport(id).scriptExitCode,0,row.reason);
+  assert.equal(api.info(db,row).repeatedExceptions[0].count,3);
+  assert.equal(db.burst(id)[0].state,'observed');
+  assert.equal(db.burst(id)[0].count,1);
 });
 
 for(const mode of ['warn','avoid','different ticket','changed load','no evidence','legacy','expired','stale','edited'])

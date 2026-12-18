@@ -83,6 +83,33 @@ export function exceptionReader(root,start,onFirst,hashFirst=false){
   const prefix=path.join(root,'Assets').replaceAll('\\','/')+'/';
   const project=prefix.slice(0,-'Assets/'.length);
   let offset=start.offset,hash=start.hash,skip=start.partial,tail='',current,prior,finding,first,broken=false;
+  // Cascading engine errors may alternate with the actual project fault.
+  // Count a nonconsecutive repeat only for a byte-identical complete stack.
+  // At most eight candidate digests and two offsets per digest, never text.
+  const recent=new Map();
+  function observeStack(fd,site,end){
+    const {exception,path,line,offset,method,jobField,burst,generatedLine}=site;
+    if(finding&&!finding.interleaved)return;
+    const digest=sha(bytes(fd,offset,end-offset));
+    if(finding){
+      if(finding.sha256===digest){
+        finding.count++;
+        finding.lastOffset=offset;
+      }
+      return;
+    }
+    const seen=(recent.get(digest)??[]).filter(s=>offset-s.offset<128*1024);
+    recent.delete(digest);
+    if(seen.length===2){
+      const first=seen[0];
+      finding={side,file:name,identity,exception,path,line,method,jobField,burst,generatedLine,
+        ...first,thirdOffset:offset,sha256:digest,count:3,lastOffset:offset,interleaved:true};
+      recent.clear();
+      return;
+    }
+    if(recent.size>=8)recent.delete(recent.keys().next().value);
+    recent.set(digest,[...seen,{offset,end}]);
+  }
   function line(raw,at,end,fd){
     const text=Buffer.from(raw,'latin1').toString('utf8').trim()
       .replace(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.\dZ:+-]*\s+/,'');
@@ -92,7 +119,7 @@ export function exceptionReader(root,start,onFirst,hashFirst=false){
       current=at>=(start.observedAt??start.offset)?{exception:exception[1],header:sha(text),offset:at,jobField:jobField(text),il:invalidIL(text)}:null;
       return;
     }
-    if(text==='Begin MonoManager ReloadAssembly'){current=prior=null;return;}
+    if(text==='Begin MonoManager ReloadAssembly'){recent.clear();current=prior=null;return;}
     if(!current)return;
     if(end-current.offset>maxStack){current=prior=null;return;}
     if(current.il){
@@ -144,6 +171,7 @@ export function exceptionReader(root,start,onFirst,hashFirst=false){
       site.offset-prior.last<128*1024;
     if(!same){
       prior={...site,last:site.offset,count:1,end};
+      observeStack(fd,site,end);
       if(!first&&onFirst){
         const {exception,path,line,method,jobField,burst,generatedLine}=site;
         first={side,exception,path,line,method,jobField,burst,generatedLine,count:1};
@@ -158,7 +186,9 @@ export function exceptionReader(root,start,onFirst,hashFirst=false){
       const {exception,path,line,offset,end,method,jobField,burst,generatedLine}=prior;
       finding={side,file:name,identity,exception,path,line,method,jobField,burst,generatedLine,offset,end,thirdOffset:site.offset,
         sha256:sha(bytes(fd,offset,end-offset)),count:3,lastOffset:site.offset};
-    }else if(finding?.offset===prior.offset){
+    }else if(!finding||finding.interleaved){
+      observeStack(fd,site,end);
+    }else if(finding.offset===prior.offset){
       finding.count=prior.count;
       finding.lastOffset=site.offset;
     }

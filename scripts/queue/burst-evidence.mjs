@@ -34,16 +34,20 @@ function logArguments(header,root,name){
       log=true;
     }
   }
-  return {explicit:project&&log};
+  const changed=/^Successfully changed project path to:[ \t]*([^\r\n]+)$/m.exec(header);
+  const resolved=changed&&Buffer.from(changed[1],'latin1').toString('utf8').trim();
+  const defaultProject=project&&!log&&name==='Editor.log'&&!!resolved&&path.isAbsolute(resolved)&&path.relative(root,resolved)==='';
+  return {explicit:project&&log,defaultProject};
 }
 
-function latestDomain(root,side,pid,name,matches,marker){
+function latestDomain(root,side,pid,name,matches){
   return withLog(root,name,(fd,end,identity)=>{
     const header=bytes(fd,0,Math.min(end,512*1024));
     const info=/^##utp:\{"type":"ProjectInfo",[^\r\n]{0,256}?"processId":(\d+),/m.exec(header);
     const upm=/^\[Package Manager\] Connected to IPC stream "Upm-(\d+)"/m.exec(header);
     if(!(info||upm)||info&&+info[1]!==pid||upm&&+upm[1]!==pid)return;
-    matches.push({name,identity,...logArguments(header,root,name),...(marker?{offset:end,...boundary(fd,end)}:{})});
+    const match={name,identity,...logArguments(header,root,name),offset:end,...boundary(fd,end)};
+    matches.push(match);
     const lower=Math.max(0,end-limit);
     for(let at=end;at>lower;){
       const start=Math.max(lower,at-chunk);
@@ -57,6 +61,7 @@ function latestDomain(root,side,pid,name,matches,marker){
       }
       at=start;
     }
+    if(lower>0)match.outgrown=true;
   });
 }
 
@@ -117,7 +122,7 @@ export function editorPreflight(root,{side,pid},marker){
   const candidates=[],matches=[];
   for(const name of ['Editor.log','EditorCli.log']){
     try{
-      const initial=latestDomain(root,side,pid,name,matches,marker);
+      const initial=latestDomain(root,side,pid,name,matches);
       if(!initial)continue;
       // Start the incremental read before the preflight ends. There is
       // no unobserved gap if a lazy compile logs another error now.
@@ -141,15 +146,23 @@ export function editorPreflight(root,{side,pid},marker){
   // the log. Such a header alone never certifies a clean Burst domain.
   const match=matches.length===1?matches[0]:undefined;
   const domain=match&&burst?.cursor.name===match.name&&burst.cursor.identity===match.identity;
-  const binding=match&&!match.conflict&&(domain||match.explicit)?match:undefined;
+  // An older reload can fall outside the bounded history. Independently
+  // bind NEW bytes to one launch, without vouching for anything before it.
+  let tail;
+  if(!burst&&match?.outgrown&&!match.conflict&&(match.explicit||match.defaultProject)){
+    const cursor=startEvidence(root,side,undefined,match.name,match);
+    if(!cursor.missing)tail={...cursor,waitFrom:cursor.offset,tailOnly:true};
+  }
+  const binding=match&&!match.conflict&&(domain||match.explicit||tail)?match:undefined;
   if(domain&&binding)burst.cursor.waitFrom=burst.cursor.observedAt;
   const identity=domain&&binding?createHash('sha256').update(JSON.stringify(
     [root,pid,candidate.initial.name,candidate.initial.identity,candidate.initial.offset,candidate.initial.hash])).digest('hex'):undefined;
-  return {burst,binding:marker?binding:undefined,domain:identity};
+  return {burst,binding:marker?binding:undefined,domain:identity,tail};
 }
 
 export function burstSince(root,cursor,onStartup){
-  return inspect(root,cursor,'during-test',onStartup);
+  const report=inspect(root,cursor,'during-test',onStartup);
+  return onStartup&&cursor.tailOnly&&report.state==='clear'?{...report,state:'unavailable',interval:'clear'}:report;
 }
 
 export function burstMessage(report){

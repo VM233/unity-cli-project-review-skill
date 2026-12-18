@@ -1,6 +1,7 @@
 // Registered case rules and explicit local runner reviews identify
 // contact points, never causality, ownership or permission to edit.
 import {createHash} from 'node:crypto';
+import path from 'node:path';
 import {availableBytes,physicalSamples} from './compile-budget.mjs';
 import {saveCasePolls} from './case-polls.mjs';
 import {validSource,exceptionReader,sourceHint} from './repeated-exceptions.mjs';
@@ -146,11 +147,34 @@ export function exceptions(db,id){
   return rows.length?rows.map(r=>JSON.parse(r.summary)):undefined;
 }
 
+// This boundary belongs only in an owned Play's read-only startup wait.
+export function startupIncident(db,id,token,side,mask){
+  if(!mask||!db.owns(id,token,mask)||db.read(id).requested!=null||db.testReport(id).scriptExitCode!==null)return;
+  return exceptions(db,id)?.find(e=>e.side===side&&(e.count>=3||e.fatal==='invalid-il'));
+}
+
+// Only an explicit startup observation can affect tickets already waiting.
+// A gameplay failure, old unlabelled receipt, changed entry or deliberate
+// retry after that failure must never suppress a new run.
+export function previousStartup(db,id,signature,entry,playMask){
+  if(!signature||!entry||!playMask)return;
+  const prior=db.sql(`SELECT j.seq,j.state,r.script_code,json_extract(e.context,'$.startupFailure') AS failure
+    FROM jobs t JOIN job_tools a ON a.id=t.id JOIN job_tools b ON a.tool=b.tool
+    JOIN jobs j ON j.id=b.id JOIN test_entries e ON e.id=j.id
+    JOIN test_reports r ON r.id=j.id JOIN test_play_requests p ON p.id=j.id
+    WHERE t.id=? AND j.id<>t.id AND j.state IN ('failed','succeeded')
+      AND j.finished>t.created AND j.finished>? AND p.mask=?
+      AND json_extract(e.context,'$.entrySha256')=? AND json_extract(e.context,'$.signature')=?
+    ORDER BY j.finished DESC,j.seq DESC LIMIT 1`).get(id,Date.now()-86400000,playMask,entry,signature);
+  if(prior?.state==='failed'&&prior.script_code&&prior.failure)
+    return {seq:prior.seq,...JSON.parse(prior.failure),loadId:loadId(signature)};
+}
+
 // Tests with an exception reader already need a one-second heartbeat.
 // Share it until script return, then sample only memory during restoration.
 // No per-tick persistence, no CLI calls and no extra timer for case suites.
-export function watchTest(db,id,logs,masks,sourceNames){
-  const errors=watchExceptions(db,id,logs,masks,sourceNames);
+export function watchTest(db,id,logs,masks,sourceNames,trace){
+  const errors=watchExceptions(db,id,logs,masks,sourceNames,trace);
   const timing={},physical=physicalSamples(timing,Date.now,step=>step);
   const data=timing.physicalMemory;
   let step='script',ticks=0;
@@ -186,12 +210,28 @@ export function watchTest(db,id,logs,masks,sourceNames){
 
 // The worker remains the owner of the complete scan, including cases whose
 // child exits zero or misses the next safe boundary. Timers never dispatch CLI.
-function watchExceptions(db,id,logs,masks,sourceNames){
+function watchExceptions(db,id,logs,masks,sourceNames,trace){
   if(!logs.length)return;
   let returnedAt;
   const readers=logs.map(({root,cursor})=>{
-    const entry={side:cursor.side,index:sourceNames?.get(root)};
-    entry.poll=exceptionReader(root,cursor,first=>{entry.first=sourceHint(first,entry.index);});
+    const entry={side:cursor.side},receipts=new Map();
+    entry.describe=report=>{
+      const site=sourceHint(report,sourceNames?.get(root));
+      if(!validSource(site.path))return site;
+      // Reuse the bytes hashed at admission. A receipt is a contact,
+      // never a claim or proof that its writer caused the failure.
+      if(!receipts.has(site.path)){
+        const file=trace?.files?.get(path.join(root,site.path));
+        const write=file?.root===root&&file.digest&&db.sql(`SELECT j.seq FROM source_receipts s
+          JOIN jobs j ON j.id=s.id JOIN jobs t ON t.id=?
+          WHERE s.side=? AND s.path=? AND s.hash=? AND j.finished<=t.started
+          AND j.finished>t.started-86400000`).get(id,site.side,site.path,file.digest);
+        receipts.set(site.path,write?.seq);
+      }
+      const receipt=receipts.get(site.path);
+      return receipt?{...site,receipt}:site;
+    };
+    entry.poll=exceptionReader(root,cursor,first=>{entry.first=entry.describe(first);});
     return entry;
   });
   function sample(final){
@@ -217,7 +257,7 @@ function watchExceptions(db,id,logs,masks,sourceNames){
       entry.confirmed??={...observed(),count:report.count};
       report.timing={firstProjectStack:entry.observed,confirmed:entry.confirmed,
         ...(returnedAt?{scriptReturnedAt:returnedAt,finalCountAt:now}:{})};
-      recordException(db,id,sourceHint(report,entry.index),mask);
+      recordException(db,id,entry.describe(report),mask);
       entry.count=report.count;
       entry.next=now+5000;
     }
@@ -378,7 +418,7 @@ export function playRisks(db,roles,masks,mask,id,context,now=Date.now(),listener
     const listener=!(mask&masks[side]);
     if(listener&&(!(listeners&masks[side])||context&&!idleHost(context.initialEditors,side)))continue;
     const rows=db.sql("SELECT j.id,j.seq,j.state,e.summary,json_extract(t.context,'$.signature') AS signature,"+
-      "json_extract(t.context,'$.initialEditors') AS initialEditors "+
+      "json_extract(t.context,'$.initialEditors') AS initialEditors,json_extract(t.context,'$.startupFailure.side') AS startup "+
       "FROM test_exceptions e JOIN jobs j USING(id) JOIN test_entries t USING(id) "+
       "WHERE e.side=? AND e.id<>? AND j.state IN ('running','failed') AND (j.finished IS NULL OR j.finished>?) "+
       "AND (? IS NOT NULL OR NOT EXISTS (SELECT 1 FROM jobs w WHERE (w.mask&?)<>0 AND w.started IS NOT NULL "+
@@ -397,6 +437,7 @@ export function playRisks(db,roles,masks,mask,id,context,now=Date.now(),listener
       const claims=contacts(db,side,report.path,now);
       risks.set(key,{side,seq:row.seq,seenIn:[row.seq],state:row.state,match:context?'same-load':'recent',
         loadId:loadId(row.signature),...exceptionDetail(report),path:report.path,claims,
+        ...(row.startup===side?{stage:'startup'}:{}),
         ...(report.fatal==='invalid-il'?{signal:'unhandled-il'}:{}),...(listener?{role:'listener'}:{})});
     }
   }
@@ -405,7 +446,7 @@ export function playRisks(db,roles,masks,mask,id,context,now=Date.now(),listener
 
 export function warnRisks(risks,reported=new Set()){
   for(const r of risks??[]){
-    const key=JSON.stringify(['play',r.match,r.seq,r.side,r.signal,r.claims,r.alsoObservedIn]);
+    const key=JSON.stringify(['play',r.match,r.seq,r.side,r.stage,r.signal,r.claims,r.alsoObservedIn]);
     if(reported.has(key))continue;
     reported.add(key);
     console.error('Editor queue Play risk. Check the source and its current contacts. '+
@@ -423,7 +464,7 @@ export function testNotices(db,sides,who,now=Date.now()){
     if(!cache.has(key))cache.set(key,contacts(db,side,path,now).map(c=>c.owner));
     return cache.get(key);
   }
-  function publish(row,files,detail){
+  function publish(row,files,detail,receipt){
     const affected=[],ranByMe=row.owner===who;
     for(const {side,path} of files){
       if(sides.includes(side))affected.push({side,path,contacts:owners(side,path)});
@@ -446,8 +487,10 @@ export function testNotices(db,sides,who,now=Date.now()){
       }else if(ranByMe||affected.some(f=>f.contacts.includes(who)))detail.stackMissing='no-project-frames';
     }
     const mine=affected.some(f=>f.contacts.includes(who));
+    const recordedByMe=!!receipt&&!!db.sql('SELECT 1 FROM jobs WHERE seq=? AND owner=?').get(receipt,who);
+    if(receipt&&(ranByMe||mine||recordedByMe))detail.writeReceipt={seq:receipt,recordedByMe};
     if(detail.kind==='case'&&!row.frameSide&&(ranByMe||mine))detail.stackMissing='not-captured';
-    if((detail.kind==='first-exception'||detail.kind==='paired-job-rejection')&&!mine&&!ranByMe)return;
+    if((detail.kind==='first-exception'||detail.kind==='paired-job-rejection')&&!mine&&!ranByMe&&!recordedByMe)return;
     output.push({seq:row.seq,state:row.state,ranByMe,mine,...detail,files:affected});
   }
   const stacks=has(db,'test_case_stacks');
@@ -498,7 +541,7 @@ export function testNotices(db,sides,who,now=Date.now()){
       "AND NOT EXISTS (SELECT 1 FROM test_exceptions x WHERE x.id=e.id AND x.side=e.side)").all()){
       const report=JSON.parse(row.summary);
       const {side,path}=report;
-      publish(row,[{side,path}],{kind:'first-exception',...exceptionDetail(report),observed:report.observed});
+      publish(row,[{side,path}],{kind:'first-exception',...exceptionDetail(report),observed:report.observed},report.receipt);
     }
   }
   for(const {row,detail,side,other,path} of pairedJobFailures(db,now)){
@@ -510,7 +553,7 @@ export function testNotices(db,sides,who,now=Date.now()){
     const report=JSON.parse(row.summary);
     if(report.fatal&&!validSource(report.path))continue;
     const previous=output.length;
-    publish(row,[{side:report.side,path:report.path}],{kind:report.fatal?'fatal-exception':'exception',...exceptionDetail(report)});
+    publish(row,[{side:report.side,path:report.path}],{kind:report.fatal?'fatal-exception':'exception',...exceptionDetail(report)},report.receipt);
     if(output.length===previous||!report.sha256||!['failed','running'].includes(row.state))continue;
     const key=report.side+'/'+report.sha256;
     if(!repeated.has(key))repeated.set(key,[]);
