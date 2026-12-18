@@ -30,13 +30,22 @@ import {borrowedListener} from './queue/borrowed-listener.mjs';
 const token='test',ready={side:'project',stable:true,playing:false,paused:false,pid:4};
 const stamp=(meta='a',source='b')=>meta.repeat(64)+'.'+source.repeat(64);
 const state={side:'project',manual:true,imports:3,compilations:2,domains:1};
+// Restoring two mocks for the same property in creation order puts the
+// first mock back. Detach it before layering another one. Captured proxies
+// still delegate within this test, and no fake stat survives the fixture.
+const nativeLstat=fs.lstatSync;
+function mockLstat(t,read){
+  fs.lstatSync.mock?.restore();
+  return t.mock.method(fs,'lstatSync',read);
+}
+
 function fixture(t,paired=false,options={},files){
   const root=path.resolve('single-project-fixture');
   const projects={left:root,right:path.resolve('second-project-fixture')};
   const dirs=Object.values(projects);
   const real=fs.realpathSync.native,stat=fs.lstatSync;
   t.mock.method(fs.realpathSync,'native',(file,...args)=>dirs.includes(file)||files?.has(file)?file:real(file,...args));
-  t.mock.method(fs,'lstatSync',(file,...args)=>{
+  mockLstat(t,(file,...args)=>{
     if(files&&[...files.keys()].some(name=>name.startsWith(file+path.sep)))
       return {isSymbolicLink:()=>false,isDirectory:()=>true};
     if(dirs.includes(path.dirname(file))&&!files?.has(file)){
@@ -851,6 +860,7 @@ for(const mode of ['explicit','auto','during wait','after restore','unchanged po
   'assembly','entry assembly','entry origin','entry manual','cancelled','parked','invalid selection','binding',
   'history','missing late proof','old worker','latest','auto latest','exclusive latest','explicit exclusive','choose latest',
   'exclusive cancelled','exclusive metadata','exclusive DLL','exclusive no proof','lost selection',
+  'latest tail','latest tail no proof',
   'split latest','split late','split unreviewed','split outside','split meta','split closed','split identity',
   'split changed after','split missing proof','split no choice','split DLL','split version','split revoke'])
 test('nominated listener migration keeps FIFO, two-sided protection and one exact build: '+mode,async t=>{
@@ -858,6 +868,8 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
   const exclusive=mode.includes('exclusive');
   const job=exclusive?api.services.describe('edit',['both','--idle-listener','right',right.scene]):spec;
   const writer='another',next=db.create({...job,token,version:null,who:writer}),seq=db.read(next).seq;
+  const tail=mode.startsWith('latest tail')&&db.create({...spec,token,version:null,who:'last'});
+  const selected=tail?db.read(tail).seq:seq;
   const original=stamp(),revision=stamp('a','c'),newer=stamp('a','d');
   const split=mode.startsWith('split ')?await sharedInputFixture(t,{api,db,files,projects,writer,mode,stamp:original}):null;
   const guard=split?.guard??{mask:1,versions:{left:original,right:original},files:['left','right'].map(side=>
@@ -904,19 +916,20 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
     position=db.read(child).seq;
     const after=api.info(db,db.read(child)).after;
     assert.equal(after.listenerDependency.version,early?'migration':'exact');
-    assert.equal(after.listenerDependency.latestCandidateAtSubmit,seq);
+    assert.equal(after.listenerDependency.latestCandidateAtSubmit,selected);
     const writerInfo=after.writersAtSubmit.find(w=>w.seq===seq);
     assert.equal(writerInfo.plannedListener,'right');
     assert.equal(writerInfo.exclusiveListener,exclusive);
     if(!early)assert.ok(after.warning.includes('accept-listener <own verification id> '+seq));
-    if(early)assert.equal(after.listenerDependency.migrationSeq,seq);
+    if(early)assert.equal(after.listenerDependency.migrationSeq,selected);
     else assert.match(after.warning,/accept-listener/);
   };
   await run();
   assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
   assert.equal(db.blocker(db.read(next)).id,other);
-  assert.equal(db.blocker(db.read(child)).id,early?next:other);
+  assert.equal(db.blocker(db.read(child)).id,early?(tail||next):other);
   db.cancel(other,'other');
+  if(tail)db.cancel(tail,'last');
   assert.equal(db.blocker(db.read(child)).id,next);
   if(mode==='invalid selection'){
     assert.throws(()=>db.acceptListener(child,seq,writer),/another conversation/);
@@ -1068,11 +1081,20 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
     }
   });
   const ok=['explicit','auto','during wait','after restore','history','latest','auto latest','exclusive latest',
-    'explicit exclusive','choose latest','split latest'].includes(mode),row=db.read(child);
+    'explicit exclusive','choose latest','split latest','latest tail'].includes(mode),row=db.read(child);
   if(split)assert.equal(reviews,Number(['split latest','split changed after','split revoke'].includes(mode)),row.reason);
   if(['cancelled','no proof','old worker','unverified peer','binding','different scene','different pid',
-    'exclusive no proof','exclusive cancelled','lost selection'].includes(mode))
+    'exclusive no proof','latest tail no proof','lost selection'].includes(mode))
     assert.equal(inspections,0);
+  if(mode==='exclusive cancelled'){
+    assert.equal(inspections,1);
+    assert.match(row.reason,/right inputs changed since migration #1/);
+    assert.equal(api.info(db,row).followLatest.exactFromSeq,db.read(id).seq);
+  }
+  if(mode==='latest tail'){
+    assert.equal(api.info(db,row).followLatest.exactFromSeq,seq);
+    assert.deepEqual(api.info(db,row).followLatest.cancelledBeforeStart,[selected]);
+  }
   assert.equal(row.state,ok?'succeeded':mode==='busy'||mode==='split revoke'?'cancelled':'stale',row.reason);
   assert.deepEqual(builds,ok||mode.startsWith('entry ')?[1]:[]);
   assert.equal(tests,Number(ok));
@@ -1113,6 +1135,90 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
     assert.equal(after.exactEditors,'right');
     assert.equal(after.latestEditors,'left');
   }
+});
+
+for(const mode of ['unchanged','peer patch','late cancellation','multiple','automatic','explicit pin','started',
+  'wrong binding','unknown writer','host edit','lost build','origin changed','moved assembly','protected change',
+  'peer unverified','host stamp','entry changed'])
+test('cancelled listener candidate can use only a proven original restoration: '+mode,async t=>{
+  const files=new Map(),{api,db,id,other,run,spec,right,runtime,projects,calls}=listenerFixture(t,undefined,files);
+  const add=(who,task)=>db.create({...task,who,token,version:null});
+  const peer=mode==='peer patch';
+  const patch=peer&&add('patcher',{kind:'patch',mask:1});
+  const extra=mode==='multiple'?add('extra',spec):mode==='unknown writer'?add('extra',{kind:'edit',mask:2}):null;
+  const candidate=add('later',spec),seq=db.read(candidate).seq;
+  const request={...followSpec,latest:id,acceptListener:mode==='explicit pin'?seq:'latest',
+    ...(mode==='automatic'?{autoListener:true}:{})};
+  const guard={mask:1,versions:{left:stamp(),right:stamp()},files:['left','right'].map(side=>
+    ({side,path:'Assets/Retired.cs',hash:null,meta:null}))};
+  const pause=runtime.pause;
+  let child,order;
+  runtime.pause=async()=>{
+    if(db.read(id).state!=='held')return pause();
+    child=follow(db,{...request,guard,finishWith:id});
+    order=db.read(child).seq;
+    if(mode!=='late cancellation')db.cancel(candidate,'later');
+    if(extra)db.cancel(extra,'extra');
+  };
+  const assemblies='a'.repeat(64);
+  runtime.assemblies=()=>assemblies;
+  runtime.compile=async(mask,record)=>{
+    assert.equal(mask,3);
+    for(const side of ['left','right'])
+      record(null,{side,phase:'succeeded',timing:{exitToResultMs:1,
+        ...(side==='left'&&mode==='peer unverified'?{}:{verifiedAt:50})}});
+    return {code:0,output:'original'};
+  };
+  await run();
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  if(mode==='late cancellation')db.cancel(candidate,'later');
+  db.cancel(other,'other');
+  if(patch){
+    assert.equal(db.blocker(db.read(child)).id,patch);
+    db.register(patch,token);
+    assert.ok(db.claim(patch,token));
+    assert.ok(db.start(patch,token,stamp()));
+    assert.ok(db.complete(patch,'succeeded',{code:0}));
+  }
+  if(mode==='started')db.sql('UPDATE jobs SET started=created WHERE id=?').run(candidate);
+  if(mode==='wrong binding')db.sql("UPDATE listener_choices SET binding='another group' WHERE id=?").run(child);
+  if(mode==='lost build')db.sql('DELETE FROM listener_builds WHERE id=?').run(id);
+  if(mode==='host stamp')db.sql('UPDATE listener_builds SET version=? WHERE id=?').run(stamp('a','d'),id);
+  if(mode==='origin changed')db.sql('DELETE FROM listener_origins').run();
+  if(mode==='protected change')files.set(path.join(projects.left,'Assets/Retired.cs.meta'),'new');
+  const absent=['explicit pin','started','wrong binding','unknown writer','lost build','peer unverified','host stamp'].includes(mode);
+  const success=['unchanged','peer patch','late cancellation','multiple','automatic'].includes(mode);
+  const builds=[];
+  let tests=0,inspections=0;
+  await api.work(db,child,token,request,{...runtime,
+    inspectEditors:(...args)=>{inspections++;return runtime.inspectEditors(...args);},
+    revision:job=>job.kind==='compile'&&(peer&&job.mask===1||mode==='host edit'&&job.mask===2)?stamp('a','d'):stamp(),
+    assemblies:()=>mode==='moved assembly'?'b'.repeat(64):assemblies,
+    compile:async mask=>{
+      builds.push(mask);
+      assert.equal(right.playing,true);
+      if(mode==='entry changed')db.sql('DELETE FROM listener_origins').run();
+      return {code:0};
+    },
+    execute:async task=>{tests++;assert.equal(task.build,1);return {code:0};}
+  });
+  const row=db.read(child),info=api.info(db,row);
+  assert.equal(row.seq,order);
+  assert.equal(row.state,success?'succeeded':'stale',row.reason);
+  assert.deepEqual(calls,['stop','play']);
+  assert.deepEqual(builds,success||mode==='entry changed'?[1]:[]);
+  assert.equal(tests,Number(success));
+  if(absent)assert.equal(inspections,0);
+  assert.deepEqual(db.verification(child,true).guard,guard);
+  assert.equal(db.sql('SELECT migration FROM listener_choices WHERE id=?').get(child).migration,candidate);
+  assert.equal(info.followLatest.listenerCandidateSeq,seq);
+  if(!absent){
+    assert.equal(info.followLatest.listenerRequest.resolution,'restored-before-cancellation');
+    assert.equal(info.followLatest.exactFromSeq,db.read(id).seq);
+    assert.deepEqual(info.followLatest.cancelledBeforeStart,extra?[seq,db.read(extra).seq]:[seq]);
+    assert.equal(info.after.listenerDependency.assemblyProof,true);
+  }
+  if(peer)assert.equal(info.after.adoptedEditors,'left');
 });
 
 for(const mode of ['none','last paired','later client only','different scene','wrong role','different checkout',
@@ -6951,7 +7057,7 @@ for(const problem of ['busy','stopped','dirty','pid','source','reload'])test('re
 
 function editorLog(t,name,initial){
   const files=new Map(),handles=new Map();
-  t.mock.method(fs,'lstatSync',()=>({isSymbolicLink:()=>false,isFile:()=>true}));
+  mockLstat(t,()=>({isSymbolicLink:()=>false,isFile:()=>true}));
   t.mock.method(fs,'openSync',file=>{
     const fd=files.get(path.basename(file));
     if(!fd)throw Error('Unavailable');
@@ -8644,6 +8750,7 @@ function mockFailedReport(t,db,file,body,mode){
   let reads=0,closed=0,original;
   const mock=(obj,fn,needle,replacement)=>{
     const real=obj[fn];
+    real.mock?.restore();
     t.mock.method(obj,fn,(arg,...args)=>arg===needle?replacement(...args):real(arg,...args));
   };
   mock(fs.realpathSync,'native',file,()=>file);
@@ -8988,7 +9095,7 @@ for(const mode of ['matched','no opt in','other method','earlier case','queued',
 test('cancel after IL only on a current dependent job with original cleanup proof: '+mode,async t=>{
   const {api,db,runtime,options,create,log,projects}=pairedPlay(t);
   t.mock.timers.enable({apis:['setInterval']});
-  t.mock.method(fs,'lstatSync',()=>({isDirectory:()=>true,isSymbolicLink:()=>false,isFile:()=>true}));
+  mockLstat(t,()=>({isDirectory:()=>true,isSymbolicLink:()=>false,isFile:()=>true}));
   const id=create(),client=createUnityCliClient({projectPath:projects.left,executablePath:'test',
     commandMode:'oneshot',spawnProcess:assert.fail});
   t.after(()=>client.close());
@@ -9993,7 +10100,7 @@ test('borrowed listener preflight preserves native dispatch attribution and fina
   }});
   process.env.UNITY_QUEUE_TICKET=id;
   const roots=[peer,root];
-  t.mock.method(fs,'lstatSync',()=>({isSymbolicLink:()=>false,isFile:()=>true,size:1}));
+  mockLstat(t,()=>({isSymbolicLink:()=>false,isFile:()=>true,size:1}));
   t.mock.method(fs,'opendirSync',()=>({readSync:()=>null,closeSync(){}}));
   t.mock.method(fs,'readdirSync',()=>['Example.dll']);
   t.mock.method(fs,'openSync',()=>33);
@@ -10243,7 +10350,7 @@ test('derive linked and retained stamps without re-opening inputs inside a check
       return name&&{name,isSymbolicLink:()=>false,isDirectory:()=>false};
     }};
   });
-  t.mock.method(fs,'lstatSync',(p,opts)=>({
+  mockLstat(t,(p,opts)=>({
     isSymbolicLink:()=>false,isFile:()=>bytes.has(p),
     size:opts?.bigint?BigInt(bytes.get(p)?.length??0):bytes.get(p)?.length,
     mtimeNs:p===path.join(projects.right,'ProjectSettings','Settings.asset')?settings:1n
@@ -10317,7 +10424,7 @@ test('derive linked and retained stamps without re-opening inputs inside a check
 test('same-size DLL replacement changes the assembly fingerprint even with unchanged file stamps',t=>{
   const root=path.resolve('assembly-fixture');
   let bytes=Buffer.from('old');
-  t.mock.method(fs,'lstatSync',()=>({isSymbolicLink:()=>false,isFile:()=>true,size:3}));
+  mockLstat(t,()=>({isSymbolicLink:()=>false,isFile:()=>true,size:3}));
   t.mock.method(fs,'readdirSync',()=>['Example.dll','Example.pdb']);
   t.mock.method(fs,'openSync',()=>33);
   t.mock.method(fs,'readSync',(_fd,target)=>bytes.copy(target));
@@ -10363,7 +10470,7 @@ test('input traces use existing reads and ignore Git, docs, generated asset meta
   const pair={left:path.resolve('left'),right:path.resolve('right')};
   const pathOf=p=>path.relative(pair.left,p).split(path.sep).join('/');
   let revision=0,opens=0;
-  t.mock.method(fs,'lstatSync',file=>({
+  mockLstat(t,file=>({
     isSymbolicLink:()=>false,isFile:()=>true,size:3n,mtimeNs:pathOf(file)==='Assets/A.cs'?1n:BigInt(revision)
   }));
   t.mock.method(fs,'opendirSync',dir=>{
@@ -10413,7 +10520,7 @@ test('initialization diagnostics compare project metadata independently of the t
   let script='a',mtimeNs=12n;
   t.mock.method(fs,'statSync',()=>({size:1}));
   t.mock.method(fs,'readFileSync',()=>Buffer.from(script));
-  t.mock.method(fs,'lstatSync',()=>({isSymbolicLink:()=>false,isFile:()=>true,size:3n,mtimeNs}));
+  mockLstat(t,()=>({isSymbolicLink:()=>false,isFile:()=>true,size:3n,mtimeNs}));
   t.mock.method(fs,'opendirSync',dir=>{
     let config=path.basename(dir)==='ProjectSettings';
     return {closeSync(){},readSync(){
@@ -10437,7 +10544,7 @@ test('initialization diagnostics compare project metadata independently of the t
 test('test source checks include bytes even if a rewrite preserves size and modification time',t=>{
   const roots=[path.resolve('only-source-fixture')];
   let bytes=Buffer.from('old');
-  t.mock.method(fs,'lstatSync',()=>({isSymbolicLink:()=>false,isFile:()=>true,size:3n,mtimeNs:12n}));
+  mockLstat(t,()=>({isSymbolicLink:()=>false,isFile:()=>true,size:3n,mtimeNs:12n}));
   t.mock.method(fs,'opendirSync',dir=>{
     let file=path.basename(dir)==='Assets';
     return {closeSync(){},readSync(){
@@ -10551,7 +10658,7 @@ for(const mode of ['entry','timestamp','failed-compile'])test('after-patch keeps
   assert.equal(db.read(parent).state,'succeeded');
   let scans=0,mtimeNs=1n,compiled=false;
   const stat=fs.lstatSync;
-  t.mock.method(fs,'lstatSync',(file,...args)=>file===scene?
+  mockLstat(t,(file,...args)=>file===scene?
     {...stat(file,...args),mtimeNs}:stat(file,...args));
   t.mock.method(fs,'opendirSync',dir=>{
     let next=dir===path.dirname(scene);
@@ -11597,7 +11704,7 @@ test('private repair during a staggered paired migration: '+mode,async t=>{
       await assert.rejects(register(undefined,'left','old candidate'),/No matching/);
       if(mode==='candidate closed'){
         const stat=fs.lstatSync;
-        t.mock.method(fs,'lstatSync',(file,...args)=>{
+        mockLstat(t,(file,...args)=>{
           if(file===path.dirname(target)){
             assert.equal(db.db.isTransaction,false);
             db.sql("UPDATE migration_repairs SET state='closed' WHERE id=?").run(id);
@@ -13168,7 +13275,7 @@ test('one owner report lists every changed input, with actual compiler tickets s
   files.set(left(retired),'obsolete');
   files.set(path.join(projects.right,retired)+'.meta','obsolete metadata');
   const stat=fs.lstatSync;
-  t.mock.method(fs,'lstatSync',(file,...options)=>{
+  mockLstat(t,(file,...options)=>{
     if(file===left(c))throw Error('private filesystem error');
     return stat(file,...options);
   });
@@ -13257,7 +13364,7 @@ test('a directory sidecar is queried literally in the parent repo, even at a sub
   const root=projects.left,folder='Assets/Common',sub=path.join(root,folder);
   const stat=fs.lstatSync;
   let linked=false,removed=false;
-  t.mock.method(fs,'lstatSync',(file,opts)=>{
+  mockLstat(t,(file,opts)=>{
     if(file===path.join(root,'.git')||file===path.join(sub,'.git'))return {isDirectory:()=>true};
     if(file===sub)return removed?undefined:{isDirectory:()=>true,isFile:()=>false,isSymbolicLink:()=>linked};
     if(file===sub+'.meta')return {isFile:()=>true,isSymbolicLink:()=>false};
@@ -13725,7 +13832,7 @@ test('batch distinguishes ordinary Assets edits from changed plugins, imports an
   const root=path.resolve('boundary-fixture');
   const changed=new Set();
   const names=['Existing.cs','Shader.hlsl','Game.dll','Shader.bytes','A.asset','A.asset.meta','Plugin.asmdef'];
-  t.mock.method(fs,'lstatSync',file=>({isSymbolicLink:()=>false,isFile:()=>true,size:3n,ino:4n,ctimeNs:changed.has(file)?13n:12n,mtimeNs:12n}));
+  mockLstat(t,file=>({isSymbolicLink:()=>false,isFile:()=>true,size:3n,ino:4n,ctimeNs:changed.has(file)?13n:12n,mtimeNs:12n}));
   t.mock.method(fs,'opendirSync',dir=>{
     const entries=path.basename(dir)==='Assets'?[...names]:['Config.cs'];
     return {closeSync(){},readSync:()=>entries.length?{name:entries.shift(),isSymbolicLink:()=>false,isDirectory:()=>false}:null};
@@ -14134,13 +14241,14 @@ test('tool plans are optional on the CLI and reject links, non-tools, malformed 
   files.set(file,Buffer.from([0,9]));
   await assert.rejects(plan('x','1'),/UTF-8/);
   const stat=fs.lstatSync;
-  t.mock.method(fs,'lstatSync',(p,...args)=>p===file?
+  mockLstat(t,(p,...args)=>p===file?
     {isFile:()=>true,isSymbolicLink:()=>false,nlink:2,size:1}:stat(p,...args));
   await assert.rejects(plan('x','1'),/linked/);
   assert.equal(db.sql('SELECT count(*) AS n FROM tool_plans').get().n,0);
 });
 
 test('direct edits skip the database, file approvals and Editor even with a busy queue',async t=>{
+  assert.equal(fs.lstatSync,nativeLstat);
   const {api,db}=fixture(t,true);
   const output=[],warnings=[];
   t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
@@ -14294,7 +14402,7 @@ test('a stalled submodule Git read holds no transaction or Editor and cannot hid
   const root=projects.left,sub=path.join(root,'Assets','Common');
   const a='Assets/Common/树.cs',b='Assets/Common/Old.cs',c='Assets/Common/Next.cs';
   const real=fs.lstatSync;
-  t.mock.method(fs,'lstatSync',(file,opts)=>{
+  mockLstat(t,(file,opts)=>{
     if(file===path.join(root,'.git')||file===sub)return {isDirectory:()=>true,isSymbolicLink:()=>false};
     if(file===path.join(sub,'.git'))return {isDirectory:()=>false,isFile:()=>true};
     if(file.startsWith(sub+path.sep))return;

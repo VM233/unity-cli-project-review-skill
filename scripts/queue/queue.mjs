@@ -234,11 +234,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         ...(host.request?{request:host.request}:{}),
         ...(candidate?{latestCandidateAtSubmit:candidate}:{}),
         ...(choice?{migrationSeq:choice.seq,migrationState:choice.state,
+          ...(choice.skipped?{cancelledBeforeStart:choice.skipped}:{}),
           assemblyProof:terminal(choice.state)?choice.confirmed:null}:
           host.reuse?{assemblyProof:link.versions?!!host.reuse.assemblies:null}:{})}:undefined;
     const exactListener=listenerDependency&&exact===masks[side];
     const candidates=exactListener&&partial&&link.writers?.filter(w=>w.kind==='migration'&&w.mask===3&&w.seq>link.seq);
-    const caution=choice?'Requires the verified '+side+' listener restored by migration #'+choice.seq+'.':
+    const caution=choice?(choice.skipped?choice.skipped.map(n=>'#'+n).join(', ')+' cancelled before dispatch. ':'')+
+      'Requires the verified '+side+' listener restored by migration #'+choice.seq+'.':
       !closed&&exactListener&&restricted.length?'Earlier writers '+restricted.map(n=>'#'+n).join(', ')+
       ' may invalidate the exact '+side+' listener inputs.'+(candidate?
         ' To require the verified restoration from #'+candidate+' instead, use accept-listener <own verification id> '+
@@ -292,17 +294,20 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return blocked('Requested migration is outside the eligible writer list.');
     }
     const source=exactEditors?(selected??after.seq):undefined;
-    const risk=after.writersAtSubmit.filter(w=>exactWriters.includes(w.seq)&&(!selected||w.seq>selected));
+    const skipped=host?.cancelledBeforeStart;
+    const risk=after.writersAtSubmit.filter(w=>exactWriters.includes(w.seq)&&(!selected||w.seq>selected)&&!skipped?.includes(w.seq));
     // The requested option and the selected version are separate facts.
     // Never turn the recorded request (or a missing legacy receipt) into a pin.
     const request=host&&(plan?{value:requested??'original',via:'plan'}:host.request??{value:'unrecorded'});
     const latest=request?.value==='latest';
     const missing=!selected&&(latest&&last!==undefined||Number.isInteger(request?.value));
-    const resolution=selected?'selected-migration':missing?'missing-selection':last?'original-finish':'no-intervening-writer';
+    const resolution=skipped?'restored-before-cancellation':selected?'selected-migration':
+      missing?'missing-selection':last?'original-finish':'no-intervening-writer';
     const listenerRequest=request&&{...request,resolution};
     const selectListener=ticket&&candidate&&!selected&&!missing?['accept-listener',ticket,String(candidate)]:undefined;
     const choice=latest?(request.via==='accept-listener'?'accept-listener latest':'--accept-listener latest'):'';
     const explanation=!host?'':missing?'Listener selection is missing. Check the verification before admission. ':
+      skipped?choice+' skipped '+skipped.map(n=>'#'+n).join(', ')+' cancelled before dispatch. ':
       selected&&latest?choice+' selected #'+selected+'. ':
       !last?(latest?choice+' found no intervening ':'No intervening ')+host.side+' writer. ':'';
     const summary=explanation+(exactEditors?'Only '+latestEditors+' can follow. The '+exactEditors+(host?' listener':' inputs')+
@@ -313,7 +318,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         candidate&&!missing?' Candidate #'+candidate+' is not selected.'+(plan?' With protected sources on both sides, --accept-listener latest checks the last writer again at submission.':''):'')+
       (after.listenerConflict?' Waiting for '+after.listenerConflict.side+' to leave Play is required.':'');
     return {...preview,summary,finishSeq:after.seq,latestEditors,exactEditors,exactFromSeq:source,
-      exactWriters,listenerRequest,listenerCandidateSeq:candidate,selectListener};
+      exactWriters,listenerRequest,listenerCandidateSeq:candidate,selectListener,
+      ...(skipped?{cancelledBeforeStart:skipped}:{})};
   }
 
   // armTest is committed before the child may start. Once armed, missing
@@ -888,7 +894,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
           const choice=link?.listener?.choice;
           const wanted=spec.acceptListener==='latest'?listenerWriter(link)?.seq:spec.acceptListener;
-          if(spec.acceptListener&&wanted!==choice?.seq){
+          const nominated=spec.acceptListener==='latest'?choice?.skipped?.[0]??choice?.seq:choice?.seq;
+          if(spec.acceptListener&&wanted!==nominated){
             db.complete(id,'stale',{reason:'Missing or changed listener selection. Test not started.'},['checking']);
             return;
           }
@@ -898,7 +905,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
                !masks[host.side]||host.build!==(3&~masks[host.side])||link.allowed!==host.build||
                (!spec.autoListener&&spec.build!==host.build)||!roles.every(role=>link.guard.versions[role])){
               db.complete(id,'stale',{reason:'Missing verified paired compile and matching listener restoration from migration #'+
-                choice.seq+'. Test not started.'},['checking']);
+                choice.seq+'. '+(choice.state==='cancelled'&&host.request?.value==='latest'?
+                  'Could not prove cancellation before dispatch and a matching previous restoration. ':'')+
+                'Test not started.'},['checking']);
               return;
             }
             spec={...spec,build:host.build};

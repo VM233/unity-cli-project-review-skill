@@ -762,7 +762,41 @@ export function createStore(directory,allMask,roots={},presentJobs){
       return !!target&&(!terminal(target.state)||target.confirmed);
     }
     listenerChoice(id,link,details=false){
-      return this.#listenerRecord(link,details,'SELECT migration,seq,binding FROM listener_choices WHERE id=?',[id]);
+      const pin=this.#listenerRecord(link,details,'SELECT migration,seq,binding FROM listener_choices WHERE id=?',[id]);
+      if(pin?.state!=='cancelled'||link.listener.request?.value!=='latest'||!link.versions||
+         listenerWriter(link)?.seq!==pin.seq)return pin;
+      // Only peel a contiguous suffix of unstarted listener plans from the
+      // original FIFO snapshot. start() and beginListener() stamp started
+      // atomically with the first write grant or permission to stop Play.
+      const skipped=[],side=link.listener.side;
+      let source=link.seq;
+      for(let i=link.writers.length-1;i>=0;i--){
+        const w=link.writers[i];
+        if(w.seq<=link.seq||!(w.mask&~link.allowed))continue;
+        if(w.kind!=='migration'||w.mask!==3||w.plannedListener!==side)return pin;
+        const unused=this.sql(`SELECT j.id FROM jobs j JOIN listener_plans p ON p.id=j.id
+          JOIN listener_handoffs original ON original.id=? JOIN listener_choices c ON c.id=?
+          WHERE j.seq=? AND j.mask=3 AND j.kind='migration' AND j.state='cancelled'
+            AND j.code=130 AND j.finished IS NOT NULL AND j.started IS NULL AND j.child IS NULL
+            AND p.binding=? AND c.binding=p.binding AND p.side=original.side AND p.scene=original.scene
+            AND NOT EXISTS(SELECT 1 FROM edit_holds WHERE id=j.id)
+            AND NOT EXISTS(SELECT 1 FROM listener_handoffs WHERE id=j.id)
+            AND NOT EXISTS(SELECT 1 FROM editor_compilers WHERE id=j.id)
+            AND NOT EXISTS(SELECT 1 FROM native_operations WHERE id=j.id)
+            AND NOT EXISTS(SELECT 1 FROM refresh_windows WHERE id=j.id AND loaded IS NOT NULL)`)
+          .get(link.id,id,w.seq,Queue.projectBinding);
+        if(!unused){source=w.seq;break;}
+        if(!skipped.length&&unused.id!==pin.id)return pin;
+        skipped.push(w.seq);
+      }
+      if(!skipped.length)return pin;
+      // The first remaining writer is a barrier even if it failed, is
+      // parked, or has no receipt. Never search past it for an older build.
+      const prior=this.#listenerRecord(link,true,
+        'SELECT id AS migration,seq,? AS binding FROM jobs WHERE seq=?',[Queue.projectBinding,source]);
+      if(!prior?.confirmed||!prior.assemblies||!prior.version||
+         source===link.seq&&(prior.id!==link.id||prior.version!==link.versions[side]))return pin;
+      return details?{...prior,skipped}:{id:prior.id,seq:source,state:prior.state,confirmed:true,skipped};
     }
     #listenerRecord(link,details,source,params){
       const selected=this.sql(`SELECT l.migration AS id,l.seq,j.state,
@@ -791,10 +825,15 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // handoff. Exclusivity only changes who may write before that compile.
       const eligible=this.sql(`SELECT 1 FROM verification_links v
         JOIN verification_listeners l USING(id) JOIN verification_policies p USING(id) JOIN jobs j USING(id)
-        JOIN jobs m ON m.id=? WHERE v.seq<m.seq AND m.seq<j.seq AND j.finished IS NULL AND v.mask=3
+        JOIN jobs m ON m.id=? LEFT JOIN listener_choices c ON c.id=j.id
+        LEFT JOIN verification_listener_requests r ON r.id=j.id
+        WHERE m.seq<j.seq AND j.finished IS NULL AND v.mask=3
         AND p.allowed=l.build AND l.build IN (1,2) AND l.allow_host=1 AND l.side=?
-        AND NOT EXISTS(SELECT 1 FROM listener_choices c WHERE c.id=j.id AND c.migration<>m.id)
-        AND (SELECT count(*) FROM json_each(p.guard,'$.versions'))=2`).get(parent,host.side);
+        AND ((v.seq<m.seq AND (c.id IS NULL OR c.migration=m.id))
+          OR (r.requested='latest' AND c.binding=? AND c.seq>m.seq AND
+            (m.id=v.parent OR (v.seq<m.seq AND EXISTS(SELECT 1 FROM json_each(p.writers) w
+              WHERE json_extract(w.value,'$.seq')=m.seq AND json_extract(w.value,'$.plannedListener')=l.side)))))
+        AND (SELECT count(*) FROM json_each(p.guard,'$.versions'))=2`).get(parent,host.side,Queue.projectBinding);
       if(!automatic&&!eligible)return;
       const compilers=this.compilers(parent,false);
       const verified=side=>compilers.some(c=>c.side===side&&c.phase==='succeeded'&&c.editorCheck==='verified'&&!c.pid&&c.finishedAt);
