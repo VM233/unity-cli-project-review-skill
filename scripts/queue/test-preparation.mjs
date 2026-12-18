@@ -8,15 +8,25 @@ const code=value=>typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$/.t
 // Status is advisory. No progress report grants admission or changes a version.
 export function preparationProgress(db,id,phase,product,...counts){
   if(!['waiting','building','publishing','input-error'].includes(phase)||!code(product)||
-     counts.length&&!(phase==='building'&&counts.length===2&&counts.every(n=>/^(0|[1-9]\d{0,8})$/.test(n))&&
+     counts.length&&!(phase==='building'&&[2,6].includes(counts.length)&&counts.every(n=>/^(0|[1-9]\d{0,8})$/.test(n))&&
        +counts[1]>0&&+counts[0]<=+counts[1]))throw Error('Invalid preparation progress.');
+  const [,total,original,compile,hits,shared]=counts.map(Number);
+  if(counts.length===6&&(original!==compile+hits+shared||compile>total||shared>original-total))
+    throw Error('Invalid preparation plan.');
   return db.transaction(()=>{
     const p=db.activePreparation(id);
     if(!p)return false;
     const issues=JSON.parse(p.issues);
     if(issues.length&&!issues.some(i=>i.product===product))return false;
     const keep=phase==='publishing'&&product===p.product&&p.total!=null;
-    if(p.phase===phase&&product===p.product&&(keep||counts.length===2&&
+    // Extra details cannot renew the progress timestamp. Forget them
+    // when a building step restarts, even for the same product.
+    if(counts.length===6)db.sql(`INSERT OR REPLACE INTO preparation_plans
+      (id,began,product,total,original,compile,cacheHits,shared) VALUES(?,?,?,?,?,?,?,?)`)
+      .run(id,p.began,product,total,original,compile,hits,shared);
+    else if(!keep&&(!counts.length||p.product!==product||p.total!==total))
+      db.sql('DELETE FROM preparation_plans WHERE id=?').run(id);
+    if(p.phase===phase&&product===p.product&&(keep||counts.length>=2&&
        p.observed===+counts[0]&&p.total===+counts[1]||!counts.length&&p.total==null))return true;
     db.sql('UPDATE test_preparations SET phase=?,product=?,observed=?,total=?,updated=? WHERE id=?')
       .run(phase,product,keep?p.observed:counts.length?+counts[0]:null,keep?p.total:counts.length?+counts[1]:null,
@@ -56,6 +66,12 @@ export function preparationView(db,row){
   }else if(p.phase==='building'&&p.product)view.lastOffline=db.lastOffline(row.id,p.began,p.product);
   if(p.total)view.progress={observed:p.observed,total:p.total,updated:p.updated};
   const counts=view.relatedBuild??view.progress;
+  if(counts?.total&&db.hasPreparationPlans){
+    const {id,began}=view.relatedBuild?candidates[0]:p;
+    const plan=db.sql(`SELECT original,compile,cacheHits,shared FROM preparation_plans
+      WHERE id=? AND began=? AND product=? AND total=?`).get(id,began,p.product,counts.total);
+    if(plan)counts.plan={...plan};
+  }
   if(counts?.total&&counts.updated!=null)view.countAgeMs=Math.max(0,(p.ended??Date.now())-counts.updated);
   if(p.phase==='waiting'&&!view.relatedBuild)view.builder=candidates.length?'ambiguous':'unreported';
   return view;
@@ -96,6 +112,7 @@ export function preparationLabel(view){
     view.relatedBuild&&'same product #'+p.seq+' '+p.phase,
     view.builder==='unreported'&&'no active builder reporting',view.builder==='ambiguous'&&'multiple possible builders',
     p?.total&&p.observed+'/'+p.total,
+    p?.plan&&'planned compile '+p.plan.compile+'/'+p.plan.original+', cached '+p.plan.cacheHits+', shared '+p.plan.shared,
     limit&&b.active+' active, '+b.remaining+' pending, '+limit,
     t&&'#'+t.seq+' '+t.kind+' '+t.state,t?.orderSeq&&t.orderSeq!==t.seq&&'order #'+t.orderSeq,
     t?.blockedBySeq&&'behind #'+t.blockedBySeq].filter(Boolean).join(' ');
@@ -122,17 +139,28 @@ function privateIssues(items,issues){
   });
 }
 
+// Classify the acquisition error, not the successful export that
+// preceded it. Never echo command lines, paths or arbitrary stderr.
+export function publicationIssue(errors){
+  if(!errors)return;
+  if(/^Finish your existing edit batch before starting another job\.(?: No eligible preparation turn\.)?\r?\nCommand failed: [^\r\n]* begin [a-zA-Z0-9_.-]+ --exclusive --wait\r?$/m.test(errors))
+    return 'Publication could not acquire an exclusive ticket. Check the same owner for an overlapping edit.';
+  if(/^Publication ticket acquisition failed before installation\./m.test(errors))
+    return 'Publication ticket acquisition failed before installation. Check the original queue error.';
+}
+
 export function preparationFailure(db,id,blocked,error,redact){
   const p=db.activePreparation(id);
   const ticket=p?.ticket&&db.sql('SELECT seq,kind,state FROM jobs WHERE id=?').get(p.ticket);
   const step=ticket?' Last step #'+ticket.seq+' ('+ticket.kind+') '+ticket.state+'.':
     p&&!p.ticket?' No preparation ticket recorded.':'';
-  const next=ticket?.kind==='compile'&&ticket.state==='succeeded'?
+  const text=redact(error?.stderr||error?.message||error).trim();
+  const conflict=publicationIssue(text);
+  const next=conflict?' '+conflict:ticket?.kind==='compile'&&ticket.state==='succeeded'?
     ' Compilation succeeded. Check the subsequent build or publication error.':ticket?.state==='succeeded'?
     ' Check the offline work after this successful step.':' Check the failed step and its errors.';
   // execFile includes progress before the actual failure. Redact before
   // slicing, including secrets that would straddle a truncation boundary.
-  const text=redact(error?.stderr||error?.message||error).trim();
   const errors=text.length<=4096?text:text.slice(0,480)+'\n…\n'+text.slice(-3600);
   const initial=blocked.detail?' Initial prerequisite check showed'+blocked.detail:'';
   return {reason:'Test preparation failed before dispatch.'+initial+step+next+

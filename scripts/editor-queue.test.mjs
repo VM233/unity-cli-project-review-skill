@@ -13838,6 +13838,17 @@ test('a failed preparation before any lock or child shows a local tool error onl
   assert.equal(api.info(db,db.read(another)).preparation.startupError,undefined);
 });
 
+test('a failed publication ticket request after export is identified without disclosing command paths',t=>{
+  const {api,db}=fixture(t,true),id=preparingProduct(db);
+  const errors='Finish your existing edit batch before starting another job.\r\nCommand failed: private/node private/queue begin left --exclusive --wait';
+  db.complete(id,'failed',{reason:'Last step succeeded.',errors},['waiting']);
+  const row=db.read(id),own=api.info(db,row);
+  assert.match(own.preparation.publicationError,/Publication.*overlapping edit/);
+  assert.match(own.reason,/Publication.*overlapping edit/);
+  assert.doesNotMatch(own.reason,/private/);
+  assert.equal(api.info(db,{...row,owner:'other'}).preparation.publicationError,undefined);
+});
+
 test('preparation diagnostics highlight the offline failure only for the ticket owner',t=>{
   const site={side:'left',product:'Renderer',stage:'offline-compile',path:'Assets/Fx/Source.hlsl',line:72,
     column:10,endColumn:13,code:'X3000',message:'unexpected identifier',workspace:'Logs/Run/abc',log:'parts/0.stderr'};
@@ -13923,6 +13934,32 @@ test('offline expansion refuses repeated requests without a writer and rechecks 
   assert.equal(sample().window,undefined);
   assert.equal(db.pendingBytes(),795*MiB);
   assert.deepEqual(db.preparation(id),snapshot);
+});
+
+test('a shared stage plan reports actual misses separately without changing progress or granting permissions',t=>{
+  const {api,db}=fixture(t,true),id=preparingProduct(db),other=preparingProduct(db);
+  const report=(...args)=>preparationProgress(db,id,'building','Renderer',...args);
+  const view=key=>api.info(db,db.read(key)).preparation;
+  preparationProgress(db,other,'waiting','Renderer');
+  report('50','90');
+  const updated=view(id).progress.updated;
+  assert.throws(()=>report('50','90','378','45','268','64'),/Invalid/);
+  assert.throws(()=>report('50','90','378','91','223','64'),/Invalid/);
+  assert.throws(()=>report('50','90','378','45','44','289'),/Invalid/);
+  assert.throws(()=>report('50','90','path','45','269','64'),/Invalid/);
+  assert.equal(view(other).relatedBuild.plan,undefined);
+  report('50','90','378','45','269','64');
+  const plan={original:378,compile:45,cacheHits:269,shared:64};
+  assert.deepEqual(view(id).progress,{observed:50,total:90,updated,plan});
+  assert.deepEqual(view(other).relatedBuild.plan,plan);
+  assert.match(preparationLabel(view(other)),/50\/90 planned compile 45\/378, cached 269, shared 64/);
+  report('90','90');
+  preparationProgress(db,id,'publishing','Renderer');
+  assert.deepEqual(view(other).relatedBuild.plan,plan);
+  report();
+  report('1','90');
+  assert.equal(view(id).progress.plan,undefined);
+  assert.equal(view(other).relatedBuild.plan,undefined);
 });
 
 test('a passive product waiter sees both bottlenecks, stale samples, progress age and the real publication phase',async t=>{
@@ -14249,6 +14286,57 @@ test('preparation order queues an earlier product compile behind a later same-ow
   assert.equal(db.claim(next,token),false);
   assert.ok(db.claim(child,token)&&db.sealAfterInspection(child,token));
   assert.equal(db.read(id).state,'waiting');
+});
+
+for(const stage of ['final','restoring','edit','repair','review','checkpoint'])
+test('a completed build can queue one scoped publication during its later owner finish: '+stage,t=>{
+  const {db,id,add,sub,seq,root}=preparationOrderFixture(t);
+  const child=sub({kind:'automation',file:path.join(root,'Tools','Export.mjs')});
+  assert.ok(db.claim(child,token)&&db.start(child,token,null));
+  db.complete(child,'succeeded',{code:0});
+  const edit=stage==='edit',later=add({kind:edit?'edit':'migration',mask:3});
+  assert.ok(db.claim(later,token)&&db.seal(later,token));
+  if(stage==='restoring'){
+    assert.ok(db.beginListener(later,token,{side:'right',pid:5,scene:'Assets/Test.unity'}));
+    db.listenerStep(later,token,'stopped');
+    db.admitMigration(later,token,'before');
+  }else assert.ok(db.start(later,token,null));
+  const publish=(mask=1)=>sub({kind:'edit',mask,offer:true});
+  assert.ok(preparationProgress(db,id,'building','Renderer','90','90'));
+  assert.ok(preparationProgress(db,id,'publishing','Renderer'));
+  assert.throws(()=>publish(),/existing edit/);
+  if(edit)db.finishEdit(later,true);
+  else db.requestMigration(later,stage==='checkpoint'?stage:'final');
+  if(stage==='restoring'){
+    db.listenerStep(later,token,'checking_restore');
+    db.listenerStep(later,token,'restoring');
+  }
+  if(stage==='checkpoint'){
+    assert.throws(()=>publish(),/existing edit/);
+    return;
+  }
+  const next=add({who:'other'});
+  assert.throws(()=>publish(2),/existing edit/);
+  assert.throws(()=>sub({kind:'edit'}),/existing edit/);
+  const pub=publish();
+  assert.equal(db.preparationOrder(pub),seq);
+  assert.equal(db.claim(pub,token),false);
+  assert.equal(db.blocker(db.read(pub)).id,later);
+  assert.throws(()=>publish(),/existing edit/);
+  if(stage==='review'){
+    db.complete(later,'review',{reason:'Unconfirmed'},['finishing']);
+    assert.equal(db.claim(pub,token),false);
+    return;
+  }
+  if(stage==='repair'){
+    db.resumeMigration(later,token,{code:1,reason:'errors',output:'failed'});
+    assert.equal(db.claim(pub,token),false);
+    db.requestMigration(later,'final');
+  }
+  if(stage==='restoring')db.listenerStep(later,token,'restored');
+  db.complete(later,'succeeded',{code:0});
+  assert.equal(db.claim(next,token),false);
+  assert.ok(db.claim(pub,token)&&db.sealAfterInspection(pub,token));
 });
 
 test('preparation order does not create a second turn from a checkpoint or completed child',t=>{

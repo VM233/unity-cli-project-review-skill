@@ -38,7 +38,7 @@ import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStart
   testDiagnostics,warnStartups} from './test-context.mjs';
 import {compilerActivity,compilerActivityLabel,compilerWait,liveCompilerReason,compilationMilestone,recentReloadPressure,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
-import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure,preparationMilestone,preparationTiming} from './test-preparation.mjs';
+import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure,publicationIssue,preparationMilestone,preparationTiming} from './test-preparation.mjs';
 import {nativeView,requestNativeCancel} from './native-operation.mjs';
 import {nativeFailure} from './native-review.mjs';
 import {readManifest,captureManifest,manifestIssue,inputProposal,publicationGuard,missingSourceMetadata} from './verification-inputs.mjs';
@@ -655,6 +655,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         prepared.failure=cause;
         diagnostic.reason=cause.stage+' '+cause.code+' '+cause.path+'('+cause.line+','+cause.column+'): '+
           cause.message+'. '+row.reason;
+      }else if(publicationIssue(errors)){
+        prepared.publicationError=publicationIssue(errors);
+        if(!row.reason.includes(prepared.publicationError))diagnostic.reason=prepared.publicationError+' '+row.reason;
       }else if(!prepared.ticket&&!prepared.product&&errors){
         // A local startup failure can precede both a lock report and the
         // first queued step. Never infer successful work or retry it.
@@ -2684,7 +2687,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(!preparationProgress(db,parent,id,...args))return 3;
         // Start at most one timer when an offline shard count first
         // arrives or another test joins the same build. No Editor lease.
-        if(!store&&prior&&(id==='building'&&args.length===3&&prior.total==null||
+        if(!store&&prior&&(id==='building'&&args.length>=3&&prior.total==null||
           id==='waiting'&&prior.phase!=='waiting')){
           try{await memory.arm(db);}
           catch{console.error('Idle memory watcher unavailable. See memory status.');}

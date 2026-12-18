@@ -102,6 +102,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasListenerRequests=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_listener_requests'").get();
       this.hasNativeOperations=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_operations'").get();
       this.hasEntryGuards=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entry_guards'").get();
+      this.hasPreparationPlans=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation_plans'").get();
       this.hasPreparationBudgets=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation_budgets'").get();
       this.hasTurns=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation_turns'").get();
       if(readOnly)return;
@@ -253,6 +254,11 @@ export function createStore(directory,allMask,roots={},presentJobs){
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,mask INTEGER,
           began INTEGER,ended INTEGER,issues TEXT,ticket TEXT,
           phase TEXT,product TEXT,observed INTEGER,total INTEGER,updated INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS preparation_plans(
+          id TEXT PRIMARY KEY REFERENCES test_preparations(id) ON DELETE CASCADE,
+          began INTEGER NOT NULL,product TEXT NOT NULL,total INTEGER NOT NULL,
+          original INTEGER NOT NULL,compile INTEGER NOT NULL,cacheHits INTEGER NOT NULL,shared INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS preparation_budgets(
           id TEXT PRIMARY KEY REFERENCES test_preparations(id) ON DELETE CASCADE,
@@ -941,9 +947,13 @@ export function createStore(directory,allMask,roots={},presentJobs){
           if(edits.length&&!active.some(j=>j.id===p.ticket)){
             const order=this.read(preparingFor).seq;
             const firstCompile=kind==='compile'&&!p.ticket&&p.phase==='building'&&p.observed==null;
+            // The offline stage may outlast a later edit. Its first
+            // publisher can wait behind a sealed final pass just as the
+            // first compile can. #linkPreparation enforces scope and quota.
+            const publisher=kind==='edit'&&offer&&p.phase==='publishing';
             if(edits.every(j=>j.seq>order&&(
               j.state==='queued'&&j.kind!=='write'&&j.started===null&&j.requested===null&&!this.window(j.id)||
-              firstCompile&&this.finalizing(j))))earlierTest=order;
+              (firstCompile||publisher)&&this.finalizing(j))))earlierTest=order;
           }
           // A parked test may need an independent publisher even at capacity.
           // Extra capacity alone never changes dispatch order.
