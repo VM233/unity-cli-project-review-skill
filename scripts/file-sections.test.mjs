@@ -6,7 +6,7 @@ import {lineChanges} from './queue/verification-inputs.mjs';
 import {fileCommand,retainedClaims} from './queue/file-claims.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import {pendingSections,sectionReminder} from './queue/review-progress.mjs';
+import {pendingSections,sectionReminder,watchFiles} from './queue/review-progress.mjs';
 import {sectionPreview,closedSections,fileOverlaps,releasedSections,checkPendingFiles,checkSectionIndex,inspectLines,linePreview,sectionList,sectionCommand,publicationBindings,publicationSections} from './queue/file-sections.mjs';
 import {planSectionPatch,sectionPatchView,pollSectionPatch,checkSectionPatch} from './queue/section-patch.mjs';
 import {publicationCommand} from './queue/publication.mjs';
@@ -2006,6 +2006,133 @@ for(const mode of ['target','deleted','duplicate','metadata','binding','mode','g
     if(mode==='reclaimed')await assert.rejects(ask(existing,'accept',id),/owners changed/);
   });
 }
+
+async function sharedReview(t,{late=true,plain=false,acceptOnly=false}={}){
+  const f=await fixture(t);
+  const original=encode(textRows),selection=plain?'9':'9,after:9+1';
+  const update=rows=>{
+    const next=rows.slice();
+    next[8]='requester replacement';
+    if(!plain)next.splice(9,0,'requester insertion');
+    return next;
+  };
+  const edit=textRows.slice();
+  edit[26]='original file owner';
+  const combined=update(edit),written=encode(combined);
+  Object.assign(f.source,{original,base:blob(original),commit:'1'.repeat(40),history:async()=>original,
+    binding:'a'.repeat(64),bytes:late?written:encode(edit)});
+  const {id}=await f.ask(mover,'claim',side,'--tag','section','--lines',selection,file,...(late?['--existing']:[]));
+  await f.ask(existing,'accept',id);
+  f.source.bytes=written;
+  if(!acceptOnly)await f.ask(mover,'review',id);
+  const read=()=>JSON.parse(f.db.sql('SELECT body FROM file_sections WHERE id=?').get(id).body);
+  const inbox=(who=mover)=>pendingSections(f.db,who,[side],f.now);
+  return {...f,id,readSection:read,edit,update,written,combined,selection,inbox,tick:()=>f.now+=1000};
+}
+
+for(const plain of [true,false])for(const late of [true,false])for(const shift of [true,false])
+test('the sole original owner can prove a reviewed split after outside edits '+[plain,late,shift],async t=>{
+  const f=await sharedReview(t,{plain,late});
+  const {id,ask,source,readSection,edit,combined,selection,inbox}=f;
+  const before=readSection();
+  edit[30]=combined[plain?30:31]='later independent edit';
+  if(shift){edit.unshift('line before');combined.unshift('line before');}
+  source.commit='2'.repeat(40);
+  source.bytes=encode(combined);
+  await assert.rejects(ask(existing,'separate',id),/files recheck/);
+  const result=await ask(existing,'recheck',id);
+  assert.deepEqual(result.conflicts,[]);
+  assert.equal(result.checked[0].expected,before.expected);
+  assert.equal(result.checked[0].selection,shift?(plain?'10':'10,after:10+1'):selection);
+  assert.equal(result.checked[0].next,'files separate '+id);
+  const after=readSection();
+  for(const key of ['approval','accepted','requester','id','owners','expected','base','binding','mode','meta','expires'])
+    assert.deepEqual(after[key],before[key]);
+  assert.equal(inbox(),undefined);
+  const owner=await ask(existing,'separate',id);
+  assert.equal(owner.first.to,blob(encode(edit)));
+  assert.equal(owner.second.to,blob(encode(combined)));
+  assert.equal(owner.step,'owner');
+  assert.equal((await ask(mover,'separate',id)).publish,undefined);
+  assert.equal((await ask(mover,'recheck',id)).checked[0].expected,before.expected);
+});
+
+for(const fault of ['selection','anchor','meta','binding','mode','base','index','concurrent bytes','new owner','reclaimed','closed','stranger'])
+test('owner recheck preserves the original proof on '+fault,async t=>{
+  const f=await sharedReview(t);
+  const {ask,id,source,combined,readSection,files,inbox}=f;
+  const before=readSection();
+  if(fault==='selection')combined[8]='different replacement';
+  if(fault==='anchor')combined[7]='changed anchor';
+  if(fault==='meta')source.meta='other';
+  if(fault==='binding')source.binding='b'.repeat(64);
+  if(fault==='mode')source.mode='100755';
+  if(fault==='base')source.base='3'.repeat(40);
+  if(fault==='reclaimed'){await files(existing,'release');await files(existing,'claim');}
+  combined[28]='unrelated';
+  source.bytes=encode(combined);
+  source.refresh=async sidecar=>{
+    assert.equal(sidecar,true);
+    if(fault==='index')throw Error('Staged metadata');
+    if(fault==='new owner')await files('third','share');
+    if(fault==='closed')await ask(mover,'close',id);
+    if(fault==='concurrent bytes')return {...source,bytes:f.written};
+    return source;
+  };
+  const {checked,conflicts}=await ask(fault==='stranger'?'other':existing,'recheck',id);
+  assert.equal(checked.length,0);
+  assert.equal(conflicts.length,1);
+  if(fault!=='closed')assert.deepEqual(readSection(),before);
+  if(['selection','anchor','meta','binding','mode','base'].includes(fault)){
+    assert.deepEqual(conflicts[0].requesterAction,['files','recheck',id]);
+    assert.deepEqual(inbox()[0].requesterAction,conflicts[0].requesterAction);
+  }else assert.equal(inbox(),undefined);
+});
+
+test('a requester-only first review sends one private reminder without granting the owner review or adoption',async t=>{
+  const {db,id,ask,inbox,readSection,now,tick}=await sharedReview(t,{acceptOnly:true,late:false});
+  assert.equal(watchFiles(db,[side],mover,now).waitReason,undefined);
+  const initial=readSection();
+  for(let i=0;i<2;i++){
+    const result=await ask(existing,'recheck',id);
+    assert.deepEqual(result.conflicts[0].requesterAction,['files','review',id]);
+    tick();
+  }
+  assert.deepEqual(readSection(),initial);
+  const notifications=inbox();
+  assert.equal(notifications.length,1);
+  assert.equal(notifications[0].pendingSince,now);
+  assert.equal(notifications[0].requestedBy,existing);
+  assert.equal(notifications[0].acknowledge,undefined);
+  assert.equal(inbox(existing),undefined);
+  assert.equal(inbox('third'),undefined);
+  assert.equal(watchFiles(db,[side],mover,now).waitReason,'section-request');
+  assert.match(sectionReminder(notifications),/requester review/);
+  await ask(mover,'review',id);
+  assert.equal(inbox(),undefined);
+});
+
+for(const clear of ['release','recheck','close','expiry'])
+test('requester reminder ends after '+clear,async t=>{
+  const {id,ask,inbox,combined,source,written,files,db,readSection}=await sharedReview(t);
+  const expected=readSection().expected;
+  combined[9]='changed insertion';
+  source.bytes=encode(combined);
+  await ask(existing,'recheck',id);
+  assert.equal(inbox().length,1);
+  assert.doesNotMatch(JSON.stringify(inbox()),/changed insertion|requester replacement/);
+  if(clear==='expiry'){
+    assert.equal(pendingSections(db,mover,[side],readSection().expires),undefined);
+    return;
+  }
+  if(clear==='close')await ask(existing,'close',id);
+  if(clear==='release')await files(existing,'release');
+  if(clear==='recheck'){
+    source.bytes=written;
+    assert.equal((await ask(mover,'recheck',id)).checked[0].expected,expected);
+  }
+  assert.equal(inbox(),undefined);
+});
 
 async function reviewed(t){
   const f=await fixture(t);

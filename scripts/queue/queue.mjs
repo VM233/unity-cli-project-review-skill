@@ -22,7 +22,7 @@ import {waitForFiles} from './file-wait.mjs';
 import {toolActivity,warnToolActivity,warnToolPlans,guardEntry,releaseEntry} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
-import {callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,sectionPreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
+import {callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,requesterInspections,sectionPreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
 import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,restorationProgress,testProgressSnapshot,testProgressMessage,startRunnerHeartbeat} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry} from './migration-repair.mjs';
@@ -541,7 +541,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     let reminder;
     const read=db=>{
       const report=query(db),now=Date.now();
-      reminder=sectionReminder(incomingSections(db,owner,roles,now),now);
+      reminder=sectionReminder([...incomingSections(db,owner,roles,now),...requesterInspections(db,owner,roles,now)],now);
       return report;
     };
     const report=store?read(store):Queue.snapshot(read);
@@ -2136,7 +2136,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(shared&&lastOverlap!==shared.version&&(!done||raw))warnOverlaps(shared);
       lastOverlap=shared?.version??null;
       for(const request of done&&raw?[]:summary.sectionRequests??[]){
-        const notice=JSON.stringify([request.revision,request.waitingBehindYou,request.longPending]);
+        const notice=JSON.stringify([request.revision,request.waitingBehindYou,request.longPending,request.requesterAction]);
         const prior=reminders.get(request.id);
         if(prior?.notice===notice&&clockMs()<prior.next)continue;
         reminders.set(request.id,{notice,next:clockMs()+60000});

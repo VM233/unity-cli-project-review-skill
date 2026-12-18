@@ -1,7 +1,7 @@
 // A local inbox. Do not mistake a timeout, a missing worker or a stale
 // report for evidence that a conversation has been abandoned.
 import {resumeCandidate,listenerFailureAdvice,outsidePlay} from './listener-recovery.mjs';
-import {incomingSections} from './file-sections.mjs';
+import {incomingSections,requesterInspections} from './file-sections.mjs';
 import {directPath} from './file-claims.mjs';
 import {restartAdvice} from './review-resolution.mjs';
 import {nativeAdvice} from './native-review.mjs';
@@ -65,7 +65,8 @@ export function sectionReminder(items,now=Date.now()){
   }
   return items.length+' pending file request'+(items.length===1?'':'s')+
     (oldest>=1000?' (oldest '+Math.floor(oldest/1000)+'s)':'')+
-    (long?' ('+long+' waiting at least 5 min)':'')+(items.some(i=>i.paired)?' (paired review available)':'')+'. Inspect with files pending.';
+    (long?' ('+long+' waiting at least 5 min)':'')+(items.some(i=>i.paired)?' (paired review available)':'')+
+    (items.some(i=>i.requesterAction)?' (requester review needed)':'')+'. Inspect with files pending.';
 }
 
 export function pendingSections(db,who,sides,now=Date.now(),includeAcknowledged=false){
@@ -76,15 +77,19 @@ export function pendingSections(db,who,sides,now=Date.now(),includeAcknowledged=
       return {id,side,path,selection,route,tag,requester,anchored,existing,expires,revision,pendingSince,
         pendingMs,longPending:pendingMs>=delay||undefined,inspect:['files','check',side,path],acknowledge,acknowledgements,...(paired?{paired}:{})};
     });
+  for(const notice of requesterInspections(db,who,sides,now)){
+    const pendingMs=requestAge(notice.pendingSince,now);
+    pending.push({...notice,pendingMs,longPending:pendingMs>=delay||undefined});
+  }
   if(!pending.length)return;
   // Correlate only direct scheduler edges. An application never grants a
   // write or implies that a queued job is going to edit this file.
-  const senders=new Set(pending.map(p=>p.requester));
+  const senders=new Set(pending.map(p=>p.requestedBy??p.requester));
   for(const row of active(db)){
     if(!senders.has(row.owner))continue;
     const blocker=db.blocker(row);
     if(blocker?.owner!==who)continue;
-    for(const p of pending)if(p.requester===row.owner)
+    for(const p of pending)if((p.requestedBy??p.requester)===row.owner)
       (p.waitingBehindYou??=[]).push({seq:row.seq,blockedBySeq:blocker.seq});
   }
   return pending;
@@ -94,6 +99,9 @@ export function pendingSections(db,who,sides,now=Date.now(),includeAcknowledged=
 // snapshot, start an Editor or renew the registration while waiting.
 export function watchesFiles(db,who,sides,now){
   if(!has(db,'file_claims'))return false;
+  if(has(db,'file_sections'))for(const row of db.sql(`SELECT side,name FROM file_sections WHERE requester=? AND expires>?
+      AND json_extract(body,'$.state') IN ('accepted','reviewed')`).iterate(who,now))
+    if(sides.includes(row.side)&&!directPath(row.name))return true;
   for(const row of db.sql('SELECT side,path FROM file_claims WHERE owner=? AND expires>?').iterate(who,now))
     if(sides.includes(row.side)&&!directPath(row.path))return true;
   return false;

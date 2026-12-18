@@ -161,6 +161,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
           id TEXT PRIMARY KEY,side TEXT NOT NULL,name TEXT NOT NULL,requester TEXT NOT NULL,
           expires INTEGER NOT NULL,body TEXT NOT NULL,UNIQUE(side,name,requester)
         );
+        CREATE TABLE IF NOT EXISTS section_rechecks(
+          section TEXT PRIMARY KEY REFERENCES file_sections(id) ON DELETE CASCADE,
+          side TEXT NOT NULL,name TEXT NOT NULL,owner TEXT NOT NULL,
+          stamp TEXT NOT NULL,observed INTEGER NOT NULL,action TEXT NOT NULL,
+          FOREIGN KEY(side,name,owner) REFERENCES file_claims(side,name,owner) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS section_acknowledgements(
           section TEXT NOT NULL REFERENCES file_sections(id) ON DELETE CASCADE,
           side TEXT NOT NULL,name TEXT NOT NULL,owner TEXT NOT NULL,

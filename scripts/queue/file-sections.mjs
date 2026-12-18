@@ -768,15 +768,62 @@ async function releasedClaim(db,roots,who,id,read,now,confirmation,detail){
   });
 }
 
+// A local notice asks the requester to inspect the original agreement.
+// Only one notice can survive per request. Never persist Git output or paths.
+function originalParticipant(db,item,who,at){
+  const proof=item.approval??item.pendingProof;
+  if(item.requester===who||item.route!=='split'||!['accepted','reviewed'].includes(item.state)||
+     !item.binding||item.owners.length!==1||item.owners[0].owner!==who||
+     item.accepted.length!==1||item.accepted[0]!==who||!proof?.contacts?.[0])return false;
+  renewedOwners(db,item,at,proof.contacts);
+  return true;
+}
+
+function requestInspection(db,item,who,saved,at,action,detail){
+  db.transaction(()=>{
+    const row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(item.id,at);
+    if(row?.body!==saved.body||!originalParticipant(db,item,who,at))return;
+    const stamp=sha(saved.body);
+    db.sql(`INSERT INTO section_rechecks(section,side,name,owner,stamp,observed,action) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(section) DO UPDATE SET owner=excluded.owner,stamp=excluded.stamp,
+        observed=excluded.observed,action=excluded.action
+      WHERE stamp<>excluded.stamp OR action<>excluded.action`)
+      .run(item.id,item.side,key(item.path),who,stamp,at,action);
+    detail.requesterAction=['files',action,item.id];
+    detail.requester=item.requester;
+  });
+}
+
+export function requesterInspections(db,who,sides,now){
+  if(!table(db,'section_rechecks'))return [];
+  const notices=[];
+  for(const row of db.sql(`SELECT s.body,r.stamp,r.action,r.observed,r.owner FROM section_rechecks r
+    JOIN file_sections s ON s.id=r.section WHERE s.requester=? AND s.expires>? ORDER BY r.observed`).all(who,now)){
+    if(sha(row.body)!==row.stamp)continue;
+    const item=JSON.parse(row.body);
+    if(!sides.includes(item.side)||directPath(item.path)||item.requester!==who)continue;
+    try{if(!originalParticipant(db,item,row.owner,now))continue;}catch{continue;}
+    notices.push({id:item.id,side:item.side,path:item.path,selection:item.selection,tag:item.tag,
+      state:item.state,requestedBy:row.owner,pendingSince:row.observed,expires:item.expires,
+      inspect:['files','check',item.side,item.path],requesterAction:['files',row.action,item.id]});
+  }
+  return notices;
+}
+
 async function recheckOne(db,roots,who,id,read,now,detail){
   const saved=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,now());
   const item=saved&&JSON.parse(saved.body);
-  if(!item||item.requester!==who&&!(item.state==='pending'&&item.owners.some(o=>o.owner===who)))
+  const owner=item&&item.id===id&&originalParticipant(db,item,who,now());
+  if(!item||item.id!==id||item.requester!==who&&!owner&&!(item.state==='pending'&&item.owners.some(o=>o.owner===who)))
     throw Error('Unknown, expired or foreign section.');
   if(directPath(item.path))return {id,...directEdit(roots,item.side,item.path),state:'not-required'};
   Object.assign(detail,{side:item.side,path:item.path,selection:item.selection});
   if(item.state==='pending')return recheckPending(db,roots,item,saved,read,now);
-  if(item.state==='accepted')return releasedClaim(db,roots,who,id,read,now,undefined,detail);
+  if(item.state==='accepted'){
+    if(!owner)return releasedClaim(db,roots,who,id,read,now,undefined,detail);
+    requestInspection(db,item,who,saved,now(),'review',detail);
+    throw Error('Only the requester can complete the initial files review after writing the accepted section.');
+  }
   const {side,path:file,approval}=item;
   if(item.state!=='reviewed'||item.route!=='split'||!item.expected||!approval?.commit||!approval.lines||
      !item.owners.every(c=>item.accepted.includes(c.owner)))throw Error('Requires a reviewed split with its original commit and line hashes.');
@@ -786,8 +833,41 @@ async function recheckOne(db,roots,who,id,read,now,detail){
   // has committed, prove both objects before applying any line mapping.
   if(snapshot.base!==item.base){
     if(!item.binding)throw Error('Changed Git file without an original binding. Review and propose again.');
+    if(owner){
+      requestInspection(db,item,who,saved,now(),'recheck',detail);
+      throw Error('Git file object changed. The requester must check the remaining section before staging.');
+    }
     return recheckSeparate(db,roots,who,item,snapshot,read,now);
   }
+  let current;
+  try{
+    current=await reviewedMapping(roots,item,snapshot);
+  }catch(error){
+    if(owner)requestInspection(db,item,who,saved,now(),'recheck',detail);
+    throw error;
+  }
+  if(owner){
+    const fresh=await (snapshot.refresh?snapshot.refresh(true):read(roots[side],file));
+    checkBase(item,fresh);
+    if(sha(fresh.bytes)!==current.version)throw Error('Working file changed during recheck. Inspect the diff again.');
+  }
+  return db.transaction(()=>{
+    const at=now(),row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
+    if(row?.body!==saved.body)throw Error('The original request changed or expired during review.');
+    const owners=renewedOwners(db,item,at,approval.contacts);
+    const previous=item.selection;
+    Object.assign(item,current,{owners});
+    db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
+    db.sql('DELETE FROM section_rechecks WHERE section=?').run(id);
+    return {id,side,path:file,previous,selection:item.selection,expected:item.expected,expires:item.expires,
+      ...(owner?{next:'files separate '+id}:{})};
+  });
+}
+
+// Identical projection for both participants. Only the working offsets and
+// outside bytes may move. The original reviewed object remains authoritative.
+async function reviewedMapping(roots,item,snapshot){
+  const {side,path:file,approval}=item;
   let current;
   if(item.binding&&!item.anchored&&item.existing===false&&sha(snapshot.bytes)===item.version){
     checkBase(item,snapshot);
@@ -797,18 +877,11 @@ async function recheckOne(db,roots,who,id,read,now,detail){
   }else{
     current=await inspectLines(roots,[side,file,item.selection,'--existing'],async()=>snapshot,item.mapping);
     if(current.route!=='split'||!sameBase({...item,commit:approval.commit},current)||current.base!==item.base||current.mode!==item.mode||
-       current.meta!==item.meta||current.lines!==approval.lines||current.project(current)!==item.expected)
+       current.meta!==item.meta||current.lines!==approval.lines||current.anchored&&current.span!==item.span||
+       current.project(current)!==item.expected)
       throw Error('HEAD, metadata, protected lines or projected Git object changed.');
   }
-  return db.transaction(()=>{
-    const at=now(),row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
-    if(row?.body!==saved.body)throw Error('The original request changed or expired during review.');
-    const owners=renewedOwners(db,item,at,approval.contacts);
-    const previous=item.selection;
-    Object.assign(item,current,{owners});
-    db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
-    return {id,side,path:file,previous,selection:item.selection,expected:item.expected,expires:item.expires};
-  });
+  return current;
 }
 
 async function recheckSections(db,roots,who,ids,read,now){
@@ -872,7 +945,8 @@ async function separateProjection(roots,item,current,read,locked){
   const {side,path:file,mode,base,selection}=item;
   if(!current.base||!oid(current.commit)||locked&&current.commit!==locked||current.mode!==mode||
      current.binding!==item.binding||current.meta!==item.meta||sha(current.bytes)!==item.version)
-    throw Error('File, mode, sidecar or repository changed since review. Recheck the section before staging.');
+    throw Error('File, mode, sidecar or repository changed since review. Before staging use files recheck '+item.id+
+      ' as the requester or sole original owner, then repeat files separate.');
   if(current.base!==base&&!current.history)throw Error('Missing original Git history. Inspect the changed base.');
   const original=current.base===base?current.original:await current.history(item);
   if(blob(original,base.length)!==base||blob(current.original,base.length)!==current.base)
@@ -932,6 +1006,7 @@ async function recheckSeparate(db,roots,who,item,snapshot,read,now){
   return db.transaction(()=>{
     const at=now();
     confirm(at);
+    db.sql('DELETE FROM section_rechecks WHERE section=?').run(id);
     const owners=renewedOwners(db,item,at,item.approval.contacts);
     if(stringify(owners)!==stringify(item.owners))
       db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify({...item,owners}),id);
