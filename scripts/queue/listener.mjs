@@ -1,10 +1,10 @@
 import {randomUUID} from 'node:crypto';
 import {nativeJobFailed} from '../unity-cli-client.mjs';
-import {verifyFailedListener,failedListenerMessage} from './listener-recovery.mjs';
+import {verifyFailedListener,failedListenerMessage,outsidePlay} from './listener-recovery.mjs';
 
 // A project explicitly registers how to recognize its own saved listener.
 // The queue owns both Editors across the handoff. No nested ticket is created.
-export const outsidePlay='in Play Mode or hosting a world (outside this queue, origin unknown)';
+export {outsidePlay};
 export const idlePlay='verified idle listener in Play Mode';
 
 // A prior observation can guide submission. Never probe, stop or certify an

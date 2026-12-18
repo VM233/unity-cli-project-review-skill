@@ -1,6 +1,6 @@
 // A local inbox. Do not mistake a timeout, a missing worker or a stale
 // report for evidence that a conversation has been abandoned.
-import {resumeCandidate,listenerFailureAdvice} from './listener-recovery.mjs';
+import {resumeCandidate,listenerFailureAdvice,outsidePlay} from './listener-recovery.mjs';
 import {incomingSections} from './file-sections.mjs';
 import {directPath} from './file-claims.mjs';
 import {restartAdvice} from './review-resolution.mjs';
@@ -24,10 +24,17 @@ export function reviewView(db,row,roles,who,now=Date.now()){
   const hint=native?.hint??(live?'check-worker-first':recovery?'check-exited-test':
     (!listener||has(db,'listener_peers'))&&hold&&resumeCandidate(db,row,roles,true)?'resume-migration':
     listener?.stage==='restoring'?'check-original-listener':'verify-original-work');
+  // Expose only a recognised public condition. Arbitrary worker reasons
+  // may contain the other holder's CLI output or project paths.
+  const side=roles.find(s=>row.reason===s+' '+outsidePlay);
+  const obstacle=side?{side,kind:'outside-queue-play',reason:row.reason,
+    next:'Wait for normal Play exit. Do not stop it. The ticket owner must recheck the original Editors.'}:undefined;
+  const resume=hint==='resume-migration'&&row.owner===who?['resume-migration',row.id,'--verified']:undefined;
   const warning=acknowledged!==null?(now-acknowledged>=delay?'review-update-due':'review-acknowledged'):
     ageMs>=delay?'long-review':ageMs===null?'review-time-unknown':'review-needed';
   return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===who,kind:row.kind,entered,ageMs,acknowledged,
     elapsedSinceDeadlineMs,event:hold?.event,workerOrChildLive:live,nativePending,warning,hint,recovery,
+    obstacle,resume,reviewBy:'ticket-owner',
     nativeIssue:native?.nativeIssue,nativeRecovery:native?.nativeRecovery,
     listenerFailure:row.owner===who?listenerFailureAdvice(db,row,roles,listener,live):undefined,
     listener:listener?{side:listener.side,stage:listener.stage}:undefined};

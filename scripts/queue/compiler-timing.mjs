@@ -34,8 +34,12 @@ export function timingView(timing,live,now=Date.now()){
     const check=view.peerCheck={...timing.peerCheck};
     const running=live&&!!check.step;
     if(running)check.stepElapsedMs=Math.max(0,now-check.stepSince);
-    check.elapsedMs=Object.values(check.spentMs).reduce((sum,value)=>sum+value,0)+(check.stepElapsedMs??0);
-    check.statusElapsedMs=(check.spentMs.status??0)+(check.step==='status'?check.stepElapsedMs??0:0);
+    // Older/incomplete timing detail cannot invalidate a wait or supply
+    // a zero-duration observation. Keep the actual step and verdict.
+    if(check.spentMs){
+      check.elapsedMs=Object.values(check.spentMs).reduce((sum,value)=>sum+value,0)+(check.stepElapsedMs??0);
+      check.statusElapsedMs=(check.spentMs.status??0)+(check.step==='status'?check.stepElapsedMs??0:0);
+    }
   }
   if(timing.cliMs!=null)view.cliElapsedMs=timing.cliMs;
   else if(timing.cliStartedAt!=null&&end!=null)
@@ -185,7 +189,7 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     engine?.refresh?.actualImports!=null?'actual-imports='+engine.refresh.actualImports:'',
     engine?.refresh?.importOutOfDateAssetsMs!=null?'import-stage='+seconds(engine.refresh.importOutOfDateAssetsMs):'',
     reusedReloadCheck?'reload-check=reused':'',
-    peerCheck?'peer-check='+seconds(peerCheck.elapsedMs)+' probes='+peerCheck.probes:'',
+    peerCheck?.elapsedMs!=null?'peer-check='+seconds(peerCheck.elapsedMs)+' probes='+peerCheck.probes:'',
     peerCheck?.afterPeerMs!=null?'peer-check-tail='+seconds(peerCheck.afterPeerMs):'',
     peerCheck?.overlapAfterStateTimeout?'peer-overlap=editor-read-timeout':'',
     assemblyWaitMs!=null?'assembly-updated='+seconds(assemblyWaitMs):'',

@@ -3,6 +3,8 @@
 import {digest,owner} from './store.mjs';
 import {endReviewWait} from './hold-progress.mjs';
 
+export const outsidePlay='in Play Mode or hosting a world (outside this queue, origin unknown)';
+
 function receipt(db,id){
   const row=db.sql("SELECT polling FROM listener_receipts WHERE id=? AND action='play'").get(id);
   const poll=row&&JSON.parse(row.polling),args=poll?.arguments;
@@ -114,7 +116,12 @@ function drainedReload(db,row,sides,compilers,retry){
     // private timing keeps it. Accept only these precise structured waits.
     const pending=row.reason===side+' Unity CLI temporarily unreachable'&&
       /^Unity CLI temporarily unreachable \(STATUS_(?:PIPELINE_LOAD_PENDING|ALL_UNREACHABLE)\)$/.test(probe.lastUnmet);
-    if(timedOut&&probe.lastUnmet&&(retry||pending||row.reason===side+' '+probe.lastUnmet))timeout=true;
+    // A previously verified side can enter Play while the peer reloads.
+    // Accept this exact timeout only for another owner-initiated read.
+    // verifyStoppedEditors still rejects Play on either saved Editor.
+    const play=probe.step==='verification_timeout'&&probe.lastUnmet==='Editor playing or paused'&&
+      row.reason===side+' '+outsidePlay;
+    if(timedOut&&probe.lastUnmet&&(retry||pending||play||row.reason===side+' '+probe.lastUnmet))timeout=true;
   }
   return timeout;
 }

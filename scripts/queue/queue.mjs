@@ -334,7 +334,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(row.state!=='review')return;
     return {...reviewView(db,row,roles,owner),testStage:testStage(row,db.testReport(row.id)),
       compilers:db.compilers(row.id,false).map(({side,phase,editorCheck,timing})=>
-        ({side,phase,editorCheck,step:timing?.peerCheck?.step??timing?.step,
+        ({side,phase,editorCheck,previouslyVerified:timing?.peerCheck&&timing.verifiedAt!=null?true:undefined,
+          step:timing?.peerCheck?.step??timing?.step,
           lastUnmet:(timing?.peerCheck??timing)?.lastUnmet,...(timing?.pendingPipeline?{pendingPipeline:timing.pendingPipeline}:{})}))};
   }
 
@@ -461,7 +462,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         ...(throughReview?['--through-review']:[])];
     }
     const releasedSections=!terminal(state)?releasedForMe(db):undefined;
-    print({id,state,followLatest:ticket.followLatest,waitReason,fileWatch,sectionWait,sectionRequests,fileOverlaps:ticket.fileOverlaps,releasedSections,...ticket});
+    print({id,state,followLatest:ticket.followLatest,waitReason,blockingReview:ticket.blockingReview,fileWatch,sectionWait,sectionRequests,fileOverlaps:ticket.fileOverlaps,releasedSections,...ticket});
     warnOverlaps(ticket.fileOverlaps);
     if(sectionRequests?.length&&waitReason!=='section-request')console.error(sectionReminder(sectionRequests));
   }
@@ -2094,7 +2095,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return 3;
       }
       const review=summary.blockingReview;
-      const update=review&&JSON.stringify([review.id,review.acknowledged,review.warning,review.hint,review.recovery]);
+      const update=review&&JSON.stringify([review.id,review.acknowledged,review.warning,review.hint,review.recovery,review.obstacle,review.listener?.stage]);
       if(throughReview&&review&&update!==reviewNotice)
         console.error('Waiting through review. Do not preempt the holder.',JSON.stringify(review));
       reviewNotice=update;
@@ -2120,6 +2121,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
       }
       if(Date.now()>=until||!throughReview&&summary.blockingState==='review'){
+        if(summary.blockingState==='review'){
+          summary.waitReason='blocking-review';
+          summary.continueWaiting=['wait',id,'--through-review',...(untilProgress?['--until-progress']:[]),
+            ...(untilErrors?['--until-errors']:[]),...(untilRequest?['--until-request']:[]),...(untilRepair?['--until-repair']:[])];
+        }
         printTicket(db,summary,options);
         return 3; // the ticket remains valid, including when the waiting conversation closes
       }

@@ -255,6 +255,96 @@ for(const mask of [1,2,3])test('a recorded migration without a listener resumes 
   assert.equal(db.listener(ticket),undefined);
 });
 
+function peerPlay(t,{from=owner,reasonSide='one',step='verification_timeout',busy='Editor playing or paused'}={}){
+  const f=fixture(t,from),{db,id,advance}=f;
+  const at=Date.now();
+  db.requestMigration(id,'final',from);
+  advance(200000);
+  for(const side of roles)db.child(id,null,{side,phase:'succeeded',timing:{
+    cliStartedAt:at+2,cliStatus:'completed',cliExitedAt:at+30,exitToResultMs:5,
+    verifiedAt:at+35,
+    ...side==='one'?{peerCheck:{rounds:1,trigger:'two',startedAt:at+149000,probes:5,
+      // The waiting fixture also covers a missing optional timing breakdown.
+      spentMs:from===owner?{status:41878,vm_auto_editor_state:9227}:undefined,
+      step,stepSince:Date.now(),lastUnmet:busy}}:{}
+  }});
+  db.complete(id,'review',{reason:reasonSide+' in Play Mode or hosting a world (outside this queue, origin unknown)',
+    code:1,output:'private diagnostics',errors:'original error'});
+  db.sql('UPDATE jobs SET pid=2147483640 WHERE id=?').run(id);
+  return f;
+}
+
+test('outside Play during the joint reread leaves both verdicts and permits only an owner recheck',async t=>{
+  const {db,api,id,next,left,right}=peerPlay(t);
+  const view=reviews(db,roles,scope,owner)[0];
+  assert.equal(view.hint,'resume-migration');
+  assert.deepEqual(view.resume,['resume-migration',id,'--verified']);
+  assert.equal(view.obstacle.side,'one');
+  const reserve=()=>reserveResume(db,id,fresh,['--verified'],roles,()=>true);
+  let reads=0;
+  const runtime={
+    revision:()=>null,checkStorage(){},pause:assert.fail,compile:assert.fail,listenerClient:assert.fail,
+    inspectEditors:async()=>{reads++;return [left,right];},
+    refreshState:async()=>roles.map(side=>({side,manual:true,imports:2,compilations:1}))
+  };
+  for(const mode of ['playing','changed peer']){
+    left.playing=mode==='playing';
+    if(!left.playing)right.pid++;
+    const recovery=reserve();
+    await api.work(db,id,fresh,{kind:'migration',mask:3,recovery},runtime);
+    assert.equal(db.read(id).state,'review');
+    assert.equal(db.blocker(db.read(next)).id,id);
+    assert.equal(db.listener(id).stage,'stopped');
+    assert.deepEqual(db.compilers(id,false).map(c=>[c.phase,c.editorCheck]),
+      [['succeeded','unconfirmed'],['succeeded','verified']]);
+    db.sql('UPDATE jobs SET pid=2147483640 WHERE id=?').run(id);
+  }
+  assert.equal(reads,2);
+  right.pid--;
+  const recovered=reserve();
+  runtime.pause=async()=>{
+    assert.equal(db.read(id).state,'held');
+    assert.equal(db.read(id).requested,null);
+    assert.equal(db.blocker(db.read(next)).id,id);
+    assert.equal(db.result(id).output,'private diagnostics');
+    db.complete(id,'review',{reason:'test hold'},['held']);
+  };
+  await api.work(db,id,fresh,{kind:'migration',mask:3,recovery:recovered},runtime);
+  assert.equal(db.read(id).reason,'test hold');
+  assert.equal(db.listener(id).stage,'stopped');
+  assert.ok(reads>=4);
+});
+
+for(const mismatch of [{reasonSide:'two'},{busy:'Editor closed'},{step:'retry_editor_check'}])
+test('outside Play recovery requires an exact side, observed state and timeout '+JSON.stringify(mismatch),t=>{
+  const {db,id}=peerPlay(t,mismatch);
+  assert.throws(()=>reserveResume(db,id,fresh,['--verified'],roles,()=>true));
+  assert.equal(db.read(id).state,'review');
+});
+
+test('waiting for an outside Play review exposes the public cause and keeps the original ticket',async t=>{
+  const {db,api,id,next}=peerPlay(t,{from:'holder'});
+  db.sql('UPDATE jobs SET owner=? WHERE id=?').run(owner,next);
+  db.register(next,token);
+  const log=[];
+  t.mock.method(console,'log',value=>log.push(JSON.parse(value)));
+  t.mock.method(console,'error',()=>{});
+  assert.equal(await api.main(['wait',next,'20','--until-progress'],db),3);
+  const result=log.pop(),r=result.blockingReview;
+  assert.equal(result.waitReason,'blocking-review');
+  assert.deepEqual(result.continueWaiting,['wait',next,'--through-review','--until-progress']);
+  assert.equal(r.reviewBy,'ticket-owner');
+  assert.equal(r.mine,false);
+  assert.equal(r.resume,undefined);
+  assert.equal(r.obstacle.kind,'outside-queue-play');
+  assert.equal(r.obstacle.side,'one');
+  assert.equal(r.compilers[0].previouslyVerified,true);
+  assert.doesNotMatch(JSON.stringify(r),/private|original error|\.unity/);
+  assert.equal(db.read(next).state,'queued');
+  assert.equal(db.read(id).state,'review');
+  assert.throws(()=>reserveResume(db,id,fresh,['--verified'],roles,()=>true));
+});
+
 test('the original holder can close the write window for transfer, without waking another worker or releasing a waiter',async t=>{
   const {db,api,id,next}=fixture(t);
   const log=[];
