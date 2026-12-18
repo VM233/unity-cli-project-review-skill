@@ -12792,7 +12792,10 @@ test('tracked verification prepares only eligible newer inputs, '+scenario,async
   if(!started)assert.equal(row.started,null);
   if(started)assert.equal(summary.after.adoptedEditors,'left');
   if(scenario==='cancel')assert.equal(summary.preparation.phase,'cancelled');
-  if(scenario==='failure')assert.match(db.result(id).errors,/independent build stopped/);
+  if(scenario==='failure'){
+    assert.match(db.result(id).errors,/independent build stopped/);
+    assert.match(row.reason,/Initial prerequisite check showed left\/Renderer .*No preparation ticket recorded/);
+  }
   if(['conflict','changed meta'].includes(scenario))assert.ok(summary.protectedChanges.length);
   if(scenario==='second change')assert.match(row.reason,/once/);
   if(scenario==='late receipt')assert.equal(summary.prerequisites.issues[0].reason,'receipt-invalid');
@@ -13366,6 +13369,72 @@ test('preparation order never displaces a same-owner edit under inspection or al
   assert.throws(()=>sub(),/existing edit/);
   assert.equal(db.preparation(id).ticket,null);
   assert.equal(db.read(later).state,'held');
+});
+
+for(const stage of ['final','restoring','edit','repair','review'])
+test('preparation order queues an earlier product compile behind a later same-owner finish: '+stage,t=>{
+  const {api,db,id,add,sub,seq,root}=preparationOrderFixture(t);
+  const edit=stage==='edit',later=add({kind:edit?'edit':'migration',mask:3});
+  assert.ok(db.claim(later,token)&&db.seal(later,token));
+  if(stage==='restoring'){
+    assert.ok(db.beginListener(later,token,{side:'right',pid:5,scene:'Assets/Test.unity'}));
+    db.listenerStep(later,token,'stopped');
+    db.admitMigration(later,token,'before');
+  }else assert.ok(db.start(later,token,null));
+  if(edit)db.finishEdit(later,true);
+  else db.requestMigration(later,'final');
+  if(stage==='restoring'){
+    db.listenerStep(later,token,'checking_restore');
+    db.listenerStep(later,token,'restoring');
+  }
+  // The product lock became available during our own later finish.
+  // Permission covers only the original scoped compile.
+  const next=add({who:'other'});
+  assert.throws(()=>add({}),/existing edit/);
+  assert.throws(()=>sub({mask:2}),/existing edit/);
+  assert.throws(()=>sub({kind:'automation',file:path.join(root,'Tools','Export.mjs')}),/existing edit/);
+  assert.equal(db.preparation(id).ticket,null);
+  const child=sub();
+  assert.equal(db.preparationOrder(child),seq);
+  assert.throws(()=>sub(),/existing edit/);
+  assert.equal(api.info(db,db.read(id)).preparation.ticket.blockedBySeq,db.read(later).seq);
+  const blocked=()=>{
+    assert.equal(db.claim(child,token),false);
+    assert.equal(db.read(child).started,null);
+    assert.equal(db.window(child),undefined);
+    assert.equal(db.blocker(db.read(child)).id,later);
+  };
+  blocked();
+  if(stage==='review'){
+    db.complete(later,'review',{reason:'Check original Editor.'},['finishing']);
+    blocked();
+    return;
+  }
+  if(stage==='repair'){
+    db.resumeMigration(later,token,{code:1,reason:'errors',output:'failed'});
+    blocked();
+    db.requestMigration(later,'final');
+    blocked();
+  }
+  if(stage==='restoring')db.listenerStep(later,token,'restored');
+  db.complete(later,'succeeded',{code:0});
+  assert.equal(db.claim(next,token),false);
+  assert.ok(db.claim(child,token)&&db.sealAfterInspection(child,token));
+  assert.equal(db.read(id).state,'waiting');
+});
+
+test('preparation order does not create a second turn from a checkpoint or completed child',t=>{
+  const {db,id,add,sub}=preparationOrderFixture(t);
+  const later=add({kind:'migration',mask:3});
+  assert.ok(db.claim(later,token)&&db.seal(later,token)&&db.start(later,token,null));
+  db.requestMigration(later,'checkpoint');
+  assert.throws(()=>sub(),/existing edit/);
+  db.resumeMigration(later,token,{code:0,reason:'',output:''});
+  db.requestMigration(later,'final');
+  const child=sub();
+  db.complete(child,'cancelled',{},['queued']);
+  assert.throws(()=>sub(),/existing edit/);
+  assert.equal(db.preparation(id).ticket,child);
 });
 
 test('preparation order gives the active product its test turn without reserving the peer or changing job numbers',t=>{

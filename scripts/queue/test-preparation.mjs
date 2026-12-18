@@ -116,14 +116,16 @@ function privateIssues(items,issues){
 export function preparationFailure(db,id,blocked,error,redact){
   const p=db.activePreparation(id);
   const ticket=p?.ticket&&db.sql('SELECT seq,kind,state FROM jobs WHERE id=?').get(p.ticket);
-  const step=ticket?' Last step #'+ticket.seq+' ('+ticket.kind+') '+ticket.state+'.':'';
+  const step=ticket?' Last step #'+ticket.seq+' ('+ticket.kind+') '+ticket.state+'.':
+    p&&!p.ticket?' No preparation ticket recorded.':'';
   const next=ticket?.kind==='compile'&&ticket.state==='succeeded'?
     ' Compilation succeeded. Check the subsequent build or publication error.':' Check the failed step and its errors.';
   // execFile includes progress before the actual failure. Redact before
   // slicing, including secrets that would straddle a truncation boundary.
   const text=redact(error?.stderr||error?.message||error).trim();
   const errors=text.length<=4096?text:text.slice(0,480)+'\n…\n'+text.slice(-3600);
-  return {reason:'Test preparation failed before dispatch.'+blocked.detail+step+next+
+  const initial=blocked.detail?' Initial prerequisite check showed'+blocked.detail:'';
+  return {reason:'Test preparation failed before dispatch.'+initial+step+next+
     ' Review prerequisites and protected inputs before resubmitting.',errors,
     prerequisites:{stage:'preparation',issues:blocked.privateIssues??blocked.issues}};
 }

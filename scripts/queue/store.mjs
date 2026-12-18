@@ -921,13 +921,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(preparingFor){
           const p=this.activePreparation(preparingFor,who);
           if(!p||test||(p.mask&mask)!==mask)throw Error('No active preparation in this scope.');
-          // A later unoffered edit can arrive between two builder steps.
-          // It is not a finish dependency. Require a fresh, scoped turn
-          // before committing the child, with no previous child in flight.
+          // A later edit may still be queued between builder steps, or
+          // already finishing when a product lock wakes the first compiler.
+          // Only enqueue a scoped turn. An occupied Editor still blocks claim,
+          // including a failed finish returning to held or review.
           if(edits.length&&!active.some(j=>j.id===p.ticket)){
             const order=this.read(preparingFor).seq;
-            if(edits.every(j=>j.seq>order&&j.state==='queued'&&j.kind!=='write'&&
-                j.started===null&&j.requested===null&&!this.window(j.id)))earlierTest=order;
+            const firstCompile=kind==='compile'&&!p.ticket&&p.phase==='building'&&p.observed==null;
+            if(edits.every(j=>j.seq>order&&(
+              j.state==='queued'&&j.kind!=='write'&&j.started===null&&j.requested===null&&!this.window(j.id)||
+              firstCompile&&this.finalizing(j))))earlierTest=order;
           }
           // A parked test may need an independent publisher even at capacity.
           // Extra capacity alone never changes dispatch order.
