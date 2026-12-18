@@ -9,7 +9,7 @@ import {promisify} from 'node:util';
 import {createUnityCliClient,UnityCliError,unansweredCommand,unansweredRead} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {MiB,availableBytes,minimumFree,reserveMiB,memoryBudget,waitForHeadroom,memoryReason,reloadReason} from './compile-budget.mjs';
-import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait} from './compiler-timing.mjs';
+import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait,statusTimeoutMs} from './compiler-timing.mjs';
 import {listenerIssue,outsidePlay,idlePlay,patchAdvice} from './listener.mjs';
 import {alive} from './store.mjs';
 import {casePlan} from './test-notices.mjs';
@@ -317,7 +317,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       client??=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
       let outcome='error',rechecking=false,unavailable=false;
       try{
-        const status=await client.request(['status','--project-path',root],{timeoutMs:20000});
+        const status=await client.request(['status','--project-path',root],{timeoutMs:statusTimeoutMs});
         const instances=status.envelope.data.instances;
         if(Array.isArray(instances)&&!instances.length){
           const missing=pendingInstance(expectedPid);
@@ -601,7 +601,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     let paused=false;
     while(now()<deadline){
       const started=now();
-      const hold=session.pipelineStopped?.();
+      const hold=session.pipelineStopped?.()||prior.manual===true&&trace.unloadRetry(deadline);
       if(hold){
         if(paused!==hold)check(hold,reloadWait(hold));
         paused=hold;
@@ -977,6 +977,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         confirmedEditor:passed&&validPid(expectedPid)&&confirmedEditor?.pid===expectedPid&&
           confirmedEditor.side===side&&confirmedEditor.playing===false?confirmedEditor:undefined,
         reloadDeadline:domain?trace.reloadDeadline:undefined,
+        unloadRetry:domain&&prior.manual===true?trace.unloadRetry:undefined,
         pipelineStopped:passed&&!postReload&&data.status==='completed'?trace.pipelineStopped:undefined});
       if(run===firstLaunch&&pause&&domain&&prior.manual===true&&validPid(expectedPid)){
         run.reloading=pause;

@@ -6,7 +6,7 @@ import {availableBytes,MiB,physicalSamples} from './compile-budget.mjs';
 export const clockMs=()=>Math.round(performance.timeOrigin+performance.now());
 
 const probeSteps=['status','vm_auto_editor_state','vm_pt_queue_refresh_state','recompile_status'];
-const deferredSteps=['assembly_updated','reload_announced','pipeline_stopped','domain_finalizing'];
+const deferredSteps=['assembly_updated','reload_announced','pipeline_stopped','domain_finalizing','post_refresh_unload'];
 
 // Ordered observations of one reload. These intervals divide the wall
 // clock after CLI exit. Engine timers (Tundra, domain, import) overlap them.
@@ -55,6 +55,8 @@ export function timingView(timing,live,now=Date.now()){
       view.pipelineWaitMs=elapsed('pipeline_stopped');
     if(timing.step==='domain_finalizing'||timing.spentMs?.domain_finalizing!=null)
       view.finalizingWaitMs=elapsed('domain_finalizing');
+    if(timing.step==='post_refresh_unload'||timing.spentMs?.post_refresh_unload!=null)
+      view.unloadWaitMs=elapsed('post_refresh_unload');
     view.retryElapsedMs=elapsed('retry_timer')+elapsed('retry_reload');
     // Exclusive queue intervals. Engine totals, physical samples and
     // discarded reads are overlapping evidence, never extra wall time.
@@ -75,6 +77,13 @@ export function timingView(timing,live,now=Date.now()){
     }
     if(seen?.refreshAt!=null&&seen.probeMsAtRefresh!=null){
       view.recovery.afterRefreshProbeMs=Math.max(0,probeMs-seen.probeMsAtRefresh);
+      // Older receipts recorded only the combined probe time. It is also
+      // the status time if all other reads provably started after refresh.
+      const statusAt=seen.statusMsAtRefresh??(seen.refreshStep==='status'&&
+        timing.exitToEditorStateMs!=null&&timing.cliExitedAt+timing.exitToEditorStateMs>=seen.refreshAt?
+        seen.probeMsAtRefresh:undefined);
+      if(statusAt!=null&&view.statusElapsedMs>=statusAt)
+        view.recovery.afterRefreshStatusMs=view.statusElapsedMs-statusAt;
       if(seen.unavailableMs>0&&seen.unavailableMs<=view.recovery.afterRefreshProbeMs)
         view.recovery.afterRefreshUnavailableMs=seen.unavailableMs;
     }
@@ -114,7 +123,7 @@ export function passTotals(previous,current){
 }
 
 export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
-  assemblyWaitMs,announcedWaitMs,pipelineWaitMs,finalizingWaitMs,statusBreakdown,afterReloadStatus,shellRenewal,postCliMemory,
+  assemblyWaitMs,announcedWaitMs,pipelineWaitMs,finalizingWaitMs,unloadWaitMs,unloadRetry,statusBreakdown,afterReloadStatus,shellRenewal,postCliMemory,
   probes,editorStateQueries,editorStateResults,recovery,reloadProgress,reloadTimeline,worker,pendingPipeline,
   reusedReloadCheck,peerCheck,admission,incremental,physicalMemory,engine,editorReadMs,refreshReadMs,compilerStatusMs}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
@@ -140,6 +149,8 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     reloadProgress?.loadPendingPauses?'load-pending-pauses='+reloadProgress.loadPendingPauses:'',
     reloadProgress?.discardedProbeMs?'discarded-probe='+seconds(reloadProgress.discardedProbeMs):'',
     recovery?.afterRefreshProbeMs!=null?'probe-after-refresh>='+seconds(Math.floor(recovery.afterRefreshProbeMs/100)*100):'',
+    recovery?.afterRefreshStatusMs!=null?'status-after-refresh>='+seconds(Math.floor(recovery.afterRefreshStatusMs/100)*100):'',
+    unloadWaitMs!=null?'unload-wait='+seconds(unloadWaitMs)+' next-status='+(unloadRetry?.outcome??'pending'):'',
     recovery?.afterRefreshUnavailableMs?'unavailable-after-refresh>='+seconds(Math.floor(recovery.afterRefreshUnavailableMs/100)*100):'',
     reloadTimeline?'refresh-to-verified='+seconds(reloadTimeline.refreshToVerifiedMs):'',
     reloadTimeline?.afterRefresh?'refresh-to-status='+seconds(reloadTimeline.afterRefresh.toReachableMs):'',
@@ -229,7 +240,7 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
         }
         draining=false;
       }
-      const hold=at<until&&observer.pipelineStopped?.();
+      const hold=at<until&&(observer.pipelineStopped?.()||observer.unloadRetry?.(until));
       if(hold){
         initial.pause??=Promise.withResolvers();
         if(paused!==hold){
@@ -370,14 +381,17 @@ export const reloadWait=step=>step==='assembly_updated'?
   'Unity replaced script assemblies. Waiting for domain reload.':step==='reload_crossed'?
   'Pipeline restarted during a read. Rechecking the Editor.':step==='reload_announced'?
   'Unity announced a forced assembly reload. Waiting for the Pipeline transition.':step==='domain_finalizing'?
-  'Pipeline restarted but status is unavailable. Waiting for domain finalization.':pipelineWait;
+  'Pipeline restarted but status is unavailable. Waiting for domain finalization.':step==='post_refresh_unload'?
+  'Status unreachable after refresh. Watching the current asset unload before retrying.':pipelineWait;
 
 // The same stopped server can span a slow assembly load and finalization.
 // Ignore ordinary log growth and repeated lines. Each later Unity milestone
 // can defer one status probe. A separate, bounded migration check below
 // never extends the period in which official probes are deferred.
 const reloadStages=['stopped','plugins','modes','types'];
+export const statusTimeoutMs=20000;
 const quietMs=20000;
+const retryGap=ms=>Math.floor(Math.min(ms,quietMs-ms)/1000)*1000;
 function watchReload(root,starts,now,originalAlive,observe){
   let activeLog,announcedAt,first,until,highest=-1,paused=false,done=false,restarted=false,miss;
   const cache=new Map();
@@ -392,7 +406,7 @@ function watchReload(root,starts,now,originalAlive,observe){
       // discovering that Pipeline is still loading. Space only that exact
       // negative reply, never a timeout, a missing instance or mere silence.
       // Keep the existing 20s cadence ceiling and 80s observation limit.
-      const gap=Math.floor(Math.min(ms,quietMs-ms)/1000)*1000;
+      const gap=retryGap(ms);
       if(first!=null&&highest>=0&&!paused&&unavailable&&outcome==='STATUS_PIPELINE_LOAD_PENDING'&&gap>0)
         retryAt=now()+gap;
       return;
@@ -685,12 +699,12 @@ function sampleDuration(results,outcome,ms){
 
 // The Pipeline can be reachable while the domain is still loading, and
 // a single state request can outlast the entire refresh. Sample only the
-// new bytes during a real probe, even after watchReload has stopped. Keep
-// this cursor independent: it must never change a hold or renew a shell.
+// new bytes during a real probe or the bounded unload retry. The original
+// reload guard and its shell renewal never depend on this cursor.
 function sampleReload(root,logs,originalAlive,timing,now){
   const sources=logs.filter(log=>!log.missing).map(start=>({start,cursor:start}));
   const seen={};
-  let invalid=false,file;
+  let invalid=false,file,changedLog,unloadAmbiguous=false;
   function discard(){
     invalid=true;
     delete timing.reloadSamples;
@@ -706,15 +720,24 @@ function sampleReload(root,logs,originalAlive,timing,now){
     seen.unavailableCalls=(seen.unavailableCalls??0)+1;
     timing.reloadSamples={...seen};
   };
+  // The next status is always mandatory. Revalidate the file boundary
+  // and original process on every tick, including the first one.
+  sample.unloading=()=>{
+    sample('post_refresh_unload',now());
+    return !unloadAmbiguous&&timing.reloadSamples?.unloadAt!=null&&seen.unloadedAt==null&&
+      !logs.some(log=>log.missing&&!startEvidence(root,log.side,undefined,log.name).missing);
+  };
   return sample;
   function sample(step,at){
-    if(invalid||!probeSteps.includes(step))return;
+    if(invalid||!probeSteps.includes(step)&&step!=='post_refresh_unload')return;
     try{
       for(const source of sources){
         const {start,cursor}=source;
         const tail=startEvidence(root,start.side,undefined,start.name,cursor);
         if(tail.missing||tail.offset-start.offset>512*1024)return discard();
         if(tail.offset===cursor.offset)continue;
+        changedLog??=start.name;
+        if(changedLog!==start.name)unloadAmbiguous=true;
         if(tail.partial){
           // Do not retain a previous result while newer evidence is incomplete.
           delete timing.reloadSamples;
@@ -722,6 +745,15 @@ function sampleReload(root,logs,originalAlive,timing,now){
         }
         const delta=readLogDelta(root,cursor,line=>{
           line=line.trimEnd();
+          if(seen.refreshAt!=null){
+            if(/^Unloading \d+ Unused Serialized files \(Serialized files now loaded: \d+\)$/.test(line)){
+              if(seen.unloadAt!=null||file!==start.name)unloadAmbiguous=true;
+              else seen.unloadAt=Math.max(at,now());
+            }else if(/^(Unloading \d+ unused Assets\b|Total: [\d.]+ ms \(FindLiveObjects:)/.test(line)){
+              if(seen.unloadAt!=null&&file===start.name)seen.unloadedAt??=Math.max(at,now());
+              else unloadAmbiguous=true;
+            }else if(/^(Reloading assemblies |Asset Pipeline Refresh )/.test(line))unloadAmbiguous=true;
+          }
           let key;
           if(line==='Begin MonoManager ReloadAssembly')key='beginAt';
           else if(line==='Pipeline Server stopped')key='stoppedAt';
@@ -738,6 +770,8 @@ function sampleReload(root,logs,originalAlive,timing,now){
           seen[key]=Math.max(at,now());
           if(key==='refreshAt'){
             seen.refreshStep=step;
+            seen.statusMsAtRefresh=(timing.spentMs.status??0)+
+              (timing.step==='status'?Math.max(0,seen.refreshAt-timing.stepSince):0);
             seen.probeMsAtRefresh=probeSteps.reduce((sum,k)=>sum+(timing.spentMs[k]??0),0)+
               (probeSteps.includes(timing.step)?Math.max(0,seen.refreshAt-timing.stepSince):0);
           }
@@ -928,13 +962,38 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
         }
       }};
   }
+  // A single structured miss wholly after a witnessed reload can cost
+  // longer than the normal retry interval. Avoid starting the same read
+  // back-to-back while Unity still reports the paired unload. Keep one
+  // full status timeout in reserve. Neither timer nor log implies idle.
+  let miss;
+  function unloadRetry(deadline){
+    const at=now(),retry=timing.unloadRetry;
+    if(retry){
+      if(retry.endedAt!=null)return;
+      // A delayed timer must not schedule a final tick past the budget.
+      const elapsed=at+1000>Math.min(retry.until,deadline-statusTimeoutMs);
+      if(!elapsed&&sampleProgress.unloading())return 'post_refresh_unload';
+      retry.endedAt=at;
+      retry.resumedBy=elapsed?'limit':timing.reloadSamples?.unloadedAt!=null?'unloaded':'evidence_changed';
+      return;
+    }
+    const last=miss,seen=timing.reloadSamples;
+    miss=undefined;
+    if(!last||seen?.unloadAt==null||last.start<seen.refreshAt)return;
+    // Count the wall time already consumed since the previous reply.
+    const until=last.at+retryGap(last.ms);
+    if(at+1000>until||until+statusTimeoutMs>deadline||!sampleProgress.unloading())return;
+    timing.unloadRetry={startedAt:at,until,triggerMs:last.ms};
+    return 'post_refresh_unload';
+  }
   const reload=watchReload(root,logs,now,originalAlive,progress=>{
     timing.reloadProgress={...timing.reloadProgress,...progress};
     if(progress.discardedReads&&probeSteps.includes(timing.step))discardedProbe=true;
     if((timing.step==='pipeline_stopped'||timing.step==='reload_announced')&&progress.stage)send();
   });
   return {
-    recheck,watchMemory,pipelineStopped:reload.poll,reloadDeadline:reload.reloadDeadline,
+    recheck,watchMemory,pipelineStopped:reload.poll,reloadDeadline:reload.reloadDeadline,unloadRetry,
     expectDomain(reserve){
       reload.expectDomain(timing.cliExitedAt,reserve?()=>timing.firstProbeAt==null&&reserve():undefined);
       sampleProgress=sampleReload(root,logs,originalAlive,timing,now);
@@ -948,6 +1007,11 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
       if(outcome==='reachable')timing.reachableAt=now();
       if(unavailable)sampleProgress?.unavailable(ms);
       sampleMemory();
+      const retry=timing.unloadRetry;
+      if(retry?.endedAt!=null&&!retry.outcome)Object.assign(retry,{outcome,ms});
+      miss=unavailable&&outcome==='STATUS_ALL_UNREACHABLE'&&!renew&&!timing.shellRenewal&&
+        !timing.editorStateQueries&&timing.step==='status'&&timing.stepSince>=timing.reloadProgress?.reloadedAt?
+        {start:timing.stepSince,at:now(),ms}:undefined;
       if(renew)timing.shellRenewal={retiredAt:now(),trigger:outcome,triggerMs:ms};
       else if(fresh&&timing.shellRenewal&&!timing.shellRenewal.outcome)
         Object.assign(timing.shellRenewal,{outcome,ms});

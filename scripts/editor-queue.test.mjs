@@ -9,7 +9,7 @@ import {setImmediate as flush} from 'node:timers/promises';
 import {standalone,bind,createEditorQueue} from './editor-queue.mjs';
 import {createRuntime,serialReason} from './queue/runtime.mjs';
 import {reserveRecovery,failedListenerMessage} from './queue/listener-recovery.mjs';
-import {compilerTiming,timingView,compilerDurations,recheckTail} from './queue/compiler-timing.mjs';
+import {compilerTiming,timingView,compilerDurations,recheckTail,editorChecks} from './queue/compiler-timing.mjs';
 import {testPreparation,preparationProgress,preparationLabel} from './queue/test-preparation.mjs';
 import {MiB,minimumFree,recoveredFree,recentReloadPressure} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
@@ -2383,7 +2383,7 @@ test('measure in-flight recovery across the new server without waking the schedu
   assert.equal(timers.size,0);
   const view=timingView(timing,false);
   assert.equal(view.postCliElapsedMs,40500);
-  assert.deepEqual(view.recovery,{probeMs:38000,deferredMs:2000,retryMs:500,otherMs:0,afterRefreshProbeMs:32000});
+  assert.deepEqual(view.recovery,{probeMs:38000,deferredMs:2000,retryMs:500,otherMs:0,afterRefreshProbeMs:32000,afterRefreshStatusMs:2000});
   const seen=view.reloadSamples;
   assert.deepEqual([seen.stoppedAt,seen.serverAt,seen.domainAt,seen.refreshAt],[14000,14000,18000,20000]);
   assert.equal(seen.refreshStep,'vm_auto_editor_state');
@@ -4018,6 +4018,174 @@ for(const mode of ['baseline','progress','previous failure','late progress','sil
       assert.equal(now,180000);
       assert.equal(timing.pipelineWaitMs,40000);
       assert.equal(timing.statusBreakdown.results.STATUS_ALL_UNREACHABLE.calls,14);
+    }
+  });
+}
+
+test('a post-refresh pause leaves the other Editor free to verify and still requires overlapping final checks',async()=>{
+  const resume=Promise.withResolvers(),verified=[],reads=[];
+  let now=0,waiting=false;
+  const checks=editorChecks({sides:['left','right'],interval:5000,now:()=>now,note(){},
+    sleep:async ms=>{
+      assert.equal(ms,1000);
+      waiting=true;
+      await resume.promise;
+      now+=ms;
+    },
+    issue:state=>state.busy,
+    read:async side=>{
+      reads.push(side);
+      if(reads.length===1){now+=10000;return {side,busy:'unreachable'};}
+      return {side,stable:true,serial:reads.length};
+    },
+    verified:state=>verified.push(state.side)});
+  checks.start('left',{unloadRetry:()=>reads.length===1&&!waiting?'post_refresh_unload':undefined});
+  await flush();
+  assert.equal(waiting,true);
+  checks.start('right');
+  let done=false;
+  const result=checks.finish().then(states=>{done=true;return states;});
+  await flush();
+  try{
+    assert.deepEqual(reads,['left','right']);
+    assert.deepEqual(verified,['right']);
+    assert.equal(done,false);
+  }finally{resume.resolve();}
+  assert.deepEqual((await result).map(state=>state.serial),[3,4]);
+  assert.deepEqual(reads,['left','right','left','right']);
+});
+
+// Replay the same unavailable interval with and without a witnessed unload.
+// The clock moves inside failed requests as well as between them. No timer
+// can substitute for a successful status, idle reply or domain check.
+for(const mode of ['paired markers','no markers','finished','crossing','mixed','pending','silent','rotated','partial',
+  'second log','second unload','other refresh','new PID','extra compilation','near deadline','contradiction','unknown PID','new log','silent offline','silent late']){
+  test('post-refresh status during Unity asset unload: '+mode,async t=>{
+    const {api,db,create,runtime,root}=fixture(t),id=create('compile'),next=create('compile','other');
+    assert.ok(db.register(next,token));
+    const log=editorLog(t,'EditorCli.log','old\n'),other=mode==='new log'?null:log.add('Editor.log','old\n');
+    const {now,tick,timers}=memoryClock(t,0),editor={...ready,pid:process.pid};
+    const begin='Unloading 0 Unused Serialized files (Serialized files now loaded: 0)\n';
+    const end='Unloading 478 unused Assets / (1.6 MB). Loaded Objects now: 15590.\n';
+    const refresh='Asset Pipeline Refresh (id=1): Total: 69.967 seconds - Initiated by StopAssetImportingV2(ForceSynchronousImport | ForceDomainReload)\n';
+    const starts=[],holds=[];
+    const contradiction=mode==='contradiction';
+    let compiles=0,reads=0,commands=0,confirmations=0,ended=false;
+    const first=12128,additional=mode==='near deadline'?11:0;
+    const failedAt=3000+first+additional*12000+10002,availableAt=failedAt+(mode==='silent offline'?21000:6000);
+    if(mode==='unknown PID')t.mock.method(process,'kill',(pid,signal)=>{
+      assert.equal(signal,0);
+      if(holds.length)throw Object.assign(Error('Unknown PID'),{code:'EPERM'});
+      return true;
+    });
+    function advance(ms){
+      if(!ended&&now()+ms>=availableAt&&!mode.startsWith('silent')&&mode!=='no markers'){
+        log.append(end);
+        ended=true;
+      }
+      tick(900,ms);
+    }
+    runtime.now=now;
+    runtime.inspectEditors=(mask,step,opts)=>step?api.services.inspectEditors(mask,step,opts):[editor];
+    runtime.pause=async ms=>{
+      assert.equal(db.claim(next,token),false);
+      const {timing}=db.compilers(id)[0];
+      if(timing.step==='post_refresh_unload'){
+        holds.push(ms);
+        assert.equal(ms,1000);
+        assert.match(timing.lastUnmet,/unload/);
+        if(mode==='rotated')log.rotate();
+        if(mode==='partial')log.append('incomplete');
+        if(mode==='new log')log.add('Editor.log','new file\n');
+        if(mode==='second log')other.append('another Editor\n');
+        if(mode==='second unload')log.append(begin);
+        if(mode==='other refresh')log.append('Asset Pipeline Refresh (id=2): Total: 0.008 seconds\n');
+      }
+      advance(ms+(mode==='silent late'&&holds.length===1?200:0));
+      if(now()===3000)log.append('Start HTTP server: port:7800\n');
+    };
+    runtime.execute=(spec,id,token,child,budget)=>api.services.compile(1,child,{...budget,manual:()=>true,
+      sleep:runtime.pause,readRefresh:async()=>{
+        if(!reads++)return [state];
+        advance(1256);
+        return [{...state,domains:2,compilations:mode==='extra compilation'?4:3}];
+      },
+      launch(_,args){
+        if(args.at(-1)==='recompile_status'){
+          confirmations++;
+          return fakeProcess(45,{status:'completed',failed:false,compilationFailed:false,errors:[]});
+        }
+        compiles++;
+        log.append('Begin MonoManager ReloadAssembly\nPipeline Server stopped\n');
+        return fakeProcess(44,{...good,data:{...good.data,status:'completed',compilationFailed:contradiction}});
+      }});
+    t.mock.method(UnityCliClient.prototype,'request',async function(args){
+      assert.deepEqual(args,['status','--project-path',root]);
+      assert.equal(db.claim(next,token),false);
+      starts.push(now());
+      if(starts.length===1){
+        log.append('Domain Reload Profiling: 67359ms\n');
+        if(mode!=='crossing')log.append(refresh+(mode==='no markers'?'':begin));
+        if(mode==='finished'){log.append(end);ended=true;}
+        advance(first);
+        throw notReady();
+      }
+      if(starts.length<=additional+1){advance(12000);throw notReady();}
+      if(now()<availableAt){
+        if(mode==='crossing')log.append(refresh+begin);
+        advance(starts.length===additional+2?10002:10314);
+        const code=mode==='pending'?'STATUS_PIPELINE_LOAD_PENDING':'STATUS_ALL_UNREACHABLE';
+        const errors=mode==='mixed'?[{code},{code:'OTHER'}]:[{code}];
+        throw new UnityCliError('cli_command_failed',code,{response:{envelope:{errors}}});
+      }
+      advance(8982);
+      return {envelope:{data:{instances:[{role:'main',projectPath:root,state:'ready',pid:editor.pid+Number(mode==='new PID'||mode==='unknown PID')}]}}};
+    });
+    t.mock.method(UnityCliClient.prototype,'automation',async name=>{
+      assert.equal(name,'vm_auto_editor_state');
+      commands++;
+      advance(13142);
+      return {result:{projectPath:root,isPlaying:false,isPaused:false,isIdle:true,isCompiling:false,
+        isUpdating:false,isChangingPlayMode:false}};
+    });
+    await api.work(db,id,token,{kind:'compile',mask:1},runtime);
+    const row=db.read(id),{timing}=db.compilers(id)[0];
+    const replaced=mode==='new PID'||mode==='unknown PID';
+    const ok=!replaced&&mode!=='extra compilation';
+    assert.equal(row.state,ok?'succeeded':'review',row.reason);
+    assert.equal(db.claim(next,token),ok);
+    assert.equal(compiles,1);
+    assert.equal(commands,replaced?0:contradiction?2:1);
+    assert.equal(confirmations,Number(contradiction));
+    assert.equal(reads,replaced?1:2);
+    assert.equal(timers.size,0);
+    const stopped=['unknown PID','new log','rotated','partial','second log','second unload','other refresh'].includes(mode);
+    const delay=stopped?1:mode==='silent late'?8:mode.startsWith('silent')?9:
+      ['paired markers','new PID','extra compilation','contradiction'].includes(mode)?6:0;
+    assert.equal(holds.length,delay);
+    const actual=delay*1000+(mode==='silent late'?200:0);
+    assert.equal(timing.unloadWaitMs,actual||undefined);
+    assert.deepEqual(starts.slice(0,additional+3),[3000,...Array.from({length:additional+1},(_,i)=>3000+first+i*12000),
+      failedAt+actual]);
+    if(!delay)assert.equal(timing.unloadRetry,undefined);
+    else{
+      assert.equal(timing.unloadRetry.resumedBy,stopped?'evidence_changed':mode.startsWith('silent')?'limit':'unloaded');
+      assert.equal(timing.unloadRetry.outcome,stopped||mode==='silent offline'?'STATUS_ALL_UNREACHABLE':mode==='new PID'?'error':'reachable');
+    }
+    if(mode==='no markers'||mode==='paired markers'){
+      const paced=mode==='paired markers';
+      assert.equal(starts.length,paced?3:4);
+      assert.equal(timing.exitToVerifiedMs,failedAt+(paced?6000:10314)+8982+13142+1256);
+      assert.equal(timing.recovery.afterRefreshUnavailableMs,paced?10002:20316);
+      assert.equal(timing.recovery.afterRefreshStatusMs,(paced?10002:20316)+8982);
+      const legacy={...timing,reloadSamples:{...timing.reloadSamples}};
+      delete legacy.reloadSamples.statusMsAtRefresh;
+      delete legacy.recovery;
+      assert.equal(timingView(legacy,false).recovery.afterRefreshStatusMs,timing.recovery.afterRefreshStatusMs);
+      delete legacy.exitToEditorStateMs;
+      assert.equal(timingView(legacy,false).recovery.afterRefreshStatusMs,undefined);
+      assert.equal(timing.recovery.deferredMs,3000+(paced?6000:0));
+      if(paced)assert.match(compilerDurations(timing),/status-after-refresh>=18\.9s unload-wait=6\.0s next-status=reachable/);
     }
   });
 }
