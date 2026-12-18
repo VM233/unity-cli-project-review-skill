@@ -6,7 +6,7 @@ import {availableBytes,MiB,physicalSamples} from './compile-budget.mjs';
 export const clockMs=()=>Math.round(performance.timeOrigin+performance.now());
 
 const probeSteps=['status','vm_auto_editor_state','vm_pt_queue_refresh_state','recompile_status'];
-const deferredSteps=['assembly_updated','reload_announced','pipeline_stopped','domain_finalizing','refresh_finishing','post_refresh_unload'];
+const deferredSteps=['assembly_updated','reload_announced','pipeline_stopped','domain_finalizing','refresh_finishing','post_refresh_check','post_refresh_unload'];
 
 // Ordered observations of one reload. These intervals divide the wall
 // clock after CLI exit. Engine timers (Tundra, domain, import) overlap them.
@@ -57,6 +57,8 @@ export function timingView(timing,live,now=Date.now()){
       view.finalizingWaitMs=elapsed('domain_finalizing');
     if(timing.step==='refresh_finishing'||timing.spentMs?.refresh_finishing!=null)
       view.refreshWaitMs=elapsed('refresh_finishing');
+    if(timing.step==='post_refresh_check'||timing.spentMs?.post_refresh_check!=null)
+      view.postRefreshCheckMs=elapsed('post_refresh_check');
     if(timing.step==='post_refresh_unload'||timing.spentMs?.post_refresh_unload!=null)
       view.unloadWaitMs=elapsed('post_refresh_unload');
     view.retryElapsedMs=elapsed('retry_timer')+elapsed('retry_reload');
@@ -131,7 +133,7 @@ export function passTotals(previous,current){
 }
 
 export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs,retryElapsedMs,
-  assemblyWaitMs,announcedWaitMs,pipelineWaitMs,finalizingWaitMs,refreshWaitMs,unloadWaitMs,unloadRetry,statusBreakdown,afterReloadStatus,shellRenewal,postCliMemory,
+  assemblyWaitMs,announcedWaitMs,pipelineWaitMs,finalizingWaitMs,refreshWaitMs,postRefreshCheckMs,unloadWaitMs,unloadRetry,statusBreakdown,afterReloadStatus,shellRenewal,postCliMemory,
   probes,editorStateQueries,editorStateResults,recovery,reloadProgress,reloadTimeline,worker,pendingPipeline,
   reusedReloadCheck,peerCheck,admission,incremental,physicalMemory,engine,editorReadMs,refreshReadMs,compilerStatusMs}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
@@ -159,6 +161,7 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
     recovery?.afterRefreshProbeMs!=null?'probe-after-refresh>='+seconds(Math.floor(recovery.afterRefreshProbeMs/100)*100):'',
     recovery?.afterRefreshStatusMs!=null?'status-after-refresh>='+seconds(Math.floor(recovery.afterRefreshStatusMs/100)*100):'',
     refreshWaitMs!=null?'refresh-wait='+seconds(refreshWaitMs):'',
+    postRefreshCheckMs!=null?'post-refresh-check='+seconds(postRefreshCheckMs):'',
     unloadWaitMs!=null?'unload-wait='+seconds(unloadWaitMs):'',
     unloadRetry?'next-status='+(unloadRetry.outcome??'pending'):'',
     recovery?.afterRefreshUnavailableMs?'unavailable-after-refresh>='+seconds(Math.floor(recovery.afterRefreshUnavailableMs/100)*100):'',
@@ -392,7 +395,8 @@ export const reloadWait=step=>step==='assembly_updated'?
   'Pipeline restarted during a read. Rechecking the Editor.':step==='reload_announced'?
   'Unity announced a forced assembly reload. Waiting for the Pipeline transition.':step==='domain_finalizing'?
   'Pipeline restarted but status is unavailable. Waiting for domain finalization.':step==='refresh_finishing'?
-  'Status unavailable across domain reload. Watching the forced refresh before retrying.':step==='post_refresh_unload'?
+  'Status unavailable across domain reload. Watching the forced refresh before retrying.':step==='post_refresh_check'?
+  'Status unavailable across the forced refresh. Checking for asset unloading.':step==='post_refresh_unload'?
   'Status unreachable after refresh. Watching the current asset unload before retrying.':pipelineWait;
 
 // The same stopped server can span a slow assembly load and finalization.
@@ -541,7 +545,13 @@ function watchReload(root,starts,now,originalAlive,observe){
   function poll(){
     if(done)return false;
     const at=now();
-    if(first!=null&&at>=first+reloadStages.length*quietMs)return resume('limit');
+    if(first!=null&&at>=first+reloadStages.length*quietMs){
+      // A probe started on the restarted server may have crossed both
+      // this limit and the domain profile. Observe its closing edge once
+      // without granting another pause or inferring readiness.
+      if(restarted&&miss&&!scan())return false;
+      return resume('limit');
+    }
     const active=scan();
     if(!active)return false;
     // The old Pipeline can still answer status just as Unity tears it
@@ -991,6 +1001,10 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
   // forced refresh does. The tail of that refresh and any following asset
   // unload share one retry budget. Neither observation can prove idle.
   let miss;
+  function retryPhase(step,checkUntil,at){
+    if(step==='refresh_finishing'||step==='post_refresh_unload')return step;
+    if(step==='refreshed'&&at<checkUntil)return 'post_refresh_check';
+  }
   function unloadRetry(deadline){
     const at=now(),retry=timing.unloadRetry;
     if(retry){
@@ -998,7 +1012,8 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
       // A delayed timer must not schedule a final tick past the budget.
       const elapsed=at+1000>Math.min(retry.until,deadline-statusTimeoutMs);
       const step=elapsed?'limit':sampleProgress.retryStep();
-      if(step==='refresh_finishing'||step==='post_refresh_unload')return step;
+      const phase=retryPhase(step,retry.checkUntil,at);
+      if(phase)return phase;
       retry.endedAt=at;
       retry.resumedBy=step;
       return;
@@ -1010,15 +1025,23 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
       last.start<seen.domainAt&&seen.domainAt<=last.at&&last.start<=progress.reloadedAt;
     const afterRefresh=last.code==='STATUS_ALL_UNREACHABLE'&&seen.unloadAt!=null&&
       last.start>=progress.reloadedAt&&last.start>=seen.refreshAt;
-    if(!acrossDomain&&!afterRefresh)return;
+    // The same failed status can span BOTH the domain profile and the
+    // forced refresh. Allow at most one normal sample interval after the
+    // observed refresh for a new unload to appear. Never restart that
+    // interval on silence, or add it to the existing retry budget.
+    const acrossRefresh=last.code==='STATUS_ALL_UNREACHABLE'&&progress.announcedAt!=null&&
+      last.start<seen.domainAt&&seen.refreshStep==='status'&&seen.refreshAt<=progress.reloadedAt;
+    if(!acrossDomain&&!acrossRefresh&&!afterRefresh)return;
     // Count wall time already consumed since the previous reply. No
     // phase change can renew this limit or use the last full status slot.
     const until=last.at+retryGap(last.ms);
     if(at+1000>until||until+statusTimeoutMs>deadline)return;
-    const step=sampleProgress.retryStep();
-    if(step!=='refresh_finishing'&&step!=='post_refresh_unload')return;
-    timing.unloadRetry={startedAt:at,until,triggerMs:last.ms,trigger:last.code,triggerPhase:acrossDomain?'domain':'unload'};
-    return step;
+    const checkUntil=acrossRefresh?Math.min(until,seen.refreshAt+timing.physicalMemory.intervalMs):undefined;
+    const phase=retryPhase(sampleProgress.retryStep(),checkUntil,at);
+    if(!phase)return;
+    timing.unloadRetry={startedAt:at,until,triggerMs:last.ms,trigger:last.code,
+      triggerPhase:acrossDomain?'domain':acrossRefresh?'refresh':'unload',...(acrossRefresh?{checkUntil}:{})};
+    return phase;
   }
   const reload=watchReload(root,logs,now,originalAlive,progress=>{
     timing.reloadProgress={...timing.reloadProgress,...progress};

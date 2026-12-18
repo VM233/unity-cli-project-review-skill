@@ -4055,6 +4055,135 @@ test('a post-refresh pause leaves the other Editor free to verify and still requ
   assert.deepEqual(reads,['left','right','left','right']);
 });
 
+// The server restarted inside the 80s observation window. Its next
+// status spanned both the deadline and the final refresh. Model the
+// same readiness for a witnessed transition and an unproven one.
+for(const mode of ['crossed','unproven','quiet','already unloaded','early unload','late unload','rotated','partial',
+  'new log','mixed','counter','new PID','still offline','no profile','no refresh','second reload','reachable']){
+  test('status straddles the stopped Pipeline observation limit: '+mode,async t=>{
+    const {api,db,create,runtime,root}=fixture(t),id=create('compile'),next=create('compile','other');
+    assert.ok(db.register(next,token));
+    const log=editorLog(t,'EditorCli.log','old\n'),{now,tick,timers}=memoryClock(t,0);
+    const editor={...ready,pid:process.pid},calls=[],holds=[];
+    const start='Unloading 0 Unused Serialized files (Serialized files now loaded: 0)\n';
+    const end='Unloading 479 unused Assets / (1.7 MB). Loaded Objects now: 15617.\n';
+    const restart=74501,failedAt=restart+12042;
+    const unloadAt=failedAt+(mode==='late unload'?2101:2000);
+    const readyAt=failedAt+(mode==='still offline'?26000:mode==='quiet'||mode==='already unloaded'?0:14133);
+    let launches=0,reads=0,commands=0,unloading=false,unloaded=false;
+    const advance=ms=>{
+      if(!unloading&&now()+ms>=unloadAt&&!['quiet','already unloaded','no refresh'].includes(mode)){
+        unloading=true;
+        log.append(start);
+      }
+      if(unloading&&!unloaded&&now()+ms>=(mode==='early unload'?failedAt+4000:readyAt)){
+        unloaded=true;
+        log.append(end);
+      }
+      tick(480,ms);
+    };
+    runtime.now=now;
+    runtime.inspectEditors=(mask,step,opts)=>step?api.services.inspectEditors(mask,step,opts):[editor];
+    runtime.pause=async ms=>{
+      assert.equal(db.claim(next,token),false);
+      if(now()>=failedAt){
+        const {timing}=db.compilers(id)[0];
+        holds.push(timing.step);
+        if(mode==='rotated')log.rotate();
+        if(mode==='new log')log.add('Editor.log','other\n');
+        if(mode==='partial')log.append('incomplete');
+        if(mode==='second reload')log.append('Begin MonoManager ReloadAssembly\n');
+      }
+      advance(ms);
+      if(now()===1000)log.append('Begin MonoManager ReloadAssembly\nPipeline Server stopped\n');
+      if(now()===60501)log.append('TypeManager.Initialize took: 321ms\n');
+      if(now()===restart)log.append('Start HTTP server: port:7801\n');
+    };
+    runtime.execute=(spec,id,token,child,budget)=>api.services.compile(1,child,{...budget,manual:()=>true,
+      sleep:runtime.pause,readRefresh:async()=>{
+        if(!reads++)return [state];
+        advance(9128);
+        return [{...state,domains:2,compilations:mode==='counter'?4:3}];
+      },
+      launch(){
+        launches++;
+        log.append(mode==='unproven'?'[ 1/2  0.1s] CopyFiles Library/ScriptAssemblies/Test.dll\n'+
+          '*** Tundra build success (1 seconds), 1 item updated, 2 evaluated\n':
+          'Reloading assemblies after forced synchronous recompile.\n');
+        return fakeProcess(91,{...good,data:{...good.data,status:'completed'}});
+      }});
+    t.mock.method(UnityCliClient.prototype,'request',async args=>{
+      assert.deepEqual(args,['status','--project-path',root]);
+      calls.push(now());
+      const fail=(code,more=[])=>{throw new UnityCliError('cli_command_failed',code,
+        {response:{envelope:{errors:[{code},...more]}}});};
+      if(calls.length<=2){
+        advance(calls.length===1?7559:6942);
+        if(calls.length===2)log.append('Refreshing native plugins compatible for Editor in 10.0 ms\n');
+        fail('STATUS_PIPELINE_LOAD_PENDING');
+      }
+      if(calls.length===3){
+        if(mode!=='no profile')log.append('Domain Reload Profiling: 84943ms\n');
+        if(mode!=='no refresh')log.append('Asset Pipeline Refresh (id=1): Total: 87.414 seconds - Initiated by ForceDomainReload\n');
+        if(mode==='already unloaded')log.append(start+end);
+        advance(12042);
+        if(mode!=='reachable')fail('STATUS_ALL_UNREACHABLE',mode==='mixed'?[{code:'OTHER'}]:[]);
+      }else{
+        if(readyAt-now()>11211){advance(11211);fail('STATUS_ALL_UNREACHABLE');}
+        advance(Math.max(6892,readyAt-now()));
+      }
+      return {envelope:{data:{instances:[{role:'main',projectPath:root,state:'ready',pid:editor.pid+Number(mode==='new PID')}]}}};
+    });
+    t.mock.method(UnityCliClient.prototype,'automation',async name=>{
+      assert.equal(name,'vm_auto_editor_state');
+      commands++;
+      advance(8985);
+      return {result:{projectPath:root,isPlaying:false,isPaused:false,isIdle:true,isCompiling:false,
+        isUpdating:false,isChangingPlayMode:false}};
+    });
+    await api.work(db,id,token,{kind:'compile',mask:1},runtime);
+    const row=db.read(id),{timing}=db.compilers(id)[0],ok=!['counter','new PID'].includes(mode);
+    assert.equal(row.state,ok?'succeeded':'review',row.reason);
+    assert.equal(db.claim(next,token),ok);
+    assert.equal(launches,1);
+    assert.equal(commands,mode==='new PID'?0:1);
+    assert.equal(reads,commands+1);
+    assert.equal(timers.size,0);
+    assert.deepEqual(calls.slice(0,3),[21000,35559,restart]);
+    assert.equal(timing.reloadProgress.loadPendingPauses,1);
+    const skip=['unproven','already unloaded','mixed','no profile','reachable'].includes(mode);
+    const lost=['rotated','partial','new log','second reload'].includes(mode);
+    const silent=mode==='quiet'||mode==='late unload';
+    const count=skip?0:lost?1:silent?2:mode==='early unload'?4:7;
+    const first=mode==='no refresh'?'refresh_finishing':'post_refresh_check';
+    const before=mode==='no refresh'?count:Math.min(count,2);
+    assert.deepEqual(holds,[...Array(before).fill(first),...Array(count-before).fill('post_refresh_unload')]);
+    if(mode!=='reachable')assert.equal(calls[3],failedAt+count*1000);
+    if(skip)assert.equal(timing.unloadRetry,undefined);
+    else{
+      const retry=timing.unloadRetry;
+      assert.equal(retry.triggerPhase,mode==='no refresh'?'domain':'refresh');
+      assert.equal(retry.until,failedAt+7000);
+      if(mode!=='no refresh')assert.equal(timing.postRefreshCheckMs,Math.min(2,count)*1000);
+      assert.equal(retry.resumedBy,lost?'evidence_changed':silent?'refreshed':mode==='early unload'?'unloaded':'limit');
+      if(silent)assert.equal(timing.unloadWaitMs,undefined);
+    }
+    if(mode==='crossed'||mode==='unproven'){
+      assert.equal(calls.length,mode==='crossed'?4:5);
+      assert.equal(timing.exitToVerifiedMs,(mode==='crossed'?readyAt:failedAt+11211+6892)+8985+9128);
+      assert.equal(timing.reloadProgress.reloadedAt,failedAt);
+      if(mode==='crossed'){
+        assert.match(compilerDurations(timing),/post-refresh-check=2\.0s unload-wait=5\.0s next-status=reachable/);
+        assert.equal(timing.recovery.deferredMs,restart-7559-6942+7000);
+      }
+    }
+    if(mode==='still offline'){
+      assert.equal(timing.shellRenewal.outcome,'reachable');
+      assert.equal(calls.length,5);
+    }
+  });
+}
+
 // The official request across the profile failed just before the forced
 // refresh completed. Replay equal readiness and command costs with and
 // without the forced-reload announcement. The log cannot supply readiness.
