@@ -554,11 +554,15 @@ function checkBase(item,current){
   if(item.meta!==current.meta)throw Error('Working metadata changed. Review and propose again.');
 }
 
-function renewedOwners(db,item,at,keys){
+function renewedOwners(db,item,at,keys,reviewed=false){
+  // Only a fully reviewed split may refresh a display tag. The registration
+  // UUID survives an in-place tag edit, never a release and reclaim.
+  const allowTag=reviewed&&item.state==='reviewed'&&item.route==='split'&&item.binding&&item.expected&&
+    item.approval?.lines&&keys?.length===item.owners.length&&keys.every(Boolean);
   const owners=contacts(db,item.side,key(item.path),item.requester,at);
   if(owners.length!==item.owners.length||!owners.every((c,i)=>{
     const prior=item.owners[i];
-    return c.owner===prior.owner&&c.tag===prior.tag&&c.seq===prior.seq&&c.expires>=prior.expires;
+    return c.owner===prior.owner&&(c.tag===prior.tag||allowTag)&&c.seq===prior.seq&&c.expires>=prior.expires;
   })||stringify(registrationKeys(db,item,false))!==stringify(keys))
     throw Error('File registration changed. Obtain new approval.');
   return owners;
@@ -835,7 +839,7 @@ function originalParticipant(db,item,who,at){
   if(item.requester===who||item.route!=='split'||!['accepted','reviewed'].includes(item.state)||
      !item.binding||item.owners.length!==1||item.owners[0].owner!==who||
      item.accepted.length!==1||item.accepted[0]!==who||!proof?.contacts?.[0])return false;
-  renewedOwners(db,item,at,proof.contacts);
+  renewedOwners(db,item,at,proof.contacts,true);
   return true;
 }
 
@@ -918,12 +922,14 @@ async function recheckOne(db,roots,who,id,read,now,detail){
   return db.transaction(()=>{
     const at=now(),row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
     if(row?.body!==saved.body)throw Error('The original request changed or expired during review.');
-    const owners=renewedOwners(db,item,at,approval.contacts);
+    const owners=renewedOwners(db,item,at,approval.contacts,true);
+    const retagged=owners.some((c,i)=>c.tag!==item.owners[i].tag);
     const previous=item.selection;
     Object.assign(item,current,{owners});
     db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
     db.sql('DELETE FROM section_rechecks WHERE section=?').run(id);
     return {id,side,path:file,previous,selection:item.selection,expected:item.expected,expires:item.expires,
+      ...(retagged?{retagged:true}:{}),
       ...(owner?{next:'files separate '+id}:{})};
   });
 }

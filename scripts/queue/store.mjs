@@ -93,18 +93,21 @@ export function createStore(directory,allMask,roots={},presentJobs){
       const {DatabaseSync}=process.getBuiltinModule('node:sqlite');
       this.db=new DatabaseSync(file,{timeout:5000,readOnly});
       this.queries=new Map();
-      this.hasTestRunners=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='test_runners'").get();
-      this.hasSectionPatches=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='section_patches'").get();
-      this.hasPatchLinks=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='patch_dependencies'").get();
-      this.hasReloadPasses=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_reload_passes'").get();
-      this.hasListenerTimes=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_times'").get();
-      this.hasListenerChoices=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='listener_choices'").get();
-      this.hasListenerRequests=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_listener_requests'").get();
-      this.hasNativeOperations=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_operations'").get();
-      this.hasEntryGuards=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entry_guards'").get();
-      this.hasPreparationPlans=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation_plans'").get();
-      this.hasPreparationBudgets=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation_budgets'").get();
-      this.hasTurns=!readOnly||!!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparation_turns'").get();
+      const tables=readOnly&&new Set(this.sql("SELECT name FROM sqlite_schema WHERE type='table'").all().map(t=>t.name));
+      const exists=name=>!readOnly||tables.has(name);
+      this.hasChecks=exists('admission_checks');
+      this.hasTestRunners=exists('test_runners');
+      this.hasSectionPatches=exists('section_patches');
+      this.hasPatchLinks=exists('patch_dependencies');
+      this.hasReloadPasses=exists('worker_reload_passes');
+      this.hasListenerTimes=exists('listener_times');
+      this.hasListenerChoices=exists('listener_choices');
+      this.hasListenerRequests=exists('verification_listener_requests');
+      this.hasNativeOperations=exists('native_operations');
+      this.hasEntryGuards=exists('entry_guards');
+      this.hasPreparationPlans=exists('preparation_plans');
+      this.hasPreparationBudgets=exists('preparation_budgets');
+      this.hasTurns=exists('preparation_turns');
       if(readOnly)return;
       this.db.exec(`
         PRAGMA busy_timeout=5000;
@@ -117,6 +120,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
           requested TEXT,version TEXT,output TEXT,errors TEXT
         );
         CREATE INDEX IF NOT EXISTS active_jobs ON jobs(seq) WHERE finished IS NULL;
+        CREATE TABLE IF NOT EXISTS admission_checks(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          mask INTEGER NOT NULL,retryAt INTEGER NOT NULL,history TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS native_operations(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,operation TEXT NOT NULL,side TEXT NOT NULL,
           started INTEGER NOT NULL,observed INTEGER,progressed INTEGER NOT NULL,deadline INTEGER,
@@ -1254,25 +1261,42 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(this.hasEntryGuards)return this.sql(`SELECT g.expires FROM job_tools t JOIN entry_guards g USING(tool)
         WHERE t.id=? AND g.expires>unixepoch('subsec')*1000`).get(id);
     }
-    blocker(row){
+    // A public projection can reuse the bounded active set. Never pass a
+    // snapshot to the worker's ownership, scheduling or seal checks.
+    admissionView(activeOnly=true){
+      let active;
+      const latest=new Map();
+      if(this.hasChecks){
+        const rows=this.sql(`SELECT c.id,json_extract(c.history,'$[#-1]') AS detail
+          FROM admission_checks c JOIN jobs j USING(id) ${activeOnly?'WHERE j.finished IS NULL':''}`).all();
+        for(const row of rows)latest.set(row.id,JSON.parse(row.detail));
+      }
+      return {latest,blocker:row=>this.blocker(row,()=>active??=this.#activeBlockers())};
+    }
+    blocker(row,snapshot){
       if(row.kind==='write'||['section','preparing','entry-review','input-review'].includes(row.requested))return null;
       if((row.state==='checking'&&this.window(row.id))||(row.kind==='migration'&&row.state==='finishing'))return this.writer(row.mask);
       if(!['queued','waiting'].includes(row.state))return null;
-      return this.#pendingBlocker(row);
+      return this.#pendingBlocker(row,snapshot?.());
     }
-    #pendingBlocker(row){
+    #activeBlockers(){
       // A blocked multi-Editor request must not reserve the unused side.
       // Inspect at most the active set, never history or result payloads.
       const active=this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.owner,j.reason,j.pid,j.child,w.id AS sealed
         ${this.hasEntryGuards?`,EXISTS(SELECT 1 FROM job_tools jt JOIN entry_guards g USING(tool)
           WHERE jt.id=j.id AND g.expires>unixepoch('subsec')*1000) AS saving`:''}
         ${this.hasTurns?',origin.seq AS inheritedSeq':''}
+        ${this.hasChecks?',a.mask AS blockedMask,a.retryAt':''}
         ${this.hasPatchLinks?',d.parent AS required':''}${this.hasListenerChoices?',l.migration AS selected':''}
         FROM jobs j LEFT JOIN refresh_windows w ON w.id=j.id
         ${this.hasTurns?turnJoin:''}
+        ${this.hasChecks?'LEFT JOIN admission_checks a ON a.id=j.id AND j.requested IS NULL AND j.started IS NULL':''}
         ${this.hasPatchLinks?'LEFT JOIN patch_dependencies d ON d.id=j.id':''}
         ${this.hasListenerChoices?'LEFT JOIN listener_choices l ON l.id=j.id':''}
         WHERE j.finished IS NULL AND j.requested IS NOT 'entry-review' AND j.requested IS NOT 'input-review' ORDER BY j.seq`).all();
+      return active;
+    }
+    #pendingBlocker(row,active=this.#activeBlockers()){
       const occupied=active.filter(p=>p.id!==row.id&&p.kind!=='write'&&!['queued','waiting'].includes(p.state));
       const busy=mask=>occupied.find(p=>p.mask&mask);
       const writing=mask=>active.find(p=>p.kind==='write'&&(p.mask&mask));
@@ -1290,10 +1314,21 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // Preserve ordinary FIFO barriers. Only a dispatchable single-role
       // preparation child can free the peer of a later paired waiter.
       const rank=p=>p.inheritedSeq??p.seq,position=rank(current??row);
+      const now=Date.now();
       let earlier=0,preparing=0;
-      for(const p of active.sort((a,b)=>rank(a)-rank(b))){
+      for(const p of active.slice().sort((a,b)=>rank(a)-rank(b))){
         if(rank(p)>=position)break;
         if(p.saving||p.kind==='write'||(p.mask&preparing)||busy(p.mask)||required(p))continue;
+        // A cohort wakes at the same deadline. Give an eligible older
+        // worker one poll on the *blocked role only*, never the free peer.
+        if(p.state==='waiting'&&!p.sealed&&p.pid&&(p.blockedMask&row.mask)&&
+           row.kind!=='probe'&&row.kind!=='open'&&now>=p.retryAt&&now-p.retryAt<500)return p;
+        // Once awake the worker can queue behind an actual owner for
+        // longer than a poll. Keep its rank only on the affected side.
+        if(p.state==='queued'&&p.blockedMask&&!(p.blockedMask&row.mask)){
+          preparing|=p.blockedMask; // Later pairs waiting for it cannot reserve the peer either.
+          continue;
+        }
         if(p.state!=='queued'&&!(p.state==='waiting'&&p.sealed&&!writing(p.mask)))continue;
         if(p.mask&row.mask)return p;
         if(p.inheritedSeq&&!(earlier&p.mask))preparing|=p.mask;
@@ -1401,11 +1436,54 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(!this.complete(id,'cancelled',{reason:'Verified interrupted writer before acquisition at '+interruptedAt+'s. Reacquire before editing.',code:130},['held']))
         throw Error('Source batch already changed.');
     }
-    park(id,token,reason){
+    admissionCheck(id,details=false){
+      if(!this.hasChecks)return;
+      const row=this.sql('SELECT history FROM admission_checks WHERE id=?').get(id);
+      if(!row)return;
+      const recent=JSON.parse(row.history);
+      return details?{...recent.at(-1),recent}:recent.at(-1);
+    }
+    #recordCheck(id,mask,check){
+      const history=this.admissionCheck(id,true)?.recent.slice(-5)??[];
+      history.push(check);
+      this.sql('INSERT OR REPLACE INTO admission_checks(id,mask,retryAt,history) VALUES(?,?,?,?)')
+        .run(id,mask,check.retryAt,JSON.stringify(history));
+    }
+    park(id,token,reason,check){
       // No Editor command has been dispatched. Release both roles while one
       // is externally busy. A later owner must finish before this can resume.
-      return this.sql(`UPDATE jobs SET state='waiting',reason=? WHERE id=? AND proof=? AND pid=?
+      const park=()=>this.sql(`UPDATE jobs SET state='waiting',reason=? WHERE id=? AND proof=? AND pid=?
         AND state='checking'`).run(reason,id,digest(token),process.pid).changes===1;
+      if(!check)return park();
+      return this.transaction(()=>{
+        if(!park())return false;
+        const {mask,...timing}=check;
+        this.#recordCheck(id,mask,{...timing,sourceSeq:this.read(id).seq,reason:reason.slice(0,256)});
+        return true;
+      });
+    }
+    // Only a live, directly observed refusal can defer a second probe.
+    // Never extend the observation by passing it along a chain of waiters.
+    #deferProbe(row,token,probe){
+      if(!probe?.mask||row.requested!==null||row.started!==null||row.child!==null||this.window(row.id))return false;
+      const now=Date.now();
+      const recent=this.sql(`SELECT a.mask,a.history,j.seq FROM admission_checks a JOIN jobs j ON j.id=a.id
+        WHERE j.state='waiting' AND j.started IS NULL AND j.requested IS NULL AND j.finished IS NULL
+        AND j.id<>? AND j.pid IS NOT NULL AND (a.mask&?)<>0 AND a.retryAt>? AND a.retryAt<=?
+        AND NOT EXISTS(SELECT 1 FROM refresh_windows w WHERE w.id=j.id)
+        ORDER BY a.retryAt DESC`).all(row.id,probe.mask&row.mask,now,now+probe.interval);
+      for(const r of recent){
+        const check=JSON.parse(r.history).at(-1);
+        if(check.shared||check.sourceSeq!==r.seq||check.at>now)continue;
+        if(!this.ownsWorker(row.id,token))return false;
+        probe.until=check.retryAt;
+        const last=this.admissionCheck(row.id);
+        if(row.state==='waiting'&&last?.shared&&last.sourceSeq===r.seq&&last.at===check.at)return true;
+        this.sql("UPDATE jobs SET state='waiting',reason=? WHERE id=?").run(check.reason,row.id);
+        this.#recordCheck(row.id,r.mask,{...check,shared:true});
+        return true;
+      }
+      return false;
     }
     retryAdmission(id,token){
       // Only the worker returning from a transient check may recover its
@@ -1415,7 +1493,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         AND NOT EXISTS(SELECT 1 FROM refresh_windows WHERE id=jobs.id)`)
         .run(id,owner,digest(token),process.pid).changes===1;
     }
-    claim(id,token,offer=false){
+    claim(id,token,offer=false,probe){
       // Use the same first occupied role as blocker(). An offer needs a
       // write only on a review transition, not every half second while a
       // script runs. This snapshot can only decline, never grant or credit.
@@ -1434,13 +1512,14 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const blocking=this.blocker(row);
         if(offer&&['edit','migration'].includes(row.kind)&&this.ownsWorker(id,token))
           trackReviewWait(this,row,blocking);
-        if(blocking)return false;
+        if(blocking||this.#deferProbe(row,token,probe))return false;
         const acquired=this.sql(`UPDATE jobs SET state='checking',reason='' WHERE id=? AND proof=? AND pid=?
           AND state IN ('queued','waiting')`).run(id,digest(token),process.pid).changes===1;
         // Count churn within one admission, not across the whole queue
         // lifetime. Only winning a fresh turn after yielding both the
         // reservation and seal rotates the budget. No timer, poll, take,
         // preparation heartbeat or worker replacement can do this.
+        if(acquired)this.sql('UPDATE admission_checks SET mask=0 WHERE id=? AND mask<>0').run(id);
         if(acquired)this.sql(`INSERT OR REPLACE INTO worker_reload_passes(id,baseline)
           SELECT r.id,r.generation FROM worker_reloads r WHERE r.id=? AND r.nonce IS NULL
           AND NOT EXISTS(SELECT 1 FROM refresh_windows w WHERE w.id=r.id)`).run(id);

@@ -80,6 +80,20 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const memory=idleMemory({roots,masks,entry,entryArgs,inspectEditors});
   const waitSeconds=3600;
   const checkInterval=5000;
+  // Share a refusal for one normal poll only. Commands that inspect or
+  // manage Play, or can use this side as an idle host, still check it.
+  function externalProbeMask(spec,interactive,confirmation){
+    if(interactive||confirmation||spec.listener||spec.guardPeer||spec.releaseHost||
+       spec.recovery||['probe','open'].includes(spec.kind))return 0;
+    return spec.allowHost?spec.mask&(spec.build|spec.playMask):spec.mask;
+  }
+  function rejectedCheck(states,reason,since,eligible){
+    const at=Date.now();
+    const external=states.find(s=>reason===s.side+' '+outsidePlay&&s.stable===true&&s.paused===false&&
+      s.playing===true&&!s.idleHost&&!s.hostActivity&&!s.pending&&Number.isSafeInteger(s.pid)&&s.pid>0);
+    return {at,elapsedMs:Math.max(0,at-since),retryAt:at+checkInterval,
+      mask:external?masks[external.side]&eligible:0};
+  }
   function sampleEntry(file){
     try{
       if(file.startsWith(path.join(primary,'Tools')+path.sep)&&fs.realpathSync(file)===file&&
@@ -557,12 +571,22 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   function ownRun(row){
     return row.owner===owner&&row.finished==null&&(row.state==='running'||row.state==='finishing');
   }
+  function pendingSummary(requests){
+    if(!requests?.length)return;
+    const ages=requests.map(r=>r.pendingMs).filter(Number.isFinite);
+    return {count:requests.length,oldestMs:ages.length?Math.max(...ages):null,inspect:['files','pending']};
+  }
   function presentJobs(db,rows){
     const mine=rows.filter(row=>row.owner===owner&&row.finished==null);
     if(!mine.length)return;
     const active=mine.filter(ownRun);
-    const requests=active.length&&requestsForMe(db),overlaps=overlapsForMe(db);
-    if(requests)for(const row of active)row.sectionRequests=requests;
+    const waiting=mine.filter(row=>['queued','waiting','checking'].includes(row.state));
+    const requests=(active.length||waiting.length)&&requestsForMe(db),overlaps=overlapsForMe(db);
+    if(requests){
+      const pending=pendingSummary(requests);
+      for(const row of waiting)row.pendingSections=pending;
+      for(const row of active.length?active:waiting.slice(0,1))row.sectionRequests=requests;
+    }
     if(overlaps)for(const row of active.length?active:mine.slice(0,1))row.fileOverlaps=overlaps;
   }
   // Re-read the caller's entire inbox after any slow Git work. A request
@@ -693,8 +717,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(failures.length)return {id:row.id,seq:row.seq,stage:row.requested,readOnly:true,failures,
       resume:['wait',row.id,...(canRepair?['--until-repair']:[])]};
   }
-  function info(db,row,details=true,includeNotices=details,present=alive,progress,inbox=requestsForMe,overlaps=overlapsForMe){
-    const blocking=terminal(row.state)?null:db.blocker(row);
+  function info(db,row,details=true,includeNotices=details,present=alive,progress,inbox=requestsForMe,overlaps=overlapsForMe,projection){
+    const blocking=terminal(row.state)?null:projection?projection.blocker(row):db.blocker(row);
+    const admissionCheck=projection?projection.latest.get(row.id):db.admissionCheck(row.id,details);
+    const requests=row.owner===owner&&(details||row.finished==null)?inbox(db):undefined;
     if(row.state==='running'||blocking?.state==='running')progress??=testProgressSnapshot(db);
     const window=db.window(row.id),link=db.verification(row.id),report=db.testReport(row.id);
     const ownTest=details&&row.owner===owner&&(row.kind==='script'||actions[row.kind]?.test);
@@ -723,6 +749,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(blocking&&(row.state==='waiting'&&!window||row.state==='queued'&&!row.reason)){
       if(row.reason)diagnostic.lastCheckReason=row.reason;
       diagnostic.reason='Waiting for #'+blocking.seq+' ('+blocking.kind+', '+blocking.state+').';
+    }else if(admissionCheck&&row.state==='waiting'&&!row.requested&&row.reason===admissionCheck.reason&&
+             Date.now()>=admissionCheck.retryAt){
+      diagnostic.lastCheckReason=row.reason;
+      diagnostic.reason='Waiting to recheck Editor availability.';
     }
     // Render only on the read side. Older workers may still have a one-off
     // memory figure in their reason. Do not present it as a live reading.
@@ -782,7 +812,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       editors:scopeName(row.mask),state:row.state,code:row.code,followLatest,
       // A filtered poll must see requests from both checkouts even when
       // another of our jobs appears earlier in the list.
-      sectionRequests:row.owner===owner&&(details||ownRun(row))?inbox(db):undefined,
+      sectionRequests:details||ownRun(row)?requests:undefined,
+      pendingSections:pendingSummary(requests),admissionCheck,
       fileOverlaps:row.owner===owner&&(details||ownRun(row))?overlaps(db):undefined,
       ...diagnostic,
       queuedAt:row.created,startedAt:row.started,finishedAt:row.finished,version:row.version,
@@ -834,7 +865,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       listener:db.listener(row.id),listenerTiming:db.listenerTiming(row),nativePending:row.requested==='native',
       nativeOperation:details&&row.owner===owner&&row.state==='running'&&row.requested==='native'?
         nativeView(db,row.id,true):undefined,
-      blockingSource:blocking?'ticket':playSource(row.reason),
+      blockingSource:blocking?'ticket':playSource(diagnostic.reason),
       blockedBy:blocking?.id,blockedBySeq:blocking?.seq,blockedByKind:blocking?.kind,blockingState:blocking?.state,
       blockingPreparationForSeq:blocking?.inheritedSeq??undefined,
       blockingReview:reviewBlocker(db,blocking)};
@@ -1052,21 +1083,26 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               return false;
             }
           }
-          if(!pending&&!waitingPatch&&!parked&&db.claim(id,token,spec.offer)){
+          const probe={mask:externalProbeMask(spec,interactive,confirmedOffer),interval:checkInterval};
+          if(!pending&&!waitingPatch&&!parked&&db.claim(id,token,spec.offer,probe)){
             if(!watchEntry||!waited||entryReady(db.read(id)))break;
           }
           const row=db.read(id);
           if(!['queued','waiting'].includes(row.state))return false;
           if(watchEntry){
             waited=true;
-            if(Date.now()>=nextEntryCheck)entryReady(row);
+            // Entry review has its own wake condition. Never retire its
+            // worker or clear its approval requirement on a Play timer.
+            if(Date.now()>=nextEntryCheck&&!entryReady(row))probe.until=undefined;
           }
           if(interactive)throw Error('Editor reserved. Use holds to inspect writers or --wait for an offer. No edit was granted.');
           if(Date.now()>=limit)updateLimit();
           if(Date.now()>=limit)throw Error('Queue wait expired before dispatch.');
           if(spec.kind==='patch'&&!deferred&&await tryInvitation())return false;
           db.reap();
-          await runtime.pause(500);
+          const delay=probe.until-Date.now();
+          await runtime.pause(delay>0?Math.min(delay,checkInterval):500);
+          if(probe.until&&Date.now()>=probe.until&&!db.retryAdmission(id,token))return false;
         }
         updateLimit();
         return true;
@@ -1143,6 +1179,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             }
             spec={...spec,build:host.build};
           }
+          const probeStart=Date.now();
           before=(await runtime.inspectEditors(job.mask,undefined,confirmedOffer?{before:confirmedOffer}:undefined)).map(s=>{
             const listenerOrigin=db.listenerOrigin(s);
             return listenerOrigin?{...s,listenerOrigin}:s;
@@ -1216,14 +1253,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(interactive)throw Error(reason+'. Retry begin when ready. No edit was granted.');
           if(Date.now()>=limit)throw Error('Editor remained unavailable: '+reason);
           db.unseal(id);
-          if(!db.park(id,token,reason))return;
+          const check=rejectedCheck(before,reason,probeStart,externalProbeMask(spec,interactive,confirmedOffer));
+          if(!db.park(id,token,reason,check))return;
           waited=true;
           await runtime.pause(checkInterval);
-          // Restore eligibility before polling a busy Editor. Otherwise a
-          // later waiter can win every race after a transient CLI failure.
-          // A listener check can report external Play on one side even
-          // when a different side happens to be reloading.
-          if(before.some(s=>s.pending)&&!playSource(reason)&&!db.retryAdmission(id,token))return;
+          // A sleeping worker holds neither side. An awake one can still
+          // find a long script running. Restore its rank at the next handoff.
+          // A pending peer alone cannot turn a listener into a normal retry.
+          const transient=before.some(s=>s.pending)&&!playSource(reason);
+          if((transient||check.mask)&&!db.retryAdmission(id,token))return;
         }
         const beforeChecks=outdated();
         if(beforeChecks)return await reload(beforeChecks);
@@ -2493,7 +2531,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       // A read-only poll can outlast any worker. No reap, creation of an
       // absent database, compiler payloads or reminder on a second stream.
       const read=db=>{
-        const rows=db.list(true);
+        const rows=db.list(true),projection=db.admissionView();
         const progress=rows.some(row=>row.state==='running')?testProgressSnapshot(db):new Map();
         const physical=progress.size?testPhysicalReading():undefined;
         return rows.map(row=>{
@@ -2502,10 +2540,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const steps=!test&&['running','finishing'].includes(state)?db.compilerSteps(id):[];
           const compilation=compilerActivity(seq,steps);
           const preparation=row.requested==='preparing'?preparationView(db,row):undefined;
+          const admissionCheck=projection.latest.get(id);
+          const retrying=admissionCheck||playSource(row.reason);
+          const blocking=retrying&&['waiting','queued'].includes(state)&&!row.requested?projection.blocker(row):undefined;
           return {id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,
+            pendingSections:row.pendingSections,admissionCheck,blockedBySeq:blocking?.seq,
+            lastCheckReason:!admissionCheck&&playSource(row.reason)?row.reason:undefined,
             preparation:preparationMilestone(preparation)??undefined,withdrawTest:db.withdrawCommand(row),
             testProgress:progress.get(id),testPhysicalMemory:test?physical:undefined,compilation,
-            reason:compilerWait(compilation)||preparationLabel(preparation)||undefined,
+            reason:compilerWait(compilation)||preparationLabel(preparation)||
+              (blocking?'Waiting for #'+blocking.seq+' ('+blocking.kind+', '+blocking.state+').':undefined),
             workerObservation:test||compilation?workerObservation(row,steps,test?physical?.freeMiB:compilation.freePhysicalMiB,alive):undefined,
             entryGuard:['queued','waiting'].includes(state)?db.entryGuard(id):undefined};
         });
@@ -3198,10 +3242,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const progress=testProgressSnapshot(db);
           const shared=overlapsForMe(db);
           warnOverlaps(shared);
+          const projection=db.admissionView(id!=='--recent');
           const rows=db.jobRows(id!=='--recent').filter(row=>id!=='--recent'||row.owner===owner)
-            .map(row=>info(db,row,false,false,alive,progress,()=>requests,()=>shared));
-          // A single fallback covers waiting, held and historical lists
-          // without copying the private inbox onto every queued job.
+            .map(row=>info(db,row,false,false,alive,progress,()=>requests,()=>shared,projection));
+          // Keep one complete inbox on inactive lists. Every live ticket
+          // also carries the count and oldest age for filtered pollers.
           const target=rows.find(r=>r.mine&&!terminal(r.state))??rows.findLast(r=>r.mine);
           if(requests&&target&&!rows.some(r=>r.sectionRequests))target.sectionRequests=requests;
           if(shared&&target&&!rows.some(r=>r.fileOverlaps))target.fileOverlaps=shared;

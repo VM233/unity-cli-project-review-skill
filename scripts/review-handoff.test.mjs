@@ -840,6 +840,31 @@ test('group watch surfaces the current inbox across a run of tickets: '+mode,asy
   assert.equal(db.read(next).state,'queued');
 });
 
+test('waiting owners see pending file requests from any filtered poll without another Editor operation',async t=>{
+  const {db,api,id,next,advance}=fixture(t);
+  const {ask,output}=sectionInbox(t,db);
+  db.sql("UPDATE jobs SET state='waiting',kind='patch',requested=NULL WHERE id=?").run(id);
+  const other=db.create({kind:'script',mask:3,token,who:owner,test:true,version:null});
+  assert.ok(db.register(other,token));
+  assert.ok(db.register(next,token));
+  ask();
+  advance(771000);
+  const changes=()=>db.sql('SELECT total_changes() AS n').get().n;
+  const before=changes(),calls=t.mock.method(db,'sql');
+  for(const action of ['list','status']){
+    calls.mock.resetCalls();
+    assert.equal(await api.main([action],db),0);
+    const rows=output.pop();
+    const ours=rows.filter(row=>row.mine);
+    assert.equal(ours.length,2);
+    assert.equal(ours.filter(row=>row.sectionRequests).length,1);
+    for(const row of ours)assert.deepEqual(row.pendingSections,{count:2,oldestMs:771000,inspect:['files','pending']});
+    assert.equal(rows.find(row=>row.id===next).pendingSections,undefined);
+    assert.equal(calls.mock.calls.filter(c=>c.arguments[0].includes('JOIN file_claims c USING(side,name)')).length,1);
+  }
+  assert.equal(changes(),before);
+});
+
 test('each active owner sees pending sections while polling a single run or a filtered list',async t=>{
   const {db,api,id,next,advance}=fixture(t);
   const {ask,output,errors}=sectionInbox(t,db);

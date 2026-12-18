@@ -2257,6 +2257,26 @@ async function reviewed(t){
   return {...f,id,expires,renew:async()=>{f.now+=1000;await f.files(existing,'claim');}};
 }
 
+for(const actor of [existing,mover])test('reviewed split survives a task label change by the same continuous registrant: '+actor,async t=>{
+  const f=await sharedReview(t),{db,id,ask,list}=f;
+  const before=f.readSection();
+  f.tick();
+  f.combined.unshift('outside the approved selection');
+  f.source.bytes=encode(f.combined);
+  await fileCommand(db,roots,existing,['claim',side,'--tag','authority-120',file],{now:()=>f.now+1000});
+  assert.equal(list(mover)[0].state,'recheck-owners');
+  const {checked,conflicts}=await ask(actor,'recheck',id);
+  assert.deepEqual(conflicts,[]);
+  assert.equal(checked[0].retagged,true);
+  assert.equal(checked[0].selection,'10,after:10+1');
+  assert.equal(checked[0].expected,before.expected);
+  assert.equal(checked[0].expires,before.expires);
+  assert.deepEqual(f.readSection().approval,before.approval);
+  assert.equal(list(mover)[0].state,'reviewed');
+  db.sql("UPDATE file_claims SET seq=77,tag='authority-121' WHERE owner=?").run(existing);
+  assert.match((await ask(mover,'recheck',id)).conflicts[0].reason,/registration/);
+});
+
 test('batch recheck tolerates renewal and maps identical replacements to the original HEAD lines',async t=>{
   const {id,expires,renew,ask,list,db,stage,publish}=await reviewed(t);
   await renew();

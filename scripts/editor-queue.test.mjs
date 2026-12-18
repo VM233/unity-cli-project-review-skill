@@ -1880,6 +1880,165 @@ test('registered test plans and idle listener advice keep the explicit build mas
   await assert.rejects(api.main(['plan','compile','both']),/registered test/);
 });
 
+test('one external Play observation defers same-side probes, then the oldest eligible worker checks again first',async t=>{
+  const {db,api,runtime,create}=fixture(t,true);
+  let now=Date.now(),probes=0,executed=0;
+  t.mock.method(Date,'now',()=>now);
+  const id=create('script'),second=create('script');
+  const peer=db.create({kind:'compile',mask:2,token,version:null,who:'peer'});
+  const last=db.create({kind:'patch',mask:1,token,version:null,who:'patch'});
+  for(const job of [peer,last])assert.ok(db.register(job,token));
+  const inspect=runtime.inspectEditors;
+  runtime.inspectEditors=async mask=>{
+    assert.equal(db.db.isTransaction,false);
+    const states=await inspect(mask);
+    if(++probes===1){now+=40;states[0].playing=true;}
+    return states;
+  };
+  runtime.execute=async()=>{assert.ok(probes>=2);executed++;return {code:0};};
+  runtime.pause=async ms=>{
+    assert.equal(ms,5000);
+    const first=api.info(db,db.read(id)).admissionCheck;
+    assert.equal(first.elapsedMs,40);
+    assert.equal(first.sourceSeq,db.read(id).seq);
+    assert.equal(first.retryAt,now+5000);
+    const output=[],wake=Promise.withResolvers(),sleeping=Promise.withResolvers();
+    now+=2100;
+    const follower=api.work(db,second,token,{kind:'script',mask:3,test:true},{...runtime,
+      pause:async delay=>{sleeping.resolve(delay);await wake.promise;}});
+    assert.equal(await Promise.race([sleeping.promise,follower.then(()=>db.read(second).reason)]),2900);
+    assert.equal(probes,1);
+    const probe={mask:1,interval:5000};
+    assert.equal(db.claim(last,'wrong',false,probe),false);
+    assert.equal(db.admissionCheck(last),undefined);
+    assert.equal(db.claim(last,token,false,probe),false);
+    assert.equal(probe.until,first.retryAt);
+    assert.equal(db.window(last),undefined);
+    assert.equal(db.admissionCheck(last).shared,true);
+    assert.equal(db.admissionCheck(second).at,first.at);
+    assert.ok(db.claim(peer,token,false,{mask:2,interval:5000}));
+    db.start(peer,token,null);
+    t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+    assert.equal(await api.main(['list'],db),0);
+    const current=output[0].find(row=>row.id===second);
+    assert.equal(current.blockedBySeq,db.read(peer).seq);
+    assert.match(current.admissionCheck.reason,/outside this queue/);
+    assert.doesNotMatch(current.reason,/outside this queue/);
+    db.complete(peer,'succeeded',{code:0});
+    now=first.retryAt;
+    assert.equal(db.claim(last,token,false,probe),false);
+    assert.equal(db.blocker(db.read(last)).id,id);
+    assert.equal(db.claim(second,token),false);
+    assert.equal(executed,0);
+    db.cancel(second);
+    wake.resolve();
+    await follower;
+  };
+  await api.work(db,id,token,{kind:'script',mask:3,test:true},runtime);
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.equal(executed,1);
+  assert.ok(db.claim(last,token));
+  assert.equal(db.admissionCheck(last,true).recent.length,1);
+});
+
+test('external Play never reserves the free peer or keeps a paused poller ahead indefinitely',t=>{
+  const {db,api,create}=fixture(t,true);
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const old=create('script'),kind='compile';
+  const peer=db.create({kind,token,mask:2,version:null,who:'right'});
+  const next=db.create({kind,token,mask:1,version:null,who:'left'});
+  for(const id of [old,peer,next])assert.ok(db.register(id,token));
+  for(let i=0;i<9;i++){
+    assert.ok(db.claim(old,token));
+    assert.ok(db.park(old,token,'left busy '+i,{mask:1,at:now,elapsedMs:i,retryAt:now+5000}));
+    now+=5000;
+  }
+  const view=api.info(db,db.read(old));
+  assert.deepEqual(view.admissionCheck.recent.map(v=>v.elapsedMs),[3,4,5,6,7,8]);
+  assert.equal(view.lastCheckReason,'left busy 8');
+  assert.match(view.reason,/recheck Editor/);
+  assert.ok(db.claim(peer,token));
+  db.complete(peer,'succeeded',{code:0},['checking']);
+  assert.equal(db.claim(next,token),false);
+  now+=500;
+  assert.ok(db.claim(next,token,false,{mask:1,interval:5000}));
+  assert.equal(db.claim(old,token),false);
+  assert.equal(db.read(old).state,'waiting');
+});
+
+test('a retry waking behind a long test keeps priority on the affected side at handoff but never holds the peer',async t=>{
+  const {db,api,runtime,create}=fixture(t,true);
+  let now=Date.now(),checks=0,polls=0;
+  t.mock.method(Date,'now',()=>now);
+  const first=create('script'),running=create('script','active'),later=create('script','next');
+  const peer=db.create({kind:'compile',mask:2,who:'other',version:null,token});
+  for(const id of [running,peer,later])db.register(id,token);
+  const inspect=runtime.inspectEditors;
+  runtime.inspectEditors=async mask=>{
+    const states=await inspect(mask);
+    if(!checks++)states[0].playing=true;
+    return states;
+  };
+  runtime.pause=async ms=>{
+    now+=ms;
+    if(!polls++){
+      const saved=db.admissionCheck(first);
+      // During a staggered upgrade an old worker parked before the
+      // diagnostic table existed. A fresh list must still show the owner.
+      db.sql('DELETE FROM admission_checks WHERE id=?').run(first);
+      assert.ok(db.claim(running,token));
+      db.start(running,token,null);
+      const output=[];
+      t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+      await api.main(['list'],db);
+      const row=output[0].find(r=>r.id===first);
+      assert.equal(row.blockedBySeq,db.read(running).seq);
+      assert.match(row.lastCheckReason,/outside this queue/);
+      db.sql('INSERT INTO admission_checks VALUES(?,?,?,?)').run(first,1,saved.retryAt,JSON.stringify([saved]));
+      return;
+    }
+    assert.equal(polls,2);
+    assert.equal(db.read(first).state,'queued');
+    now+=180000;
+    db.complete(running,'succeeded',{code:0});
+    assert.equal(db.claim(later,token),false);
+    assert.equal(db.blocker(db.read(later)).id,first);
+    assert.ok(db.claim(peer,token));
+    db.complete(peer,'succeeded',{code:0},['checking']);
+  };
+  await api.work(db,first,token,{kind:'script',mask:3,test:true},runtime);
+  assert.equal(db.read(first).state,'succeeded',db.read(first).reason);
+  assert.equal(polls,2);
+  assert.ok(checks>=2);
+  assert.ok(db.claim(later,token));
+});
+
+test('a changed test entry keeps its original worker and private review even across a shared Play deadline',async t=>{
+  const {db,api,runtime,root}=fixture(t);
+  let now=Date.now(),polls=0;
+  t.mock.method(Date,'now',()=>now);
+  const kind='script',mask=1;
+  const first=db.create({kind,mask,token,version:null,who:'prior'});
+  const id=db.create({kind,mask,token,version:'a'.repeat(64),test:true});
+  db.register(first,token);
+  assert.ok(db.claim(first,token));
+  assert.ok(db.park(first,token,'project busy',{mask,at:now,elapsedMs:1,retryAt:now+5000}));
+  runtime.inspectEditors=runtime.execute=assert.fail;
+  runtime.pause=async ms=>{
+    assert.equal(db.read(id).requested,'entry-review');
+    assert.equal(db.admissionCheck(id).shared,true);
+    assert.equal(ms,500);
+    now+=5000;
+    if(++polls===2)db.cancel(id);
+    assert.ok(polls<=2);
+  };
+  await api.work(db,id,token,{kind,mask,test:true,file:path.join(root,'Tools','Missing.mjs')},runtime);
+  assert.equal(polls,2);
+  assert.equal(db.read(id).state,'cancelled');
+  assert.equal(db.read(first).state,'waiting');
+});
+
 test('a transient admission retry regains FIFO behind a running test even if the next worker polls first',async t=>{
   const {db,api,runtime,create}=fixture(t,true);
   const id=create('script'),running=create('script','second'),next=create('script','third');
