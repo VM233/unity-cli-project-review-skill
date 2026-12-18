@@ -13044,6 +13044,166 @@ test('an unstarted preparation source conflict reacquires the original ticket be
   if(mode==='conflict'||mode==='meta')assert.ok(info.protectedChanges.length);
 });
 
+function preparingProduct(db,options={}){
+  const id=db.create({kind:'script',mask:1,token,test:true,trackPreparation:true,version:null,...options});
+  if(options.who)return id;
+  db.register(id,token);assert.ok(db.claim(id,token));db.seal(id,token);
+  assert.ok(db.beginPreparation(id,token,options.mask??1,[{side:options.mask===2?'right':'left',product:'Renderer',reason:'inputs-changed'}]));
+  return id;
+}
+
+test('offline expansion refuses repeated requests without a writer and rechecks positive headroom under lock',async t=>{
+  const {db,api}=fixture(t,true);
+  const id=preparingProduct(db);
+  preparationProgress(db,id,'building','Renderer','5','242');
+  const snapshot=db.preparation(id);
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const start=Date.now();
+  let free=1392;
+  t.mock.method(process.getBuiltinModule('node:os'),'freemem',()=>free*MiB);
+  t.mock.method(process,'availableMemory',()=>16*1024*MiB);
+  const out=[];
+  t.mock.method(console,'log',s=>out.push(JSON.parse(s)));
+  const prior=process.env;
+  t.mock.property(process,'env',{...prior,UNITY_QUEUE_PREPARING_TEST:'1',UNITY_QUEUE_PREPARATION_ID:id,UNITY_QUEUE_TICKET:''});
+  const request=async()=>{
+    assert.equal(await api.main(['admit-offline','1','3','795'],db),0);
+    return out.pop();
+  };
+  const sample=()=>api.info(db,db.read(id)).preparation.lastOffline;
+  assert.equal((await request()).shortfallMiB,4523);
+  db.db.exec('PRAGMA query_only=ON');
+  for(let n=1;n<=4;n++){
+    free-=50;
+    t.mock.timers.tick(2000);
+    assert.equal((await request()).freeMiB,free);
+    assert.equal(sample().at,start);
+    assert.equal(db.pendingBytes(),0);
+  }
+  db.db.exec('PRAGMA query_only=OFF');
+  t.mock.timers.tick(2000);
+  await request();
+  assert.equal(sample().window.memoryMs,10000);
+  // A competing launch takes the entire spare margin after preview.
+  free=5915;
+  const decline=db.offlineDecline.bind(db);
+  const race=t.mock.method(db,'offlineDecline',(...args)=>{
+    const result=decline(...args);
+    assert.equal(result,undefined);
+    assert.equal(db.admitOffline(0,1,795,free*MiB).grant,1);
+    return result;
+  });
+  assert.equal((await request()).grant,0);
+  assert.equal(db.pendingBytes(),795*MiB);
+  race.mock.restore();
+  t.mock.timers.tick(6000);
+  assert.equal((await request()).grant,1);
+  assert.equal(sample().window,undefined);
+  assert.equal(db.pendingBytes(),795*MiB);
+  assert.deepEqual(db.preparation(id),snapshot);
+});
+
+test('a passive product waiter sees both bottlenecks, stale samples, progress age and the real publication phase',async t=>{
+  const {db,api}=fixture(t,true),id=preparingProduct(db),other=preparingProduct(db);
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const report=(...args)=>preparationProgress(db,id,'building','Renderer',...args);
+  const view=()=>api.info(db,db.read(other)).preparation;
+  report();
+  preparationProgress(db,other,'waiting','Renderer');
+  assert.equal(view().relatedBuild.seq,db.read(id).seq);
+  assert.doesNotMatch(preparationLabel(view()),/null|undefined/);
+  const busy=db.create({kind:'compile',mask:1,token,version:null});
+  db.register(busy,token);db.claim(busy,token);assert.ok(db.start(busy,token,null));
+  db.child(busy,process.pid,{side:'left',phase:'compiling'});
+  const ask=free=>db.admitOffline(1,3,795,free*MiB,id);
+  report('5','242');
+  ask(990);
+  assert.match(preparationLabel(view()),/Editor compiling or reloading, 990 MiB available, 4925 MiB short/);
+  t.mock.timers.tick(10000);
+  ask(1320);
+  report('5','242');
+  assert.equal(view().countAgeMs,10000);
+  assert.equal(view().lastOffline.window.bothMs,10000);
+  ask(8000);
+  t.mock.timers.tick(10000);
+  ask(8000);
+  assert.equal(view().lastOffline.window.editorMs,10000);
+  assert.equal(view().lastOffline.window.bothMs,10000);
+  t.mock.timers.tick(16000);
+  assert.doesNotMatch(preparationLabel(view()),/Editor compiling/);
+  ask(980);
+  assert.equal(view().lastOffline.window.since,Date.now());
+  const second=preparingProduct(db,{mask:2});
+  preparationProgress(db,second,'building','Renderer','2','4');
+  assert.equal(view().relatedBuild.seq,db.read(id).seq);
+  report('24','242');
+  assert.equal(view().countAgeMs,0);
+  preparationProgress(db,id,'publishing','Renderer');
+  assert.equal(view().relatedBuild.phase,'publishing');
+  assert.equal(view().lastOffline,undefined);
+  db.cancel(id);
+  assert.equal(view().builder,'unreported');
+  assert.equal(view().relatedBuild,undefined);
+});
+
+test('wait --until-progress follows the one shared builder without waking on budget or duplicate reports',async t=>{
+  const {db,api}=fixture(t,true),id=preparingProduct(db),other=preparingProduct(db);
+  preparationProgress(db,id,'building','Renderer','5','242');
+  preparationProgress(db,other,'waiting','Renderer');
+  const out=[],lines=[];
+  t.mock.method(console,'log',s=>out.push(JSON.parse(s)));
+  t.mock.method(console,'error',(...args)=>{
+    if(!args.join(' ').includes('same product'))return;
+    lines.push(args.join(' '));
+    if(lines.length===1){
+      preparationProgress(db,id,'building','Renderer','5','242');
+      db.admitOffline(1,3,795,1392*MiB,id);
+    }else preparationProgress(db,id,'building','Renderer','13','242');
+  });
+  assert.equal(await api.main(['wait',other,'4','--until-progress'],db),3);
+  assert.equal(lines.length,2);
+  assert.match(lines[0],/last-count-change=/);
+  assert.equal(out[0].waitReason,'preparation-progress');
+  assert.equal(out[0].previousPreparation.observed,5);
+  assert.equal(out[0].preparation.relatedBuild.observed,13);
+  assert.equal(db.read(other).state,'waiting');
+  db.db.exec('PRAGMA query_only=ON');
+  await api.main(['list'],db);
+  assert.equal(out[1][1].preparation.builderSeq,1);
+  assert.equal(out[1][1].preparation.observed,13);
+  assert.equal(out[1][1].preparation.total,242);
+  assert.deepEqual(out[1][1].withdrawTest,['withdraw-test',other]);
+});
+
+test('withdraw-test cannot race into a builder, a child ticket, someone else\'s test or an Editor action',async t=>{
+  const {db,api,create}=fixture(t,true),active=preparingProduct(db),waiting=preparingProduct(db);
+  const out=[];
+  t.mock.method(console,'log',s=>out.push(JSON.parse(s)));
+  preparationProgress(db,active,'building','Renderer','14','242');
+  preparationProgress(db,waiting,'waiting','Renderer');
+  const owner=db.read(active);
+  assert.throws(()=>db.withdrawTest(active),/passive/);
+  const next=preparingProduct(db);
+  const foreign=preparingProduct(db,{who:'other'});
+  assert.throws(()=>db.withdrawTest(foreign),/another conversation/);
+  assert.throws(()=>db.withdrawTest(create('compile')),/passive/);
+  preparationProgress(db,next,'waiting','Renderer');
+  assert.deepEqual(db.withdrawCommand(db.read(next)),['withdraw-test',next]);
+  preparationProgress(db,next,'building','Renderer');
+  assert.throws(()=>db.withdrawTest(next),/passive/);
+  assert.equal(api.info(db,db.read(waiting)).preparation.builder,'ambiguous');
+  db.sql('UPDATE test_preparations SET ticket=? WHERE id=?').run(active,next);
+  preparationProgress(db,next,'waiting','Renderer');
+  assert.throws(()=>db.withdrawTest(next),/passive/);
+  assert.equal(await api.main(['withdraw-test',waiting],db),0);
+  assert.equal(out[0].state,'cancelled');
+  assert.equal(preparationProgress(db,waiting,'building','Renderer'),false);
+  assert.deepEqual(db.read(active),owner);
+  const queued=db.create({kind:'script',mask:1,token,test:true,trackPreparation:true,version:null});
+  assert.equal(await api.main(['withdraw-test',queued],db),0);
+  assert.equal(db.read(queued).state,'cancelled');
+});
+
 test('a shared build is observable from the waiting preparation and never admits a test by its counters',async t=>{
   const {db,api}=fixture(t,true);
   const begin=()=>{

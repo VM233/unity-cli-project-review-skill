@@ -38,7 +38,7 @@ import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStart
   testDiagnostics,warnStartups} from './test-context.mjs';
 import {compilerActivity,compilerActivityLabel,recentReloadPressure,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
-import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure} from './test-preparation.mjs';
+import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure,preparationMilestone,preparationTiming} from './test-preparation.mjs';
 import {nativeView,requestNativeCancel} from './native-operation.mjs';
 import {nativeFailure} from './native-review.mjs';
 import {readManifest,captureManifest,manifestIssue,inputProposal,publicationGuard} from './verification-inputs.mjs';
@@ -582,7 +582,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       testPhysicalMemory,workerObservation:observed,
       sourceWindow:details&&blocking?db.sourceWindow(row,blocking):undefined,
       after,afterPatch,afterSection:details&&row.kind==='patch'&&row.owner===owner?sectionPatchView(db,row.id):undefined,
-      preparation:preparationView(db,row),
+      preparation:preparationView(db,row),withdrawTest:db.withdrawCommand(row),
       preparationForSeq:['queued','waiting','checking'].includes(row.state)?db.preparationOrder(row.id):undefined,
       exclusiveListener,
       inputReview:row.owner===owner&&(row.requested==='input-review'||ownTest&&link?.allowed&&terminal(row.state))?
@@ -1971,7 +1971,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(!Number.isInteger(seconds)||seconds<0||seconds>86400)throw Error('Wait seconds must be in 0..86400.');
     const until=Date.now()+seconds*1000;
     const reported=new Set(),reminders=new Map();
-    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap,initialProgress,lastWorker;
+    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap,initialProgress,initialPrep,lastWorker;
     // Only the display can reuse a PID observation between regular checks.
     // Reaping, ownership and recovery always consult their own live evidence.
     const seen=new Map();
@@ -2074,6 +2074,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         console.error('Waiting through review. Do not preempt the holder.',JSON.stringify(review));
       reviewNotice=update;
       if(untilProgress&&(throughReview||summary.blockingState!=='review')){
+        const prep=preparationMilestone(summary.preparation);
+        if(initialPrep===undefined)initialPrep=prep;
+        else if(JSON.stringify(prep)!==JSON.stringify(initialPrep)){
+          printTicket(db,{...summary,waitReason:'preparation-progress',previousPreparation:initialPrep},options);
+          return 3;
+        }
         const current=testMilestone(summary);
         if(initialProgress===undefined)initialProgress=current;
         else if(current?.seq!==initialProgress?.seq||current?.stage!==initialProgress?.stage||
@@ -2120,11 +2126,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const now=clockMs();
       const activity=summary.compilation??summary.blockingCompilation;
       const worker=workerLabel(summary.workerObservation);
-      if(progress!==last||now>=nextTiming&&(activity||worker!==lastWorker)){
+      const preparing=preparationTiming(summary.preparation);
+      if(progress!==last||now>=nextTiming&&(activity||worker!==lastWorker||preparing)){
         const times=summary.compilers.filter(c=>c.timing).map(c=>c.side+' '+compilerDurations(c.timing));
         if(activity?.freePhysicalMiB!=null)times.push('physical-free='+activity.freePhysicalMiB+'MiB');
         else if(summary.testPhysicalMemory?.low)times.push('low physical memory '+summary.testPhysicalMemory.freeMiB+'MiB');
         if(worker)times.push(worker);
+        if(preparing)times.push(preparing);
         lastWorker=worker;
         const reminder=sectionReminder(summary.sectionRequests);
         if(reminder)times.push(reminder);
@@ -2184,7 +2192,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const test=progress.has(id);
           const steps=!test&&['running','finishing'].includes(state)?db.compilerSteps(id):[];
           const compilation=compilerActivity(seq,steps);
+          const preparation=row.requested==='preparing'?preparationView(db,row):undefined;
           return {id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,
+            preparation:preparationMilestone(preparation)??undefined,withdrawTest:db.withdrawCommand(row),
             testProgress:progress.get(id),testPhysicalMemory:test?physical:undefined,compilation,
             workerObservation:test||compilation?workerObservation(row,steps,test?physical?.freeMiB:compilation.freePhysicalMiB,alive):undefined,
             entryGuard:['queued','waiting'].includes(state)?db.entryGuard(id):undefined};
@@ -2251,7 +2261,22 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'run|submit patch <role> --after-section <reviewed id> --lines <selection> (one file, original owner after the first separate commit)\n'+
         'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
-        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] [--until-errors] | finish <id> [compile [--until-request] [--until-errors] [--until-repair]] | refresh [scope] | manual [scope] | list | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] [--until-progress] | cancel <id> | cancel-native <own running test id> <current operation id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
+        'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] [--until-errors] | finish <id> [compile [--until-request] [--until-errors] [--until-repair]] | refresh [scope] | manual [scope] | list | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] [--until-progress] | withdraw-test <id> | cancel <id> | cancel-native <own running test id> <current operation id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
+      return 0;
+    }
+    if(action==='admit-offline'){
+      if(args.length!==2)throw Error('Use admit-offline <active> <remaining> <worker MiB>.');
+      const parent=process.env.UNITY_QUEUE_PREPARING_TEST==='1'&&!process.env.UNITY_QUEUE_TICKET?
+        process.env.UNITY_QUEUE_PREPARATION_ID:undefined;
+      const request=[Number(id),Number(args[0]),Number(args[1])];
+      if(request[0]>0){
+        const read=db=>db.offlineDecline(...request,parent);
+        const refused=store?read(store):Queue.snapshot(read);
+        if(refused?.grant===0){print(refused);return 0;}
+      }
+      const db=store??new Queue();
+      try{print(db.admitOffline(...request,undefined,parent));}
+      finally{if(!store)db.close();}
       return 0;
     }
     if(action==='plan-offline'){
@@ -2624,13 +2649,6 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         printCoordination(db,result);
         return result.conflicts?.length?3:0;
       }
-      if(action==='admit-offline'){
-        if(args.length!==2)throw Error('Use admit-offline <active> <remaining> <worker MiB>.');
-        const parent=process.env.UNITY_QUEUE_PREPARING_TEST==='1'&&!process.env.UNITY_QUEUE_TICKET?
-          process.env.UNITY_QUEUE_PREPARATION_ID:undefined;
-        print(db.admitOffline(Number(id),Number(args[0]),Number(args[1]),undefined,parent));
-        return 0;
-      }
       if(action==='_worker'){
         const payload=JSON.parse(process.env.UNITY_QUEUE_WORK);
         const token=process.env.UNITY_QUEUE_PROOF;
@@ -2849,6 +2867,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(!id||args.length!==1||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
             throw Error('Use the current nativeOperation.cancel command from your own status <id>.');
           print(requestNativeCancel(db,id,args[0]));
+          break;
+        case 'withdraw-test':
+          if(!id||args.length||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+            throw Error('Use withdraw-test <own waiting test id> outside the worker.');
+          db.withdrawTest(id);
+          print(info(db,db.read(id)));
           break;
         case 'cancel':db.cancel(id);print(info(db,db.read(id)));break;
         case 'recover-write':{

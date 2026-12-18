@@ -304,7 +304,7 @@ node $q --project $p progress $edit.id reviewing
 ```
 
 - 测试行看 `testProgress`。运行票的 `status <id>` 也有此字段，直接等待它的票看 `blockingTest` 和 `blockedBySeq`。`wait <本人票 id>` 在进度变化时向标准错误流提示，例如 `#42 reporting-cases cases=12/20 last-progress=…`。只显示汇总，不展开用例名、单项判定、路径、参数或文件登记。双端测试提前归还一端后，只有仍被该票阻塞的等待者继续看到它的进度。
-- 只等下一次进度变化时用 `wait <本人票 id> 120 --until-progress`。从本次首次读数开始，本人测试或直接阻塞本票的测试出现、换票、离开，或其阶段、完成数、总数变化时，命令以返回码 3 和 `waitReason=test-progress` 返回。对照 `previousTestProgress` 和当前 `testProgress` 或 `blockingTest`，当前字段消失只说明本票不再观察到那项测试。单纯心跳、时间戳和重复查询不触发。仍按原票继续等待，终态、复核和超时沿用原规则。可同时加 `--until-request` 接收本人待办。
+- 只等下一次进度变化时用 `wait <本人票 id> 120 --until-progress`。从本次首次读数开始，本人测试或直接阻塞本票的测试出现、换票、离开，或其阶段、完成数、总数变化时，命令以返回码 3 和 `waitReason=test-progress` 返回。对照 `previousTestProgress` 和当前 `testProgress` 或 `blockingTest`，当前字段消失只说明本票不再观察到那项测试。同一选项也可等本票的独立准备。阶段、关联构建、进度计数或必要子票状态变化时，返回 `waitReason=preparation-progress` 和 `previousPreparation`。单纯心跳、内存采样、时间戳和重复查询不触发。仍按原票继续等待，终态、复核和超时沿用原规则。可同时加 `--until-request` 接收本人待办。
 - `testProgress.native` 和 `blockingTest.native` 显示持久任务的匿名状态、开始时间 `started`、最近读数 `observed` 和最近变化 `progressed`，时间为 Unix 毫秒。状态、阶段文本或进度值变化会立即更新。相同读数每五秒至多记一次。持续可读且没有变化时，先查原任务的执行条件。仅凭等待时长不能认定任务卡死。详见[原生任务的限时等待与取消](#原生任务的限时等待与取消)。
 - `script-exited` 后，`testProgress.restoration` 和 `blockingTest.restoration` 按端显示恢复检查的 `step`、起始时间 `since` 和探测次数 `attempts`。原先在 Edit 的一端需重新回到 Edit，原有监听仍须确认空闲。仍在 Play 时不推定进入者或代为停止。脚本退出码为零也要等原实例复核。原监听明确报告所有会话都在关闭时，若最后一次等待正好跨过恢复截止时间，队列最多补一次边界复核。仅在原实例、原场景、无未保存更改、双端最新有效观察重叠且监听已空闲时才可通过。原脚本的失败仍保留，未确认则进入 `review`。
 - 原持票人用 `status <id>` 查看 `restoration`。每端 `spentMs` 分开累计已结束的 `status` 实例查询、`vm_auto_editor_state` 状态读取、`inspectHost` 监听核验、`retry` 重试间隔和 `waiting` 等待同轮其他读数。当前阶段看 `since`，上一次未满足的条件看 `lastUnmet` 和 `lastUnmetStep`。检查结束后的 `elapsedMs` 是本轮检查墙钟，两端同时工作，不能相加。各项包含引擎应答时间。此处的 `confirmed` 只代表恢复检查结果，另须核对刷新计数、日志证据、输入版本和票的最终状态。旧票缺少这些分段时无法从总时长还原。
@@ -782,6 +782,7 @@ const result = await nativeJob(async settled => {
 | `script-exited` | 已有退出码。仍需检查 `nativePending`、证据、版本和整票终态 |
 
 - `status` 查活动票，`status --recent` 找回自己的票，`wait <id> [秒数]` 取回结果。等待超时或遇到阻塞者处于 `review` 时返回 3，等待票保留原位置。后一种情况看 `blockingReview` 中的测试阶段、原生任务标记和分端编译检查进度，用 `status <blockedBy>` 核对阻塞票。解除阻塞后原工作进程继续排队，仍用原 id 取结果。
+- 合并验收后要撤回重复测试，先看 `list` 或 `status <id>` 中本人的 `withdrawTest` 命令。只有登记了测试准备、仍在普通排队或单纯等产物锁，且本人没有准备子票、未封闭输入、未派工的测试才提供 `withdraw-test <id>`。执行时原子重查，已转为构建者、正在准入或由别人持有就拒绝。不按产品或脚本名猜测重复项，不撤相邻票。锁内等待进程可能在锁归还后才退出，已取消的父票不能新建发布票。
 - `cancel <id>` 仅能撤回自己未执行的排队或检查任务。等待准入默认 30 分钟。新提交的 `patch`、`compile` 和测试在正常排队时，可按早先票实际使用共同端并在到期前交还的时间补时，最多再加 30 分钟。仅统计已派工并以成功或失败结束的作业。重叠时段不重复计，未归还、进入过 `review`、普通并写、探测、顺位更晚和无关端均不补时。`admission.progressMs`、`lastCompleted` 和 `deadline` 显示补时、最近贡献票号和期限。独立准备开始后不再累计排队补时，准备时间另计。等待命令自身超时不会撤掉仍有效的票。已有票占用所需端时，普通等待与独占候选用只读查询判断阻塞。复核计时的直接阻塞票改变或可能取得使用权时，才在写事务里重新检查。仅 `begin --exclusive --wait` 和 `begin --migration --wait` 的等待票可扣除调度器实际观察到、被复核票直接挡住的时间，合计最多扣 30 分钟。见 `admission.reviewExcludedMs`、`deadline` 和 `latestDeadline`。到号后仍须 60 秒内本人 `take`。选择 `wait <id> [秒数] --through-review` 可继续等到号，不改变领取期限。旧工作进程和已结束的票不会补时。
 - 编辑票的可写期限为 30 分钟。迁移从申请检查点或最终编译至重新允许写入期间暂停计时，累计扣除已用编辑时间。各次编译不重置额度。派工中断或超时进入 `review` 时先查 [复核与交接](#对话迁移与超时复核)。只有已核实原进程、原生任务、源码和 Editor 都已停止或恢复，确需按失败结束时才 `resolve <id> --verified`。已交接的票只有现持有人可以结束。保留原原因和已有回执，不清库、不抢占。
 - 只有原对话空闲、末轮已中断、最后一条命令就是该次 begin，且发票晚于中断、没有后续操作，才可用 `recover-write <id> <owner摘要> <中断时UTC秒> --verified` 撤销迟到的普通写票。逐项核对原会话与 status。已开始写入的票不适用。接续者重新申请自己的票。
@@ -828,7 +829,9 @@ const result = await nativeJob(async settled => {
 
 同一工作进程重试双端迁移的最终编译时，若仅一端输入改变，另一端上轮已编译成功并通过稳定检查，队列可提前安排未变端的官方增量检查。仅因内存等待、两端都有手动刷新基线且原实例已核实时适用。首端编译进程须已正常退出，正式回执为 `completed`、零错误且 `failed=false`。若只剩 `compilationFailed=true` 需要只读复核，后发端可在复核期间运行自己的 `recompile`。`admission.mode=serial` 和 `duringPeerConfirmation=true` 表示两条编译命令串行，后发端与首端只读复核重叠。首端编译仍在运行时沿用上述内存门槛。显式串行、路径冲突、缺少证明或编译命令结果不明时不走这条路径。未变端是否重编仍由 Unity 判断，最终结果仍须通过两端原有核验。
 
-排查离线构建时用只读的 `plan-offline <活动数> <待启动数> <每进程估算MiB>`。它只返回当前预算下的 `wouldGrant`，不预留内存。已在构建或等同一产物时也可以看 `status` 的 `preparation.lastOffline`。其中 `at` 是实际构建进程上一次采样的时间，`active`、`remaining` 是当时的活动数和待启动数。拒绝扩容时，`editor-busy` 表示编译或重载核验仍占用资源，`memory` 表示可用内存不足。`freeMiB` 已扣除临时预留的 `pendingMiB`，`requiredFreeMiB` 和 `shortfallMiB` 表示新增一个进程需要的余量与缺口。连续同一原因阻塞时约每 10 秒更新一次，停止请求扩容后保留最后一次采样时间。采样不计为构建进度，也不证明产物可用。
+排查离线构建时用只读的 `plan-offline <活动数> <待启动数> <每进程估算MiB>`。它只返回当前预算下的 `wouldGrant`，不预留内存。已在构建或等同一产物时也可以看 `status` 的 `preparation.lastOffline`。其中 `at` 是实际构建进程上一次采样的时间，`active`、`remaining` 是当时的活动数和待启动数。拒绝扩容时，`editor-busy` 表示编译或重载核验仍占用资源，`memory` 表示可用内存不足。`freeMiB` 已扣除临时预留的 `pendingMiB`，`requiredFreeMiB` 和 `shortfallMiB` 表示新增一个进程需要的余量与缺口。连续同一原因阻塞时约每 10 秒更新一次，停止请求扩容后保留最后一次采样时间。采样不计为构建进度，也不证明产物可用。相同条件下无需更新记录的拒绝走只读查询。增加并发前仍在写事务内重新核对余量和预留。
+
+`lastOffline.window` 用于判断已有分片工作期间，为什么不能增开进程。相邻两次留存的观测相隔不足 15 秒、分片数和单进程估算一致且原因相同时，间隔计入仅内存不足的 `memoryMs`、仅 Editor 忙的 `editorMs`、同时受限的 `bothMs` 或余量不明的 `unknownMs`，互不重复。原因切换的间隔不计。新获准、分片变化或采样断开时开始新一轮统计。观察跨度不是构建停顿时长，不用它推算节省时间。
 
 离线编译器在启动进程前用同一入口 `admit-offline <活动数> <待启动数> <每进程估算MiB>` 取得本次新增数 `grant`。适用于最多 4 个分片的作业。每个构建保留一个推进名额，Editor 编译期间不扩容。成功返回 `completed` 后，首次稳定核验仍在进行时也不扩容。已核验后的双端共同复核、单纯等待 `up_to_date` 后的稳定读数不会单独延长限制。允许扩容时只用 5 GiB 以上的余量。最近 5 至 6 秒获准启动的估算量会从同组可用内存中暂扣，之后按系统实时余量计算。此操作不创建 Editor 票、不回收别人的票、不停止现有进程。阈值只用于启动决策，不能保证覆盖 Unity、Tundra 或原生编译器的峰值。
 
@@ -862,7 +865,8 @@ const result = await nativeJob(async settled => {
 - 后票只读检查结束、首次封闭写入口前，队列再比较一次顺位。已登记的准备子票和已完成准备并回队的原测试，只要所需端都能取得，就按原测试序号参与排序。多个测试共用同一次构建时，先返回的等待者仍须给此时已回队的更早测试让位。让位后保留票号、原时限和版本条件，到号重新检查。已封闭、已发领取通知、已派工或待复核的任务不让位。仅发布成功尚未回队、等待构建锁、离线生成、入口待审或单端受阻时，不为原测试预留空闲端。同一对话在准备期间新排的编辑或迁移仍在 `queued` 且未封闭写入、未领取时，原测试的必要步骤可继续按原顺位登记。每个产品、步骤和端只给一次，不能用来追加普通任务或越过正在检查、已派工或已持有的编辑票。原票取消、退出准备或改关联后，未执行的旧子票按自身编号排队。原票的 `preparation.ticket` 显示子票 `seq`、排队时的 `orderSeq` 和直接阻塞者 `blockedBySeq`。子票的 `preparationForSeq` 和等待者的 `blockingPreparationForSeq` 标明顺位来源。正常结束的准备工作按沿用的顺位给后方重叠端补时，`lastCompleted` 仍记实际完成的子票号。
 - 普通测试默认只准备一次。绑定精确版本的后继测试不自动重做。只有显式 `--follow-latest`、保护项和精确端核对通过、每个缺项都是 `inputs-changed` 且所属端均在保护范围和本轮重编范围内，后继才可自动准备一次。匿名失败、缺失文件、回执或导入配置异常照常拦截。已经开始测试编译的票不再准备。
 - `prepare` 额外收到 `env`、`run`、`issues` 和 `report`。跟随新版时，准备范围收窄至需重建的端。已有独立准备命令时，把 `env` 传给子进程。此环境移除 Editor 执行票据、权限和测试版本，并标记禁止递归测试。`UNITY_QUEUE_PREPARATION_ID` 仅用于关联，跟随新版时 `UNITY_QUEUE_PREPARATION_INPUTS` 是允许重做的缺项 JSON 数组。取得同产物构建锁后再检查，已就绪直接返回，遇到清单以外的变化停止。导出和独占发布分别申请票，离线生成不持票。不可在已持票脚本中再申请票、调用测试或停止 Play。
-- 调用 `report('waiting', product)`、`report('building', product, observed, total)` 或 `report('publishing', product)` 报告阶段。独立进程可带上述环境运行同一队列入口 `_preparation building <product> <observed> <total>`，等待和发布阶段只传阶段与产品。计数可省略，提供时用不超过九位的非负整数。`preparation` 显示阶段、累计毫秒、缺项、最近关联票和已报告进度。同端同产品另有任务报告构建进度时，等待者可见 `relatedBuild`。进度只供参考，不能替代版本复核。
+- 调用 `report('waiting', product)`、`report('building', product, observed, total)` 或 `report('publishing', product)` 报告阶段。独立进程可带上述环境运行同一队列入口 `_preparation building <product> <observed> <total>`，等待和发布阶段只传阶段与产品。计数可省略，提供时用不超过九位的非负整数。`preparation` 显示阶段、累计毫秒、缺项、最近关联票和已报告进度。仅有一张同端、同产品的活动构建或发布票时，等待者可见 `relatedBuild`。未报告计数时只显示阶段，无法唯一确定时显示 `builder=unreported` 或 `ambiguous`。原测试撤销后，离线进程可能仍持有产品锁。相同产品名不能证明同一输入，拿锁后仍须复核本地回执。构建者失去派工资格时，项目工具可留存一份有界、已校验的中间结果，交给下次独立核验。不得借用原票身份或根据进度发布。
+- `list` 提供简明阶段和计数。`status` 另列 `countAgeMs`，表示最近一次不同计数距今多久。长等期间 `wait` 约每 15 秒提示准备时长、最近计数变化和仍新鲜的扩容限制跨度，计数不动不代表进程已挂起。
 
 也可登记 `actions.publishLibrary = {file:'Build/Publish.ps1', scope:'client', prepare:true}` 后，在 `prepare` 中用 `await run('publishLibrary', [])`。独立发布票在所需端稳定 Edit 且先前测试、写入都归还后执行。发布脚本先复核版本，其他对话已发布同版就直接成功退出。只在票内替换正式输入。
 

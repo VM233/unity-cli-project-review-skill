@@ -31,6 +31,25 @@ export function listenerWriter(link){
     return link.writers?.findLast(w=>w.seq>link.seq&&(w.mask&~host.build));
 }
 
+function pressure(d){
+  if(d.grant)return;
+  if(d.shortfallMiB==null)return 'unknown';
+  return d.editorBusy?(d.shortfallMiB?'both':'editor'):'memory';
+}
+
+// Sum only adjacent, agreeing observations in this denial streak. The
+// first lane keeps working. These samples cannot measure time lost.
+function pressureWindow(prior,decision,now){
+  const cause=pressure(decision);
+  if(!cause)return;
+  const gap=now-prior?.at;
+  const same=prior?.window&&gap>=0&&gap<15000&&
+    ['active','remaining','workerMiB'].every(k=>prior[k]===decision[k]);
+  const span=same?{...prior.window}:{since:now,memoryMs:0,editorMs:0,bothMs:0,unknownMs:0};
+  if(same&&pressure(prior)===cause)span[cause+'Ms']+=gap;
+  return span;
+}
+
 export function createStore(directory,allMask,roots={},presentJobs){
   const polls=casePolls();
   const protectsPair=guard=>Object.keys(roots).every(side=>
@@ -1552,20 +1571,35 @@ export function createStore(directory,allMask,roots={},presentJobs){
         .get(id,began,product);
       if(row)return {at:row.observed,...JSON.parse(row.decision)};
     }
+    offlineSample(preparingFor,decision,now){
+      if(!preparingFor)return;
+      const p=this.activePreparation(preparingFor);
+      if(p?.phase!=='building'||!p.product)return;
+      const prior=this.lastOffline(p.id,p.began,p.product);
+      if(!prior||decision.grant||now<prior.at||now-prior.at>=10000||
+          ['reason','active','remaining','workerMiB'].some(k=>prior[k]!==decision[k])||
+          pressure(prior)!==pressure(decision))return {p,prior};
+    }
+    // A read-only snapshot can decline an extra lane. Never return a
+    // positive grant from it. Re-evaluate inside the reservation transaction.
+    offlineDecline(active,remaining,workerMiB,preparingFor){
+      if(!this.hasPreparationBudgets||!active)return;
+      const now=Date.now(),decision=this.offlineBudget(active,remaining,workerMiB,undefined,now);
+      if(!decision.grant&&!this.offlineSample(preparingFor,decision,now))return decision;
+    }
     admitOffline(active,remaining,workerMiB,free,preparingFor){
       return this.transaction(()=>{
         const now=Date.now(),second=Math.floor(now/1000);
         const decision=this.offlineBudget(active,remaining,workerMiB,free,now);
         // One sample per independent builder. Reading a sample must never
         // update progress, extend a wait, or reserve a launch.
-        const p=preparingFor&&this.activePreparation(preparingFor);
-        if(p?.phase==='building'&&p.product){
-          const prior=this.lastOffline(p.id,p.began,p.product);
-          if(!prior||decision.grant||now-prior.at>=10000||
-             ['reason','active','remaining','workerMiB'].some(k=>prior[k]!==decision[k]))
-            this.sql(`INSERT INTO preparation_budgets(id,began,product,observed,decision) VALUES(?,?,?,?,?)
-              ON CONFLICT(id) DO UPDATE SET began=excluded.began,product=excluded.product,
-              observed=excluded.observed,decision=excluded.decision`).run(p.id,p.began,p.product,now,JSON.stringify(decision));
+        const sample=this.offlineSample(preparingFor,decision,now);
+        if(sample){
+          const {p,prior}=sample;
+          const window=pressureWindow(prior,decision,now);
+          this.sql(`INSERT INTO preparation_budgets(id,began,product,observed,decision) VALUES(?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET began=excluded.began,product=excluded.product,
+            observed=excluded.observed,decision=excluded.decision`).run(p.id,p.began,p.product,now,JSON.stringify({...decision,window}));
         }
         if(decision.grant){
           this.sql('DELETE FROM offline_starts WHERE second NOT BETWEEN ? AND ?').run(second-5,second);
@@ -1781,6 +1815,22 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(!this.sql(`UPDATE jobs SET requested=?,state='finishing'
           WHERE id=? AND state='held' AND kind='edit' AND owner=?`).run(compile?'compile':'release',id,who).changes)
         throw Error('Only an acquired edit ticket can be finished.');
+    }
+    withdrawCommand(row){
+      if(row.owner!==owner||row.started!=null||row.child!=null||
+         !(row.state==='queued'&&row.requested==null||row.state==='waiting'&&row.requested==='preparing'))return;
+      const p=this.preparation(row.id);
+      if(!p||p.ticket||p.ended!=null||this.window(row.id)||
+         (row.state==='queued'?p.began!=null:p.phase!=='waiting'))return;
+      return ['withdraw-test',row.id];
+    }
+    withdrawTest(id){
+      this.mine(id);
+      // No selection by product name, test name or position. Check again
+      // under the same reservation as the transition to a terminal state.
+      if(!this.complete(id,'cancelled',{reason:'Waiting test withdrawn by its owner.',code:130,
+          reviewCheck:row=>!!this.withdrawCommand(row)},['queued','waiting']))
+        throw Error('Only your queued test or passive product waiter without a preparation ticket can be withdrawn. Check status.');
     }
     cancel(id,who=owner){
       this.mine(id,who);

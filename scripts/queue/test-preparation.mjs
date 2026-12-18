@@ -16,6 +16,8 @@ export function preparationProgress(db,id,phase,product,...counts){
     const issues=JSON.parse(p.issues);
     if(issues.length&&!issues.some(i=>i.product===product))return false;
     const keep=phase==='publishing'&&product===p.product&&p.total!=null;
+    if(p.phase===phase&&product===p.product&&(keep||counts.length===2&&
+       p.observed===+counts[0]&&p.total===+counts[1]||!counts.length&&p.total==null))return true;
     db.sql('UPDATE test_preparations SET phase=?,product=?,observed=?,total=?,updated=? WHERE id=?')
       .run(phase,product,keep?p.observed:counts.length?+counts[0]:null,keep?p.total:counts.length?+counts[1]:null,
         keep?p.updated:Date.now(),id);
@@ -41,26 +43,50 @@ export function preparationView(db,row){
   }
   const view={phase:p.phase,product:p.product??undefined,began:prior?.began??p.began,ended:p.ended??undefined,
     recheck,elapsedMs:(prior?.elapsed??0)+Math.max(0,(p.ended??Date.now())-p.began),issues:JSON.parse(p.issues),ticket:ticket||undefined};
-  const other=p.phase==='waiting'&&db.sql(`SELECT j.seq,p.id,p.began,p.observed,p.total,p.updated FROM test_preparations p
-    JOIN jobs j ON j.id=p.id WHERE j.state='waiting' AND j.requested='preparing' AND p.phase='building'
-    AND p.product=? AND (p.mask & ?)<>0 AND p.total IS NOT NULL ORDER BY p.updated DESC LIMIT 1`).get(p.product,p.mask);
-  if(other){
-    const {id,began,...progress}=other;
+  // A shared product name alone does not prove identical inputs. Only
+  // point to one live candidate. Include export and publication even
+  // when the builder has no stage count to report yet.
+  const candidates=p.phase==='waiting'&&db.sql(`SELECT j.seq,p.id,p.phase,p.began,p.observed,p.total,p.updated FROM test_preparations p
+    JOIN jobs j ON j.id=p.id WHERE j.state='waiting' AND j.requested='preparing' AND p.phase IN ('building','publishing')
+    AND p.ended IS NULL AND p.product=? AND (p.mask & ?)<>0 LIMIT 2`).all(p.product,p.mask);
+  if(candidates.length===1){
+    const {id,began,...progress}=candidates[0];
     view.relatedBuild=progress;
-    view.lastOffline=db.lastOffline(id,began,p.product);
+    if(progress.phase==='building')view.lastOffline=db.lastOffline(id,began,p.product);
   }else if(p.phase==='building'&&p.product)view.lastOffline=db.lastOffline(row.id,p.began,p.product);
   if(p.total)view.progress={observed:p.observed,total:p.total,updated:p.updated};
+  const counts=view.relatedBuild??view.progress;
+  if(counts?.total&&counts.updated!=null)view.countAgeMs=Math.max(0,(p.ended??Date.now())-counts.updated);
+  if(p.phase==='waiting'&&!view.relatedBuild)view.builder=candidates.length?'ambiguous':'unreported';
   return view;
+}
+
+// Only change on work, never on a heartbeat, a budget sample or a clock.
+export function preparationMilestone(view){
+  if(!view||view.ended!=null)return null;
+  const p=view.relatedBuild??view.progress,t=view.ticket;
+  return {phase:view.phase,product:view.product,builderSeq:view.relatedBuild?.seq,builderPhase:view.relatedBuild?.phase,
+    observed:p?.observed,total:p?.total,stepSeq:t?.seq,stepState:t?.state};
+}
+
+export function preparationTiming(view){
+  if(!view||view.ended!=null)return;
+  const seconds=ms=>Math.floor(ms/1000)+'s';
+  const b=view.lastOffline,w=b?.window;
+  return ['preparation='+seconds(view.elapsedMs),view.countAgeMs!=null&&'last-count-change='+seconds(view.countAgeMs),
+    w&&Date.now()-b.at<15000&&'expansion-limited='+seconds(b.at-w.since)].filter(Boolean).join(' ');
 }
 
 export function preparationLabel(view){
   if(!view||view.ended!=null)return '';
   const p=view.relatedBuild??view.progress,t=view.ticket,b=view.lastOffline;
   const limit=b&&b.grant===0&&Date.now()-b.at<15000&&
-    (b.editorBusy?'Editor compiling or reloading':b.shortfallMiB==null?'memory unknown':
-      b.freeMiB+' MiB available, '+b.shortfallMiB+' MiB short');
+    [b.editorBusy&&'Editor compiling or reloading',b.shortfallMiB==null?'memory unknown':
+      b.shortfallMiB>0&&b.freeMiB+' MiB available, '+b.shortfallMiB+' MiB short'].filter(Boolean).join(', ');
   return [view.phase,view.product,view.recheck&&'rechecked after #'+view.recheck.seq,
-    view.relatedBuild&&'same product #'+p.seq,p&&p.observed+'/'+p.total,
+    view.relatedBuild&&'same product #'+p.seq+' '+p.phase,
+    view.builder==='unreported'&&'no active builder reporting',view.builder==='ambiguous'&&'multiple possible builders',
+    p?.total&&p.observed+'/'+p.total,
     limit&&b.active+' active, '+b.remaining+' pending, '+limit,
     t&&'#'+t.seq+' '+t.kind+' '+t.state,t?.orderSeq&&t.orderSeq!==t.seq&&'order #'+t.orderSeq,
     t?.blockedBySeq&&'behind #'+t.blockedBySeq].filter(Boolean).join(' ');
