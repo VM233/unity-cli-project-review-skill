@@ -815,8 +815,11 @@ async function sharedInputFixture(t,{db,api,files,projects,writer,mode,stamp}){
   const original=Buffer.from(Array.from({length:3200},(_,i)=>'// row '+(i+1)+'\n').join(''));
   const before='// local insert\r\n'+original.toString().replaceAll('\n','\r\n');
   const anchored=mode.startsWith('split anchor'),retroactive=['split anchor existing','split anchor pending'].includes(mode);
+  const remap=mode.includes(' remap');
   const selection=anchored?'900,after:1532+2,after:1581-1':'1532';
-  const applied='900,after:1532+2,after:1583-1';
+  const writeAt=remap?(anchored?'901,after:1533+2,after:1582-1':'1533'):selection;
+  const applied=remap?'901,after:1533+2,after:1584-1':'900,after:1532+2,after:1583-1';
+  const prefix=remap?'// owner work before finish\r\n':'';
   const after=anchored?before.replace('// row 899\r','// separate change\r')
     .replace('// row 1532\r','// new first\r\n// new second\r\n// row 1532\r')
     .replace('// row 1581\r\n',''):before.replace('// row 1531\r','// separate change\r');
@@ -844,14 +847,26 @@ async function sharedInputFixture(t,{db,api,files,projects,writer,mode,stamp}){
     assert.equal(proposed.route,'split');
     sections[side]=proposed.id;
     if(!mode.endsWith(' late'))await command(side,api.owner,'accept',proposed.id);
+    if(remap&&!mode.endsWith(' gap'))files.set(full,prefix+before);
   }
   const guard=captureManifest(projects,{left:1,right:2},3,1,entries,()=>stamp);
   assert.ok(Buffer.byteLength(JSON.stringify(guard))<1024);
-  return {guard,sections,file,selection,applied,anchored,async replace(){
+  return {guard,sections,file,selection:writeAt,approved:selection,applied,anchored,remap,async replace(){
     for(const [side,root] of Object.entries(projects)){
       const full=path.join(root,file);
-      if(mode.endsWith(' late'))await command(side,api.owner,'accept',sections[side]);
-      files.set(full,after);
+      if(mode.endsWith(' late')){
+        // Restore the proposal before accepting, then remap onto the exact guard.
+        // Only the approval time distinguishes this from a valid remap.
+        if(remap)files.set(full,before);
+        await command(side,api.owner,'accept',sections[side]);
+      }
+      if(remap){
+        files.set(full,prefix+before);
+        const report=await command(side,writer,'recheck',sections[side]);
+        assert.deepEqual(report.conflicts,[]);
+        assert.equal(report.checked[0].selection,writeAt);
+      }
+      files.set(full,prefix+after);
       if(retroactive){
         sections[side]=(await command(side,writer,'propose',side,file,applied,'--tag','filter','--existing')).id;
         if(mode==='split anchor pending')continue;
@@ -1016,6 +1031,7 @@ for(const mode of ['explicit','auto','during wait','after restore','unchanged po
   'exclusive cancelled','exclusive metadata','exclusive DLL','exclusive no proof','lost selection',
   'latest tail','latest tail no proof',
   'split latest','split late','split unreviewed','split outside','split meta','split closed','split identity',
+  'split remap','split anchor remap','split anchor remap gap','split anchor remap late',
   'split anchor latest','split anchor existing','split anchor pending','split anchor unreviewed','split anchor outside','split anchor meta',
   'split anchor identity','split anchor closed','split anchor late','split anchor wrong offset',
   'split changed after','split missing proof','split no choice','split DLL','split version','split revoke'])
@@ -1184,7 +1200,7 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
     const inspection=output.at(-1);
     assert.equal(inspection.seq,position);
     assert.equal(inspection.advisory,true);
-    assert.equal(inspection.result,mode==='split anchor latest'?'review-candidate':'blocked');
+    assert.equal(inspection.result,['split anchor latest','split anchor remap'].includes(mode)?'review-candidate':'blocked');
     assert.doesNotMatch(JSON.stringify(inspection),/local insert|separate change|new second|--verified/);
     if(mode==='split anchor latest'){
       assert.ok(inspection.files.every(f=>f.section.selection===split.selection&&f.section.appliedSelection===split.applied));
@@ -1217,12 +1233,14 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
         const review=api.info(db,db.read(child)).inputReview;
         assert.equal(review.files.length,2);
         assert.ok(review.files.every(f=>f.section.id===split.sections[f.side]&&f.section.selection===split.selection&&f.section.writerSeq===seq));
+        if(split.remap)assert.ok(review.files.every(f=>f.section.originalSelection===split.approved));
         if(split.anchored)for(const {section} of review.files){
           assert.equal(section.appliedSelection,split.applied);
+          const shift=Number(split.remap);
           assert.deepEqual(section.ranges,[
-            {oldStart:900,oldCount:1,newStart:900,newCount:1},
-            {oldStart:1533,oldCount:0,newStart:1533,newCount:2},
-            {oldStart:1582,oldCount:1,newStart:1584,newCount:0}]);
+            {oldStart:900+shift,oldCount:1,newStart:900+shift,newCount:1},
+            {oldStart:1533+shift,oldCount:0,newStart:1533+shift,newCount:2},
+            {oldStart:1582+shift,oldCount:1,newStart:1584+shift,newCount:0}]);
         }
         assert.equal(review.files[0].section.listenerSeq,undefined);
         assert.equal(review.files[1].section.listenerSeq,seq);
@@ -1265,8 +1283,8 @@ test('nominated listener migration keeps FIFO, two-sided protection and one exac
     }
   });
   const ok=['explicit','auto','during wait','after restore','history','latest','auto latest','exclusive latest',
-    'explicit exclusive','choose latest','split latest','split anchor latest','latest tail'].includes(mode),row=db.read(child);
-  if(split)assert.equal(reviews,Number(['split latest','split anchor latest','split changed after','split revoke'].includes(mode)),row.reason);
+    'explicit exclusive','choose latest','split latest','split anchor latest','split remap','split anchor remap','latest tail'].includes(mode),row=db.read(child);
+  if(split)assert.equal(reviews,Number(['split latest','split anchor latest','split remap','split anchor remap','split changed after','split revoke'].includes(mode)),row.reason);
   if(['cancelled','no proof','old worker','unverified peer','binding','different scene','different pid',
     'exclusive no proof','latest tail no proof','lost selection'].includes(mode))
     assert.equal(inspections,0);

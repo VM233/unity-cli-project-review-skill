@@ -563,6 +563,11 @@ function renewedOwners(db,item,at,keys){
   return owners;
 }
 
+// The approved lines bind the original Git coordinates (including anchor
+// context and edit counts). Only the working offsets and outside bytes may move.
+const approvalScope=item=>digest([item.id,item.requester,item.side,item.path,item.base,item.mode,
+  item.binding,item.meta,item.anchored===true,item.lines,item.span,item.pendingProof.contacts]);
+
 // Before the requester writes, both pending and fully accepted proposals
 // still describe the original selection. A changed target needs review,
 // never a new pre-edit baseline inferred from a post-edit worktree.
@@ -595,9 +600,11 @@ async function recheckSelection(db,roots,item,saved,read,now){
     const cleared=changed&&!accepted?item.accepted.length:0;
     if(changed){
       if(!accepted)Object.assign(item,{accepted:[],pendingSince:at});
-      // A new pre-edit snapshot cannot predate a verification already queued.
-      if(accepted&&current.version!==item.version&&Number.isSafeInteger(proof.acceptedThrough))
+      // Record the new snapshot separately from the original consent.
+      if(accepted&&!item.existing&&current.version!==item.version&&Number.isSafeInteger(proof.acceptedThrough)){
+        proof.originalScope??={acceptedThrough:proof.acceptedThrough,selection:item.selection,signature:approvalScope(item)};
         proof.acceptedThrough=db.sql('SELECT coalesce(max(seq),0) AS seq FROM jobs').get().seq;
+      }
       Object.assign(item,current,{owners,revision:(item.revision??0)+1});
       db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
     }
@@ -1383,6 +1390,9 @@ async function prepareDecision(db,roots,who,action,id,lookup,read,now){
            original.outside===current.outside&&original.version!==current.version){
           const proof={acceptedThrough:original.pendingProof.acceptedThrough,reviewedAt:now(),
             from:original.version,to:current.version,selection:original.selection,outside:original.outside};
+          const prior=original.pendingProof.originalScope;
+          if(prior&&prior.signature===approvalScope(original))
+            proof.remapped={acceptedThrough:prior.acceptedThrough,selection:prior.selection,version:original.version};
           if(applied){
             const ranges=original.mapping.map(({after,remove,insert},i)=>({
               oldStart:after+1,oldCount:remove,newStart:current.mapping[i].after+1,newCount:insert

@@ -1964,12 +1964,18 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const {seq,body,requester}=candidate;
         if(listener&&choice.seq!==seq||!link.writers?.some(w=>w.seq===seq&&(w.mask&mask)))continue;
         const item=JSON.parse(body),proof=item.anchored?item.approval?.anchoredChange:item.approval?.replacement;
+        // A later recheck may relocate an earlier approval onto the exact
+        // guarded pre-image. Never infer consent from the new offsets alone.
+        const remap=proof?.remapped;
+        const preserved=Number.isSafeInteger(remap?.acceptedThrough)&&remap.acceptedThrough>=0&&
+          remap.acceptedThrough<row.seq&&remap.acceptedThrough<=proof.acceptedThrough&&
+          remap.selection&&remap.version===file.hash;
         // Only anchored review stores the post-edit mapping. A proposal
         // submitted as --existing never receives a pre-edit proof.
         if(!proof||item.id!==candidate.id||item.side!==side||item.path!==file.path||item.requester!==requester||
            item.state!=='reviewed'||item.route!=='split'||!item.binding||
            !item.expected||proof.from!==file.hash||proof.to!==to||item.version!==to||item.meta!==file.meta||
-           !Number.isSafeInteger(proof.acceptedThrough)||proof.acceptedThrough>=row.seq||
+           !Number.isSafeInteger(proof.acceptedThrough)||proof.acceptedThrough>=row.seq&&!preserved||
            !Number.isSafeInteger(proof.reviewedAt)||!candidate.started||proof.reviewedAt<candidate.started||
            proof.reviewedAt>candidate.finished||
            item.outside!==proof.outside||!proof.selection||
@@ -1987,6 +1993,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         }else if(item.existing||item.selection!==proof.selection)continue;
         if(found)return; // No unique association with a preceding writer.
         found={id:item.id,selection:proof.selection,writerSeq:seq,proof:digest(body),
+          ...(preserved?{originalSelection:remap.selection}:{}),
           ...(item.anchored?{appliedSelection:proof.appliedSelection,ranges:proof.ranges}:{}),
           ...(listener?{listenerSeq:seq}:{})};
       }
