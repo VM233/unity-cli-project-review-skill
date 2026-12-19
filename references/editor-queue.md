@@ -95,6 +95,7 @@ if ($LASTEXITCODE) { throw '查看 changed 与 conflicts，分开处理已登记
 ```
 
 - `files` 列出有效登记，含对话的 `owner` 摘要、`mine`、可选任务名 `tag`、最近自动登记的票序号 `seq` 和到期时间 `expires`（UTC 毫秒）。摘要沿用票的标识。未提供 `CODEX_THREAD_ID` 的普通终端共用本机终端身份。独占编辑和迁移在 `ready`、`held` 的 `fileNotice.registered` 中列出同端其他对话已登记的路径。取票后重新核对，尤其要查排队期间新增的登记。
+- `files claim`、`share`、`written` 和归还回执先列本次结果。按实际端和路径附相关分段摘要，包含冲突和分段写入，空结果不展开历史。用 `files check <角色> <路径>` 看完整映射、上下文及确认情况，`files list` 看全部有效登记。跨任务的本人待办最多提示三条，优先列出正被本人直接阻塞的请求，再按等待时间排序。还有更多时看 `pendingSections.omitted`，用 `files pending` 查全并取得答复参数。
 - **迁移发现新调用点时，先核对文件，再改动。** 查看 `fileNotice.risks.files`，其中 `compilerLines` 提示本轮报错在他人已登记文件中的行号，`tests` 提示登记者已有哪几张待派发的验证在保护该文件。检查点、最终编译或关联验证用 `--until-errors` 提前返回时，按当前错误预览提示，仍只能在导入目录之外准备。回到 `held` 后按各端当前轮保留的前 512 个位置核对，每份文件至多显示 8 行。完整位置仍用 `errors` 查。对新涉及的路径运行 `files check`，有独立区段时先用 `files lines` 预览，再按[同文件分段与交接](#同文件分段与交接)申请。即使 `files pending` 为空，也只说明当前没有待本人确认的申请。
 - 写票、`files check` 和整文件 `files claim` 的冲突提示仅关联同端、同路径、同一登记者的待派发保护项。`files check` 和 `files claim` 看 `claimRisks.files`。本人提交 `--follow-latest` 时若已有前方写票，`after.writersAtSubmit` 列出当时的写票及作用端。`status <验证票 id>` 的 `fileNotice.risks.files[].tests` 标明保护路径的验证票。本人查看时，终端只对已变化或无法核对的保护项提示路径与状态，不能据此认定具体写入者。计划让多人改同一份 C# 时，在提交验证前确认分段或对该项选用 [`reviewChanges`](#一次查看保护清单中的全部差异)。提交后才批准的分段无法追溯为提交前的凭据。
 - `tests[].worktree` 按保护范围核对文件和导入信息，`same` 表示本次匹配，`changed` 表示有变化，`unverified` 表示无法可靠比较。取票前和编译中预览只查登记，显示 `unchecked`。每次比较最多查 128 个文件（含 `.meta`），共 16 MiB。清单最多列 128 项，留意 `omitted`，其余按路径查。提交 `checkpoint` 或 `finish` 前会再次提示已变化或无法核对的项。提示只供协调，不判定改动人，不改变申请、排位、编译和正式验证。
@@ -115,8 +116,9 @@ if ($LASTEXITCODE) { throw '查看 changed 与 conflicts，分开处理已登记
 
 ### 发布后核对剩余登记
 
-`publish release <id>` 先归还 Git 发布权，再检查该范围内本人仍有效的所有文件登记，包含前几批留下的文件。也可随时用 `files retained [scope]` 只读复查，默认查看整组。按实际仓库分别检查工作区、索引和对应的 `.meta`，子模块内的路径在其自己的仓库核对。目录的 `.meta` 只查该文件。
+`publish release <id>` 先归还 Git 发布权，再检查该范围内本人仍有效的所有文件登记，包含前几批留下的文件。也可随时用 `files retained [scope] [--tag <任务名>]` 只读复查。省略范围时查看整组，指定任务名时只对该标签的登记读取 Git。按实际仓库分别检查工作区、索引和对应的 `.meta`，子模块内的路径在其自己的仓库核对。目录的 `.meta` 只查该文件。
 
+- 发布归还时，超过八条干净登记会自动按任务汇总，最多显示六组，优先列有人请求交接的任务。`cleanCount` 是干净登记总数，`tasks[].withWriteTicket` 只表示留有写票序号，不能证明已推送。未交付、仍有协作或需继续修改时保留登记。按 `tasks[].inspect` 复查目标任务，或按 `claimReview.inspect` 查看全量。摘要不提供批量归还命令。
 - `claimReview.clean` 列出 Git 未报告差异的登记，带角色、路径、任务标签、最近写票和到期时间。用 `inspect` 核对当前工作区。`shared` 提示还有其他登记者，`sections` 是仍有效期内的分段数。先处理需要本人确认的分段，核对已交付的范围和后续安排，再用 `files release <角色> <路径...>` 归还已做完的部分。不要因文件干净就取消仍在准备的工作。
 - `claimReview.releaseRequests` 提醒哪些干净路径有人等着接手，包括曾答复交付后归还的请求。先核对同路径分段和远端，再决定是否归还。请求与分段分开存储，不影响正常提交或归还。
 - `claimReview.releaseGroups` 按任务标签列出可一起归还的本人登记。`entries` 是本次 `clean` 中从 0 开始的下标。先逐项核实交付、远端和后续安排。仅在所有选中路径都已做完时，按该组 `command` 执行 `files release-clean <范围> --tag <标签> <摘要> --verified`。部分仍需持有就改用上面的逐路径归还。开始登记新标签时，`otherTasks` 会提示本人仍有其他标签，可用 `files retained` 复查。
@@ -127,7 +129,7 @@ if ($LASTEXITCODE) { throw '查看 changed 与 conflicts，分开处理已登记
 
 ### 共享文件的提交回执
 
-用 `files overlaps` 只读查看本人与其他对话在同一端、同一路径的整文件登记。本人票的 `status`、运行中的 `list`、登记和发布回执在 `fileOverlaps` 显示前 12 个重叠路径和未提分段的数量。先按 `inspect` 查看当前差异和登记人。没有分段时，先对齐具体范围，再按下节发起申请。已复核的独立分段用 `first` 显示默认先提交者，有 `preview` 时可预览原登记者先提交的条件。发布仍需按真实 Git 对象和有效登记重新核对。直接编辑的文档与工具不在提醒范围内。
+用 `files overlaps` 只读查看本人与其他对话在同一端、同一路径的整文件登记。本人票的 `status`、运行中的 `list`、全量登记和发布检查在 `fileOverlaps` 显示前 12 个重叠路径和未提分段的数量。指定文件的命令只附带本次路径的重叠信息。先按 `inspect` 查看当前差异和登记人。没有分段时，先对齐具体范围，再按下节发起申请。已复核的独立分段用 `first` 显示默认先提交者，有 `preview` 时可预览原登记者先提交的条件。发布仍需按真实 Git 对象和有效登记重新核对。直接编辑的文档与工具不在提醒范围内。
 
 已有重叠会在开始等待时提示。等待期间重叠清单或对应分段变化时，`files watch`、`reviews watch` 和带 `--until-request` 的等待可返回 3 和 `waitReason=file-overlap`。用 `files overlaps` 复查后继续等原票。单纯延长登记有效期不会反复唤醒，也不自动接受分段。`files pending` 仍只列待本人确认的申请。
 
@@ -178,6 +180,7 @@ node $q --project $p files recheck $requestId $anotherId
    - `checkpoint <迁移票 id> --until-request` 和 `finish <id> compile --until-request` 先提交操作，有申请时只结束本地等待。仍处于 `finishing` 时禁止直写，回复申请不移交 Editor。查看 `sectionRequests`，处理后执行回执中的 `sectionWait`，不要重发检查点或最终编译。普通写票归还后编译使用新票 ID。双端迁移最终编译可同时加 `--until-repair`。修复许可先提示，待审申请仍一并列出。若原票已回到 `held` 或结束，保留真实结果和退出码。
    - `finish … compile --submit-verify` 本身立即交回新验证票，按回执 `sectionWait` 等待。不要把等待选项加到测试参数中。本人仍有文件登记时，`held` 回执会给出 `fileWatch`。在检查点之间处理编译错误时，用这条只读命令并行接收新申请。只在下一次命令开始时检查，可能错过这段时间。
    - 暂时无法交接时，登记人从 `files pending` 取 `acknowledge` 参数，按 `files ack <申请 ID> <摘要> --until "双端验证并推送后交接"` 写一行条件，最多 120 个字符。可用同一摘要更新条件。知悉后仍为 `pending`，不批准、不续期、不改变任何票。只暂停本人对这个版本的重复提醒，`files pending` 仍列出待办。申请改动范围经复核修订或换人后，重新检查并提醒，其他登记人仍要独立决定。
+   - 发起申请后，按 `waitForDecision` 在票外等待，或用 `files wait --section <申请 ID...> [--seconds 0..86400]` 合并等本人发出的 1 至 32 个申请。默认等一小时，0 只查询。只读本地队列，不查 Git，不持有 Editor。已有申请不再待审，或等待期间有人回复、部分确认、登记人变化时，返回 `section-update`。看各项的 `state`、已确认和所需人数、知悉条件，按 `waitForPending` 继续等仍在待审的项。已有知悉条件不会反复唤醒。已结束且没有可查说明、过期或无权查询显示 `unavailable`。取得写票或发布权也会停止等待。该模式退出码 3 提醒核验，不授予写入权。按 `inspect` 复查原文、范围和登记后再动手。
    - 申请人用 `files check $role $file` 查看 `sections[].acknowledgements`，含登记人、时间和条件。也可在票外用 `files wait $role --on-ack $file` 等任一登记人知悉本人的申请。已有回执时立即提示，`waitReason=acknowledged` 返回 3，条件在 `files[].sections[].acknowledgements`。去掉 `--on-ack` 继续等文件释放。知悉回执仅在本地队列向申请人和回应人显示，不能当成交接已经完成。登记解除后若原申请还在，先核对当前登记、差异与分段，再处理自己的旧申请。
    - `files watch` 每秒只读一次本人有效的文件登记和尚未知悉的待确认请求，不要求有活跃的 Editor 票。默认等待一小时，可指定 0 到 86400 秒。收到请求时返回 3 和 `waitReason=section-request`，超时返回 3 和 `timeout`。没有登记或登记已全部释放、过期时返回 0 和 `idle`。直接编辑的路径不计入。处理后仍需等其他申请时重新运行。该命令不联系 Editor、不续期、不自动接受，也不会跨对话发送消息。
    - `sectionRequests` 显示待本人确认的申请。按 `inspect` 给出的参数检查工作区。`pendingMs` 从本次提议或实际修订起算，满五分钟标记 `longPending`。原文和登记不变的复查不重置时间，旧请求缺少时间时为 `null`。`waitingBehindYou` 只列发起者被本人直接挡住的票号和阻塞票号，无法据此认定写入范围。用 `status <本人票 id>` 查单票。`status` 和 `status --recent` 在本人每张 `running` 或 `finishing` 的票上附同一批待审申请，按票号筛选也能看到。本人排队、让行或检查中的每张票也会在 `list` 和 `status` 显示 `pendingSections` 的数量、最久等待和查询命令。没有运行票时，一条本人记录还会列出完整申请。用 `wait <id> --until-request` 可在有待办时先返回，不打断后台排队。查询他人票时只在本机标准错误流提示数量和等待时间。

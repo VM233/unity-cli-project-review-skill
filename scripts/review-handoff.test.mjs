@@ -667,6 +667,84 @@ test('a release request reaches an owner with an unrelated ticket and never rese
   assert.deepEqual(db.list(),before);
 });
 
+test('scoped file receipts keep both targets and omit historical mappings without losing actionable requests',async t=>{
+  const {db,api}=fixture(t);
+  const {output,errors,ask}=sectionInbox(t,db);
+  const expires=Date.now()+1200000,peer='peer',target='Assets/Shared/Equipment.asset';
+  for(let i=0;i<10;i++){
+    const file='Assets/Unrelated'+i+'.cs',key=file.toLowerCase();
+    const item={id:randomUUID(),side:'one',path:file,requester:owner,tag:'unrelated',selection:'7',route:'split',
+      state:'reviewed',owners:[{owner:peer,tag:'former',seq:null,expires}],accepted:[peer],expires,
+      mapping:[{line:7,baseLine:7,context:'private-context'.repeat(130)}]};
+    for(const who of [peer,owner])db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,NULL,?)').run('one',key,file,who,'former',expires);
+    db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(item.id,'one',key,owner,expires,JSON.stringify(item));
+  }
+  const old=db.sql('SELECT body FROM file_sections ORDER BY id').all();
+  const run=async(args,code=0)=>{
+    errors.length=0;
+    assert.equal(await api.main(['files',...args],db),code);
+    return output.pop();
+  };
+  const result=await run(['claim','both','--tag','tool',target]);
+  const size=Buffer.byteLength(JSON.stringify(result));
+  assert.deepEqual(result.changed,roles.map(side=>({side,path:target})));
+  assert.ok(size<1200,'unrelated sections inflated receipt to '+size+' bytes');
+  assert.doesNotMatch(JSON.stringify(result)+errors.join(' '),/Unrelated|private-context/);
+  assert.equal(result.sections,undefined);
+  assert.equal(result.otherTasks,2);
+  assert.deepEqual(result.inspectRetained,['files','retained']);
+  ask();
+  const renewed=await run(['claim','both','--tag','tool',target]);
+  assert.deepEqual(renewed.sectionRequests.map(r=>r.id),['ask-one','ask-two']);
+  assert.equal(renewed.sections,undefined);
+  assert.equal(errors.filter(line=>line.includes('files pending')).length,1);
+  assert.doesNotMatch(errors.join(' '),/ask-one|Unrelated/);
+  const file='Assets/Unrelated0.cs';
+  const conflict=await run(['claim','both',file],3);
+  assert.equal(conflict.sections.length,1);
+  assert.deepEqual(conflict.sections[0].inspect,['files','check','one',file]);
+  assert.doesNotMatch(JSON.stringify(conflict),/Unrelated1|private-context/);
+  const detail=await run(['check','one',file],3);
+  assert.match(detail.sections[0].mapping[0].context,/private-context/);
+  assert.equal(detail.sections.length,1);
+  assert.equal((await run(['list'])).sections.length,12);
+  for(const args of [['share','both',target],['release','both',target],['release','both',target]]){
+    const row=await run(args);
+    assert.equal(row.sections,undefined);
+    assert.doesNotMatch(JSON.stringify(row),/Unrelated|private-context/);
+  }
+  assert.deepEqual(db.sql("SELECT body FROM file_sections WHERE requester=? ORDER BY id").all(owner),old);
+});
+
+test('long inbox on a new claim is bounded, oldest first and fully available on request',async t=>{
+  const {db,api}=fixture(t),{output,errors}=sectionInbox(t,db);
+  const expires=Date.now()+60000;
+  for(let i=0;i<9;i++){
+    const item={id:randomUUID(),side:'one',path:source,requester:'other'+i,tag:'pending-edit',selection:String(i+1),
+      route:'split',state:'pending',owners:[{owner,tag:'held',seq:null,expires:Date.now()+1200000}],
+      accepted:[],expires,pendingSince:Date.now()-1000*i};
+    db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(item.id,'one',name,item.requester,expires,JSON.stringify(item));
+  }
+  assert.equal(await api.main(['files','claim','one','--tag','new','Assets/New.cs'],db),0);
+  const row=output.pop();
+  assert.deepEqual(row.pendingSections,{count:9,omitted:6,oldestMs:8000,inspect:['files','pending']});
+  assert.deepEqual(row.sectionRequests.map(i=>i.pendingMs),[8000,7000,6000]);
+  assert.equal(row.sectionRequests[0].acknowledge,undefined);
+  assert.equal(errors.filter(s=>s.includes('files pending')).length,1);
+  assert.equal(await api.main(row.pendingSections.inspect,db),0);
+  const full=output.pop();
+  assert.equal(full.length,9);
+  assert.ok(full.every(item=>item.acknowledge.length));
+  assert.equal(await api.main(['files','retained','--tag','held'],db),0);
+  assert.equal(output.pop().claimReview.active,2);
+  assert.equal(await api.main(['files','retained','one','--tag','held'],db),0);
+  assert.equal(output.pop().claimReview.active,1);
+  await assert.rejects(api.main(['files','retained','one','--tag','bad tag'],db),/Task tag/);
+  const wait=await api.main(['files','wait','--section',full[0].id,'--seconds','0'],db);
+  assert.equal(wait,3);
+  assert.deepEqual(output.pop().sections,[{id:full[0].id,state:'unavailable'}]);
+});
+
 test('pending sections accompany publication and unrelated file receipts across both roles',async t=>{
   const {db,api,id}=fixture(t);
   const {output,errors,ask}=sectionInbox(t,db);

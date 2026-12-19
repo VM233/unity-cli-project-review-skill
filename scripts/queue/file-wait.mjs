@@ -4,15 +4,46 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {clockMs} from './compiler-timing.mjs';
 import {directPath,fileSelection,gitState,repository,sectionContacts} from './file-claims.mjs';
 import {observeShares} from './shared-files.mjs';
-import {acknowledgementView} from './file-sections.mjs';
+import {acknowledgementView,sectionDecisions} from './file-sections.mjs';
 import {releaseRequest} from './claim-requests.mjs';
 import {readManifest} from './verification-inputs.mjs';
+
+// Unlike a release wait, approval need not remove the original owner.
+// Sample the specific proposals only and never keep a snapshot while asleep.
+async function waitForDecisions(store,who,args,now,pause){
+  const seconds=args.at(-2)==='--seconds'?args.splice(-2)[1]:'3600';
+  if(!args.length||args.length>32||new Set(args).size!==args.length||
+     args.some(id=>!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id))||
+     !/^\d+$/.test(seconds)||Number(seconds)>86400)
+    throw Error('Use files wait --section <1 to 32 distinct proposal ids> [--seconds 0..86400].');
+  const started=now(),until=started+Number(seconds)*1000;
+  let initial;
+  for(;;){
+    const at=now();
+    const read=db=>({sections:sectionDecisions(db,who,args,at),held:ownReservation(db,who)});
+    const current=store.snapshot?store.snapshot(read):read(store);
+    if(Array.isArray(current))return {waitReason:'no-history'};
+    const {sections,held}=current;
+    const pending=sections.filter(s=>s.state==='pending').map(s=>s.id);
+    const snapshot=JSON.stringify(sections);
+    const waitReason=pending.length!==args.length||initial&&snapshot!==initial?'section-update':
+      held?'own-reservation':at>=until?'timeout':undefined;
+    if(waitReason)return {waitReason,elapsedMs:at-started,sections,
+      ...(pending.length?{waitForPending:['files','wait','--section',...pending]}:{})};
+    initial=snapshot;
+    await pause(Math.min(until-at,at-started<30000?1000:3000));
+  }
+}
+
+function ownReservation(db,who){
+  return !!db.sql(`SELECT 1 FROM git_publications WHERE owner=?
+    UNION ALL SELECT 1 FROM jobs WHERE finished IS NULL AND owner=? AND state IN ('ready','held') LIMIT 1`).get(who,who);
+}
 
 function registrations(store,who,targets,at,requestId){
   const read=db=>{
     const publications=db.sql('SELECT id,owner,mask FROM git_publications').all();
-    const held=publications.some(row=>row.owner===who)||
-      !!db.sql("SELECT 1 FROM jobs WHERE finished IS NULL AND owner=? AND state IN ('ready','held') LIMIT 1").get(who);
+    const held=ownReservation(db,who);
     const sections=db.sql('SELECT id,requester FROM file_sections WHERE side=? AND name=? AND expires>? ORDER BY id');
     const acknowledged=db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='section_acknowledgements'").get()&&
       db.sql('SELECT body FROM file_sections WHERE id=? AND EXISTS(SELECT 1 FROM section_acknowledgements WHERE section=?)');
@@ -47,6 +78,9 @@ function changes(before,after){
 
 export async function waitForFiles(store,roots,who,[scope,...args],
   {now=clockMs,pause=sleep,observe=observeShares,status=gitState,input=process.stdin}={}){
+  if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+    throw Error('Wait for file registration changes outside a queue job.');
+  if(scope==='--section')return waitForDecisions(store,who,args,now,pause);
   const roles=Object.keys(roots);
   const sides=scope==='both'&&roles.length===2?roles:Object.hasOwn(roots,scope)?[scope]:[];
   let seconds,requestId,orCommit=false,onAck=false;
@@ -60,8 +94,6 @@ export async function waitForFiles(store,roots,who,[scope,...args],
     else throw Error('Use files wait <scope> [--seconds 0..86400] [--or-commit] [--on-ack] [--request <release id>] <file...|->.');
   }
   if(!sides.length)throw Error('Specify a project role or both for a paired queue.');
-  if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
-    throw Error('Wait for file registration changes outside a queue job.');
   const {paths,metadata}=fileSelection(args.length===1&&args[0]==='-'?await readManifest(input,'files wait'):args);
   if(paths.some(directPath))throw Error('Files outside Unity inputs need no registration. Edit them directly.');
   const targets=paths.flatMap(path=>sides.map(side=>({side,path,metaOnly:metadata.has(path.toLowerCase())})));

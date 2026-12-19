@@ -346,6 +346,74 @@ test('a requester can wait for an owner response and then wait for release witho
   assert.equal(released.files[0].sections[0].acknowledgements,undefined);
 });
 
+for(const change of ['accepted','ack','closed','expired','owners changed','owner busy','timeout']){
+  test('section wait observes only the requester decision without Git, a new ticket or a vote: '+change,async t=>{
+    const f=setup(t);
+    f.claim('author',file,'writer',change==='expired'?500:100000);
+    const opts={now:f.opt.now,read:async()=>({
+      base:before,mode:'100644',original:Buffer.from('one\ntwo\n'),bytes:Buffer.from('one\nchanged\n'),meta:null
+    })};
+    const ask=(who,...cmd)=>sectionCommand(f.db,roots,who,cmd,opts);
+    const request=await ask('reader','propose','author',file,'1','--tag','insert');
+    assert.deepEqual(request.waitForDecision,['files','wait','--section',request.id]);
+    const cmd=request.waitForDecision.slice(2);
+    const read=()=>f.db.sql('SELECT body FROM file_sections WHERE id=?').get(request.id)?.body;
+    const beforeWait=read();
+    const foreign=await waitForFiles(f.queue,roots,'third',cmd,f.opt);
+    assert.deepEqual(foreign.sections,[{id:request.id,state:'unavailable'}]);
+    assert.equal(foreign.elapsedMs,0);
+    f.tick=async()=>{
+      if(f.at!==1000)return;
+      if(change==='accepted')await ask('writer','accept',request.id);
+      if(change==='ack'){
+        const [notice]=incomingSections(f.db,'writer',['author'],f.at);
+        await ask('writer',...notice.acknowledge.slice(1,-1),'after publication');
+      }
+      if(change==='closed')await ask('writer','close',request.id,'--reason','already addressed');
+      if(change==='owners changed')f.release();
+      if(change==='owner busy')f.db.sql("INSERT INTO git_publications VALUES('reserved','reader',0,1,'author',NULL,NULL)").run();
+    };
+    const report=await f.wait(...cmd,'--seconds','3');
+    const [row]=report.sections;
+    assert.equal(report.waitReason,change==='timeout'?'timeout':change==='owner busy'?'own-reservation':'section-update');
+    assert.equal(report.elapsedMs,change==='timeout'?3000:1000);
+    assert.equal(row.state,({expired:'unavailable','owners changed':'recheck-owners',closed:'closed',accepted:'accepted'})[change]??'pending');
+    if(change==='accepted')assert.equal(row.accepted,1);
+    if(change==='closed')assert.equal(row.reason,'already addressed');
+    if(change==='ack'){
+      assert.equal(row.acknowledgements[0].condition,'after publication');
+      assert.equal(row.accepted,0);
+      const still=await f.wait(...report.waitForPending.slice(2),'--seconds','2');
+      assert.equal(still.waitReason,'timeout');
+      assert.equal(still.elapsedMs,2000);
+    }
+    if(!['accepted','closed'].includes(change))assert.equal(read(),beforeWait);
+    assert.equal(f.reads+f.checks,0);
+    assert.equal(f.db.list().length,0);
+    assert.doesNotMatch(JSON.stringify(report),/mapping|pendingProof|outside|acceptedThrough/);
+  });
+}
+
+test('a multi-section wait returns the remaining pending ids and rejects ambiguous input',async t=>{
+  const f=setup(t);
+  const opts={now:f.opt.now,read:async()=>({
+    base:before,mode:'100644',original:Buffer.from('one\ntwo\n'),bytes:Buffer.from('one\nchanged\n'),meta:null
+  })};
+  const ids=[];
+  for(const path of [file,other]){
+    f.claim('author',path);
+    const request=await sectionCommand(f.db,roots,'reader',['propose','author',path,'1','--tag','two'],opts);
+    ids.push(request.id);
+  }
+  await sectionCommand(f.db,roots,'writer',['accept',ids[0]],opts);
+  const report=await f.wait('--section',...ids);
+  assert.equal(report.elapsedMs,0);
+  assert.deepEqual(report.sections.map(s=>s.state),['accepted','pending']);
+  assert.deepEqual(report.waitForPending,['files','wait','--section',ids[1]]);
+  for(const input of [[],['bad'],[ids[0],ids[0]],[ids[0],'--seconds','86401'],[ids[0],'--seconds']])
+    await assert.rejects(f.wait('--section',...input),/files wait --section/);
+});
+
 test('overlapping owner-only lines suggest waiting, without creating a request',async t=>{
   const f=setup(t);
   f.claim();

@@ -20,6 +20,7 @@ import {sectionPatch,sectionPatchView,planSectionPatch,pollSectionPatch,checkSec
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {claimRisks,directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,retainedClaims} from './file-claims.mjs';
 import {waitForFiles} from './file-wait.mjs';
+import {checkTaskTag} from './task-tag.mjs';
 import {toolActivity,warnToolActivity,warnToolPlans,guardEntry,releaseEntry} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice,compilerSites,confirmPlayerRefresh} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
@@ -463,8 +464,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
   }
   function testInbox(db,files){
-    const found=testNotices(db,roles,owner).filter(n=>n.mine||n.ranByMe||n.writeReceipt?.recordedByMe||
-      files?.some(f=>n.files.some(hit=>hit.side===f.side&&hit.path.toLowerCase()===f.path.toLowerCase())));
+    const found=testNotices(db,roles,owner).filter(n=>files?
+      files.some(f=>n.files.some(hit=>hit.side===f.side&&hit.path.toLowerCase()===f.path.toLowerCase())):
+      n.mine||n.ranByMe||n.writeReceipt?.recordedByMe);
     return found.length?found:undefined;
   }
   // Poll only the worker's compact observation. Never rescan logs, issue
@@ -623,19 +625,41 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     if(overlaps)for(const row of active.length?active:mine.slice(0,1))row.fileOverlaps=overlaps;
   }
-  // Re-read the caller's entire inbox after any slow Git work. A request
-  // may concern the other project or a previous batch. Keep it before the
-  // potentially large file/repository listing, without changing exit codes.
-  function printCoordination(store,result){
+  // Unscoped history is opt-in through files list. Mutations report the
+  // effective roles for successful paths, failed paths and section receipts.
+  function fileTargets(id,result){
+    if(!id||id==='list')return;
+    return result.files??[...(result.changed??[]),...(result.conflicts??[]),...(result.writtenSections??[])];
+  }
+  function briefSection(item){
+    const {id,side,path,state,route,mine,awaitingMe,tag,selection,requester,revision,expires}=item;
+    return {id,side,path,state,route,mine,awaitingMe,tag,requester,revision,expires,
+      selection:selection?.length<=100?selection:undefined,inspect:['files','check',side,path]};
+  }
+  function briefInbox(inbox,requests){
+    if(requests?.length){
+      // An owner blocking someone else should see that request first.
+      const ordered=requests.toSorted((a,b)=>Number(!!b.waitingBehindYou)-Number(!!a.waitingBehindYou)||
+        (b.pendingMs??0)-(a.pendingMs??0));
+      inbox.sectionRequests=ordered.slice(0,3).map(({id,side,path,route,tag,pendingMs,waitingBehindYou,requesterAction,inspect})=>
+        ({id,side,path,route,tag,pendingMs,blocked:waitingBehindYou?.length,requesterAction,inspect}));
+      if(requests.length>3)inbox.pendingSections={...pendingSummary(requests),omitted:requests.length-3};
+    }
+  }
+  // Re-read incoming actions across tasks after any slow Git work. Never
+  // attach the caller's entire approval history to a targeted write.
+  function printCoordination(store,result,targets){
     if(result?.route==='direct'||Array.isArray(result))return print(result);
     let inbox;
     try{
-      const read=db=>({sectionRequests:requestsForMe(db),fileOverlaps:overlapsForMe(db),
+      const read=db=>({sectionRequests:requestsForMe(db),fileOverlaps:fileOverlaps(db,owner,roles,false,Date.now(),targets),
         fileWatch:watchesFiles(db,owner,roles,Date.now())?['files','watch']:undefined});
       inbox=store.snapshot?store.snapshot(read):read(store);
     }catch{console.error('Could not read the file inbox. Inspect with files pending.');}
     const review=result.claimReview;
     if(result?.otherTasks)console.error('Still registered under '+result.otherTasks+' other task tag(s). Review finished work with files retained.');
+    if(review?.cleanCount)console.error(review.cleanCount+' Git-clean registrations, '+review.requested+
+      ' requested releases, '+review.handoffsToCheck+' handoffs. Check delivery with '+review.inspect.join(' ')+' before releasing.');
     if(review?.releaseRequests?.length)console.error('Release requested on Git-clean paths. Check claimReview.releaseRequests and verify delivery before returning your registration.');
     if(review?.releaseGroups?.length)console.error('Review claimReview.releaseGroups by task. Only confirm completed work after checking delivery.');
     if(review?.clean?.length)console.error('Git reports no changes on '+review.clean.length+
@@ -643,9 +667,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(review?.handoffs?.length)console.error('Accepted sections awaiting handoff. After publishing your work, review claimReview.handoffs. No claims were released.');
     if(review?.unavailable||review?.unconfirmed)
       console.error('Some registered paths could not be confirmed. Recheck with files retained.');
-    print({...inbox,...result});
+    const requests=inbox?.sectionRequests;
+    if(targets){
+      if(inbox)briefInbox(inbox,requests);
+      print({...result,...inbox});
+    }else print({...inbox,...result});
     warnOverlaps(inbox?.fileOverlaps);
-    if(inbox?.sectionRequests)console.error(sectionReminder(inbox.sectionRequests));
+    if(requests)console.error(sectionReminder(requests));
   }
   function driftForMe(db,sides,targets){
     const drift=acceptedDrift(db,roots,owner,sides,Date.now(),targets);
@@ -2772,7 +2800,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'latest pins the last intervening listener writer at submission, including a paired exclusive update. With no intervening writer the original listener stays exact.\n'+
         'accept-listener <own queued verification id> <migration seq|latest> (same choice in place before admission, no change to order or protected files)\n'+
         'plan [verify <scope>] <test action> [args...] (offline, includes registered scripts, no ticket)\n'+
-        'files retained [scope] (review releaseGroups) | files release-clean <scope> --tag <task> <digest> --verified (only your confirmed clean set)\n'+
+        'files retained [scope] [--tag <task>] (review releaseGroups) | files release-clean <scope> --tag <task> <digest> --verified (only your confirmed clean set)\n'+
         'publish status | scan|begin [scope] [--module <path>] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
         '  check/verify options: [--core <role> | --pin <commit> [--consumer <role> <path> | --no-consumer <role>]...] [--separate <section id>]... [--reviewed-shared]\n'+
         '  For multiple staged edits to one document, inspect documentReview. Append --doc-review <digest> to check only after reviewing all hunks.\n'+
@@ -2790,6 +2818,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
         'files pending | files overlaps | files watch [seconds] (read-only incoming requests and shared registrations)\n'+
         'files request-release <role> <file> <stamp from files check> --tag <task> (local inbox only, no approval or release)\n'+
+        'files wait --section <id...> [--seconds 0..86400] (read-only, inspect your proposal or wait for a change)\n'+
         'files wait <role> --request <release id> <file> (read-only, acknowledgement, closure or release)\n'+
         'files wait <scope> [--seconds 0..86400] [--or-commit] [--on-ack] <file...|-> (read-only, first file without other owners across selected roles, optional local blob or acknowledgement)\n'+
         'files ack <pending id> <stamp> --until "one short condition" (keep pending, no approval or release)\n'+
@@ -2902,11 +2931,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return 0;
     }
     if(action==='files'&&id==='retained'){
-      const [scope=defaultScope]=args;
-      if(args.length>1||!Object.hasOwn(masks,scope))throw Error('Use files retained [scope].');
+      const [scope=defaultScope,...options]=args[0]==='--tag'?[defaultScope,...args]:args;
+      if(!Object.hasOwn(masks,scope)||options.length&&(options.length!==2||options[0]!=='--tag'))
+        throw Error('Use files retained [scope] [--tag <task>].');
+      const tag=options[1];
+      if(options.length)checkTaskTag(tag);
       const sides=roles.filter(role=>masks[role]&masks[scope]);
-      const claimReview=await retainedClaims(store??Queue,roots,owner,sides);
-      printCoordination(store??Queue,{owner,scope,claimReview});
+      const claimReview=await retainedClaims(store??Queue,roots,owner,sides,undefined,tag);
+      printCoordination(store??Queue,{owner,scope,tag,claimReview},[]);
       return 0;
     }
     if(action==='files'&&id==='close'&&args.length<=2&&args.at(-1)==='--help'){
@@ -2949,7 +2981,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return 0;
     }
     if(action==='files'&&id==='lines'){
-      printCoordination(store??Queue,await sectionPreview(store??Queue,roots,owner,args));
+      const preview=await sectionPreview(store??Queue,roots,owner,args);
+      printCoordination(store??Queue,preview,preview.sides??[preview]);
       return 0;
     }
     if(action==='handoff'&&id==='plan'){
@@ -3149,11 +3182,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         print(id==='park'?parkForTransfer(db,args[0],roles,args.slice(1)):handoff(db,roles,[id,...args]));
         return 0;
       }
-      if(['progress','publish','submit','begin','finish','checkpoint','take','files'].includes(action)&&
-         !(action==='files'&&id==='ack')){
+      if(['progress','submit','begin','finish','checkpoint','take'].includes(action)||
+         action==='files'&&['guard-entry','release-entry'].includes(id)){
         const requests=requestsForMe(db);
         if(requests)console.error('Incoming file requests. Inspect with files pending.',JSON.stringify(requests));
-        if(!['files','publish'].includes(action))warnOverlaps(overlapsForMe(db));
+        if(action!=='files')warnOverlaps(overlapsForMe(db));
       }
       if(action==='progress'){
         if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
@@ -3172,7 +3205,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               c.publish.join(' '));
           console.error('Review the shared hunks and use retry for the complete argument list. No new files review needed.');
         }
-        printCoordination(db,result);
+        printCoordination(db,result,id==='release'?[]:undefined);
         return result.conflicts?.length?3:0;
       }
       if(action==='recover-listener'||action==='resume-migration'){
@@ -3200,11 +3233,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         if(['propose','ack','accept','review','separate','close','recheck','handoff','adopt'].includes(id)||id==='claim'&&args[3]==='--lines'){
           const result=await sectionCommand(db,roots,owner,[id,...args]);
-          printCoordination(db,result);
+          const targets=(result.sections??[result]).filter(s=>s.side&&s.path);
+          printCoordination(db,result,targets);
           return result.conflicts?.length?3:0;
         }
         const result=await fileCommand(db,roots,owner,id?[id,...args]:[]);
-        if(id==='request-release'){printCoordination(db,result);return 0;}
+        if(id==='request-release'){printCoordination(db,result,[]);return 0;}
         if(result.route==='direct'){print(result);return 0;}
         if(result.direct?.length&&!result.conflicts.length&&!(result.changed?.length||
             result.files?.some(f=>f.route!=='direct'))){
@@ -3220,29 +3254,30 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             warnFileRisks(risks);
           }
         }
-        const sections=sectionList(db,owner,Date.now(),result.files);
+        const affected=fileTargets(id,result);
+        const sections=sectionList(db,owner,Date.now(),affected);
         if(id==='check'){
           checkPendingFiles(roots,sections);
           if(sections.length)result.acceptedDrift=driftForMe(db,roles,result.files);
         }
         if(sections.length){
           result.sections=sections;
-          result.releasedSections=releasedForMe(db,result.files??result.changed);
+          result.releasedSections=releasedForMe(db,affected);
         }
         if(!id||id==='list'||id==='check'){
           const closed=closedSections(db,owner,Date.now(),result.files);
           if(closed.length)result.closedSections=closed;
         }
         result.activeContacts=fileWaits(db,roles,owner,result);
-        const affected=result.files??result.changed;
-        const relevant=notices(db)?.filter(n=>n.mine||affected?.some(f=>f.side===n.side&&
-          n.errors.some(e=>e.path.toLowerCase()===f.path.toLowerCase())));
+        if(affected&&id!=='check'&&sections.length)result.sections=sections.map(briefSection);
+        const includes=(side,items)=>affected.some(f=>f.side===side&&
+          items.some(e=>e.path.toLowerCase()===f.path.toLowerCase()));
+        const relevant=notices(db)?.filter(n=>affected?includes(n.side,n.errors):n.mine);
         if(relevant?.length)result.compileNotices=relevant;
-        const bursts=burstInbox(db)?.filter(n=>n.mine||n.reportedByMe||affected?.some(f=>f.side===n.side&&
-          n.candidates.some(c=>c.path.toLowerCase()===f.path.toLowerCase())));
+        const bursts=burstInbox(db)?.filter(n=>affected?includes(n.side,n.candidates):n.mine||n.reportedByMe);
         if(bursts?.length)result.burstNotices=bursts;
         result.testNotices=testInbox(db,affected);
-        printCoordination(db,result);
+        printCoordination(db,result,affected);
         return result.conflicts?.length?3:0;
       }
       if(action==='_worker'){

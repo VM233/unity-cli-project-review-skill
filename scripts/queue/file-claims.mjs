@@ -530,6 +530,28 @@ export async function retainedClaims(store,roots,who,sides,run,tagFilter){
     ...(groups.length?{releaseGroups:groups}:{})};
 }
 
+// A clean checkout is not a delivery receipt. Large automatic reports
+// point to a fresh tag-specific review. Never return a release command
+// without its complete, numbered selection.
+export function releaseSummary(review,scope){
+  if(!review.clean||review.clean.length<=8)return review;
+  const groups=new Map(),requested=new Set(review.releaseRequests?.map(r=>slot(r.side,r.path)));
+  for(const c of review.clean){
+    const tag=c.tag??null;
+    if(!groups.has(tag))groups.set(tag,{tag,clean:0,withWriteTicket:0,requested:0,sharedOrSection:0,
+      inspect:['files','retained',scope,...(tag?['--tag',tag]:[])]});
+    const row=groups.get(tag);
+    row.clean++;
+    if(c.seq!=null)row.withWriteTicket++;
+    if(c.shared||c.sections)row.sharedOrSection++;
+    if(requested.has(slot(c.side,c.path)))row.requested++;
+  }
+  const tags=[...groups.values()].sort((a,b)=>b.requested-a.requested||b.clean-a.clean);
+  return {active:review.active,changed:review.changed,unconfirmed:review.unconfirmed,
+    cleanCount:review.clean.length,requested:requested.size,handoffsToCheck:review.handoffs?.length??0,
+    tasks:tags.slice(0,6),omittedTasks:Math.max(0,tags.length-6),inspect:['files','retained',scope]};
+}
+
 // A claim records contact information. Even the sole claimant cannot
 // infer who wrote an existing difference. Keep only bounded observations.
 const document=file=>/^Docs\/|\.mdx?$/i.test(file)||rootDocument(file);

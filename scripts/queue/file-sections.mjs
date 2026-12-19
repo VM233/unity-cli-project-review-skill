@@ -311,14 +311,23 @@ function display(item,who){
 
 export function sectionList(db,who,now=Date.now(),targets){
   if(!table(db,'file_sections'))return [];
-  const rows=db.sql('SELECT side,name,body FROM file_sections WHERE expires>? ORDER BY rowid').all(now);
-  return sectionViews(db,who,now,rows,targets);
+  if(targets&&!targets.length)return [];
+  // Filter before materialising a mapping. One unrelated section can
+  // contain hundreds of anchors. An empty write set is never a list.
+  const rows=targets?db.sql(`WITH wanted(side,name) AS (
+      SELECT DISTINCT value->>0,value->>1 FROM json_each(?)
+    ) SELECT s.side,s.name,s.body FROM wanted JOIN file_sections s USING(side,name)
+      WHERE s.expires>? ORDER BY s.rowid`)
+    .all(stringify(targets.map(f=>[f.side,key(f.path??f.relative)])),now):
+    db.sql('SELECT side,name,body FROM file_sections WHERE expires>? ORDER BY rowid').all(now);
+  return sectionViews(db,who,now,rows);
 }
 
 // Whole-file sharing creates no section request. Surface both contacts
 // independently of approval, without opening a checkout or renewing a claim.
-export function fileOverlaps(db,who,sides,full=false,now=Date.now()){
-  if(!table(db,'file_claims'))return;
+export function fileOverlaps(db,who,sides,full=false,now=Date.now(),targets){
+  if(!table(db,'file_claims')||targets&&!targets.length)return;
+  const selected=targets&&new Set(targets.map(t=>t.side+'/'+key(t.path)));
   const baselines=table(db,'claim_baselines');
   const rows=db.sql(`SELECT m.side,m.name,m.path,m.tag AS mine,o.owner,o.tag,o.seq
     ${baselines?',b.observed':''}
@@ -329,17 +338,13 @@ export function fileOverlaps(db,who,sides,full=false,now=Date.now()){
   for(const {side,name,path,mine,...other} of rows){
     if(!sides.includes(side)||directPath(path))continue;
     const slot=side+'/'+name;
+    if(selected&&!selected.has(slot))continue;
     if(!byFile.has(slot))byFile.set(slot,{side,path,tag:mine,others:[],sections:[]});
     byFile.get(slot).others.push(other);
   }
   if(!byFile.size)return;
   const files=[...byFile.values()];
-  const plans=table(db,'file_sections')?db.sql(`SELECT s.side,s.name,s.body FROM file_sections s
-    JOIN file_claims m USING(side,name) WHERE m.owner=? AND m.expires>? AND s.expires>?
-      AND EXISTS(SELECT 1 FROM file_claims o WHERE o.side=s.side AND o.name=s.name
-        AND o.owner<>m.owner AND o.expires>?) ORDER BY s.rowid`).all(who,now,now,now):[];
-  const visible=plans.filter(s=>byFile.has(s.side+'/'+s.name));
-  for(const item of sectionViews(db,who,now,visible)){
+  for(const item of sectionList(db,who,now,files)){
     const file=byFile.get(item.side+'/'+key(item.path));
     const {id,requester,selection,route,state}=item;
     file.sections.push({id,requester,selection,route,state,
@@ -445,12 +450,11 @@ export function incomingSections(db,who,sides,now,includeAcknowledged=false){
   return pending.concat(releaseInbox(db,who,now,includeAcknowledged).filter(r=>sides.includes(r.side)));
 }
 
-function sectionViews(db,who,now,rows,targets){
+function sectionViews(db,who,now,rows){
   return rows.flatMap(({side,name,body})=>{
     // Legacy requests stay available for an explicit close by a participant,
     // but never generate reminders, publishing dependencies or approval gates.
     if(directPath(name))return [];
-    if(targets&&!targets.some(f=>f.side===side&&key(f.path??f.relative)===name))return [];
     const item=JSON.parse(body);
     if(!sectionOwnersMatch(db,item,now)){
       if(item.state==='reviewed'&&item.route==='split'&&item.owners.length===1&&
@@ -458,6 +462,24 @@ function sectionViews(db,who,now,rows,targets){
       item.state='recheck-owners';
     }
     return [{...display(item,who),...acknowledgementView(db,item,who)}];
+  });
+}
+
+// Read only proposals made by this conversation. A private decision
+// snapshot is never a refreshed approval or a substitute for files check.
+export function sectionDecisions(db,who,ids,at){
+  const lookup=table(db,'file_sections')&&db.sql(
+    'SELECT side,name,body FROM file_sections WHERE id=? AND requester=? AND expires>?');
+  return ids.map(id=>{
+    const row=lookup?.get(id,who,at);
+    const item=row&&sectionViews(db,who,at,[row])[0];
+    if(!item||!item.mine||item.id!==id){
+      const [note]=closedSections(db,who,at,undefined,id);
+      return note?{id,state:'closed',reason:note.reason}:{id,state:'unavailable'};
+    }
+    const {side,path,state,route,revision,acknowledgements,pendingSince,expires}=item;
+    return {id,side,path,state,route,revision,expires,pendingSince,acknowledgements,
+      accepted:item.accepted.length,required:item.owners.length,inspect:['files','check',side,path]};
   });
 }
 
@@ -1359,7 +1381,9 @@ async function proposeSections(db,roots,who,plans,tag,splitOnly,now){
         .run(item.id,side,name,who,expires,stringify(item));
       return {...lastFileClosure(db,who,at,plan),...display(item,who),mappedSections};
     });
-    return paired?{scope:'both',pair,sections,recheck:['files','recheck',...sections.map(s=>s.id)]}:sections[0];
+    const ids=sections.map(s=>s.id),waitForDecision=['files','wait','--section',...ids];
+    return paired?{scope:'both',pair,sections,recheck:['files','recheck',...ids],waitForDecision}:
+      {...sections[0],waitForDecision};
   });
 }
 

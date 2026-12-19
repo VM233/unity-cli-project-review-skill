@@ -205,6 +205,38 @@ test('reserving overlapping Git indexes is atomic even during a suspended read a
   assert.equal(db.read(ticket).state,'checking');
 });
 
+test('a large clean publication groups reminders without inferring delivery or offering a blind release',async t=>{
+  const f=fixture(t),{db}=f,lock=await f.mine('begin','first'),at=Date.now();
+  const rows=()=>db.sql('SELECT * FROM file_claims ORDER BY rowid').all();
+  for(let i=0;i<18;i++){
+    const p='Assets/Target'+i+'.cs';
+    db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)')
+      .run('first',p.toLowerCase(),p,'one',i<10?'long-task':'batch-'+i,i%2?11:null,at+60000);
+  }
+  const before=rows(),calls=[];
+  t.mock.method(fs,'lstatSync',p=>p.endsWith(path.sep+'.git')?{isDirectory:()=>true}:undefined);
+  const run=async(command,args)=>{
+    assert.equal(db.db.isTransaction,false);
+    calls.push(args.slice(args.indexOf('--')+1));
+    return {stdout:''};
+  };
+  const receipt=await publicationCommand(db,roots,'one',['release',lock.id],f.read,undefined,undefined,run);
+  const summary=receipt.claimReview;
+  assert.equal(summary.cleanCount,18);
+  assert.equal(summary.tasks.length,6);
+  assert.equal(summary.omittedTasks,3);
+  assert.equal(summary.tasks[0].withWriteTicket,5);
+  assert.deepEqual(summary.tasks[0].inspect,['files','retained','first','--tag','long-task']);
+  assert.doesNotMatch(JSON.stringify(summary),/Target|release-clean|digest|delivered/);
+  const full=await retainedClaims(db,roots,'one',['first'],run,'long-task');
+  assert.equal(full.clean.length,10);
+  assert.equal(full.releaseGroups[0].entries.length,10);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].length,20);
+  assert.ok(!calls[1].includes('Assets/Target10.cs'));
+  assert.deepEqual(rows(),before);
+});
+
 // Suspend a clean-up observation after the publication. It must never
 // hold the index, renew a file or hide the current section conversation.
 test('publish release returns the index before checking personal Git-clean registrations',async t=>{

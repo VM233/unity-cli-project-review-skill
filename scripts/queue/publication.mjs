@@ -1,7 +1,7 @@
 // Cooperative reservation for a registered set of worktrees. It neither
 // submits an Editor job nor runs a mutating Git command.
 import {createHash,randomUUID} from 'node:crypto';
-import {patchConflicts,sharedNotices,hasReviewFiles,retainedClaims} from './file-claims.mjs';
+import {patchConflicts,sharedNotices,hasReviewFiles,retainedClaims,releaseSummary} from './file-claims.mjs';
 import {recordSecondCommit} from './section-patch.mjs';
 import {publicationSections,publicationBindings,sectionList,separateSection} from './file-sections.mjs';
 import {oid,readPublication,publicationDocuments} from './publication-git.mjs';
@@ -281,7 +281,7 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
     if(action==='release'){
       // Git inspection is advisory and must never keep another publisher
       // waiting or turn a successful release into an ambiguous failure.
-      try{receipt.claimReview=await retainedClaims(db,roots,who,lock.sides,runGit);}
+      try{receipt.claimReview=releaseSummary(await retainedClaims(db,roots,who,lock.sides,runGit),lock.scope);}
       catch{receipt.claimReview={unavailable:true,inspect:['files','retained',lock.scope]};}
     }
     return receipt;
