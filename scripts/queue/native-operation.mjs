@@ -1,6 +1,6 @@
 // Only the script holding the original receipt can contact its job. SQLite
 // carries a one-use operation ID and anonymous progress, never a capability.
-import {randomUUID} from 'node:crypto';
+import {randomUUID,createHash} from 'node:crypto';
 import {startEvidence} from './test-evidence.mjs';
 import {recordPlayerResult} from './compile-notices.mjs';
 import {firstStack,exceptionLocation} from './repeated-exceptions.mjs';
@@ -99,7 +99,54 @@ function requireRetirement(c,snapshot){
      result.CleanupToken!==c.cleanupToken||result.ResourcesReleased!==true||result.Failure!=null)reject();
 }
 
-export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
+// A process disappearance ends polling, never ownership. These one-way
+// comparisons bind the private receipt without storing a job ID or token.
+const fingerprint=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
+function receiptProof(id,side,operation,poll){
+  return fingerprint([id,side,operation,poll.command,poll.arguments]);
+}
+function cleanupProof(c){
+  return JSON.stringify({started:!!c.started,
+    contract:c.asyncCleanupContract&&fingerprint(c.asyncCleanupContract),
+    token:c.cleanupToken&&fingerprint(c.cleanupToken),
+    lifetime:c.resourceOwnerLifetime&&fingerprint(c.resourceOwnerLifetime)});
+}
+export function originalPlayerPoll(record,receipt){
+  const poll=receipt?.polling,a=poll?.arguments;
+  if(!record?.receipt||receipt?.ok!==true||poll?.command!=='vm_job_status'||a?.job_type!=='player-build'||
+     !present(a.job_id)||a.job_id!==receipt.result?.jobId||receipt.result.jobType!==a.job_type||
+     receipt.result.jobAccessToken!=null&&receipt.result.jobAccessToken!==a.job_access_token||
+     receiptProof(record.id,record.side,record.operation,poll)!==record.receipt)throw mismatch();
+  return poll;
+}
+export function verifyPlayerRetirement(record,poll,snapshot){
+  const a=poll.arguments;
+  if(snapshot?.jobId!==a.job_id||snapshot.jobType!==a.job_type||
+     snapshot.jobAccessToken!=null&&snapshot.jobAccessToken!==a.job_access_token||
+     snapshot.errors!=null&&(!Array.isArray(snapshot.errors)||snapshot.errors.length)||Object.hasOwn(snapshot,'data'))throw mismatch();
+  if(!confirmed(snapshot.status))throw timeout();
+  const previous=JSON.parse(record.cleanup),c={job_id:a.job_id,started:previous.started};
+  trackCleanup(c,snapshot);
+  const next=JSON.parse(cleanupProof(c));
+  if(['contract','token','lifetime'].some(k=>previous[k]&&previous[k]!==next[k]))throw mismatch();
+  requireRetirement(c,snapshot);
+  return snapshot.status;
+}
+
+export function nativeOperation(db,id,token,roots,settled,polls,onFailure,isAlive){
+  function originalLive(c){
+    if(!c.pid||c.terminal)return;
+    // Signal zero checks process existence only. Access denied, a slow
+    // Pipeline and incomplete discovery are never evidence of an exit.
+    if(!c.exited){
+      try{c.exited=isAlive(c.pid)===false;}catch{return;}
+    }
+    if(!c.exited)return;
+    const status=c.receipt?'player-exited':'editor-exited';
+    db.sql('UPDATE native_operations SET status=?,can_cancel=0 WHERE id=? AND operation=?')
+      .run(status,id,c.operation);
+    throw new UnityCliError('native_editor_exited','Original '+c.side+' Editor exited. Preserve the original receipt and verify retirement. Do not resubmit.');
+  }
   let current,last,limit,automatic=false,nextHeartbeat=0;
   // An explicit dependency belongs to this dispatch only. Bind its lower
   // log boundary before submission. A worker report can arrive much later
@@ -147,10 +194,22 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
         !db.owns(id,token,c.mask)||db.read(id).requested!=='native')throw mismatch();
     return c;
   };
+  function originFor(side){
+    const origin=db.sql('SELECT binding,pid FROM native_editors WHERE id=? AND side=?').get(id,side);
+    if(origin&&origin.binding!==db.constructor.projectBinding)throw mismatch();
+    return origin;
+  }
   function beforeAutomation(client){
+    if(current)originalLive(current);
     const index=Object.values(roots).indexOf(client.projectPath);
     if(index<0||!db.owns(id,token,1<<index)||db.read(id).requested!=='native')
       throw new UnityCliError('outside_test_scope','The native operation does not own this Editor.');
+    if(!current){
+      const origin=originFor(Object.keys(roots)[index]);
+      let absent=false;
+      if(origin)try{absent=isAlive(origin.pid)===false;}catch{/* No exit proof. */}
+      if(absent)throw new UnityCliError('outside_test_scope','Original Editor exited before submission. No dispatch.');
+    }
   }
   function admitted(client,command,receipt,requested,reportPath){
     if(!receipt.polling||command===cancelTool)return;
@@ -176,6 +235,16 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
       player:command==='vm_auto_build_start'&&a.job_type==='player-build',
       original:Object.freeze({...a}),retried:false};
     if(result)trackCleanup(current,result);
+    const origin=originFor(side);
+    if(origin){
+      current.pid=origin.pid;
+      if(current.player&&db.read(id).mask===current.mask&&db.playerAdmission(id)?.nativeCalls===1){
+        current.receipt=receiptProof(id,side,operation,p);
+        current.cleanup=cleanupProof(current);
+        db.sql('UPDATE native_editors SET operation=?,receipt=?,cleanup=? WHERE id=? AND side=?')
+          .run(operation,current.receipt,current.cleanup,id,side);
+      }
+    }
     db.sql("INSERT INTO native_operations(id,operation,side,started,progressed,status,can_cancel) "+
       "VALUES(?,?,?,?,?,'submitted',?)").run(id,operation,side,now,now,Number(canCancel));
   }
@@ -184,6 +253,14 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
     const c=check(client,poll);
     if(c.terminal||snapshot?.jobId!==c.job_id||snapshot.jobType!==c.job_type)throw mismatch();
     trackCleanup(c,snapshot);
+    if(c.receipt){
+      const proof=cleanupProof(c);
+      if(c.cleanup!==proof){
+        db.sql('UPDATE native_editors SET cleanup=? WHERE id=? AND side=? AND operation=?').run(proof,id,c.side,c.operation);
+        c.cleanup=proof;
+      }
+    }
+    originalLive(c);
     const state=snapshot.status;
     const cleanup=['queued','running'].includes(snapshot.cleanupStatus);
     if(!cleanup&&confirmed(state)){
@@ -276,7 +353,9 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
       let job;
       try{job=await client.poll(poll,{timeoutMs:Math.max(1,Math.min(60000,Math.floor(until-now)))});}
       catch(error){
-        if(['native_job_mismatch','native_cleanup_unconfirmed'].includes(error.code)||!(error.code==='cli_deadline'||buildReaderBusy(c,error)||retry?.(error)===true))throw error;
+        if(['native_job_mismatch','native_cleanup_unconfirmed','native_editor_exited'].includes(error.code))throw error;
+        originalLive(c);
+        if(!(error.code==='cli_deadline'||buildReaderBusy(c,error)||retry?.(error)===true))throw error;
       }
       if(job&&confirmed(job.status)){
         if(!c.terminal)throw mismatch();
@@ -299,7 +378,9 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
     // A saved receipt may be resumed read-only. Bind it before the first
     // poll so a nonterminal snapshot cannot release the native reservation.
     if(!current)bind(client,poll);
-    return check(client,poll);
+    const c=check(client,poll);
+    originalLive(c);
+    return c;
   }
   function timePoll(){
     if(current&&!current.terminal)return polls?.start(id,current.mask);
@@ -307,6 +388,7 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
   function retryPoll(client,poll){
     if(!current)return;
     const c=check(client,poll);
+    originalLive(c);
     if(c.terminal||c.retried)return;
     if(JSON.stringify(c.original)!==JSON.stringify(poll.arguments))throw mismatch();
     c.retried=true;

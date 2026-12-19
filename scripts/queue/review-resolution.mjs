@@ -1,5 +1,8 @@
 // A stopped test can never regain continuity after its Editors exit. Verify
 // just the requested roles and settle as failed, without replaying any work.
+import fs from 'node:fs';
+import path from 'node:path';
+import {originalPlayerPoll,verifyPlayerRetirement} from './native-operation.mjs';
 import {alive,owner} from './store.mjs';
 import {clockMs} from './compiler-timing.mjs';
 import {endReviewWait} from './hold-progress.mjs';
@@ -127,8 +130,63 @@ function exitedTest(db,row,binding,sides,mode,roles){
   return {key:JSON.stringify([code,entry.initialEditors])};
 }
 
-export async function resolveReview(db,id,args,{roles,masks,binding,services}){
+// Accept the saved submission only as an exact match for the one lost
+// operation. Never use a file-supplied command, project or executable.
+function readPlayerReceipt(root,file,record){
+  try{
+    if(typeof file!=='string'||!path.isAbsolute(file))throw Error();
+    const logs=path.join(root,'Logs'),relative=path.relative(logs,file);
+    if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)||
+       path.relative(file,fs.realpathSync.native(file)))throw Error();
+    const stat=fs.lstatSync(file);
+    if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||stat.size>8*1024*1024)throw Error();
+    return originalPlayerPoll(record,JSON.parse(fs.readFileSync(file,'utf8')));
+  }catch{throw Error('Use the original private Player submission receipt under this project’s Logs.');}
+}
+
+async function retirePlayer(db,row,file,{roots,binding,services,masks}){
+  const {id}=row;
+  const bound=()=>db.sql("SELECT e.* FROM native_editors e JOIN native_operations o ON "+
+    "o.id=e.id AND o.side=e.side AND o.operation=e.operation WHERE e.id=? AND o.status='player-exited'").get(id);
+  const record=bound(),side=record?.side;
+  const stopped=current=>current.state==='review'&&current.requested==='native'&&current.owner===owner&&
+    current.mask===masks[side]&&current.pid===row.pid&&current.started===row.started&&current.reason===row.reason&&
+    current.child===null&&!db.hasLiveProcess(current)&&!alive(record.pid)&&!db.listener(id)&&
+    JSON.stringify(bound())===JSON.stringify(record);
+  if(!record||record.binding!==binding||!Object.hasOwn(roots,side)||!validPid(record.pid)||!stopped(row))
+    throw Error('Requires your stopped, single-Editor Player build and its original exited Editor.');
+  const poll=readPlayerReceipt(roots[side],file,record);
+  const client=services.listenerClient(side);
+  let terminal;
+  try{
+    const response=await client.poll(poll,{timeoutMs:60000});
+    terminal=verifyPlayerRetirement(record,poll,response);
+  }catch{
+    throw Error('Original Player terminal status or cleanup unconfirmed. Keep the ticket. Recheck only its original receipt.');
+  }finally{client.close();}
+  // A new Editor can verify retirement, never continuity of a Player build.
+  const states=await services.inspectEditors(row.mask,undefined,{recoveryUntil:clockMs()+180000});
+  const [editor]=states;
+  if(states.length!==1||editor?.side!==side||!validPid(editor.pid)||editor.pid===record.pid||
+     editor.stable!==true||editor.paused!==false||editor.playing!==false||editor.dirty!==false||
+     !editor.scene||services.obstacle({kind:'automation'},states))
+    throw Error('Verify a newly opened, stable, saved Editor in Edit Mode for '+side+'.');
+  db.transaction(()=>{
+    if(!alive(editor.pid)||!db.complete(id,'failed',{...db.result(id,owner),reviewOwner:owner,reviewCheck:stopped,
+      code:1,reason:'Original Player job confirmed '+terminal+' after Editor exit. Output invalid. Rebuild separately.'},['review']))
+      throw Error('Ticket or Editor changed during Player review.');
+    db.sql('UPDATE jobs SET requested=NULL WHERE id=?').run(id);
+    db.sql('DELETE FROM native_operations WHERE id=? AND operation=?').run(id,record.operation);
+  });
+}
+
+export async function resolveReview(db,id,args,{roles,masks,binding,services,roots}){
   const [verified,mode,side]=args;
+  if(mode==='--player-receipt'){
+    if(verified!=='--verified'||args.length!==3||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+      throw Error('Use resolve <id> --verified --player-receipt <absolute private receipt>.');
+    return retirePlayer(db,db.mine(id),side,{roots,binding,services,masks});
+  }
   if(verified!=='--verified'||args.length>3||args.length>1&&!['--closed','--reopened','--stable-peer','--restored-edit'].includes(mode)||
      mode&&mode!=='--closed'&&side===undefined||side!==undefined&&!roles.includes(side)||
      process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)throw Error(usage);
@@ -137,6 +195,8 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services}){
     throw Error('This ticket was handed over. Only its current owner can resolve it.');
   if(row.state!=='review'||db.hasLiveProcess(row))
     throw Error('Only resolve a stopped, manually verified interrupted ticket.');
+  if(row.requested==='native'&&db.sql("SELECT 1 FROM native_operations WHERE id=? AND status='player-exited'").get(id))
+    throw Error('Use resolve <id> --verified --player-receipt <absolute private receipt> for an interrupted Player build.');
   const mask=side===undefined?row.mask:masks[side];
   const sides=roles.filter(name=>mask&masks[name]);
   if(!mask||!sides.length||(mask&row.mask)!==mask||mask>=(1<<roles.length))throw Error(usage);

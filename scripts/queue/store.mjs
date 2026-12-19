@@ -145,6 +145,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS player_admissions(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,admitted INTEGER NOT NULL,decision TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS native_editors(
+          id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,binding TEXT NOT NULL,
+          pid INTEGER NOT NULL,operation TEXT,receipt TEXT,cleanup TEXT,PRIMARY KEY(id,side)
+        );
         CREATE TABLE IF NOT EXISTS native_operations(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,operation TEXT NOT NULL,side TEXT NOT NULL,
           started INTEGER NOT NULL,observed INTEGER,progressed INTEGER NOT NULL,deadline INTEGER,
@@ -2031,6 +2035,21 @@ export function createStore(directory,allMask,roots={},presentJobs){
         this.sql('UPDATE refresh_windows SET loaded=? WHERE id=?').run(loaded+'@'+assemblies,id);
       });
     }
+    pinNativeEditors(id,token,editors){
+      // Keep the verified project/PID on the ticket, not in a child-provided
+      // receipt. Never refresh an original identity from subsequent discovery.
+      this.transaction(()=>{
+        const job=this.read(id);
+        if(job.pid!==process.pid||!this.owns(id,token,job.mask)||job.requested)throw Error('Lost native Editor scope.');
+        for(const {side,pid,closed,stable} of editors){
+          const index=Object.keys(roots).indexOf(side);
+          if(index<0||!(job.mask&(1<<index))||closed||stable!==true||
+             !Number.isInteger(pid)||pid<=0||pid>0x7fffffff)continue;
+          this.sql('INSERT INTO native_editors(id,side,binding,pid) VALUES(?,?,?,?)')
+            .run(id,side,Queue.projectBinding,pid);
+        }
+      });
+    }
     native(id,token,begin){
       if(!this.db.isTransaction)return this.transaction(()=>this.native(id,token,begin));
       // A previously spawned helper cannot keep submitting jobs after its
@@ -2500,7 +2519,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(pending)db.native(id,token,false);
         pending=false;
       };
-      const operation=nativeOperation(db,id,token,roots,settled,polls,onFailure);
+      const operation=nativeOperation(db,id,token,roots,settled,polls,onFailure,alive);
       settled.waitForJob=operation.waitForJob;
       settled.cancelOnInvalidIL=operation.cancelOnInvalidIL;
       let dispatched=false;

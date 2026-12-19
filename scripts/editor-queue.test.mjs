@@ -116,6 +116,7 @@ for(const scenario of ['steady','temporary switch','registered script','ordinary
   'assembly','content','rewind','second call','no restore','incomplete','bad target','no GUID','failed process'])
 test('Player refresh proof: '+scenario,async t=>{
   const {api,db,runtime,projects}=fixture(t,true);
+  t.mock.method(process,'kill',(pid,signal)=>{assert.equal(signal,0);assert.ok(pid===process.pid||pid===5);return true;});
   const test=['registered script','ordinary test'].includes(scenario),file=import.meta.filename;
   const kind=test?'script':'automation';
   const id=db.create({kind,mask:2,version:test?api.services.entryRevision({file}):stamp(),token});

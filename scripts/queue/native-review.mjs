@@ -18,6 +18,8 @@ export function protocolFailure(errors){
 }
 
 const reasons={
+  'editor-exited':'Original Editor exited during a native job. Check the original receipt and cleanup. Do not replay.',
+  'player-exited':'Original Editor exited during a Player build. Keep the private receipt for verified retirement.',
   'fatal-gpu':'Play Mode returned no receipt. CLI reported a fatal GPU dialog. Verify the original Editor and cleanup before resolving.',
   modal:'Play Mode returned no receipt. CLI reported an open dialog. Inspect the original Editor before resolving.',
   'play-mode':'Play Mode returned no receipt. Verify the original transition and cleanup. Do not replay.',
@@ -28,6 +30,7 @@ const reasons={
 
 export function nativeFailure(db,id,errors){
   const operation=nativeView(db,id);
+  if(['player-exited','editor-exited'].includes(operation?.status))return reasons[operation.status];
   if(operation)return operation.status==='cleanup'?reasons.cleanup:reasons['job-status'];
   const failure=protocolFailure(errors);
   if(failure?.command==='vm_auto_editor_play_mode'&&failure.stdoutBytes===0)
@@ -38,10 +41,12 @@ export function nativeFailure(db,id,errors){
 export function nativeAdvice(row,mine,live){
   const nativeIssue=Object.keys(reasons).find(key=>row.reason===reasons[key]);
   const play=['fatal-gpu','modal','play-mode'].includes(nativeIssue);
-  const hint=play?'verify-play-transition':nativeIssue==='dispatch'?'verify-native-dispatch':
+  const hint=nativeIssue==='player-exited'?'verify-interrupted-player':play?'verify-play-transition':nativeIssue==='dispatch'?'verify-native-dispatch':
     nativeIssue==='cleanup'?'verify-native-cleanup':'verify-native-job';
   if(!mine)return {nativeIssue,hint};
   const nativeRecovery=live?'Wait for the original worker and its saved receipt. Do not retry or release.':
+    nativeIssue==='player-exited'?'Reopen only the affected project under the original ticket. Wait for saved idle Edit Mode. '+
+      'Use resolve '+row.id+' --verified --player-receipt <absolute private receipt>. No replay. The build remains failed.':
     play?'Check the original Editor log, PID, Play state and any earlier job and cleanup receipts. '+
       'No poll is recorded for this transition. Do not reuse a previous receipt, cancel a different job or resend Play. '+
       'Verify all affected Editors and the original listener before resolve --verified as failed. Unknown outcome stays in review.':

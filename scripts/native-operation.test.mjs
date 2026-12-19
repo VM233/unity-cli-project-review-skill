@@ -113,6 +113,141 @@ test('a subtarget reload permits only another original Player read within the sa
   assert.deepEqual(calls,['vm_automation_call',...Array(4).fill('vm_job_status')]);
 });
 
+function pinEditor(t,f){
+  const original=475464,live=new Set([process.pid,original,78]);
+  t.mock.method(process,'kill',(pid,signal)=>{
+    assert.equal(signal,0);
+    if(live.has(pid))return true;
+    throw Object.assign(Error('missing'),{code:'ESRCH'});
+  });
+  f.db.pinNativeEditors(f.id,token,[{side:'left',pid:original,stable:true}]);
+  return {live,original};
+}
+
+test('a replacement Editor cannot inherit a submission meant for a departed process',async t=>{
+  const f=fixture(t),{live,original}=pinEditor(t,f);
+  live.delete(original);
+  await assert.rejects(f.run(()=>f.start()),{code:'outside_test_scope',message:/No dispatch/});
+  assert.deepEqual(f.commands,[]);
+  assert.equal(f.view().nativePending,false);
+});
+
+for(const scenario of ['before poll','during poll','deadline','unknown liveness','busy','cleanup','cancellation'])
+test('a pinned job distinguishes Editor exit from Pipeline loss: '+scenario,async t=>{
+  const f=fixture(t),{live,original}=pinEditor(t,f);
+  let attempts=0;
+  f.backend.poll=()=>{
+    attempts++;
+    if(scenario==='busy'&&attempts===1)throw new UnityCliError('cli_deadline','slow status');
+    if(scenario==='busy'||scenario==='unknown liveness')return {status:'succeeded'};
+    live.delete(original);
+    if(scenario==='deadline')throw new UnityCliError('cli_deadline','timeout');
+    if(scenario==='cleanup')return {status:'succeeded',cleanupStatus:'running'};
+    return {status:'running'};
+  };
+  if(scenario==='unknown liveness'){
+    process.kill.mock.mockImplementation((pid,signal)=>{
+      assert.equal(signal,0);
+      if(pid===original)throw Object.assign(Error('denied'),{code:'EPERM'});
+      assert.equal(pid,process.pid);
+      return live.has(pid);
+    });
+  }
+  const job=f.run(async settled=>{
+    const p=await f.start();
+    if(scenario==='before poll')live.delete(original);
+    return settled.waitForJob(f.client,p,{timeoutMs:7200000,intervalMs:1,retry:()=>true,
+      ...(scenario==='cancellation'?{cancelAfterMs:1}:{})});
+  });
+  if(['unknown liveness','busy'].includes(scenario)){
+    assert.equal((await job).status,'succeeded');
+    assert.equal(f.view().nativePending,false);
+  }else{
+    await assert.rejects(job,{code:'native_editor_exited'});
+    assert.equal(attempts,scenario==='before poll'?0:1);
+    assert.equal(f.view().nativeOperation.status,'editor-exited');
+    assert.equal(f.view().nativeOperation.cancel,undefined);
+    assert.equal(f.view().nativePending,true);
+  }
+  assert.deepEqual(f.commands,['vm_pt_verify']);
+});
+
+for(const scenario of ['interrupted','succeeded','failed','canceled','worker','child','foreign','unknown','cleanup pending',
+  'lost contract','retirement','wrong token','wrong id','wrong result','wrong command','no proof','different binding',
+  'outside Logs','link','new Play','dirty','same PID','new PID gone','another owner','operation changed','late PID reuse'])
+test('Player exit requires the original receipt and a new stable Editor: '+scenario,async t=>{
+  const f=fixture(t,{armed:false,kind:'automation'}),{db,id,api,run,view}=f;
+  const {live,original}=pinEditor(t,f);
+  db.sql("INSERT INTO player_admissions(id,admitted,decision) VALUES(?,1,'{}')").run(id);
+  const receipt=structuredClone(started.result);
+  const cleanup=['lost contract','retirement'].includes(scenario)?{
+    asyncCleanupContract:'async-cleanup-receipt-v1',cleanupToken:'secret',resourceOwnerLifetime:'job'}:{};
+  const {client,calls}=playerTransport(t,[started,()=>{
+    live.delete(original);
+    return {result:{...buildIdentity,...cleanup,status:'running'}};
+  }]);
+  await assert.rejects(run(async settled=>settled.waitForJob(client,
+    (await client.automation('vm_auto_build_start')).polling,{timeoutMs:7200000,intervalMs:1,retry:()=>true})),
+    {code:'native_editor_exited'});
+  assert.deepEqual(calls,['vm_automation_call','vm_job_status']);
+  assert.equal(view().nativeOperation.status,'player-exited');
+  const reason=nativeFailure(db,id,'');
+  db.complete(id,'review',{code:1,reason});
+  if(scenario!=='worker')db.sql('UPDATE jobs SET pid=73 WHERE id=?').run(id);
+  if(scenario==='child')db.sql('UPDATE jobs SET child=78 WHERE id=?').run(id);
+  assert.equal(view().review.nativeIssue,'player-exited');
+  if(!['worker','child'].includes(scenario))assert.match(view().review.nativeRecovery,/--player-receipt/);
+  const log=JSON.stringify([view(),db.sql('SELECT * FROM native_editors').all(),db.sql('SELECT * FROM native_operations').all()]);
+  assert.doesNotMatch(log,/private-value|secret|build-one/);
+  const resolve=(...args)=>api.main(['resolve',id,'--verified',...args],db);
+  await assert.rejects(resolve(),/player-receipt|stopped/);
+  if(scenario==='wrong id')receipt.polling.arguments.job_id='different';
+  if(scenario==='wrong token')receipt.polling.arguments.job_access_token='different';
+  if(scenario==='wrong command')receipt.polling.command='vm_auto_build_start';
+  if(scenario==='foreign')db.sql("UPDATE jobs SET owner='other' WHERE id=?").run(id);
+  if(scenario==='different binding')db.sql("UPDATE native_editors SET binding='other' WHERE id=?").run(id);
+  if(scenario==='no proof')db.sql('UPDATE native_editors SET receipt=NULL WHERE id=?').run(id);
+  const file=path.join(projectPath,scenario==='outside Logs'?'Assets':'Logs','private.json');
+  const read=fs.readFileSync;
+  t.mock.method(fs,'readFileSync',(name,...args)=>name===file?JSON.stringify(receipt):read(name,...args));
+  fs.lstatSync.mock.mockImplementation(()=>({isFile:()=>true,isSymbolicLink:()=>scenario==='link',size:500,nlink:1}));
+  const ok=['succeeded','interrupted','failed','canceled','retirement'].includes(scenario);
+  const status=ok&&scenario!=='retirement'?scenario:scenario==='unknown'?'running':'interrupted';
+  const response={...buildIdentity,status};
+  if(scenario==='cleanup pending')response.cleanupStatus='running';
+  if(scenario==='retirement')Object.assign(response,cleanup,{cleanupStatus:'succeeded',
+    cleanupResult:{JobID:buildIdentity.jobId,CleanupToken:'secret',ResourcesReleased:true}});
+  if(scenario==='wrong result')response.jobId='other';
+  const retry=playerTransport(t,[{result:response}]);
+  api.services.listenerClient=side=>{assert.equal(side,'left');return retry.client;};
+  api.services.inspectEditors=async(mask,_,opt)=>{
+    assert.equal(mask,1);
+    assert.ok(opt.recoveryUntil>Date.now());
+    assert.equal(db.db.isTransaction,false);
+    if(scenario==='another owner')db.sql("UPDATE jobs SET owner='other' WHERE id=?").run(id);
+    if(scenario==='operation changed')db.sql("UPDATE native_operations SET operation='other' WHERE id=?").run(id);
+    if(scenario==='late PID reuse')live.add(original);
+    if(scenario==='new PID gone')live.delete(78);
+    return [{side:'left',pid:scenario==='same PID'?original:78,playing:scenario==='new Play',stable:true,
+      paused:false,dirty:scenario==='dirty',scene:'Assets/Main.unity'}];
+  };
+  const pending=resolve('--player-receipt',file);
+  if(ok){
+    assert.equal(await pending,0);
+    assert.equal(db.read(id).state,'failed');
+    assert.match(db.read(id).reason,/Output invalid/);
+    assert.equal(view().nativePending,false);
+    assert.deepEqual(retry.calls,['vm_job_status']);
+  }else{
+    await assert.rejects(pending);
+    assert.equal(db.read(id).state,'review');
+    assert.equal(db.read(id).requested,'native');
+  }
+  if(['worker','child','foreign','wrong id','wrong token','wrong command','different binding','no proof','outside Logs','link'].includes(scenario))
+    assert.deepEqual(retry.calls,[]);
+  assert.ok(retry.calls.every(c=>c==='vm_job_status'));
+});
+
 test('Player failures reach current file contacts without replacing Editor diagnostics or exposing native details',async t=>{
   const {api,db,id,run,view}=fixture(t,{armed:false,kind:'automation'});
   const file='Assets/Runtime/Diagnostics.cs';
