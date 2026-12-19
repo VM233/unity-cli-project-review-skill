@@ -857,6 +857,10 @@ const result = await nativeJob(async settled => {
 - `external-3d` 只观察到本次 Editor 以外的进程有单个 3D 引擎达到 20%。普通全屏、演示模式和切走前台本身都不视为游戏。20% 是帮助阅读的标注线，峰值另列。没有把并行引擎百分比相加。
 - `no-signal` 表示已采到的区间没有达到标注条件，`unknown` 表示缺少可判定数据。低负载游戏、仅占 CPU 的程序、未覆盖的时间和其他 GPU 引擎都可能漏掉。项目另起游戏进程而未绑定其 PID 时，登记 `untrackedPlayer(args)`，该次不猜测外部负载。
 
+同一 Windows 观察进程在脚本运行期间随已有心跳采集 `testEnvironment.memory`，无需新增 Editor 请求。用 `editors.client`、`editors.server` 查看入场所绑定进程首次、末次和峰值工作集及私有提交量，单位为 MiB。各端仅统计成功采样，原实例已退出或 PID 被复用时跳过。工作集可能共享物理页，私有提交量包含当前不在内存中的页。仅跟踪初始 Editor，未计入子进程，提前交还的端后续可能已经在做别的工作。不能把首尾差值直接判为泄漏。
+
+`minimum` 记录观察进程测到的最低物理余量及同一时点的 Editor 用量，`systemPagesInput` 记录全机每秒读入页数的峰值、对应区间和未覆盖时长。脚本和恢复阶段的完整低内存样本仍查 `testPhysicalMemory.byPhase`。联验的 `cases <id> --load` 在 `observations[].memoryExtrema` 标出与整轮最低余量或全机读页峰值重叠的分项。缺字段、缺端或缺采都不能推断压力为零。读页可能来自其他进程及映射文件。即使没有外部 3D 信号，也要独立核对内存压力、跨区状态和运行时等待。测试中不触发回收，不为采样阻塞退出。
+
 向用户汇报帧率、卡顿、耗时或强制等待时，同列本次标注、峰值、覆盖缺口和与关键项目重合的区间。观察到其他前台 3D 活动时写明“可能有其他游戏同时运行”，保留功能和性能原判。单次相关性不能证明因果。决定是否回归时优先采用同版、相同负载和采集设置的无同类信号对照。
 
 Windows 读取 [GPU 性能计数器](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhgetformattedcounterarrayw) 和[通知状态](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ne-shellapi-query_user_notification_state)。采样器只把匿名时段、百分比和全屏信号交给队列，不采集窗口标题、程序名、截图、键鼠或其他进程的命令行。每张测试票最多一个隔离的本机 Python 3 进程，仅用标准库。复用约 2 秒的观察节拍，每次最多一个未完成请求，单批上限 4096 项和 2 MiB，超限或相隔逾 5 秒的读数不作为连续区间。每票最多存 8 个负载区间，另计省略数。只在脚本执行期间观察，未安装解释器、设备不支持、计数器失效或采样器停顿都不应让测试等待。

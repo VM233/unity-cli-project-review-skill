@@ -82,10 +82,63 @@ export function signalsDuring(summary,from,to){
   if(matches.length)return [...new Set(matches.map(w=>w.signal))];
 }
 
+// Associate the global extrema only. A case with no overlap can still be
+// under pressure. Keep a crossing measurement visible on both sides.
+export function memoryDuring(summary,from,to){
+  if(!summary?.memory||from==null||to<from)return;
+  const {minimum,systemPagesInput:pages}=summary.memory;
+  const low=minimum&&minimum.at>from&&minimum.at<=to;
+  const peak=pages?.peakPerSecond>0&&pages.to>from&&pages.from<to;
+  if(low||peak)return {...(low?{minimumFreeMiB:minimum.freeMiB}:{}),
+    ...(peak?{peakSystemPagesInputPerSecond:pages.peakPerSecond}:{})};
+}
+
+// One bounded summary per script. Working sets may share pages. Private
+// commit is not resident memory, and Pages Input/sec is system-wide.
+function memorySummary(roles,startedAt){
+  const editors=Object.create(null);
+  const pages={intervals:0,coveredMs:0,peakPerSecond:null};
+  let samples=0,previous=0,minimum;
+  function sample(at,values){
+    const from=previous;
+    previous=0;
+    if(values.length!==2+roles.length*2||values.some(v=>!Number.isSafeInteger(v)||v< -1||v>0xffffffff))return;
+    previous=at;
+    samples++;
+    const [rate,freeMiB]=values;
+    const low=freeMiB>=0&&(!minimum||freeMiB<minimum.freeMiB);
+    if(low)minimum={at,freeMiB};
+    if(from&&at>from&&at-from<=5000&&rate>=0){
+      pages.intervals++;
+      pages.coveredMs+=at-from;
+      if(pages.peakPerSecond==null||rate>pages.peakPerSecond)
+        Object.assign(pages,{peakPerSecond:rate,from,to:at,freeMiB:freeMiB>=0?freeMiB:null});
+    }
+    for(const [i,side] of roles.entries()){
+      const working=values[2+i*2],commit=values[3+i*2];
+      if(working<0||commit<0)continue;
+      const stats=editors[side]??={samples:0,firstAt:at,firstWorkingSetMiB:working,firstPrivateCommitMiB:commit};
+      stats.samples++;
+      stats.lastAt=at;
+      stats.lastWorkingSetMiB=working;
+      stats.lastPrivateCommitMiB=commit;
+      stats.peakWorkingSetMiB=Math.max(stats.peakWorkingSetMiB??0,working);
+      stats.peakPrivateCommitMiB=Math.max(stats.peakPrivateCommitMiB??0,commit);
+      if(low)(minimum.editors??=Object.create(null))[side]={workingSetMiB:working,privateCommitMiB:commit};
+    }
+  }
+  return {sample,finish(endedAt){
+    if(!samples)return;
+    return {samples,editors,minimum,systemPagesInput:{...pages,
+      uncoveredMs:Math.max(0,endedAt-startedAt-pages.coveredMs)}};
+  }};
+}
+
 export function observeGraphics(editors,untrackedPlayer=false,
     {platform=process.platform,python=installedPython,launch=spawn,now=Date.now}={}){
-  const clock=graphicsSummary(now());
-  const pids=Object.values(editors??{}).map(s=>s.pid);
+  const startedAt=now(),clock=graphicsSummary(startedAt);
+  const roles=Object.keys(editors??{}),pids=roles.map(role=>editors[role].pid);
+  const memory=memorySummary(roles,startedAt);
   let task,busy=false,output='',summary,issue;
   function disconnect(){
     if(!task)return;
@@ -107,12 +160,13 @@ export function observeGraphics(editors,untrackedPlayer=false,
   function accept(chunk){
     if(summary||issue)return;
     output+=chunk;
-    if(!busy||output.length>96)return failed('invalid-sample');
+    if(!busy||output.length>192||/[^0-9 \r\n-]/.test(output))return failed('invalid-sample');
     if(!output.includes('\n'))return;
     const line=output.trimEnd();
-    if(!/^\d+ \d+ -?\d+ -?\d+ [01]$/.test(line))return failed('invalid-sample');
+    if(!/^\d+ \d+ -?\d+ -?\d+ [01](?: -?\d+)*$/.test(line))return failed('invalid-sample');
     const values=line.split(' ').map(Number);
-    if(values[0]>now()||!clock.sample(...values))return failed('invalid-sample');
+    if(values[0]>now()||!clock.sample(...values.slice(0,5)))return failed('invalid-sample');
+    memory.sample(values[0],values.slice(5));
     busy=false;
     output='';
   }
@@ -125,7 +179,7 @@ export function observeGraphics(editors,untrackedPlayer=false,
     if(!exe)return failed('python-unavailable');
     task=launch(exe,['-I','-B','-S','-u',script,...pids.map(String)],{
       cwd:path.dirname(script),windowsHide:true,stdio:['pipe','pipe','ignore'],
-      env:{SystemRoot:process.env.SystemRoot,WINDIR:process.env.WINDIR}
+      env:{SystemRoot:process.env.SystemRoot,WINDIR:process.env.WINDIR,EDITOR_SAMPLE_FROM:String(startedAt)}
     });
     const error=()=>failed('observer-unavailable');
     task.on('error',error);
@@ -138,6 +192,8 @@ export function observeGraphics(editors,untrackedPlayer=false,
   return {sample,finish(){
     if(!summary){
       summary=clock.finish(now(),issue);
+      const footprint=memory.finish(summary.endedAt);
+      if(footprint)summary.memory=footprint;
       disconnect();
     }
     return summary;

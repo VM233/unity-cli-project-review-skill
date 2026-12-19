@@ -1,7 +1,7 @@
 // An owner can ask for a smaller, separate run. Never convert evidence
 // from a different load (or an interrupted suite) into a passing result.
 import {caseResults} from './test-notices.mjs';
-import {signalsDuring} from './graphics-load.mjs';
+import {memoryDuring,signalsDuring} from './graphics-load.mjs';
 import {protocolFailure} from './native-review.mjs';
 import {casePollDetails} from './case-polls.mjs';
 import {forcedWait,runtimeWait} from './test-evidence.mjs';
@@ -340,6 +340,7 @@ export function caseLoad(db,id,binding,keys,scopeName,verificationInfo,partial){
       ({seq,kind,editors:scopeName(mask),state,...(preparing?{preparing:true}:{})}));
     observations.push({key:c.name,passed:!!c.passed,reportedAt:c.observed,retainedInterval:interval(prior,c.observed),
       graphicsSignals:signalsDuring(entry.testEnvironment,prior?.observed??row.started,c.observed),
+      memoryExtrema:memoryDuring(entry.testEnvironment,prior?.observed??row.started,c.observed),
       ...(polls.has(c.name)?{polling:polls.get(c.name)}:{}),
       sample:active?{availableMiB:mib(c.available),runnerRssMiB:mib(c.rss),recentOfflineGrantMiB:mib(c.offline),active,
         sincePrevious:sameRunner?{elapsedMs:Math.round(c.at-prior.at),
@@ -348,6 +349,7 @@ export function caseLoad(db,id,binding,keys,scopeName,verificationInfo,partial){
   return {after:verificationInfo(db.verification(id)),timing,observations,memory:caseMemory(db,id,cases,scopeName,entry),
     afterLastReport:finished!=null?{ticketFinished:finished,retainedInterval:interval(cases.at(-1),finished)}:undefined,
     note:'Available memory is sampled at case reports and queue transitions. Physical samples cover script and restoration when available. Neither identifies a process or proves a stall. '+
+      'memoryExtrema only marks overlap with the script minimum or system page-in peak. '+
       'Retained intervals use local ticket history. '+
       'Other reservations can be independent. Gaps include setup or teardown. Neither measures CPU or proves blocking.'};
 }

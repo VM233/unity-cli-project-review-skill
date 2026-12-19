@@ -116,6 +116,90 @@ test('one in-flight observation and no wait at script exit even if the collector
   assert.equal(killed(),1);
 });
 
+test('memory binds ordered Editor handles and system page-in peaks without inventing a game',async()=>{
+  const {watcher,emit}=helper();
+  await flush();
+  emit('3000 0 -1 -1 0 -1 3900 800 950 450 680\n');
+  watcher.sample();
+  emit('5000 3000 4 2 0 2718 985 921 1230 600 975\n');
+  watcher.sample();
+  emit('7000 5000 3 3 0 310 1500 -1 -1 520 1040\n');
+  const result=watcher.finish(),m=result.memory;
+  assert.equal(result.classification,'no-signal');
+  assert.equal(m.samples,3);
+  assert.equal(m.editors.a.samples,2);
+  assert.equal(m.editors.a.lastAt,5000);
+  assert.equal(m.editors.a.firstWorkingSetMiB,800);
+  assert.equal(m.editors.a.lastPrivateCommitMiB,1230);
+  assert.equal(m.editors.b.peakWorkingSetMiB,600);
+  assert.equal(m.editors.b.lastWorkingSetMiB,520);
+  assert.equal(m.editors.b.peakPrivateCommitMiB,1040);
+  assert.equal(m.minimum.at,5000);
+  assert.deepEqual(m.minimum.editors.b,{workingSetMiB:600,privateCommitMiB:975});
+  assert.deepEqual(m.systemPagesInput,{intervals:2,coveredMs:4000,uncoveredMs:2000,
+    peakPerSecond:2718,from:3000,to:5000,freeMiB:985});
+});
+
+test('missing memory never retrofits an interval, changes graphics classification or becomes zero',async()=>{
+  const {watcher,emit}=helper();
+  await flush();
+  emit('3000 0 -1 -1 0 -1 -1 -1 -1 -1 -1\n');
+  watcher.sample();
+  emit('5000 3000 95 84 0\n');
+  watcher.sample();
+  emit('7000 5000 94 60 0 920 -1 -1 -1 -1 -1\n');
+  watcher.sample();
+  emit('9000 7000 50 -1 0 888 900 12 608\n');
+  const result=watcher.finish(),m=result.memory;
+  assert.equal(result.classification,'possible-game');
+  assert.equal(result.samples,4);
+  assert.equal(m.samples,2);
+  assert.equal(m.minimum,undefined);
+  assert.deepEqual(Object.keys(m.editors),[]);
+  assert.equal(m.systemPagesInput.intervals,0);
+  assert.equal(m.systemPagesInput.peakPerSecond,null);
+});
+
+test('pressure samples survive missing GPU counters and storage remains bounded',async()=>{
+  const {watcher,emit}=helper();
+  await flush();
+  for(let i=0;i<500;i++){
+    watcher.sample();
+    emit((3000+i*2000)+' 0 -1 -1 0 '+i+' 1000 -1 -1 20 130\n');
+  }
+  const result=watcher.finish();
+  assert.equal(result.classification,'unknown');
+  assert.equal(result.memory.systemPagesInput.peakPerSecond,499);
+  assert.equal(result.memory.editors.b.samples,500);
+  assert.equal(result.memory.editors.a,undefined);
+  assert.ok(JSON.stringify(result.memory).length<1200);
+});
+
+test('Windows memory reader rejects PID reuse and an exited process without reading unrelated applications',async t=>{
+  if(process.platform!=='win32')return t.skip('Windows');
+  const exe=await installedPython();
+  if(!exe)return t.skip('Python 3 unavailable');
+  const script=fileURLToPath(new URL('./queue/graphics-load.py',import.meta.url));
+  const code=String.raw`
+import ctypes as c, os, runpy, sys, time
+m=runpy.run_path(sys.argv[1])
+memory=m['Memory'](1)
+try:
+    pid=os.getpid()
+    assert memory.editor(pid)==(-1,-1)
+    assert memory.editor(0)==(-1,-1)
+    memory.started=time.time_ns()//1000000
+    reading=memory.sample(memory.started,[pid,0])
+    assert len(reading)==6 and reading[0]==-1 and reading[1]>=0
+    assert reading[2]>0 and reading[3]>0 and reading[4:]==[-1,-1]
+    memory.api.WaitForSingleObject=lambda handle,delay:0
+    assert memory.editor(pid)==(-1,-1)
+finally:
+    memory.close()
+`;
+  execFileSync(exe,['-I','-S','-B','-c',code,script],{windowsHide:true,timeout:15000});
+});
+
 test('collector unavailable, player ownership unknown and late discovery never delay a test',async()=>{
   let launches=0;
   const launch=()=>{launches++;throw Error('no launch');};

@@ -1,6 +1,7 @@
 """One anonymous Windows GPU observation per queue heartbeat, only during a test."""
 import ctypes as c
 import math
+import os
 import re
 import sys
 import time
@@ -67,12 +68,89 @@ class Engines:
             self.pdh.PdhCloseQuery(self.query)
 
 
+class Counters(c.Structure):
+    # PROCESS_MEMORY_COUNTERS_EX. PrivateUsage is process commit, not RAM.
+    _fields_ = [('size', w.DWORD), ('faults', w.DWORD), ('peak', c.c_size_t),
+                ('working', c.c_size_t), ('quota_and_pagefile', c.c_size_t * 6),
+                ('private', c.c_size_t)]
+
+
+class Available(c.Structure):
+    _fields_ = [('size', w.DWORD), ('load', w.DWORD), ('total', c.c_ulonglong),
+                ('free', c.c_ulonglong), ('unused', c.c_ulonglong * 5)]
+
+
+class Memory:
+    def __init__(self, started):
+        self.started = started
+        self.api = c.WinDLL('kernel32.dll')
+        self.api.OpenProcess.restype = w.HANDLE
+        self.api.OpenProcess.argtypes = (w.DWORD, w.BOOL, w.DWORD)
+        self.pdh = c.WinDLL('pdh.dll')
+        self.query, self.counter = w.HANDLE(), w.HANDLE()
+        self.open = self.pdh.PdhOpenQueryW(None, 0, c.byref(self.query)) == 0
+        self.active = self.open and self.pdh.PdhAddEnglishCounterW(
+            self.query, r'\Memory\Pages Input/sec', 0, c.byref(self.counter)) == 0
+        self.last = None
+
+    def editor(self, pid):
+        # Limited query + SYNCHRONIZE for a zero-time exit check. Never
+        # retain handles, enumerate processes or read Editor address space.
+        if not 0 < pid <= 0xffffffff:
+            return -1, -1
+        handle = w.HANDLE(self.api.OpenProcess(0x101000, False, pid))
+        if not handle:
+            return -1, -1
+        try:
+            times = [w.FILETIME() for _ in range(4)]
+            if not self.api.GetProcessTimes(handle, *(c.byref(v) for v in times)):
+                return -1, -1
+            created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+            if not 0 < created // 10000 - 11644473600000 <= self.started:
+                return -1, -1
+            data = Counters(c.sizeof(Counters))
+            if (self.api.K32GetProcessMemoryInfo(handle, c.byref(data), data.size)
+                    and self.api.WaitForSingleObject(handle, 0) == 258):  # WAIT_TIMEOUT
+                return data.working >> 20, data.private >> 20
+            return -1, -1
+        finally:
+            self.api.CloseHandle(handle)
+
+    def sample(self, at, editors):
+        pages = -1
+        if self.active and self.pdh.PdhCollectQueryData(self.query) == 0:
+            if self.last and 0 < at - self.last <= 5000:
+                rate = Value()
+                if (self.pdh.PdhGetFormattedCounterValue(self.counter, 0x200, None, c.byref(rate)) == 0
+                        and rate.status in (0, 1) and math.isfinite(rate.percent) and rate.percent >= 0):
+                    pages = round(rate.percent)
+            self.last = at
+        else:
+            self.last = None
+        system = Available(c.sizeof(Available))
+        free = system.free >> 20 if self.api.GlobalMemoryStatusEx(c.byref(system)) else -1
+        return [pages, free, *(v for pid in editors for v in self.editor(pid))]
+
+    def close(self):
+        if self.open:
+            self.pdh.PdhCloseQuery(self.query)
+
+
 def observe(editors):
     user = c.WinDLL('user32.dll')
     user.GetForegroundWindow.restype = w.HWND
     user.GetWindowThreadProcessId.argtypes = (w.HWND, c.POINTER(w.DWORD))
     notification = c.WinDLL('shell32.dll').SHQueryUserNotificationState
     engines = Engines()
+    # Existing workers which have not loaded the new reader still get the
+    # five-field response. Memory collection cannot invalidate GPU evidence.
+    started = os.getenv('EDITOR_SAMPLE_FROM')
+    memory = None
+    if started:
+        try:
+            memory = Memory(int(started))
+        except (OSError, AttributeError, ValueError):
+            pass
     previous, owner = None, None
     try:
         for command in sys.stdin.buffer:
@@ -91,12 +169,21 @@ def observe(editors):
             peak = focus = None
             if previous and current and 0 < at - previous <= 5000:
                 peak, focus = engines.read(editors, foreign if foreign == owner else None)
+            extra = []
+            if memory:
+                try:
+                    extra = memory.sample(at, editors)
+                except (OSError, AttributeError, ValueError, OverflowError):
+                    memory.close()
+                    memory = None
             print(at, previous or 0, -1 if peak is None else int(peak),
-                  -1 if focus is None else int(focus), int(exclusive), flush=True)
+                  -1 if focus is None else int(focus), int(exclusive), *extra, flush=True)
             previous, owner = (at if current else None), foreign
     finally:
         engines.close()
+        if memory:
+            memory.close()
 
 
 if __name__ == '__main__':
-    observe({int(value) for value in sys.argv[1:]})
+    observe([int(value) for value in sys.argv[1:]])

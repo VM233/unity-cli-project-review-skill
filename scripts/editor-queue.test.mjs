@@ -10769,7 +10769,11 @@ test('external graphics feedback stays on the owning test and its original verdi
       const at=clock.now();
       const pct=++polls===2?71:4;
       timing.sample(at,at-2000,pct,pct,0);
-    },finish(){returned++;return timing.finish(clock.now());}};
+    },finish(){
+      returned++;
+      return {...timing.finish(clock.now()),memory:{minimum:{at:start+2000,freeMiB:985},
+        systemPagesInput:{from:start+3500,to:start+5500,peakPerSecond:2718}}};
+    }};
   };
   const inspect=runtime.inspectEditors;
   runtime.inspectEditors=async(...args)=>{
@@ -10802,6 +10806,8 @@ test('external graphics feedback stays on the owning test and its original verdi
   await api.main(['cases',row.id,'--load','alpha','beta','gamma'],db);
   assert.deepEqual(log.at(-1).testEnvironment,view.testEnvironment);
   assert.deepEqual(log.at(-1).load.observations.map(o=>o.graphicsSignals),[undefined,['foreground-3d'],undefined]);
+  assert.deepEqual(log.at(-1).load.observations.map(o=>o.memoryExtrema),
+    [{minimumFreeMiB:985},{peakSystemPagesInputPerSecond:2718},{peakSystemPagesInputPerSecond:2718}]);
   await api.main(['wait',row.id,'0'],db);
   assert.deepEqual(log.at(-1).testEnvironment,view.testEnvironment);
 });
