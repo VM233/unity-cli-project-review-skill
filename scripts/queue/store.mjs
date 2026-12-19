@@ -109,6 +109,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasTestRunners=exists('test_runners');
       this.hasSectionPatches=exists('section_patches');
       this.hasPatchLinks=exists('patch_dependencies');
+      this.hasPatchReviews=exists('patch_input_reviews');
       this.hasPatchReceipts=exists('patch_receipts');
       this.hasReloadPasses=exists('worker_reload_passes');
       this.hasListenerTimes=exists('listener_times');
@@ -286,6 +287,11 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS patch_dependencies(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,parent TEXT NOT NULL,
           seq INTEGER NOT NULL,mask INTEGER NOT NULL,version TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS patch_input_reviews(
+          id TEXT PRIMARY KEY REFERENCES patch_dependencies(id) ON DELETE CASCADE,
+          binding TEXT NOT NULL,fingerprint TEXT NOT NULL,files TEXT NOT NULL,
+          observed INTEGER NOT NULL,deadline INTEGER NOT NULL,confirmed INTEGER
         );
         CREATE TABLE IF NOT EXISTS patch_changes(
           id TEXT NOT NULL REFERENCES patch_dependencies(id) ON DELETE CASCADE,
@@ -655,7 +661,25 @@ export function createStore(directory,allMask,roots={},presentJobs){
         LEFT JOIN patch_receipts r ON r.id=d.parent WHERE d.id=?`).get(Queue.projectBinding,Number(includeGuard),id);
       if(!link)return;
       link.confirmed=!!link.confirmed;
-      if(includeGuard&&link.confirmed)link.guard=JSON.parse(link.guard);
+      if(includeGuard&&link.confirmed){
+        link.guard=JSON.parse(link.guard);
+        // Each dependent test has its own optional consent. Never rewrite
+        // the publication receipt or borrow a sibling's accepted version.
+        const saved=this.hasPatchReviews&&this.sql(`SELECT fingerprint,files,binding FROM patch_input_reviews
+          WHERE id=? AND confirmed IS NOT NULL`).get(id);
+        if(saved){
+          const files=JSON.parse(saved.files);
+          if(saved.binding!==Queue.projectBinding||!Array.isArray(files)||!files.length||
+             saved.fingerprint!==digest(JSON.stringify([id,link.guard,files])))link.confirmed=false;
+          else for(const change of files){
+            const file=link.guard.files.find(f=>f.side===change.side&&f.path===change.path);
+            if(!file||file.hash!==change.from||change.section?.patchSeq!==link.seq||
+               !/^[a-f0-9]{64}$/.test(change.to)){link.confirmed=false;break;}
+            file.hash=change.to;
+          }
+          if(!link.confirmed)delete link.guard;
+        }
+      }
       else delete link.guard;
       return link;
     }
@@ -2260,11 +2284,40 @@ export function createStore(directory,allMask,roots={},presentJobs){
           JOIN listener_choices l USING(id))`)
         .run(history);
     }
-    // Only the owner who accepted this exact split before submitting can
-    // review its change. A listener proof covers one nominated build,
-    // never the latest arbitrary bytes on the non-compiling side.
-    reviewedInput(id,file,to){
+    // The requester of a reviewed split may be the patch author. Bind
+    // both sides of that exact replacement to the worker's publication.
+    // A changed outside region needs a fresh files recheck before consent.
+    #patchSection(id,file,to,requireMapping){
+      const patch=this.patchDependency(id),now=Date.now(),row=this.mine(id);
+      if(!patch?.confirmed||!file.before||!file.hash||file.hash===to||!to||
+         !/\.cs$/i.test(file.path)||file.hashOnly||file.rows)return;
+      const parent=this.read(patch.id);
+      const rows=this.sql(`SELECT id,body FROM file_sections WHERE side=? AND name=?
+        AND requester=? AND expires>? LIMIT 2`).all(file.side,file.path.toLowerCase(),row.owner,now);
+      if(rows.length!==1)return;
+      const item=JSON.parse(rows[0].body),approval=item.approval;
+      const proof=item.anchored?approval?.anchoredChange:approval?.replacement;
+      if(!proof||item.id!==rows[0].id||item.path!==file.path||item.side!==file.side||
+         item.requester!==row.owner||item.state!=='reviewed'||item.route!=='split'||
+         !item.binding||!item.base||!item.expected||!approval.lines||!approval.commit||
+         proof.from!==file.before||proof.to!==file.hash||item.meta!==file.meta||
+         !Number.isSafeInteger(proof.acceptedThrough)||proof.acceptedThrough>=patch.seq||
+         !Number.isSafeInteger(proof.reviewedAt)||proof.reviewedAt<parent.started||proof.reviewedAt>now||
+         !item.owners.length||!item.owners.every(c=>item.accepted.includes(c.owner))||
+         !sectionOwnersMatch(this,item,now))return;
+      if(requireMapping&&(item.version!==to||item.lines!==approval.lines))return;
+      // A successful recheck may move working offsets. Its Git projection,
+      // original approvals, metadata and selected contents must survive.
+      return {id:item.id,patchSeq:patch.seq,selection:proof.selection,expected:item.expected,
+        proof:digest(JSON.stringify([item.binding,item.base,item.mode,item.expected,item.meta,
+          item.owners.map(c=>c.owner),approval]))};
+    }
+    reviewedInput(id,file,to,requireMapping=false){
       const row=this.mine(id),link=this.verification(id),side=file.side;
+      if(!link)return this.#patchSection(id,file,to,requireMapping);
+      // Only the owner who accepted this exact split before submitting can
+      // review its change. A listener proof covers one nominated build,
+      // never the latest arbitrary bytes on the non-compiling side.
       const index=Object.keys(roots).indexOf(side),mask=1<<index;
       if(index<0||!link?.allowed||!(link.mask&mask)||file.hashOnly||file.rows||
          !file.hash||!to||file.hash===to||!/\.cs$/i.test(file.path))return;
@@ -2319,12 +2372,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
       }
       return found;
     }
-    #currentSections(id,guard,files){
+    #currentSections(id,guard,files,requireMapping=false){
       return files.every(file=>{
         if(!file.section)return true;
         const old=guard.files.find(f=>f.side===file.side&&f.path===file.path&&f.hash===file.from);
-        return old&&JSON.stringify(this.reviewedInput(id,old,file.to))===JSON.stringify(file.section);
+        return old&&JSON.stringify(this.reviewedInput(id,old,file.to,requireMapping))===JSON.stringify(file.section);
       });
+    }
+    #reviewTable(id){
+      return this.hasPatchReviews&&this.sql('SELECT 1 FROM patch_dependencies WHERE id=?').get(id)?
+        'patch_input_reviews':'verification_input_reviews';
     }
     // No Editor work has started. Drop the tentative seal and let other
     // tickets pass. A ticket can request exactly one bounded review.
@@ -2333,15 +2390,20 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const row=this.mine(id),now=Date.now(),deadline=Math.min(limit,now+300000);
         if(!this.ownsWorker(id,token)||row.state!=='checking'||row.requested!==null||row.started!==null||
           row.child!==null||this.window(id)?.loaded!=null||now>=deadline||
-          this.sql('SELECT 1 FROM verification_input_reviews WHERE id=?').get(id))return false;
+          this.sql(`SELECT 1 FROM ${this.#reviewTable(id)} WHERE id=?`).get(id))return false;
         const ready=this.sql(`SELECT 1 FROM verification_links v JOIN verification_policies p USING(id)
           WHERE v.id=? AND v.versions IS NOT NULL AND p.guard=? AND p.allowed=? AND p.adopted IS NULL`)
           .get(id,JSON.stringify(guard),guard.mask);
-        if(!ready||!this.#currentSections(id,guard,proposal.files))return false;
+        if(!ready){
+          const patch=this.patchDependency(id,true);
+          if(!patch?.confirmed||proposal.listener||JSON.stringify(patch.guard)!==JSON.stringify(guard)||
+             !proposal.files.length||!proposal.files.every(f=>f.section?.patchSeq===patch.seq))return false;
+        }
+        if(!this.#currentSections(id,guard,proposal.files))return false;
         const listener=proposal.listener;
         if(listener&&this.preparedListener(id,this.verification(id,true))?.digest!==proposal.digest)return false;
         const details=listener?{listener}:proposal.files;
-        this.sql('INSERT INTO verification_input_reviews VALUES(?,?,?,?,?,?,NULL)')
+        this.sql(`INSERT INTO ${this.#reviewTable(id)} VALUES(?,?,?,?,?,?,NULL)`)
           .run(id,Queue.projectBinding,proposal.digest,JSON.stringify(details),now,deadline);
         this.unseal(id);
         this.sql("UPDATE jobs SET state='waiting',requested='input-review',reason=? WHERE id=?")
@@ -2354,7 +2416,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
     inputReview(id){
       if(!this.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verification_input_reviews'").get())return;
       const review=this.sql(`SELECT r.fingerprint AS digest,r.files,r.observed,r.deadline,r.confirmed
-        FROM verification_input_reviews r JOIN jobs j USING(id)
+        FROM ${this.#reviewTable(id)} r JOIN jobs j USING(id)
         WHERE j.id=? AND j.owner=? AND r.binding=?`).get(id,owner,Queue.projectBinding);
       if(!review)return;
       const details=JSON.parse(review.files);
@@ -2362,8 +2424,17 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(details.listener)review.listener=details.listener;
       const row=this.mine(id);
       if(!review.confirmed&&Date.now()<review.deadline&&row.requested==='input-review'&&row.state==='waiting'&&
-         row.started===null&&row.child===null&&alive(row.pid))
+         row.started===null&&row.child===null&&alive(row.pid)){
+        const sections=review.files.filter(f=>f.section?.patchSeq);
+        if(sections.length){
+          const patch=this.patchDependency(id,true);
+          if(!patch?.confirmed||!this.#currentSections(id,patch.guard,sections,true)){
+            review.recheck=['files','recheck',...sections.map(f=>f.section.id)];
+            return review;
+          }
+        }
         review.confirm=['review-inputs',id,review.digest,'--verified'];
+      }
       return review;
     }
     confirmInputs(id,pid,guard,proposal){
@@ -2381,11 +2452,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
           const {id:migration,seq}=fresh.listener;
           this.sql('INSERT INTO listener_choices VALUES(?,?,?,?)').run(id,migration,seq,Queue.projectBinding);
           this.#listenerRequest(id,seq,'preparation-review');
+        }else if(proposal.files.some(f=>f.section?.patchSeq)){
+          const patch=this.patchDependency(id,true);
+          if(!patch?.confirmed||proposal.listener||!proposal.files.every(f=>f.section?.patchSeq===patch.seq)||
+             JSON.stringify(patch.guard)!==JSON.stringify(guard)||!this.#currentSections(id,guard,proposal.files,true))
+            throw Error('Patch publication or reviewed section changed. No consent recorded.');
         }else if(proposal.listener||!this.#currentSections(id,guard,proposal.files)||
             !this.sql('UPDATE verification_policies SET guard=? WHERE id=? AND guard=? AND allowed=? AND adopted IS NULL')
               .run(JSON.stringify(proposal.next),id,JSON.stringify(guard),guard.mask).changes)
           throw Error('Input review changed or expired. Inspect status again.');
-        this.sql('UPDATE verification_input_reviews SET confirmed=? WHERE id=?').run(Date.now(),id);
+        this.sql(`UPDATE ${this.#reviewTable(id)} SET confirmed=? WHERE id=?`).run(Date.now(),id);
         this.sql("UPDATE jobs SET state='queued',requested=NULL,reason='' WHERE id=?").run(id);
       });
     }

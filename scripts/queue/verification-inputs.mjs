@@ -213,11 +213,12 @@ export function publicationGuard(roots,masks,scope,published){
   const files=[],budget={bytes:0};
   let mask=0;
   try{
-    for(const {side,relative,published:hash} of published){
+    for(const {side,relative,published:hash,base} of published){
       checkPath(relative);
       if(!Object.hasOwn(roots,side)||!/^[a-f0-9]{64}$/.test(hash))return;
       mask|=masks[side];
-      files.push({side,path:relative,hash,meta:digest(readInput(roots[side],relative+'.meta',budget))});
+      files.push({side,path:relative,hash,meta:digest(readInput(roots[side],relative+'.meta',budget)),
+        ...(/\.cs$/i.test(relative)&&/^[a-f0-9]{64}$/.test(base)?{before:base}:{})});
     }
   }catch{return;}
   if(mask===scope&&files.length===published.length&&files.length<=128)return {mask,files};

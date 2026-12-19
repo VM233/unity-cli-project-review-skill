@@ -138,9 +138,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   function inspectInputs(store,id){
     const sample=read=>store?read(store):Queue.snapshot(read);
     const context=db=>{
-      const row=db.mine(id),link=db.verification(id,true);
-      if(!link?.allowed||!link.guard||row.started!==null||!['queued','waiting','checking'].includes(row.state))
-        throw Error('Use inspect-inputs for your waiting --follow-latest verification before dispatch.');
+      const row=db.mine(id),link=db.verification(id,true)??db.patchDependency(id,true);
+      if(!(link?.allowed||link?.confirmed)||!link.guard||row.started!==null||!['queued','waiting','checking'].includes(row.state))
+        throw Error('Use inspect-inputs for your waiting --follow-latest or confirmed --after-patch verification before dispatch.');
       return {row,link};
     };
     const initial=sample(context);
@@ -166,11 +166,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const files=items.map(({index,metadata,change,lines},i)=>{
         const old=guard.files[index],fresh=updates.get(index);
         const sections=metadata?[]:registrations.filter(s=>s.side===old.side&&s.path===old.path&&
-          s.owners.some(c=>c.owner===owner)).map(s=>({id:s.id,state:s.state,selection:s.selection,
+          (s.requester===owner||s.owners.some(c=>c.owner===owner))).map(s=>({id:s.id,state:s.state,selection:s.selection,
             ...(s.state!=='reviewed'&&s.existing?{existing:true}:{})}));
         const detail=candidate?.files[i]??(!metadata&&fresh?.hash?{from:old.hash,to:fresh.hash,
           section:!old.rows?reviewed(old,fresh.hash):undefined}:undefined);
-        return {...view[i],change,...detail,...(sections.length?{sections}:{}),
+        const section=detail?.section;
+        const recheck=section?.patchSeq&&!db.reviewedInput(id,old,fresh.hash,true)?
+          ['files','recheck',section.id]:undefined;
+        return {...view[i],change,...detail,...(recheck?{recheck}:{}),...(sections.length?{sections}:{}),
           ...(lines&&!detail?.ranges?{lines}:{}),
           ...(!candidate&&!detail?.section?{reason:metadata?'metadata-requires-independent-check':
             sections.some(s=>s.existing)?'existing-without-preapproval':
@@ -186,13 +189,25 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(!result.seq)throw Error('Verification no longer available.');
     return result;
   }
+  // Only the owner's explicit detail or wait call samples a patch.
+  // No background scan of the queue or file reads under the write lock.
+  function patchWarning(db,summary){
+    if(!summary.mine||!summary.afterPatch?.confirmed||summary.inputReview||summary.startedAt||
+       !['queued','waiting','checking'].includes(summary.state))return;
+    try{
+      const preview=inspectInputs(db,summary.id);
+      if(preview.count)return {count:preview.count,result:preview.result,inspect:['inspect-inputs',summary.id],
+        files:preview.files.slice(0,8).map(({side,path,change,recheck})=>({side,path,change,recheck}))};
+    }catch{/* Admission still checks the entire protected manifest. */}
+  }
   function reviewInputs(db,id,args){
     if(!id||args.length!==2||args[1]!=='--verified'||!/^[a-f0-9]{64}$/.test(args[0])||
        process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
       throw Error('Use review-inputs <own ticket> <observed digest> --verified only after inspecting the proposed listener or every proposed source or initial .meta GUID.');
     const row=db.mine(id),review=db.inputReview(id);
     if(!review?.confirm||review.digest!==args[0])throw Error('No matching pending input review. Inspect status again.');
-    const link=db.verification(id,true),{guard}=link;
+    const link=db.verification(id,true)??db.patchDependency(id,true),guard=link?.guard;
+    if(!guard)throw Error('The bound receipt is no longer available. No consent recorded.');
     const check=checkProtected(row.mask,guard,'admission',id,db);
     const proposal=review.listener?!check.conflict&&db.preparedListener(id,link):check.proposal;
     if(!proposal||proposal.digest!==review.digest)
@@ -723,7 +738,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const sides=[...new Set(sites.map(s=>s.side))];
       ticket={...ticket,fileNotice:fileNotice(db,owner,sides,{sites})};
     }else if(ownTest)ticket={...ticket,fileNotice:fileNotice(db,owner,roles,{roots,testId:id})};
-    if(ownTest)ticket={...ticket,inspectInputs:['inspect-inputs',id]};
+    if(ownTest||ticket.afterPatch?.confirmed&&['queued','waiting','checking'].includes(state))
+      ticket={...ticket,inspectInputs:['inspect-inputs',id]};
     const missingMetadata=ticket.followLatest&&!terminal(state)&&!ticket.startedAt?
       missingSourceMetadata(db.verification(id,true)?.guard):undefined;
     print({id,state,followLatest:ticket.followLatest,missingMetadata,waitReason,blockingReview:ticket.blockingReview,fileWatch,sectionWait,sectionRequests,fileOverlaps:ticket.fileOverlaps,
@@ -954,7 +970,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       preparation:prepared,withdrawTest:db.withdrawCommand(row),
       preparationForSeq:['queued','waiting','checking'].includes(row.state)?db.preparationOrder(row.id):undefined,
       exclusiveListener,
-      inputReview:row.owner===owner&&(row.requested==='input-review'||ownTest&&link?.allowed&&terminal(row.state))?
+      inputReview:row.owner===owner&&(row.requested==='input-review'||(ownTest&&link?.allowed||afterPatch)&&terminal(row.state))?
         db.inputReview(row.id):undefined,
       entryGuard:['queued','waiting'].includes(row.state)?db.entryGuard(row.id):undefined,
       entryReview:row.owner===owner&&row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(row.id):undefined,
@@ -1454,7 +1470,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const observedVersion=role=>admission?.perRoot?.get(roots[role])?.version??compileStamp(role,true);
         adopted=0;
         if(protection){
-          let {conflict,protectedReport,proposal}=checkProtected(job.mask,protection,'admission',spec.latest?id:undefined,db);
+          let {conflict,protectedReport,proposal}=checkProtected(job.mask,protection,'admission',spec.latest||spec.afterPatch?id:undefined,db);
           if(offeredListener){
             const {side,seq,version:stamp,assemblies}=offeredListener.listener;
             // Never combine consent for a file change with consent for a
@@ -1479,7 +1495,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             // Do not ask for consent when that exact build is already lost.
             const viable=!proposal?.files.some(f=>f.section?.listenerSeq)||
               (reusing?.choice&&observedVersion(reusing.side)===reusing.choice.version&&sameAssembly());
-            if(viable&&proposal&&!spec.retryCases&&link?.allowed&&(link.allowed&spec.build)===link.allowed){
+            const compiled=link?.allowed??(spec.afterPatch?protection.mask:0);
+            if(viable&&proposal&&!spec.retryCases&&compiled&&(compiled&spec.build)===compiled){
               updateLimit();
               const until=db.pauseInputs(id,token,protection,proposal,limit);
               if(until){
@@ -2495,6 +2512,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     let until=defaultEnd;
     const reported=new Set(),reminders=new Map();
     let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap,initialProgress,initialPrep,initialCompilation,lastWorker,initialPlayerInputs;
+    let nextPatchCheck=0,lastPatchWarning;
     // Only the display can reuse a PID observation between regular checks.
     // Reaping, ownership and recovery always consult their own live evidence.
     const seen=new Map();
@@ -2556,7 +2574,19 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         console.error('Only for independent existing source edits. Verify file ownership before exchanging this edit.',
           summary.sourceWindow.command);
       }
-      if(summary.entryReview||summary.inputReview?.confirm&&!done){
+      if(!done&&summary.afterPatch?.confirmed&&!summary.inputReview&&clockMs()>=nextPatchCheck){
+        nextPatchCheck=clockMs()+15000;
+        const warning=patchWarning(db,summary),key=JSON.stringify(warning);
+        if(warning&&key!==lastPatchWarning){
+          console.error('Protected patch inputs changed while waiting.',key);
+          if(untilProgress){
+            printTicket(db,{...summary,patchInputWarning:warning,waitReason:'patch-input-change'},options);
+            return 3;
+          }
+        }
+        lastPatchWarning=key;
+      }
+      if(summary.entryReview||(summary.inputReview?.confirm||summary.inputReview?.recheck)&&!done){
         const notice={...summary,waitReason:summary.entryReview?'entry-review':'input-review'};
         if(raw)console.error(JSON.stringify(notice));else print(notice);
         return 3;
@@ -3497,7 +3527,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           warnTests(inbox);
           warnRisks(detail?.playRisks);
           warnPatchListeners(detail?.patchListeners);
-          if(detail){printTicket(db,detail);break;}
+          if(detail){
+            const warning=patchWarning(db,detail);
+            if(warning)detail.patchInputWarning=warning;
+            printTicket(db,detail);
+            break;
+          }
           warnNotices(notices(db)?.filter(n=>n.mine||n.compiledByMe));
           const bursts=burstInbox(db)?.filter(n=>n.mine||n.reportedByMe);
           warnBurst(bursts);

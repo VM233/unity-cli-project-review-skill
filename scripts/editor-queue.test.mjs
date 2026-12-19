@@ -13490,6 +13490,118 @@ for(const mode of ['source','sidecar','compile','restore'])test('after-patch che
   assert.equal(info.protectedChanges[0].files[0].side,'right');
 });
 
+for(const mode of ['approved','anchored','shifted','moved boundary','already remapped','changed selection','changed again','approval closed',
+  'metadata','receipt','old receipt','unrelated prior','during compile','during test'])
+test('after-patch owner can review disjoint work on the same split without changing a sibling: '+mode,async t=>{
+  const {api,db,projects,plan,files,runtime}=patchFixture(t);
+  const side='left',file='Assets/A.cs',target=path.join(projects.left,file);
+  const anchored=['anchored','shifted','moved boundary'].includes(mode);
+  // With only two prior rows, the start of the file is part of the anchor.
+  const prefix=mode==='shifted'?6:0,selection=anchored?(prefix+3)+',after:'+(prefix+5)+'+1':'3';
+  const lines=Array.from({length:18+prefix},(_,i)=>'// source '+(i+1-prefix));
+  const encode=()=>Buffer.from(lines.join('\n')+'\n');
+  const original=encode();
+  const snapshot={bytes:original,original,base:createHash('sha1').update('blob '+original.length+'\0').update(original).digest('hex'),
+    commit:'1'.repeat(40),mode:'100644',meta:null,binding:'b'.repeat(64)};
+  const read=async()=>{assert.equal(db.db.isTransaction,false);return snapshot;};
+  const ask=(who,...args)=>sectionCommand(db,projects,who,args,{read});
+  const output=[];
+  t.mock.method(console,'log',value=>output.push(JSON.parse(value)));
+  t.mock.method(console,'error',()=>{});
+  await fileCommand(db,projects,'peer',['claim',side,file]);
+  const {id:section}=await ask(api.owner,'propose',side,file,selection,'--tag','census');
+  await ask('peer','accept',section);
+  if(mode==='unrelated prior')lines[14]+=' first';
+  files.set(target,encode().toString());
+  const edits=[{path:file,find:'// source 3\n',replace:'// my edit\n'}];
+  if(anchored)edits.push({path:file,find:'// source 5\n',replace:'// source 5\n// my insertion\n'});
+  const request={kind:'patch',mask:1,bytes:Buffer.from(JSON.stringify(edits))};
+  const parent=db.create({kind:'patch',mask:1,token,version:plan(edits,1).version});
+  const spec={...followSpec,afterPatch:parent,build:1};
+  const id=db.create({...spec,token,version:null}),sibling=db.create({...spec,token,version:null});
+  const position=db.read(id).seq;
+  await api.work(db,parent,token,request,runtime);
+  assert.equal(db.read(parent).state,'succeeded',db.read(parent).reason);
+  lines[prefix+2]='// my edit';
+  if(anchored)lines.splice(prefix+5,0,'// my insertion');
+  // This control simulated an extra change before the atomic patch.
+  // The approved section covers the original pre-image only.
+  if(mode==='unrelated prior')lines[14]='// source 15';
+  snapshot.bytes=encode();
+  await ask(api.owner,'review',section);
+  if(mode==='old receipt'){
+    const legacy=db.patchDependency(id,true).guard;
+    delete legacy.files[0].before;
+    db.sql('UPDATE patch_receipts SET guard=? WHERE id=?').run(JSON.stringify(legacy),parent);
+  }
+  const published=db.patchDependency(id,true).guard;
+  if(mode==='shifted'||mode==='moved boundary')lines.unshift('// peer insertion');
+  else lines[16]+=' other';
+  if(mode==='changed selection')lines[2]+=' overlap';
+  snapshot.bytes=encode();
+  files.set(target,snapshot.bytes.toString());
+  if(mode==='metadata')files.set(target+'.meta','changed');
+  const remap=()=>ask(api.owner,'recheck',section);
+  if(mode==='already remapped')await remap();
+  await api.main(['inspect-inputs',id],db);
+  const preview=output.at(-1);
+  const blocked=['metadata','old receipt','unrelated prior'].includes(mode);
+  assert.equal(preview.result,blocked?'blocked':'review-candidate');
+  assert.equal(preview.files[0].path,file);
+  assert.doesNotMatch(JSON.stringify(preview),/my edit|my insertion|--verified/);
+  await api.main(['status',id],db);
+  assert.equal(output.at(-1).patchInputWarning.count,mode==='metadata'?2:1);
+  assert.equal(await api.main(['wait',id,'0','--until-progress'],db),3);
+  assert.equal(output.at(-1).waitReason,'patch-input-change');
+  const calls=[];
+  let reviewed=false;
+  await api.work(db,id,token,spec,{...runtime,
+    async pause(){
+      assert.ok(!reviewed&&!blocked);
+      reviewed=true;
+      assert.equal(db.read(id).requested,'input-review');
+      const review=db.inputReview(id);
+      assert.equal(review.files[0].section.id,section);
+      assert.equal(db.window(id),undefined);
+      if(mode!=='already remapped'){
+        assert.deepEqual(review.recheck,['files','recheck',section]);
+        assert.equal(review.confirm,undefined);
+        assert.equal(await api.main(['wait',id,'0'],db),3);
+        assert.equal(output.at(-1).waitReason,'input-review');
+        if(mode==='changed selection'||mode==='moved boundary'){
+          const denial=await remap();
+          assert.deepEqual(denial.checked,[]);
+          assert.equal(denial.conflicts[0].id,section);
+          assert.equal(db.inputReview(id).confirm,undefined);
+          return db.cancel(id);
+        }
+        assert.deepEqual((await remap()).conflicts,[]);
+      }
+      const {confirm}=db.inputReview(id);
+      assert.ok(confirm);
+      if(mode==='approval closed')await ask(api.owner,'close',section);
+      if(mode==='receipt')db.sql('DELETE FROM patch_receipts WHERE id=?').run(parent);
+      if(mode==='changed again')files.set(target,files.get(target)+'// extra\n');
+      if(['approval closed','receipt','changed again'].includes(mode)){
+        await assert.rejects(api.main(confirm,db));
+        return db.cancel(id);
+      }
+      await api.main(confirm,db);
+      assert.equal(db.read(id).state,'queued');
+      assert.equal(db.read(id).seq,position);
+      assert.deepEqual(db.patchDependency(sibling,true).guard,published);
+      assert.notDeepEqual(db.patchDependency(id,true).guard,published);
+    },
+    async compile(){calls.push('compile');if(mode==='during compile')files.set(target,'new');return {code:0};},
+    async execute(){calls.push('test');if(mode==='during test')files.set(target,'changed');return {code:0};}
+  });
+  assert.equal(reviewed,!blocked,JSON.stringify({state:db.read(id).state,reason:db.read(id).reason,result:db.result(id),calls}));
+  const ok=['approved','anchored','shifted','already remapped'].includes(mode);
+  if(mode==='shifted')assert.equal(db.inputReview(id).files[0].section.selection,selection);
+  assert.equal(db.read(id).state,ok?'succeeded':blocked||mode.startsWith('during')?'stale':'cancelled',db.read(id).reason);
+  assert.deepEqual(calls,ok||mode==='during test'?['compile','test']:mode==='during compile'?['compile']:[]);
+});
+
 test('after-patch parked dependencies preserve independent Editor work without admitting the test',t=>{
   const {db,submit,parent}=patchPair(t);
   const child=submit(),later=db.create({kind:'compile',mask:2,token,version:null,who:'other'});
