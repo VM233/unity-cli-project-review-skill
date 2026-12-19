@@ -12,6 +12,7 @@ import {initialGuid,lineChanges} from './verification-inputs.mjs';
 import {oid} from './publication-git.mjs';
 import {anchoredEdits,appliedSelection,mixedContext} from './section-anchors.mjs';
 import {checkTaskTag} from './task-tag.mjs';
+import {releaseRequest,releaseInbox,acknowledgeRelease} from './claim-requests.mjs';
 import {sectionChecks} from './section-mapping.mjs';
 import {hasCallerCheck,scanCallers,selectedMethods} from './section-callers.mjs';
 
@@ -409,7 +410,8 @@ function acknowledgeSection(db,who,args,now){
   if(args.length!==4||!/^[0-9a-f]{64}$/.test(stamp)||option!=='--until'||!shortNote(note))
     throw Error('Use the acknowledge arguments in files pending with a one-line condition of up to 120 characters.');
   return db.transaction(()=>{
-    const at=now();
+    const at=now(),request=releaseRequest(db,id,at);
+    if(request)return acknowledgeRelease(db,request,who,stamp,note,at);
     const row=db.sql('SELECT body FROM file_sections WHERE id=? AND expires>?').get(id,at);
     if(!row)throw Error('Unknown, closed or expired section request.');
     const item=JSON.parse(row.body);
@@ -440,7 +442,7 @@ export function incomingSections(db,who,sides,now,includeAcknowledged=false){
     const peer=pending.find(p=>p.pair===item.pair&&p.requester===item.requester&&p.tag===item.tag&&sameSelection(item,p));
     if(peer)item.paired=peer.paired={inspect:['files','check','both',item.path],accept:['files','accept',item.id,peer.id]};
   }
-  return pending;
+  return pending.concat(releaseInbox(db,who,now,includeAcknowledged).filter(r=>sides.includes(r.side)));
 }
 
 function sectionViews(db,who,now,rows,targets){
@@ -1414,8 +1416,10 @@ export async function sectionCommand(db,roots,who,[action,...args],{read=observe
     return item;
   }
   if(action==='close')return db.transaction(()=>{
-    const item=lookup(id),at=now();
-    if(!db.sql('DELETE FROM file_sections WHERE id=? AND expires>?').run(id,at).changes)
+    const at=now(),request=releaseRequest(db,id,at),item=request??lookup(id);
+    if(request&&item.owner!==who&&item.requester!==who)throw Error('Only a named participant may close this request.');
+    const remove=request?'DELETE FROM claim_requests WHERE id=? AND expires>?':'DELETE FROM file_sections WHERE id=? AND expires>?';
+    if(!db.sql(remove).run(id,at).changes)
       throw Error('Request expired before closure.');
     if(!reason)return {id,closed:true};
     db.sql('INSERT INTO section_closures(id,requester,closed_by,closed_at,side,path,tag,reason) VALUES(?,?,?,?,?,?,?,?)')

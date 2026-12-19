@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Readable} from 'node:stream';
+import fs from 'node:fs';
+import {fileCommand,retainedClaims} from './queue/file-claims.mjs';
+import {pendingSections,watchFiles} from './queue/review-progress.mjs';
+import {closedSections} from './queue/file-sections.mjs';
 import {createStore} from './queue/store.mjs';
 import {waitForFiles} from './queue/file-wait.mjs';
 import {inspectLines,linePreview,sectionCommand,sectionList,incomingSections} from './queue/file-sections.mjs';
@@ -47,6 +51,120 @@ function setup(t){
   };
   return f;
 }
+
+function releaseFixture(t){
+  const f=setup(t);
+  t.mock.method(Date,'now',f.opt.now);
+  t.mock.method(fs,'lstatSync',name=>name.endsWith('.git')?{isDirectory:()=>true}:undefined);
+  f.run=async()=>{assert.equal(f.db.db.isTransaction,false);return {stdout:''};};
+  f.command=(who,...argv)=>fileCommand(f.db,roots,who,argv,{now:f.opt.now,run:f.run});
+  f.reply=(who,...argv)=>sectionCommand(f.db,roots,who,argv,{now:f.opt.now});
+  f.pending=(who='writer',all=false)=>pendingSections(f.db,who,['author','peer'],f.at,all);
+  f.claim();
+  return f;
+}
+
+test('an offline owner sees a private release request on return, including after acknowledging a clean file',async t=>{
+  const f=releaseFixture(t);
+  const claims=()=>f.db.sql('SELECT * FROM file_claims').all(),initial=claims();
+  const lookup=()=>f.command('reader','check','author',file);
+  const before=await lookup();
+  assert.equal(before.files[0].git,'clean');
+  assert.equal(before.conflicts[0].reason,'other-owner');
+  const [contact]=before.releaseContacts;
+  assert.equal(contact.owner,'writer');
+  assert.equal(contact.remainingMs,100000);
+  assert.deepEqual(contact.waitForRelease,['files','wait','author','--seconds','100',file]);
+  const args=contact.requestRelease.slice(1,-1).concat('独立修复');
+  const denied=await f.command('reader','claim','author','--tag','独立修复',file);
+  assert.deepEqual(denied.releaseContacts[0].requestRelease,['files',...args]);
+  assert.equal(f.pending(),undefined);
+  const request=await f.command('reader',...args);
+  f.at+=1000;
+  const again=await f.command('reader',...args);
+  assert.deepEqual(again,request);
+  await assert.rejects(f.command('reader',...args.slice(0,-1),'another'),/already exists/);
+  await assert.rejects(f.command('third',...args),/changed/);
+  assert.equal((await lookup()).releaseContacts[0].pending.id,request.id);
+  assert.equal(f.pending('third'),undefined);
+  assert.equal(f.pending('reader'),undefined);
+  assert.equal(sectionList(f.db,'writer',f.at).length,0);
+  const [item]=f.pending();
+  assert.equal(item.pendingMs,1000);
+  assert.equal(item.route,'release-request');
+  assert.deepEqual(item.retained,['files','retained','author']);
+  assert.equal(watchFiles(f.db,['author'],'writer',f.at).waitReason,'section-request');
+  await assert.rejects(f.reply('writer','accept',item.id),/Unknown/);
+  await assert.rejects(f.reply('reader','close','not-my-id'),/Unknown/);
+  await assert.rejects(f.reply('third','close',item.id),/participant/);
+  const ack=item.acknowledge.slice(1,-1);
+  await assert.rejects(f.reply('reader',...ack,'no'),/pending/);
+  await assert.rejects(f.reply('writer',...ack,'a\nb'),/one-line/);
+  f.tick=async()=>{if(f.at===2000)await f.reply('writer',...ack,'after delivery');};
+  const waiting=request.waitForReply.slice(2);
+  const result=await f.wait(...waiting);
+  assert.equal(result.waitReason,'acknowledged');
+  assert.equal(result.request.condition,'after delivery');
+  assert.deepEqual(result.unclaimed,[]);
+  assert.equal(f.pending(),undefined);
+  assert.equal(f.pending('writer',true)[0].acknowledgements[0].condition,'after delivery');
+  assert.equal((await lookup()).releaseContacts[0].pending.acknowledgements[0].condition,'after delivery');
+  const other=await f.command('third','check','author',file);
+  assert.equal(other.releaseContacts[0].pending,undefined);
+  assert.equal(JSON.stringify(other).includes('after delivery'),false);
+  const foreign=await waitForFiles(f.queue,roots,'third',waiting,f.opt);
+  assert.equal(foreign.waitReason,'request-ended');
+  assert.equal(foreign.request,undefined);
+  const retained=await retainedClaims(f.db,roots,'writer',['author'],f.run);
+  assert.equal(retained.releaseRequests[0].id,item.id);
+  assert.deepEqual(retained.releaseGroups[0].entries,[0]);
+  assert.deepEqual(claims(),initial);
+  assert.equal(f.db.sql('SELECT count(*) AS n FROM jobs').get().n,0);
+  await f.command('writer',...retained.releaseGroups[0].command.slice(1));
+  assert.equal((await f.wait(...waiting)).waitReason,'unclaimed');
+  assert.equal(f.db.sql('SELECT count(*) AS n FROM claim_requests').get().n,0);
+});
+
+for(const mode of ['close','renew','release','replace','expired','old schema'])
+test('a release request cannot transfer rights or hold a new owner: '+mode,async t=>{
+  const f=releaseFixture(t);
+  const read=async()=> (await f.command('reader','check','author',file)).releaseContacts?.[0];
+  if(mode==='old schema'){
+    f.db.db.exec('DROP TABLE claim_requests');
+    f.db.hasClaimRequests=false;
+    assert.ok((await read()).requestRelease);
+    assert.equal(f.pending(),undefined);
+    assert.equal(f.db.sql("SELECT 1 FROM sqlite_schema WHERE name='claim_requests'").get(),undefined);
+    return;
+  }
+  const args=(await read()).requestRelease.slice(1,-1).concat('接续');
+  await assert.rejects(f.command('reader','request-release','author','Docs/Readme.md',...args.slice(3)),/registered/);
+  await assert.rejects(f.command('reader','request-release','peer',file,...args.slice(3)),/changed/);
+  await assert.rejects(f.command('reader',...args.slice(0,-1),'invalid task'),/position/);
+  const request=await f.command('reader',...args);
+  const end=mode==='expired'?100000:1000;
+  f.tick=async()=>{
+    if(f.at<end)return;
+    if(mode==='close')await f.reply('writer','close',request.id,'--reason','finishing in another batch');
+    if(mode==='release'||mode==='replace')f.release();
+    if(mode==='replace')f.claim('author',file,'new-owner',150000);
+    if(mode==='renew'){
+      f.db.sql('UPDATE file_claims SET expires=200000').run();
+      f.at=end+100000;
+    }
+  };
+  const out=await f.wait(...request.waitForReply.slice(2));
+  assert.equal(out.waitReason,['release','expired'].includes(mode)?'unclaimed':'request-ended');
+  if(mode==='close'){
+    assert.equal(closedSections(f.db,'reader',f.at)[0].reason,'finishing in another batch');
+    assert.deepEqual(closedSections(f.db,'third',f.at),[]);
+    assert.ok((await read()).requestRelease);
+  }else await assert.rejects(f.command('reader',...args),/expired or changed/);
+  assert.equal(f.pending(),undefined);
+  assert.equal(f.pending('new-owner'),undefined);
+  assert.equal(f.pending('reader'),undefined);
+  assert.equal(f.db.sql("SELECT count(*) AS n FROM file_claims WHERE owner='reader'").get().n,0);
+});
 
 test('both waits across roles for one file, not a whole batch, and rechecks the nested Git baseline',async t=>{
   const f=setup(t);

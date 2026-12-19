@@ -607,6 +607,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }catch{console.error('Could not read the file inbox. Inspect with files pending.');}
     const review=result.claimReview;
     if(result?.otherTasks)console.error('Still registered under '+result.otherTasks+' other task tag(s). Review finished work with files retained.');
+    if(review?.releaseRequests?.length)console.error('Release requested on Git-clean paths. Check claimReview.releaseRequests and verify delivery before returning your registration.');
     if(review?.releaseGroups?.length)console.error('Review claimReview.releaseGroups by task. Only confirm completed work after checking delivery.');
     if(review?.clean?.length)console.error('Git reports no changes on '+review.clean.length+
       ' of your registered paths. Inspect claimReview.clean and outstanding sections before releasing finished work.');
@@ -2650,6 +2651,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'files [check|claim|share|release <scope> [--tag <task>] <file...|->] (advisory, 24h, use - for JSON paths)\n'+
         'Docs/, Tools/ and root documents: edit directly without tickets, claims or approvals. Review your own Git hunks before staging.\n'+
         'files pending | files overlaps | files watch [seconds] (read-only incoming requests and shared registrations)\n'+
+        'files request-release <role> <file> <stamp from files check> --tag <task> (local inbox only, no approval or release)\n'+
+        'files wait <role> --request <release id> <file> (read-only, acknowledgement, closure or release)\n'+
         'files wait <scope> [--seconds 0..86400] [--or-commit] [--on-ack] <file...|-> (read-only, first file without other owners across selected roles, optional local blob or acknowledgement)\n'+
         'files ack <pending id> <stamp> --until "one short condition" (keep pending, no approval or release)\n'+
         'files close <section id> [--reason "short reason"] | files closed [section id] (private to requester, one line, up to 120 characters)\n'+
@@ -3061,6 +3064,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           return result.conflicts?.length?3:0;
         }
         const result=await fileCommand(db,roots,owner,id?[id,...args]:[]);
+        if(id==='request-release'){printCoordination(db,result);return 0;}
         if(result.route==='direct'){print(result);return 0;}
         if(result.direct?.length&&!result.conflicts.length&&!(result.changed?.length||
             result.files?.some(f=>f.route!=='direct'))){

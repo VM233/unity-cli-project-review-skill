@@ -98,6 +98,9 @@ if ($LASTEXITCODE) { throw '查看 changed 与 conflicts，分开处理已登记
 - **迁移发现新调用点时，先核对文件，再改动。** 查看 `fileNotice.risks.files`，其中 `compilerLines` 提示本轮报错在他人已登记文件中的行号，`tests` 提示登记者已有哪几张待派发的验证在保护该文件。检查点、最终编译或关联验证用 `--until-errors` 提前返回时，按当前错误预览提示，仍只能在导入目录之外准备。回到 `held` 后按各端当前轮保留的前 512 个位置核对，每份文件至多显示 8 行。完整位置仍用 `errors` 查。对新涉及的路径运行 `files check`，有独立区段时先用 `files lines` 预览，再按[同文件分段与交接](#同文件分段与交接)申请。即使 `files pending` 为空，也只说明当前没有待本人确认的申请。
 - 写票、`files check` 和整文件 `files claim` 的冲突提示仅关联同端、同路径、同一登记者的待派发保护项。`files check` 和 `files claim` 看 `claimRisks.files`。本人提交 `--follow-latest` 时若已有前方写票，`after.writersAtSubmit` 列出当时的写票及作用端。`status <验证票 id>` 的 `fileNotice.risks.files[].tests` 标明保护路径的验证票。本人查看时，终端只对已变化或无法核对的保护项提示路径与状态，不能据此认定具体写入者。计划让多人改同一份 C# 时，在提交验证前确认分段或对该项选用 [`reviewChanges`](#一次查看保护清单中的全部差异)。提交后才批准的分段无法追溯为提交前的凭据。
 - `tests[].worktree` 按保护范围核对文件和导入信息，`same` 表示本次匹配，`changed` 表示有变化，`unverified` 表示无法可靠比较。取票前和编译中预览只查登记，显示 `unchecked`。每次比较最多查 128 个文件（含 `.meta`），共 16 MiB。清单最多列 128 项，留意 `omitted`，其余按路径查。提交 `checkpoint` 或 `finish` 前会再次提示已变化或无法核对的项。提示只供协调，不判定改动人，不改变申请、排位、编译和正式验证。
+- 如果只想在登记人交付后接手，查看 `files check` 或冲突的 `files claim` 返回的 `releaseContacts`。按角色、路径和登记人选择一项，把 `requestRelease` 参数里的 `<task>` 换成短任务名，在票外运行 `files request-release <角色> <路径> <该项摘要> --tag <任务>`。摘要绑定本次查询人和看到的登记，登记变化后重新查。请求只进本机队列，不发送聊天消息，也不代为审批分段。没有活动票不能推断对方离线。
+  - 同一申请人对同一登记只能留一条，重复执行同一任务返回原请求。每人最多 64 条。登记者下次查 `files pending`、`files watch` 或本人票的 `sectionRequests` 时会看到 `route=release-request`。用 `acknowledge` 参数说明预计归还条件，或用 `files close <请求 id> --reason "说明"` 结束协调。知悉与关闭都不改变登记、分段、写入或发布权限。
+  - 申请人查 `releaseContacts[].pending`，或按回执的 `waitForReply` 用 `files wait <角色> --request <请求 id> <路径>` 等消息。只查当前申请，`acknowledged` 时看 `request.condition`，`request-ended` 时按 `inspectClosure` 查本人可见的说明并重查登记。原登记归还或到期会结束请求，续期不延长旧请求，换人不转交。对方暂时不在时也可以只用 `waitForRelease` 等到查询时的到期点，期间先做独立工作。归还、到期仍须复查 Git、其他登记和分段。
 - 要接续别人正在改的行时，在票外运行 `node $q --project $p files wait $scope --seconds 3600 @paths`。不必先登记。默认等一小时，可选 0 到 86400 秒，0 只查当前状态。多个文件中任一文件在指定各端都没有其他有效登记就返回，剩余路径按 `waitForRelease` 继续等。双端共用文件选 `both`。可用 `-` 输入 JSON 路径数组。收到本人写票或取得发布权后停止等待。普通文档和工具直接编辑。
   - 默认只在开始与返回时查 Git。加 `--or-commit` 后，观察到相关发布权归还时复查，另约每 30 秒复查一次。文件或对应 `.meta` 的本地 HEAD 对象改变时也会提醒，仍有登记的路径继续保留。看 `files[].repo`、`head`、`initialHead`、`headChanges` 和 `changes`。无关提交、仅暂存和登记续期不触发提交提醒。此命令不能确认远端推送或作者。
   - 退出码 0 表示至少有一项在 `clean`，只供复核。退出码 3 时看 `waitReason` 和 `files[].review`。`needs-review` 表示其他登记已解除或到期，但仍有分段、文件差异或基线未核实。`local-commit` 表示仅看到本地文件提交变化。`timeout`、`own-reservation`、`no-history` 分别表示等候时间用尽、本人须先处理持票或发布权、没有队列记录。返回后按 `inspect` 重查并核对行号，再登记和取票。等待不占位、不续期、不释放任何登记。
@@ -115,6 +118,7 @@ if ($LASTEXITCODE) { throw '查看 changed 与 conflicts，分开处理已登记
 `publish release <id>` 先归还 Git 发布权，再检查该范围内本人仍有效的所有文件登记，包含前几批留下的文件。也可随时用 `files retained [scope]` 只读复查，默认查看整组。按实际仓库分别检查工作区、索引和对应的 `.meta`，子模块内的路径在其自己的仓库核对。目录的 `.meta` 只查该文件。
 
 - `claimReview.clean` 列出 Git 未报告差异的登记，带角色、路径、任务标签、最近写票和到期时间。用 `inspect` 核对当前工作区。`shared` 提示还有其他登记者，`sections` 是仍有效期内的分段数。先处理需要本人确认的分段，核对已交付的范围和后续安排，再用 `files release <角色> <路径...>` 归还已做完的部分。不要因文件干净就取消仍在准备的工作。
+- `claimReview.releaseRequests` 提醒哪些干净路径有人等着接手，包括曾答复交付后归还的请求。先核对同路径分段和远端，再决定是否归还。请求与分段分开存储，不影响正常提交或归还。
 - `claimReview.releaseGroups` 按任务标签列出可一起归还的本人登记。`entries` 是本次 `clean` 中从 0 开始的下标。先逐项核实交付、远端和后续安排。仅在所有选中路径都已做完时，按该组 `command` 执行 `files release-clean <范围> --tag <标签> <摘要> --verified`。部分仍需持有就改用上面的逐路径归还。开始登记新标签时，`otherTasks` 会提示本人仍有其他标签，可用 `files retained` 复查。
 - 确认命令重查本人、范围、标签、登记、Git 工作区、索引和元数据。曾登记共享且记录仍在、存在其他登记者、有分段、Git 有差异或无法核实的文件不入组。用 `both` 检查同标签的双端路径时，一端不合格就跳过两端。登记续期或候选集合变化时停止整组操作并重新预览。Git 检查不持有发布权，也不会阻止检查之后的文件变动。操作只归还已确认的本机登记，不会修改文件、索引或 Editor 票。
 - 若唯一原登记者已接受写前分段、文件已交付且不再需要继续持有，可检查 `claimReview.handoffs` 给出的 `files handoff <请求 id> [另一端请求 id]`。双端一起交接须同路径、同申请人、同任务。命令复查原登记、审批、HEAD、索引、工作区和导入信息。只有本人登记仍连续、每端只有一份申请且申请人尚未改动时才归还。任一端不符就保留全部登记。它不检查远端推送状态，发布者须先自行核实。申请人按 `releasedSections` 提示执行 `files recheck` 和下方的 [`files adopt`](#同文件分段与交接)，接手前仍须核对全文。不会自动授予写票。
@@ -887,7 +891,7 @@ Windows 读取 [GPU 性能计数器](https://learn.microsoft.com/en-us/windows/w
 
 当一张票已经同时占有两个 Editor，且两端都要求编译时，普通编译、测试前编译、独占写入收尾和迁移都分别派发两条官方命令。先完成的一端立即记录结果，两个结果按登记顺序返回。只有所有必要编译通过并确认 Editor 稳定，才能启动测试或交还执行权。每端独立计时，普通编译错误仍收集另一端的诊断。编译命令超时、断连或工作进程中断时保留原票供核查，禁止重放。恢复会同时核对工作进程、测试脚本与两端编译进程。
 
-项目目录嵌套、Library、Library/Bee 或 Temp 使用目录链接、可用逻辑处理器不足 2 或设置 `UNITY_QUEUE_SERIAL_COMPILE=1` 时全程串行。默认并行门槛为 4 GiB。准入时达到门槛的两端各自预检，先就绪的一端先编译。若准入或预检后余量不足，后发端每 2 秒复查，连续 3 次达到恢复门槛后再核对派工条件。首端先返回就立即处理，无须等齐样本。首端结果不明时不再派发等待端。
+项目目录嵌套、Library、Library/Bee 或 Temp 使用目录链接、可用逻辑处理器不足 2 或设置 `UNITY_QUEUE_SERIAL_COMPILE=1` 时全程串行。默认并行门槛为 4 GiB。准入时达到门槛的两端各自预检，先就绪的一端先编译。若准入或预检后余量不足，后发端每 2 秒复查，连续 3 次达到恢复门槛后再核对派工条件。首端先返回就立即处理结果，后发端仍执行以下重载和串行内存检查。首端结果不明时不再派发等待端。
 
 同组双端近期并行重载时若曾严重缺内存，队列会暂时提高第二端的并行门槛。每次双端编译准入只读最近 4 小时内最多 8 张成功的双端编译票，检查各票最后一轮和保留的前一轮。只采纳两条编译命令有重叠、两端都已成功核验且都有域重载耗时的记录。两端各有至少 3 个物理内存样本，至少一半低于 4 GiB。两端最低值都须低于 1 GiB，时刻相差不超过 4 秒，并且都在两条命令退出后、任一端首次核验完成前。
 
@@ -895,11 +899,16 @@ Windows 读取 [GPU 性能计数器](https://learn.microsoft.com/en-us/windows/w
 
 双端回执 `compilers[].timing.admission` 记录派发模式、初始余量、最低值、派发耗时及本轮并行和恢复门槛 `parallelFloorMiB`、`recoveryFloorMiB`。后发端另有派发余量和复查样本数。余量已扣同组近期离线启动估算量，最低值仅覆盖派发前的采样点。若采用历史记录，`reloadPressure` 给出票号、轮次、第二端派发余量、系统最低值、估算降幅及到期时刻。`wait` 显示 `parallel-floor` 和对应的 `pressure`。等待后重读基线可见 `baselineRefreshed` 或下文的 `preflight.expired`。
 
-若首端已成功编译，手动刷新和原实例已核对，且程序集更新或重载信号正在推迟首个状态查询，后发端余量低于本轮并行门槛时显示 `waitingFor=memory-or-reload`。沿用本轮恢复门槛连续 3 次的条件，也可在首端结束这段有界等待、开始第一次正式查询时继续派工，无需等待查询返回。超过 5 秒的手动刷新基线须重读，重新派工前复查内存。首端失败、没有重载信号或后发端符合下文的同票未变端增量检查条件时不增加这段等待。用 `admission.reloadWait.ms` 查看实际等候时间，`end` 为 `headroom` 或 `probe`。`wait` 同步显示 `reload-wait`。若首端在第一次查询前观察到同一日志中 Pipeline 停止后重启，原 PID 仍在，域尚未完成重置，另一端尚未派发，且当前可用余量低于预留的 1 GiB，`reloadProgress.criticalAtRestart=true`。首端最多再观察 20 秒，仍受原 80 秒总窗口限制。对端达到连续恢复条件时可独立开工。首端不会因首次查询卡住而一直占用编译名额。错开部分重载与后发编译可能增加整票时间，不能保证内存峰值。
+若首端已成功编译，手动刷新和原实例已核对，且程序集更新或重载信号正在推迟首个状态查询，后发端余量低于本轮并行门槛时显示 `waitingFor=memory-or-reload`。沿用本轮恢复门槛连续 3 次的条件，首端开始第一次正式查询时也可以转入串行准入，无需等待查询返回。超过 5 秒的手动刷新基线须重读，重新派工前复查内存。首端失败、没有重载信号或后发端符合下文的同票未变端增量检查条件时不增加这段等待。用 `admission.reloadWait.ms` 查看实际等候时间，`end` 为 `headroom` 或 `probe`。`wait` 同步显示 `reload-wait`。若首端在第一次查询前观察到同一日志中 Pipeline 停止后重启，原 PID 仍在，域尚未完成重置，另一端尚未派发，且当前可用余量低于预留的 1 GiB，`reloadProgress.criticalAtRestart=true`。首端最多再观察 20 秒，仍受原 80 秒总窗口限制。对端达到连续恢复条件时可独立开工。首端不会因首次查询卡住而一直占用编译名额。错开部分重载与后发编译可能增加整票时间，不能保证内存峰值。
 
-当某端因内存等待或正在做编译后的就绪核实时，`list` 和 `status` 的 `reason` 会显示当前工作端、已观察到的重载进度和本次查询的物理余量。等待票也能看到直接阻塞它的这次编译。低于 1024 MiB 标为 `critical`，低于 4096 MiB 标为 `low`。这是物理内存读数，不能替代扣除预留后连续三次采样的派工条件。`phase=succeeded` 表示收到了编译成功回执，还需检查 `editorCheck`。若对端在等首次就绪探测或内存恢复，派发后可查看 `timing.admission.reloadWait` 的等待初值 `startMiB`、耗时 `ms` 和本次等待结束的原因 `end`。开始探测可以结束这段等待，无需等探测结果返回。
+串行时两个编译命令没有重叠，第二端仍可能撞上首端重载期间的内存低点。首端官方编译成功返回 `completed`，后发端在准入时扣除预留后低于 1 GiB，就显示 `waitingFor=serial-reserve`。这里沿用已有的 1 GiB 预留，每 2 秒复查，连续 3 次达到 1 GiB 并在派工前复查通过即可启动。并行编译仍须通过原本的并行和恢复门槛。单端、首端失败或 `up_to_date`、满足同票未改端增量核实条件的后发端，不增加这段等待。
 
-`list` 显示正在执行的 `compilation`。`status <id>` 查看本票 `compilation` 或直接挡住本票的 `blockingCompilation`。等待者只读取当前进度、在途命令和恢复门槛。首次复核期间，`steps[].postCliElapsedMs` 从编译进程退出开始累计，`probes` 是本端已发起的状态查询次数。`reloadStage` 取工作进程最近上报的重载标记，可能滞后。`server_start` 表示观察到 Pipeline 服务重启，`domain`、`refresh`、`unloading`、`unloaded` 分别对应域计时、强制刷新汇总、卸载开始和结束。这些标记不能证明 Editor 已就绪。读取进度不会发起 Unity 查询。需要本票的逐项耗时时查 `status <id>` 的 `compilers`。`seq` 为实际执行票号，`steps` 只列仍在工作的端。等待端的 `waitingFor=memory-or-peer` 表示等待内存恢复或首端让出编译机会。两种内存等待期间，有派发回执时可从 `recoveryFloorMiB` 或 `wait` 的 `recovery-floor` 查看恢复门槛。后续的 `confirming` 核对矛盾的编译回执，`verifying` 核对首次稳定状态，`rechecking` 表示此前已稳定、正在与对端共同复核。`freePhysicalMiB` 和 `wait` 的 `physical-free` 是查询时的物理余量，未扣预留，供排查用。派工时的 `admission.reason` 只解释当时的决策，不能据此断定仍在等内存。
+- 首端的就绪查询即使一直不返回，内存复查也独立推进。最多等一个 20 秒窗口，共 10 次定时采样，期间不新增 Editor 请求。超过 5 秒的手动刷新基线仍须重读，基线有效但余量又下跌时仅用剩余预算。20 秒沿用上方重置观察的窗口，限制额外等待。持续不足仍保留一个串行编译机会，不能保证系统余量或墙钟时限。操作系统调度、就绪查询、基线重读和实际编译另计。
+- 票面标明 `serialFloorMiB` 和 `serialLimitMs`。派发后查 `timing.admission.serialWait` 的起始余量、采样次数和实耗，以及 `dispatchMiB` 的最终读数。`end=reserve` 表示恢复，`end=limit` 表示预算耗尽。编译结果、实例和重载核验要求不变。
+
+当某端因内存等待或正在做编译后的就绪核实时，`list` 和 `status` 的 `reason` 会显示当前工作端、已观察到的重载进度和本次查询的物理余量。等待票也能看到直接阻塞它的这次编译。低于 1024 MiB 标为 `critical`，低于 4096 MiB 标为 `low`。这是物理内存读数，不能替代扣除预留后连续三次采样的派工条件。`phase=succeeded` 表示收到了编译成功回执，还需检查 `editorCheck`。若对端在等首次就绪探测或内存恢复，派发后可查看 `timing.admission.reloadWait` 的等待初值 `startMiB`、耗时 `ms` 和本次等待结束的原因 `end`。开始探测只结束重载预留等待，低于串行预留线时另计 `serialWait`。
+
+`list` 显示正在执行的 `compilation`。`status <id>` 查看本票 `compilation` 或直接挡住本票的 `blockingCompilation`。等待者只读取当前进度、在途命令和恢复门槛。首次复核期间，`steps[].postCliElapsedMs` 从编译进程退出开始累计，`probes` 是本端已发起的状态查询次数。`reloadStage` 取工作进程最近上报的重载标记，可能滞后。`server_start` 表示观察到 Pipeline 服务重启，`domain`、`refresh`、`unloading`、`unloaded` 分别对应域计时、强制刷新汇总、卸载开始和结束。这些标记不能证明 Editor 已就绪。读取进度不会发起 Unity 查询。需要本票的逐项耗时时查 `status <id>` 的 `compilers`。`seq` 为实际执行票号，`steps` 只列仍在工作的端。等待端的 `waitingFor=memory-or-peer` 表示等待内存恢复或首端让出编译机会。这两种内存等待期间，有派发回执时可从 `recoveryFloorMiB` 或 `wait` 的 `recovery-floor` 查看恢复门槛。后续的 `confirming` 核对矛盾的编译回执，`verifying` 核对首次稳定状态，`rechecking` 表示此前已稳定、正在与对端共同复核。`freePhysicalMiB` 和 `wait` 的 `physical-free` 是查询时的物理余量，未扣预留，供排查用。派工时的 `admission.reason` 只解释当时的决策，不能据此断定仍在等内存。
 
 仅因低内存串行时，两端已绑定原实例，首端编译进程正常退出且回报 `completed`、零错误，但仍有 `compilationFailed=true` 待核实，首端确认原实例空闲进入新域核验时，后发端即可并行读取手动刷新基线。这里只提前读取计数，编译仍等原准入条件。计数读完后等候超过 5 秒则在派发前重读，重读后再核对内存。后发端 `timing.admission.preflight.overlapMs` 是读取与等待准入重叠的时间，包含可能的读取重试，不能当作整票节省的时间。`expired=true` 表示已重读。提前读取不代替原实例、实际编译、新域和最终恢复检查。
 

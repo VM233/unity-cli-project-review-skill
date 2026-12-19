@@ -5,6 +5,8 @@ export const minimumFree=4096*MiB;
 export const recoveredFree=minimumFree+1024*MiB;
 export const memoryReason='Less than 4 GiB available. Recheck for 5 GiB across three 2-second samples.';
 export const reloadReason='Low memory during domain reload.';
+export const serialWaitReason='Critical memory at serial handoff.';
+export const serialLimitMs=20000;
 export const availableBytes=()=>Math.min(os.freemem(),process.availableMemory());
 
 function physicalMiB(){
@@ -202,19 +204,23 @@ export function compilerActivity(seq,compilers){
     steps.push({side,phase:active?phase:peer?'rechecking':'verifying',step,
       ...(recovery?{postCliElapsedMs:Math.max(0,Date.now()-timing.cliExitedAt),
         probes:Number.isSafeInteger(timing.probes)?timing.probes:0,reloadStage:reloadStage(timing)}:{}),
-      ...(phase==='waiting'&&reason?.startsWith(reloadReason)?{waitingFor:'memory-or-reload'}:
+      ...(phase==='waiting'&&reason?.startsWith(serialWaitReason)?{waitingFor:'serial-reserve'}:
+        phase==='waiting'&&reason?.startsWith(reloadReason)?{waitingFor:'memory-or-reload'}:
         phase==='waiting'&&(reason?.includes(memoryReason)||reason?.includes(pressureLabel))?{waitingFor:'memory-or-peer'}:{})});
   }
   if(!steps.length)return;
   const freePhysicalMiB=physicalMiB();
-  const recovery=steps.some(step=>step.waitingFor)&&compilers.find(c=>c.timing?.admission)?.timing.admission.recoveryFloorMiB;
-  return {seq,steps,freePhysicalMiB,...(Number.isSafeInteger(recovery)?{recoveryFloorMiB:recovery}:{})};
+  const serial=steps.some(step=>step.waitingFor==='serial-reserve');
+  const recovery=!serial&&steps.some(step=>step.waitingFor)&&compilers.find(c=>c.timing?.admission)?.timing.admission.recoveryFloorMiB;
+  return {seq,steps,freePhysicalMiB,...(serial?{serialFloorMiB:reserveMiB,serialLimitMs}:{}),
+    ...(Number.isSafeInteger(recovery)?{recoveryFloorMiB:recovery}:{})};
 }
 
 export function compilerActivityLabel(activity){
   if(activity)return '#'+activity.seq+' '+activity.steps.map(({side,phase,step,waitingFor,reloadStage})=>
     [side,phase,waitingFor,step,reloadStage&&'reload='+reloadStage].filter(Boolean).join(' ')).join(', ')+
-    (activity.recoveryFloorMiB?' recovery-floor='+activity.recoveryFloorMiB+'MiB':'');
+    (activity.recoveryFloorMiB?' recovery-floor='+activity.recoveryFloorMiB+'MiB':'')+
+    (activity.serialFloorMiB?' serial-floor='+activity.serialFloorMiB+'MiB limit='+activity.serialLimitMs/1000+'s':'');
 }
 
 // One physical reading per status snapshot. Neither a historical admission
@@ -234,19 +240,21 @@ export function liveCompilerReason(reason,activity){
 // Only low memory is reversible. A missed sample is not evidence of sustained
 // recovery. One timer and one completion handler per wait, never a promise
 // race on each tick retaining a chain of callbacks on the slow compiler.
-export function waitForHeadroom(first,check){
+export function waitForHeadroom(first,check,limitMs=Infinity){
   return new Promise(resolve=>{
-    let consecutive=0,last=performance.now();
+    let consecutive=0,last=performance.now(),ticks=0;
+    const until=last+limitMs;
+    const end=result=>{clearInterval(timer);resolve(result);};
     const timer=setInterval(()=>{
       const now=performance.now();
       if(now-last>3000)consecutive=0;
       last=now;
       try{consecutive=check()?consecutive+1:0;}
       catch{consecutive=0;}
-      if(consecutive===3){clearInterval(timer);resolve();}
-    },2000);
-    const end=()=>{clearInterval(timer);resolve();};
-    first.then(end,end);
+      if(consecutive===3)end(first?undefined:'reserve');
+      else if(++ticks*2000>=limitMs||now>=until)end('limit');
+    },Math.min(2000,limitMs));
+    if(first)first.then(()=>end(),()=>end());
   });
 }
 

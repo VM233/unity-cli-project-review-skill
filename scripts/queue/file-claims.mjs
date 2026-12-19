@@ -9,6 +9,7 @@ import {protectedWorktree,readManifest} from './verification-inputs.mjs';
 import {sourceDigest} from './source-patch.mjs';
 import {observeShares,saveShares,sharedReview} from './shared-files.mjs';
 import {checkTaskTag} from './task-tag.mjs';
+import {releaseContacts,releaseInbox,requestRelease} from './claim-requests.mjs';
 import {planTool,toolActivity} from './tool-activity.mjs';
 
 const lifetime=24*60*60*1000;
@@ -519,7 +520,13 @@ export async function retainedClaims(store,roots,who,sides,run,tagFilter){
     handoffs.push(...(store.snapshot?store.snapshot(candidates):candidates(store)));
   }
   const groups=releaseGroups(who,sides,active,clean);
-  return {active:active.length,changed,unconfirmed,clean,...(handoffs.length?{handoffs}:{}),
+  // Include acknowledged requests here too. Publication may have been the
+  // promised handoff point. These hints do not participate in release proofs.
+  const inbox=db=>releaseInbox(db,who,Date.now(),true);
+  const requests=clean.length?(store.snapshot?store.snapshot(inbox):inbox(store)):[];
+  const releasedWanted=requests.filter(r=>clean.some(c=>c.side===r.side&&c.path===r.path));
+  return {active:active.length,changed,unconfirmed,clean,
+    ...(releasedWanted.length?{releaseRequests:releasedWanted}:{}),...(handoffs.length?{handoffs}:{}),
     ...(groups.length?{releaseGroups:groups}:{})};
 }
 
@@ -628,6 +635,13 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
       throw Error('Select one role and a project-relative Tools file.');
     return planTool(db,roots,who,directEdit(roots,scope,file),args,now);
   }
+  if(action==='request-release'){
+    const [file,...options]=args;
+    if(!Object.hasOwn(roots,scope)||pathsFor([file])[0]!==file||directPath(file)||
+       process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+      throw Error('Request a registered Unity input outside Editor jobs using files check.');
+    return requestRelease(db,who,scope,file,options,now);
+  }
   const ticket=action==='written'?scope:undefined;
   if(action==='written')scope=args.shift();
   const independent=action==='written'&&args[0]==='--independent';
@@ -683,6 +697,7 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
       'SELECT count(DISTINCT tag) AS n FROM file_claims WHERE owner=? AND expires>? AND tag<>?').get(who,at,tag).n;
     return {...result,...advisory,...(otherTasks?{otherTasks,inspectRetained:['files','retained']}:{}),
       ...(action==='claim'?sectionOptions(result.conflicts,tag,metadata):{}),
+      ...(action==='claim'?releaseContacts(db,who,result.conflicts,at,tag):{}),
       ...observations(db,who,targets,samples,at)};
   }
   const [states,report]=await Promise.all([Promise.all(sides.map(side=>gitState(roots[side],paths,run,metadata))),notices()]);
@@ -697,6 +712,8 @@ export async function fileCommand(db,roots,who,[action='list',scope,...args],
     if(reason)conflicts.push({side,path:file,reason});
     return {side,path:file,git,changes,claims};
   }));
+  const others=files.flatMap(f=>f.route==='direct'?[]:f.claims.filter(c=>!c.mine));
   return {owner:who,files,conflicts,...advisory,...toolActivity(db,roots,who,direct,at),
+    ...releaseContacts(db,who,others,at),
     ...sectionOptions(conflicts,undefined,metadata),...report,...observations(db,who,targets,live,at)};
 }

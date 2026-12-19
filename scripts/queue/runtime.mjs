@@ -8,7 +8,7 @@ import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createUnityCliClient,UnityCliError,unansweredCommand,unansweredRead} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
-import {MiB,availableBytes,minimumFree,reserveMiB,memoryBudget,waitForHeadroom,memoryReason,reloadReason} from './compile-budget.mjs';
+import {MiB,availableBytes,minimumFree,reserveMiB,memoryBudget,waitForHeadroom,memoryReason,reloadReason,serialWaitReason,serialLimitMs} from './compile-budget.mjs';
 import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait,statusTimeoutMs} from './compiler-timing.mjs';
 import {listenerIssue,outsidePlay,idlePlay,patchAdvice} from './listener.mjs';
 import {alive} from './store.mjs';
@@ -835,7 +835,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(paired){
         const peer=firstLaunch;
         let reason=waitReason,free=peer?sampleFree():initial;
-        let overlap=false,reloadWait,waited=!!gate,baselineRefreshed=false;
+        let overlap=false,reloadWait,serialWait,serialSince,waited=!!gate,baselineRefreshed=false;
         if(peer&&!peer.done&&!first&&(free<parallel||initial<parallel)){
           reason=pressure?memoryWait:'Low memory after parallel preflight.';
           report('waiting',null,'After parallel preflight, '+mib(free)+' MiB at that check. Waiting for '+peer.side+'. '+memoryWait);
@@ -885,6 +885,28 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
             waited=true;
             if(peer.reloading&&free<recovery)continue;
           }
+          // A drained full compile can leave the machine below its reserve
+          // even after the first probe begins. Observe memory only, never the
+          // result of that probe. A baseline reread cannot restart the budget.
+          if(peer?.done&&peer.fullCompile&&!retry&&free<reserveMiB*MiB){
+            serialSince??=now();
+            serialWait??={startMiB:mib(free),floorMiB:reserveMiB,limitMs:serialLimitMs,samples:0,ms:0};
+            const left=serialLimitMs-Math.max(now()-serialSince,serialWait.samples*2000);
+            if(left>0&&serialWait.end!=='limit'){
+              report('waiting',null,serialWaitReason+' Waiting for '+reserveMiB+
+                ' MiB across three 2-second samples, up to '+serialLimitMs/1000+' seconds total.');
+              const from=now();
+              serialWait.end=await waitForHeadroom(null,()=>{
+                serialWait.samples++;
+                return sampleFree()>=reserveMiB*MiB;
+              },left);
+              serialWait.ms+=Math.max(0,now()-from);
+              waited=true;
+              free=sampleFree();
+              continue;
+            }
+            serialWait.end='limit';
+          }
           // A dip during a baseline reread must meet the same guard.
           if(!prior||!waited)break;
           const age=now()-sampled;
@@ -904,6 +926,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           ...(baselineRefreshed&&!preflightTiming?{baselineRefreshed}:{}),
           ...(overlap?{duringPeerConfirmation:true}:{}),
           ...(reloadWait?{reloadWait}:{}),
+          ...(serialWait?{serialWait}:{}),
           ...(preflightTiming?{preflight:preflightTiming}:{}),
           peer:peer?.side,reason:reason||undefined,availableMiB:mib(initial),minimumMiB:mib(Math.min(minimum,free)),
           ...(peer?{dispatchMiB:mib(free),samples}:{}),sinceAdmissionMs:Math.max(0,now()-admittedAt)};
@@ -958,6 +981,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           {readEditor,readRefresh:counters,launch,sleep,expectedPid,now,onIdle}));
       }
       const passed=compilationPassed(reply,postReload);
+      run.fullCompile=passed&&data?.status==='completed';
       const locations=passed?undefined:collectCompilerErrors(root,reply,before,priorNotice?.(side));
       trace.verdict(passed?'succeeded':'failed',passed?'':postReload?.reason??'Unity reported a compilation failure.',
         null,compilerDiagnostics(reply),locations);

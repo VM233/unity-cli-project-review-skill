@@ -150,6 +150,7 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
       (admission.baselineRefreshed?' baseline-refreshed':'')+
       (admission.duringPeerConfirmation?' during-peer-confirmation':'')+
       (admission.reloadWait?' reload-wait='+seconds(admission.reloadWait.ms)+'/'+admission.reloadWait.end:'')+
+      (admission.serialWait?' serial-reserve='+seconds(admission.serialWait.ms)+'/'+admission.serialWait.end:'')+
       (admission.preflight?' preflight-overlap='+seconds(admission.preflight.overlapMs)+
         (admission.preflight.expired?' baseline-refreshed':''):'')+
       (admission.sinceAdmissionMs!=null?' to-launch='+seconds(admission.sinceAdmissionMs):''):'',

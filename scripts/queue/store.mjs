@@ -102,6 +102,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.queries=new Map();
       const tables=readOnly&&new Set(this.sql("SELECT name FROM sqlite_schema WHERE type='table'").all().map(t=>t.name));
       const exists=name=>!readOnly||tables.has(name);
+      this.hasClaimRequests=exists('claim_requests');
       this.hasChecks=exists('admission_checks');
       this.hasTestRunners=exists('test_runners');
       this.hasSectionPatches=exists('section_patches');
@@ -159,6 +160,14 @@ export function createStore(directory,allMask,roots={},presentJobs){
           tag TEXT,seq INTEGER,expires INTEGER NOT NULL,PRIMARY KEY(side,name,owner)
         );
         CREATE INDEX IF NOT EXISTS file_expiry ON file_claims(expires);
+        CREATE TABLE IF NOT EXISTS claim_requests(
+          id TEXT PRIMARY KEY,side TEXT NOT NULL,name TEXT NOT NULL,owner TEXT NOT NULL,
+          requester TEXT NOT NULL,tag TEXT NOT NULL,pendingSince INTEGER NOT NULL,expires INTEGER NOT NULL,
+          acknowledged INTEGER,condition TEXT,UNIQUE(side,name,owner,requester),
+          FOREIGN KEY(side,name,owner) REFERENCES file_claims(side,name,owner) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS claim_inbox ON claim_requests(owner,expires);
+        CREATE INDEX IF NOT EXISTS claim_sent ON claim_requests(requester,expires);
         CREATE TABLE IF NOT EXISTS claim_baselines(
           side TEXT NOT NULL,name TEXT NOT NULL,owner TEXT NOT NULL,observed INTEGER NOT NULL,
           baseline TEXT NOT NULL,PRIMARY KEY(side,name,owner),

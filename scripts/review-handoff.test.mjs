@@ -627,6 +627,46 @@ test('section wake during '+stage+' does not replay or release either compiler',
   assert.equal(done.sectionWait,undefined);
 });
 
+test('a release request reaches an owner with an unrelated ticket and never reserves a section or an Editor',async t=>{
+  const {db,api,id,next}=fixture(t);
+  assert.ok(db.register(next,token)); // Normal status maintenance can reap an unstarted, lost worker.
+  const {fileCommand}=await import('./queue/file-claims.mjs');
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',()=>{});
+  const before=db.list(),until=Date.now()+86400000;
+  const claim=db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)');
+  claim.run('one',name,source,'other','old',17,until);
+  claim.run('two',name,source,owner,'active',23,until);
+  const claims=db.sql('SELECT * FROM file_claims ORDER BY side');
+  const registered=claims.all();
+  assert.equal(await api.main(['files','check','one',source],db),3);
+  const [contact]=output.pop().releaseContacts;
+  const cmd=contact.requestRelease.slice(0,-1).concat('change');
+  assert.equal(await api.main(cmd,db),0);
+  const sent=output.pop();
+  assert.deepEqual(sent.waitForReply,['files','wait','one','--request',sent.id,source]);
+  const ask=argv=>fileCommand(db,{two:'project'},'reader',argv);
+  const [recipient]=(await ask(['check','two',source])).releaseContacts;
+  const own=await ask(recipient.requestRelease.slice(1,-1).concat('new'));
+  assert.equal(await api.main(['status',id],db),0);
+  const [notice]=output.pop().sectionRequests;
+  assert.equal(notice.id,own.id);
+  assert.equal(notice.route,'release-request');
+  assert.equal(await api.main(['files','watch','0'],db),3);
+  assert.equal(output.pop().sectionRequests[0].id,own.id);
+  assert.equal(await api.main(notice.acknowledge.slice(0,-1).concat('after push'),db),0);
+  assert.equal(output.pop().sectionRequests,undefined);
+  assert.equal(await api.main(['files','pending'],db),0);
+  assert.equal(output.pop()[0].acknowledgements[0].condition,'after push');
+  assert.equal(await api.main(own.close,db),0);
+  assert.equal(output.pop().closed,true);
+  assert.equal(await api.main(sent.close,db),0);
+  assert.deepEqual(sectionList(db,owner),[]);
+  assert.deepEqual(claims.all(),registered);
+  assert.deepEqual(db.list(),before);
+});
+
 test('pending sections accompany publication and unrelated file receipts across both roles',async t=>{
   const {db,api,id}=fixture(t);
   const {output,errors,ask}=sectionInbox(t,db);

@@ -5,9 +5,10 @@ import {clockMs} from './compiler-timing.mjs';
 import {directPath,fileSelection,gitState,repository,sectionContacts} from './file-claims.mjs';
 import {observeShares} from './shared-files.mjs';
 import {acknowledgementView} from './file-sections.mjs';
+import {releaseRequest} from './claim-requests.mjs';
 import {readManifest} from './verification-inputs.mjs';
 
-function registrations(store,who,targets,at){
+function registrations(store,who,targets,at,requestId){
   const read=db=>{
     const publications=db.sql('SELECT id,owner,mask FROM git_publications').all();
     const held=publications.some(row=>row.owner===who)||
@@ -25,7 +26,13 @@ function registrations(store,who,targets,at){
       }
       return {owners:sectionContacts(db,side,name,who,at),sections:requests};
     });
-    return {held,claims,publications};
+    let request;
+    if(requestId){
+      const row=releaseRequest(db,requestId,at);
+      if(row&&row.requester===who&&row.side===targets[0].side&&row.path===targets[0].path)
+        request={id:row.id,owner:row.owner,expires:row.expires,acknowledged:row.acknowledged,condition:row.condition};
+    }
+    return {held,claims,publications,request};
   };
   const view=store.snapshot?store.snapshot(read):read(store);
   if(!Array.isArray(view))return view;
@@ -42,14 +49,15 @@ export async function waitForFiles(store,roots,who,[scope,...args],
   {now=clockMs,pause=sleep,observe=observeShares,status=gitState,input=process.stdin}={}){
   const roles=Object.keys(roots);
   const sides=scope==='both'&&roles.length===2?roles:Object.hasOwn(roots,scope)?[scope]:[];
-  let seconds,orCommit=false,onAck=false;
+  let seconds,requestId,orCommit=false,onAck=false;
   while(args[0]?.startsWith('--')){
     const option=args.shift();
     if(option==='--seconds'&&seconds===undefined&&/^\d+$/.test(args[0])&&Number(args[0])<=86400)
       seconds=Number(args.shift());
+    else if(option==='--request'&&!requestId&&/^[0-9a-f-]{36}$/.test(args[0]))requestId=args.shift();
     else if(option==='--or-commit'&&!orCommit)orCommit=true;
     else if(option==='--on-ack'&&!onAck)onAck=true;
-    else throw Error('Use files wait <scope> [--seconds 0..86400] [--or-commit] [--on-ack] <file...|->.');
+    else throw Error('Use files wait <scope> [--seconds 0..86400] [--or-commit] [--on-ack] [--request <release id>] <file...|->.');
   }
   if(!sides.length)throw Error('Specify a project role or both for a paired queue.');
   if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
@@ -60,7 +68,10 @@ export async function waitForFiles(store,roots,who,[scope,...args],
   const mask=sides.reduce((n,side)=>n|1<<roles.indexOf(side),0);
   const names=paths.map(path=>metadata.has(path.toLowerCase())?path+'.meta':path);
   const free=view=>names.filter((_,i)=>sides.every((_,j)=>!view.claims[i*sides.length+j].owners.length));
-  const sample=()=>registrations(store,who,targets,now());
+  if(requestId&&(targets.length!==1||metadata.size||onAck||orCommit))
+    throw Error('Wait for one release request with its original role and path.');
+  const sample=()=>registrations(store,who,targets,now(),requestId);
+  const answered=view=>requestId&&(!view.request||view.request.acknowledged!=null);
   const received=view=>onAck&&view.claims.some(c=>c.sections.some(s=>s.acknowledgements?.length));
   const read=()=>observe(roots,targets,repository);
   const started=now(),until=started+(seconds??3600)*1000;
@@ -69,7 +80,7 @@ export async function waitForFiles(store,roots,who,[scope,...args],
   for(;;){
     const view=sample();
     if(!view)return {waitReason:'no-history'};
-    const available=free(view),due=available.length||received(view)||now()>=until;
+    const available=free(view),due=available.length||received(view)||answered(view)||now()>=until;
     if(!due&&view.held)return {waitReason:'own-reservation'};
     const active=view.publications.filter(p=>p.mask&mask).map(p=>p.id);
     const returned=publishers.some(id=>!active.includes(id));
@@ -96,7 +107,7 @@ export async function waitForFiles(store,roots,who,[scope,...args],
         // Only signal paths observed without other owners on both reads.
         const released=free(last).filter(name=>available.includes(name));
         const pending=names.filter(name=>!released.includes(name));
-        if(!released.length&&!(orCommit&&moved)&&!received(last)&&now()<until)continue;
+        if(!released.length&&!(orCommit&&moved)&&!received(last)&&!answered(last)&&now()<until)continue;
         const files=targets.map((t,i)=>{
           const current=snapshot.get(t),initial=baseline?.get(t),contact=last.claims[i];
           const state=states.get(t.side).get(t.path);
@@ -118,8 +129,10 @@ export async function waitForFiles(store,roots,who,[scope,...args],
           return group.every(f=>!f.review.length);
         });
         const waitReason=clean.length?'unclaimed':released.length?'needs-review':
+          answered(last)?last.request?'acknowledged':'request-ended':
           received(last)?'acknowledged':orCommit&&moved?'local-commit':'timeout';
         return {waitReason,scope,elapsedMs:now()-started,unclaimed:released,clean,files,
+          ...(requestId?last.request?{request:last.request}:{inspectClosure:['files','closed',requestId]}:{}),
           ...(pending.length?{waitForRelease:['files','wait',scope,...pending]}:{}),
           inspect:['files','check',scope,...names]};
       }
