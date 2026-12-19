@@ -3161,7 +3161,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(!preparationProgress(db,parent,id,...args))return 3;
         // Start at most one timer when an offline shard count first
         // arrives or another test joins the same build. No Editor lease.
-        if(!store&&prior&&(id==='building'&&args.length>=3&&prior.total==null||
+        if(!store&&prior&&((id==='building'||id==='building-changed')&&args.length>=3&&prior.total==null||
           id==='waiting'&&prior.phase!=='waiting')){
           try{await memory.arm(db);}
           catch{console.error('Idle memory watcher unavailable. See memory status.');}

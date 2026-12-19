@@ -15800,6 +15800,31 @@ test('a shared stage plan reports actual misses separately without changing prog
   assert.equal(view(other).relatedBuild.plan,undefined);
 });
 
+test('input drift reaches the builder and its waiters without resetting progress or changing admission',t=>{
+  const {api,db}=fixture(t,true),id=preparingProduct(db),other=preparingProduct(db);
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const view=key=>api.info(db,db.read(key)).preparation;
+  preparationProgress(db,other,'waiting','Renderer');
+  preparationProgress(db,id,'building','Renderer','5','117');
+  const updated=view(id).progress.updated;
+  t.mock.timers.tick(11000);
+  assert.throws(()=>preparationProgress(db,id,'building-changed','Renderer'),/Invalid/);
+  assert.ok(preparationProgress(db,id,'building-changed','Renderer','5','117','378','117','197','64'));
+  assert.equal(view(id).phase,'building');
+  assert.equal(view(id).progress.inputsChanged,true);
+  assert.equal(view(other).relatedBuild.inputsChanged,true);
+  assert.equal(view(other).relatedBuild.updated,updated);
+  assert.equal(view(id).countAgeMs,11000);
+  assert.match(preparationLabel(view(other)),/inputs changed.*5\/117/);
+  assert.equal(view(other).relatedBuild.plan.cacheHits,197);
+  preparationProgress(db,id,'building','Renderer','5','117');
+  assert.equal(view(other).relatedBuild.inputsChanged,undefined);
+  assert.equal(view(id).progress.updated,updated);
+  preparationProgress(db,id,'building-changed','Renderer','6','117');
+  preparationProgress(db,id,'building','Renderer');
+  assert.equal(view(other).relatedBuild.inputsChanged,undefined);
+});
+
 test('a passive product waiter sees both bottlenecks, stale samples, progress age and the real publication phase',async t=>{
   const {db,api}=fixture(t,true),id=preparingProduct(db),other=preparingProduct(db);
   t.mock.timers.enable({apis:['Date'],now:Date.now()});

@@ -122,6 +122,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasPlayerResults=exists('player_results');
       this.hasPlayerInputs=exists('player_input_observations');
       this.hasEntryGuards=exists('entry_guards');
+      this.hasPreparationChanges=exists('preparation_changes');
       this.hasPreparationPlans=exists('preparation_plans');
       this.hasPreparationBudgets=exists('preparation_budgets');
       this.hasTurns=exists('preparation_turns');
@@ -311,6 +312,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,mask INTEGER,
           began INTEGER,ended INTEGER,issues TEXT,ticket TEXT,
           phase TEXT,product TEXT,observed INTEGER,total INTEGER,updated INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS preparation_changes(
+          id TEXT PRIMARY KEY REFERENCES test_preparations(id) ON DELETE CASCADE,
+          began INTEGER NOT NULL,product TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS preparation_plans(
           id TEXT PRIMARY KEY REFERENCES test_preparations(id) ON DELETE CASCADE,

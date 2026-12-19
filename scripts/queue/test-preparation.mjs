@@ -7,6 +7,9 @@ const code=value=>typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$/.t
 
 // Status is advisory. No progress report grants admission or changes a version.
 export function preparationProgress(db,id,phase,product,...counts){
+  // This advisory flag never changes the scheduler phase or the progress clock.
+  const changed=phase==='building-changed'&&counts.length>0;
+  if(changed)phase='building';
   if(!['waiting','building','publishing','input-error'].includes(phase)||!code(product)||
      counts.length&&!(phase==='building'&&[2,6].includes(counts.length)&&counts.every(n=>/^(0|[1-9]\d{0,8})$/.test(n))&&
        +counts[1]>0&&+counts[0]<=+counts[1]))throw Error('Invalid preparation progress.');
@@ -19,6 +22,9 @@ export function preparationProgress(db,id,phase,product,...counts){
     const issues=JSON.parse(p.issues);
     if(issues.length&&!issues.some(i=>i.product===product))return false;
     const keep=phase==='publishing'&&product===p.product&&p.total!=null;
+    if(changed)db.sql('INSERT OR REPLACE INTO preparation_changes(id,began,product) VALUES(?,?,?)')
+      .run(id,p.began,product);
+    else if(!keep)db.sql('DELETE FROM preparation_changes WHERE id=?').run(id);
     // Extra details cannot renew the progress timestamp. Forget them
     // when a building step restarts, even for the same product.
     if(counts.length===6)db.sql(`INSERT OR REPLACE INTO preparation_plans
@@ -66,6 +72,11 @@ export function preparationView(db,row){
   }else if(p.phase==='building'&&p.product)view.lastOffline=db.lastOffline(row.id,p.began,p.product);
   if(p.total)view.progress={observed:p.observed,total:p.total,updated:p.updated};
   const counts=view.relatedBuild??view.progress;
+  if(counts?.total&&db.hasPreparationChanges){
+    const {id,began}=view.relatedBuild?candidates[0]:p;
+    if(db.sql('SELECT 1 FROM preparation_changes WHERE id=? AND began=? AND product=?')
+      .get(id,began,p.product))counts.inputsChanged=true;
+  }
   if(counts?.total&&db.hasPreparationPlans){
     const {id,began}=view.relatedBuild?candidates[0]:p;
     const plan=db.sql(`SELECT original,compile,cacheHits,shared FROM preparation_plans
@@ -111,6 +122,7 @@ export function preparationLabel(view){
   return [view.phase,view.product,view.phase==='input-error'&&'waiting for corrected inputs',view.recheck&&'rechecked after #'+view.recheck.seq,
     view.relatedBuild&&'same product #'+p.seq+' '+p.phase,
     view.builder==='unreported'&&'no active builder reporting',view.builder==='ambiguous'&&'multiple possible builders',
+    p?.inputsChanged&&'build inputs changed, recheck required before publication',
     p?.total&&p.observed+'/'+p.total,
     p?.plan&&'planned compile '+p.plan.compile+'/'+p.plan.original+', cached '+p.plan.cacheHits+', shared '+p.plan.shared,
     limit&&b.active+' active, '+b.remaining+' pending, '+limit,
