@@ -491,6 +491,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     const side=nameOf(root),pid=boundPid(before,root);
     const returnToEdit=restoring&&validPid(pid)&&before.find(s=>s.side===side)?.playing===false;
     const editor=await inspect(root,step=>observe?.(side,step),session,pid,returnToEdit,restorationTicket,recoveryUntil);
+    // A failed read plus definite loss of the bound instance defeats
+    // continuity. End the retry loop in review, never as a closure proof.
+    if(restoring&&restorationTicket&&editor.pending&&validPid(pid)&&!pendingInstance(pid))
+      throw Error(side+' original Editor exited during test restoration. Check its original receipts and verify closure or reopen.');
     observe?.(side,'observed',editor);
     return editor;
   }));

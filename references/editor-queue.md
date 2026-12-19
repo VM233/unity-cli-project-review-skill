@@ -69,6 +69,15 @@ try {
 
 ## 等待期间更新工具
 
+修改正在共用的队列模块时，新增导出先于调用，删除导出晚于最后一个引用。逐次保存前，在 skill 根目录将拟写入单个模块的完整 UTF-8 文本传给以下检查。路径相对 `scripts/`。失败时先调整顺序或修正引用，保留当前可用入口。
+
+```powershell
+$nextSource | node --experimental-vm-modules scripts/check-queue-update.mjs --next queue/listener.mjs
+if ($LASTEXITCODE) { throw 'Queue module preflight failed.' }
+```
+
+预检只在内存中核对拟写入模块及通用入口的静态导入和导出，不执行候选代码，不动现场文件和队列。每次只换入一个文件，已接入的其他模块取自磁盘。更新后用无参数的同一检查核对实际入口，再从项目入口只读核验 `status` 和 `files check`。项目适配、动态导入和运行时调用约定另做回归检查。
+
 升级后创建的后台进程在取得执行权和派工前比对启动时实际载入的本地 JS 模块及 JSON 模块。项目入口间接导入的准备脚本也在其中。单张票最多跟踪 256 个文件、合计 16 MiB。启动后才动态载入的文件、普通数据文件和外部程序不在这份清单中，仍由相应的输入检查负责。
 
 未派工时发现模块内容改变或消失，进程会在同一 PID 内重新加载入口，用原票、原队位、原所有者、原保护清单和原补丁重新检查准入。检查中碰到旧路径错误也会先复核模块。通过 `status <id>` 查看 `workerReload` 的 `generation`（整张票累计重载次数）、`consecutive`（本次准入内的连续重载次数）、`source`（发现变更的文件名）、`at`（时间戳）和 `pending`（等待接手）。重载不延长排队时限。
@@ -1034,11 +1043,16 @@ Editor 意外退出时，持票人先看 `status <id>` 或 `wait` 里的 `editor
 | 仅核实客户端关闭 | `node $q --project $p resolve $ticket --verified --closed client` |
 | 仅核实服务端重开后已稳定 | `node $q --project $p resolve $ticket --verified --reopened server` |
 | 原客户端已回 Edit，原监听仍有唯一已卸载世界的会话在关闭 | `node $q --project $p resolve $ticket --verified --restored-edit client` |
-| 客户端原进程消失，先核验并归还未重启的原服务端 | `node $q --project $p resolve $ticket --verified --stable-peer server` |
+| 客户端原进程消失，原服务端仍处于进场时的模式 | `node $q --project $p resolve $ticket --verified --stable-peer server` |
+| 客户端原进程消失，服务端从 Edit 进入 Play，退出脚本后仍在空闲监听 | `node $q --project $p resolve $ticket --verified --idle-peer server` |
 
 只接受进入测试时已登记项目绑定与原实例、脚本确已退出且没有待确认请求的测试复核票。`--closed` 和 `--reopened` 都要求所选端原 PID 已退出。关闭核验按项目绝对路径并行查询官方 `status`，逐端要求唯一的 `STATUS_NO_INSTANCES`、完整空列表、无告警。重开核验要求同一项目的新主实例、已保存的稳定 Edit 或已核实空闲的监听。提交时还会复核持票人、范围、回执和进程状态。
 
 当双端测试已退出，原空闲监听仍在等待唯一已卸载世界的会话完成关闭，持票人可查看 `review.recovery.ifRestoredEdit`。先核实原测试和清理回执，确认没有在途任务。仅在恢复时已记录单个关闭会话摘要且两端原 PID 在场的情况下提供 `--restored-edit`。两次只读检查须确认原实例、已保存的原场景、稳定 Edit 和同一关闭会话，中间复核双端手动刷新、导入与编译计数和程序集摘要。身份变化、多会话、仍有世界、缺少原证据或无法读回都会保留双端隔离。仅归还原来处于 Edit 的一端。服务端及依赖它的双端票继续等待。会话摘要只证明两次观察一致，不能证明会话归属，也不授权停止 Play。待监听确认空闲后再复核剩余端。
+
+脚本退出后的只读复核若暂时没有结果，且系统可确认绑定的原 PID 已消失，队列在已发出的查询结束后转入 `review`。进程仍在或无法确认时保留原复查窗口。先通过 `--closed client` 或 `--reopened client` 归还失联端后，持票人可按 `review.recovery.ifRemainingIdle` 指引核实剩余端的原回执，再用 `resolve $ticket --verified` 复核该端。任一端的进程退出都不自动放票。
+
+若要先归还仍在 Play 的服务端，只有原持票人查看到 `review.recovery.ifIdlePeer` 后才使用 `--idle-peer server`。适用于两端都从 Edit 进场、原双端仍隔离、仅一端原 PID 消失的 `script` 或 `census`。脚本及工作进程已退出，两端均有原项目和实例绑定，原生任务与清理均无待确认记录，恢复查询已记录服务端从稳定 Edit 进入同场景 Play。先核实原始回执。工具只查幸存端，两次核对原 PID、原项目、同一已保存场景、稳定且未暂停的 Play 和项目确认的健康空闲监听，中间比对手动刷新、导入和编译计数及该端进场程序集摘要。活跃世界、会话、启动失败、版本变化或证据不足均不得放行。核验成功只归还服务端，保留 Play 和监听现状，不认领监听。后续任务仍须通过各自的准入检查。客户端继续隔离，原持票人须另用 `--closed client` 或 `--reopened client` 完成复核。旧票缺少分端证据时，先按前段核实失联端。
 
 只有原双端测试仍同时隔离两端，工作进程已退出，恰好一端原 PID 消失，且原始双端加载记录完整时才可用 `--stable-peer`。指定仍存活的端。队列只读核验该端原项目、原 PID、已保存的原场景、稳定状态和原模式。若原为监听，还须核实仍为空闲监听。手动刷新必须生效，导入与编译计数须与进场时相同。核验前后均检查原实例及状态，任一项不符时继续隔离。另端恢复后仍要另行核验，不能用幸存端的检查代替。
 

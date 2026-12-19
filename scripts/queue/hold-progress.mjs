@@ -133,10 +133,22 @@ export function restorationProgress(db,id,sides,now){
     row.since=at;
   }
   return {
+    // An already-issued read may finish after the other side's failure.
+    // It cannot authorize release. Keep only a saved, bound observation
+    // for the owner's independent recovery check. Persist it at finish.
+    observed(state,original){
+      const row=editors.find(e=>e.side===state.side);
+      if(row&&snapshot.finishedAt==null&&original?.playing===false&&original.pid===state.pid&&
+         original.scene&&original.scene===state.scene&&state.playing===true&&state.stable===true&&
+         state.dirty===false&&state.paused===false)row.playAfterEdit=true;
+    },
     step(side,step,reason,closingProof){
       const row=editors.find(s=>s.side===side);
       if(!row||snapshot.finishedAt!=null)return;
-      if(step==='status')row.attempts++;
+      if(step==='status'){
+        row.attempts++;
+        delete row.playAfterEdit;
+      }
       // Only a completed read can identify a detached listener. A later
       // ambiguous response must invalidate an earlier observation.
       if(step==='retry'||step==='waiting')row.closingProof=closingProof;

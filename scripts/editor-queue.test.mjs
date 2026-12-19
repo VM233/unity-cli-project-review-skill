@@ -2190,7 +2190,7 @@ for(const mode of ['none','last paired','later client only','different scene','w
 for(const mode of ['reuse','exact','no listener','idle again','missing proof','old worker','replaced','scene','origin',
   'external play','source drift','DLL drift','during compile','during paired read','lost listener DLL','caller changed','failure','wrong mask'])
 test('finish auto verifies the actual restored listener and never recompiles a playing Editor: '+mode,async t=>{
-  const {api,db,id,other,right,run,runtime,calls}=listenerFixture(t);
+  const {api,db,id,other,right,run,runtime,calls,projects}=listenerFixture(t);
   if(mode==='no listener')right.playing=right.idleHost=false;
   const request={...followSpec,build:3,autoListener:true};
   const captured=stamp(),different=stamp('a','c');
@@ -2204,10 +2204,13 @@ test('finish auto verifies the actual restored listener and never recompiles a p
       return (drift?'c':'b').repeat(64);
     }
     if(mask===3&&parts?.size){
-      assert.equal(parts.size,1);
+      if(!right.playing){
+        assert.deepEqual([...parts.keys()].sort(),[projects.left,projects.right].sort());
+        parts.get(projects.left).assemblies='a'.repeat(64);
+      }else assert.deepEqual([...parts.keys()],[projects.right]);
       if(mode==='during paired read'||mode==='lost listener DLL')drift=true;
       if(mode==='lost listener DLL')throw Error('Incomplete paired read');
-      parts.values().next().value.assemblies=(drift?'c':'b').repeat(64);
+      parts.get(projects.right).assemblies=(drift?'c':'b').repeat(64);
     }
     return 'd'.repeat(64);
   };
@@ -4439,17 +4442,20 @@ for(const obstacle of ['other owner','worker','editor','child','dual','migration
   });
 }
 
-async function stoppedTest(t,{paired=true,code=0,host=false,verifiedLoad=false,inspectHost,detached}={}){
+async function stoppedTest(t,{paired=true,code=0,host=false,verifiedLoad=false,inspectHost,detached,idleAfterExit}={}){
   const {api,db,create,runtime,projects}=fixture(t,paired,{inspectHost});
   if(verifiedLoad){
-    runtime.assemblies=()=> 'd'.repeat(64);
+    runtime.assemblies=(mask,parts)=>{
+      if(parts)for(const [root,part] of parts)part.assemblies=(root===projects.right?'c':'b').repeat(64);
+      return 'd'.repeat(64);
+    };
     runtime.revision=(spec,shared)=>{if(shared)shared.metadata='a'.repeat(64);return stamp();};
   }
   const mask=paired?3:1,id=create('script');
   const sides=paired?['left','right']:['project'];
   let exited=false;
   let now=1;
-  if(detached){
+  if(detached||idleAfterExit){
     runtime.now=()=>now;
     runtime.pause=async()=>{now=180001;};
   }
@@ -4457,6 +4463,15 @@ async function stoppedTest(t,{paired=true,code=0,host=false,verifiedLoad=false,i
     const editors=sides.map((side,i)=>({...ready,side,pid:71+i,scene:'Assets/Main.unity',dirty:false,
       playing:host&&i===1,idleHost:host&&i===1}));
     if(!exited)return editors;
+    if(idleAfterExit){
+      assert.equal(options.restorationTicket,id);
+      observe(mask===1?'left':'right','vm_auto_editor_state');
+      if(idleAfterExit==='late'){
+        if(mask===1)throw Error('left original Editor exited during test restoration.');
+        await new Promise(resolve=>setImmediate(resolve));
+      }
+      return mask===1?[{side:'left',pending:true,stable:false}]:[{...editors[1],playing:true,idleHost:false}];
+    }
     if(!detached)throw Error(disconnected);
     assert.equal(options.restorationTicket,id);
     if(mask===1)return [editors[0]];
@@ -4584,6 +4599,120 @@ for(const mode of ['ready','lost proof','new session','other session','active','
     assert.equal(await resolve(),0);
     assert.equal(db.read(id).state,'failed');
     assert.equal(db.result(id).output,'original receipt');
+  });
+}
+
+for(const mode of ['idle','active first','active during refresh','manual','imports','other owner','dirty',
+  'paused','scene','changed PID','lost peer','revived client','left Play','start pending','wrong project',
+  'native receipt','operation','release','wrong role','worker returned','changed while checking','original listener',
+  'changed assemblies','missing evidence','late']){
+  test('owner can release a surviving idle Play without stopping or adopting it: '+mode,async t=>{
+    let hostReads=0;
+    const {db,api,id,projects,respond,queued,automation,resolve,live,calls}=await stoppedTest(t,{
+      verifiedLoad:true,idleAfterExit:mode==='late'?'late':true,code:1,host:mode==='original listener',inspectHost:async(c,side)=>{
+        assert.equal(side,'right');
+        hostReads++;
+        return mode!=='active first'&&!(mode==='active during refresh'&&hostReads===2);
+      }});
+    live.add(72);
+    const left=queued(1,'lost'),both=queued(3,'pair'),right=queued(2,'survivor');
+    const view=()=>api.info(db,db.read(id)).review;
+    if(mode!=='original listener'){
+      assert.deepEqual(view().recovery.ifIdlePeer,['resolve',id,'--verified','--idle-peer','right']);
+      assert.equal(api.info(db,{...db.read(id),owner:'other'}).review.recovery?.ifIdlePeer,undefined);
+    }
+    if(mode==='start pending')db.sql("UPDATE jobs SET requested='native' WHERE id=?").run(id);
+    if(mode==='worker returned')live.add(73);
+    if(mode==='other owner')db.sql("UPDATE jobs SET owner='other' WHERE id=?").run(id);
+    if(mode==='native receipt')db.sql("UPDATE native_editors SET receipt='unconfirmed' WHERE id=?").run(id);
+    if(mode==='operation')db.sql("UPDATE native_editors SET operation='unknown' WHERE id=?").run(id);
+    if(mode==='release')db.sql('UPDATE test_reports SET released=1 WHERE id=?').run(id);
+    respond[projects.right]=()=>({envelope:{data:{instances:[{
+      role:'main',projectPath:projects.right,pid:mode==='changed PID'?99:72,state:'ready'}]}}});
+    let reads=0;
+    automation.mock.mockImplementation(async function(name){
+      assert.equal(this.projectPath,projects.right);
+      assert.equal(db.db.isTransaction,false);
+      assert.equal(db.claim(right,token,true),false);
+      if(name==='vm_pt_queue_refresh_state')return {result:{project:projects.right,manual:mode!=='manual',
+        imports:mode==='imports'?9:3,compilations:2,domains:5}};
+      assert.equal(name,'vm_auto_editor_state');
+      if(++reads===2){
+        if(mode==='revived client')live.add(71);
+        if(mode==='lost peer')live.delete(72);
+        if(mode==='changed while checking')db.sql("UPDATE native_editors SET cleanup='pending' WHERE id=?").run(id);
+      }
+      return {result:{projectPath:mode==='wrong project'?projects.left:projects.right,
+        isPlaying:!(mode==='left Play'&&reads===2),isPaused:mode==='paused',isIdle:true,isCompiling:false,
+        isUpdating:false,isChangingPlayMode:false,sceneDirty:mode==='dirty'&&reads===2,
+        activeScenePath:mode==='scene'?'Assets/Other.unity':'Assets/Main.unity'}};
+    });
+    if(mode==='missing evidence'){
+      db.sql("UPDATE test_entries SET context=json_remove(context,'$.peerAssemblies') WHERE id=?").run(id);
+      assert.equal(view().recovery.ifIdlePeer,undefined);
+    }
+    t.mock.method(api.services,'assemblies',mask=>{
+      assert.equal(mask,2);
+      return (mode==='changed assemblies'?'e':'c').repeat(64);
+    });
+    const request=resolve('--idle-peer',mode==='wrong role'?'left':'right');
+    if(mode!=='idle'&&mode!=='late'){
+      await assert.rejects(request);
+      assert.equal(db.read(id).state,'review');
+      assert.equal(db.read(id).mask,3);
+      assert.equal(db.claim(right,token,true),false);
+      return;
+    }
+    assert.equal(await request,0);
+    assert.deepEqual(calls,[projects.right,projects.right]);
+    assert.equal(hostReads,2);
+    assert.equal(db.read(id).state,'review');
+    assert.equal(db.read(id).mask,1);
+    assert.equal(db.sql('SELECT count(*) n FROM listener_origins').get().n,0);
+    assert.equal(db.claim(both,token,true),false);
+    assert.equal(db.claim(left,token,true),false);
+    assert.equal(db.claim(right,token),true);
+    assert.equal(await resolve('--closed','left'),0);
+    assert.equal(db.read(id).state,'failed');
+    assert.equal(db.result(id).output,'original receipt');
+  });
+}
+
+test('after reopening the lost client the remaining owner sees a one-side read-only resolution',async t=>{
+  const {db,api,id,projects,respond,automation,resolve,live}=await stoppedTest(t,{verifiedLoad:true,idleAfterExit:true});
+  live.add(72);
+  respond[projects.left]=()=>({envelope:{data:{instances:[{role:'main',projectPath:projects.left,pid:91,state:'ready'}]}}});
+  automation.mock.mockImplementation(async function(name){
+    assert.equal(name,'vm_auto_editor_state');
+    return {result:{projectPath:this.projectPath,isPlaying:false,isPaused:false,isIdle:true,isCompiling:false,
+      isUpdating:false,isChangingPlayMode:false,sceneDirty:false,activeScenePath:'Assets/Main.unity'}};
+  });
+  await resolve('--reopened','left');
+  assert.equal(db.read(id).mask,2);
+  const review=api.info(db,db.read(id)).review;
+  assert.equal(review.recovery.remaining,'right');
+  assert.deepEqual(review.recovery.ifRemainingIdle,['resolve',id,'--verified']);
+});
+
+for(const mode of ['lost','alive','unknown','compile']){
+  test('only a failed test restore read with a definitely exited original PID ends retry early: '+mode,async t=>{
+    const {api,projects}=fixture(t,true);
+    t.mock.method(process,'kill',(pid,signal)=>{
+      assert.equal(pid,71);
+      assert.equal(signal,0);
+      if(mode==='alive')return true;
+      throw Object.assign(Error('liveness'),{code:mode==='unknown'?'EPERM':'ESRCH'});
+    });
+    t.mock.method(UnityCliClient.prototype,'request',async()=>({envelope:{data:{instances:[{
+      role:'main',projectPath:projects.left,pid:71,state:'ready'}]}}}));
+    t.mock.method(UnityCliClient.prototype,'automation',async name=>{
+      assert.equal(name,'vm_auto_editor_state');
+      throw new UnityCliError('cli_deadline','test deadline');
+    });
+    const request=api.services.inspectEditors(1,undefined,{before:[{side:'left',pid:71,playing:false}],
+      restoring:mode!=='compile',restorationTicket:mode==='compile'?undefined:'ticket'});
+    if(mode==='lost')await assert.rejects(request,/original Editor exited during test restoration/);
+    else assert.equal((await request)[0].pending,true);
   });
 }
 

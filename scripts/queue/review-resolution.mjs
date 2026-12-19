@@ -8,7 +8,7 @@ import {clockMs} from './compiler-timing.mjs';
 import {endReviewWait} from './hold-progress.mjs';
 import {resumeCandidate} from './listener-recovery.mjs';
 
-const usage='Use resolve <id> --verified [--closed [role] | --closed-edit <role> | --reopened <role> | --stable-peer <role> | --restored-edit <role>].';
+const usage='Use resolve <id> --verified [--closed [role] | --closed-edit <role> | --reopened <role> | --stable-peer <role> | --idle-peer <role> | --restored-edit <role>].';
 const validPid=pid=>Number.isInteger(pid)&&pid>0&&pid<=0x7fffffff;
 
 // A planned shutdown can release just a single ordinary, uncompiled
@@ -107,6 +107,21 @@ function pairedPeer(db,row,roles,entry,isolated){
   return {side,original,expected:counters[roles.indexOf(side)],loaded:window.loaded};
 }
 
+// Only a read-only release is possible. An idle host is not a receipt for
+// who entered Play, so never stop it, transfer its ownership or register it.
+function idlePeer(db,row,entry,peer){
+  if(!peer||!db.hasNativeOperations||!['script','census'].includes(row.kind)||
+     peer.original.playing!==false||peer.original.idleHost!==false||entry.restoration?.confirmed!==false||
+     !entry.restoration.finishedAt||entry.restoration.editors?.length!==2||
+     !entry.restoration.editors.some(e=>e.side===peer.side&&e.attempts>0&&e.playAfterEdit===true)||
+     !/^[a-f0-9]{64}$/.test(entry.peerAssemblies?.[peer.side]??''))return;
+  const pins=db.sql('SELECT side,pid,binding,operation,receipt,cleanup FROM native_editors WHERE id=?').all(row.id);
+  if(pins.length!==2||!pins.every(p=>p.binding===entry.binding&&p.pid===entry.initialEditors[p.side]?.pid&&
+     entry.initialEditors[p.side].playing===false&&p.operation===null&&p.receipt===null&&p.cleanup===null)||
+     db.sql('SELECT 1 FROM native_operations WHERE id=?').get(row.id))return;
+  return {...peer,assemblies:entry.peerAssemblies[peer.side]};
+}
+
 // This releases only the Editor that entered and returned to Edit Mode.
 // The listener remains fenced even after verifying its detached session.
 function restoredEdit(db,row,roles,entry){
@@ -153,6 +168,13 @@ export function restartAdvice(db,row,roles,mine){
     const {entry}=stoppedEntry(db,row,db.constructor.projectBinding);
     const gone=missingEditors(entry,roles.filter((_,i)=>row.mask&(1<<i)));
     if(!gone.length){
+      // A closed or reopened side may already be available for other work.
+      // A fresh check of just the remaining side must still pass.
+      const remaining=roles.find((_,i)=>row.mask===(1<<i));
+      if(mine&&remaining&&roles.length===2&&roles.every(s=>entry.initialEditors?.[s])&&
+         (row.reason.startsWith('Verified reopened ')||row.reason.startsWith('Verified closed Editors (')))
+        return {remaining,ifRemainingIdle:['resolve',row.id,'--verified'],
+          verifyFirst:'Verify the remaining original receipts. Require stable Edit or a confirmed idle host. Do not stop Play.'};
       const peer=mine&&restoredEdit(db,row,roles,entry);
       if(peer)return {ifRestoredEdit:['resolve',row.id,'--verified','--restored-edit',peer.side],
         verifyFirst:'Check the original test, native and cleanup receipts. Only '+peer.side+
@@ -160,7 +182,11 @@ export function restartAdvice(db,row,roles,mine){
       return;
     }
     const peer=mine&&pairedPeer(db,row,roles,entry,gone);
-    return {originalPidGone:gone,...(mine?{ifStablePeer:peer?['resolve',row.id,'--verified','--stable-peer',peer.side]:undefined,
+    const idle=peer&&idlePeer(db,row,entry,peer);
+    return {originalPidGone:gone,...(mine?{
+      ...(idle?{ifIdlePeer:['resolve',row.id,'--verified','--idle-peer',idle.side],
+        idlePeerEffect:'Return only an independently confirmed idle host. Keep Play running and the lost side in review.'}:{}),
+      ifStablePeer:peer?['resolve',row.id,'--verified','--stable-peer',peer.side]:undefined,
       verifyFirst:'Check the original test, native and cleanup receipts. Recovery ends the test as failed.',
       options:gone.map(side=>({side,ifClosed:['resolve',row.id,'--verified','--closed',side],
         ifReopened:['resolve',row.id,'--verified','--reopened',side]}))}:{})};
@@ -175,8 +201,12 @@ function exitedTest(db,row,binding,sides,mode,roles){
     if(!peer||peer.side!==sides[0])throw Error('Requires the original paired Edit Mode and verified detached listener record.');
     return {peer,key:JSON.stringify([code,entry,peer.loaded])};
   }
-  if(mode==='--stable-peer'){
-    const peer=pairedPeer(db,row,roles,entry,missingEditors(entry,roles));
+  if(mode==='--stable-peer'||mode==='--idle-peer'){
+    let peer=pairedPeer(db,row,roles,entry,missingEditors(entry,roles));
+    if(mode==='--idle-peer'){
+      peer=idlePeer(db,row,entry,peer);
+      if(!peer)throw Error('Requires the surviving original Editor observed in Play at script exit, no pending native work and an intact pair.');
+    }
     if(!peer||peer.side!==sides[0])throw Error('Requires the original stable peer of one lost Editor and a verified paired test entry.');
     return {peer,key:JSON.stringify([code,entry,peer.loaded])};
   }
@@ -242,7 +272,7 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services,roo
       throw Error('Use resolve <id> --verified --player-receipt <absolute private receipt>.');
     return retirePlayer(db,db.mine(id),side,{roots,binding,services,masks});
   }
-  if(verified!=='--verified'||args.length>3||args.length>1&&!['--closed','--closed-edit','--reopened','--stable-peer','--restored-edit'].includes(mode)||
+  if(verified!=='--verified'||args.length>3||args.length>1&&!['--closed','--closed-edit','--reopened','--stable-peer','--idle-peer','--restored-edit'].includes(mode)||
      mode&&mode!=='--closed'&&side===undefined||side!==undefined&&!roles.includes(side)||
      process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)throw Error(usage);
   const row=mode?db.mine(id):db.read(id);
@@ -278,22 +308,27 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services,roo
   }else if(mode==='--restored-edit'){
     await confirmRestoredEdit(services,row,proof.peer);
     message='Verified original Edit Mode for '+side+'. '+proof.peer.listener+' listener remains in review.';
-  }else if(mode==='--stable-peer'){
+  }else if(mode==='--stable-peer'||mode==='--idle-peer'){
+    const idle=mode==='--idle-peer';
     const {original,expected}=proof.peer,before=[{...original,side}];
     const confirm=async()=>{
       const states=await services.inspectEditors(mask,undefined,{before});
       const state=states[0];
       if(states.length!==1||state.side!==side||state.pid!==original.pid||!state.stable||state.paused!==false||
-         state.scene!==original.scene||state.dirty!==false||state.playing!==original.playing||
-         state.playing&&state.idleHost!==true||services.obstacle({kind:'script',test:true,allowHost:true},states,before))
+         state.scene!==original.scene||state.dirty!==false||state.playing!==(idle||original.playing)||
+         state.playing&&(state.idleHost!==true||state.failedHost||state.hostActivity)||
+         services.obstacle({kind:'script',test:true,allowHost:true},states,idle?undefined:before))
         throw Error('Restore the original saved Editor and idle state for '+side+'.');
     };
     await confirm();
     const counters=await services.refreshState(mask,before);
     if(counters.length!==1||counters[0].manual!==true||counters[0].side!==side||services.loadedRevision(counters)!==expected)
       throw Error('Original import and compilation counters not confirmed for '+side+'.');
+    if(idle&&services.assemblies(mask)!==proof.peer.assemblies)
+      throw Error('Original script assemblies not confirmed for '+side+'.');
     await confirm();
-    message='Verified original stable '+side+' after test exit. Lost Editor remains in review.';
+    message=idle?'Verified idle '+side+' host after test exit. Play unchanged. Lost Editor remains in review.':
+      'Verified original stable '+side+' after test exit. Lost Editor remains in review.';
   }else{
     // This can retire a verified interrupted ticket only as failed. Older
     // builds have no saved PID here. Never invent one or promote a result.

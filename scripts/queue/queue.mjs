@@ -1714,6 +1714,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             },{session,before,restoring:!!tracking,restorationTicket:tracking?id:undefined});
             const editor=current.find(s=>s.side===role);
             if(!editor)throw Error('Missing Editor check for '+role);
+            tracking?.observed(editor,before.find(s=>s.side===role));
             return editor;
           },
           issue:editor=>{
@@ -1995,7 +1996,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
                editor.stable&&editor.paused===false&&editor.playing===false&&Number.isSafeInteger(editor.pid)&&
                before.some(s=>s.side===editor.side&&s.pid===editor.pid))confirmed.set(editor.side,snapshot);
           });
-          let perRoot;
+          let perRoot,peerAssemblies;
           if(spec.test||spec.playerBuild||spec.settingsWrite){
             const states=runtime.manualRequested?.(job.mask)!==false?await testCounters(confirmed):null;
             if(states)loaded=loadedRevision(states);
@@ -2022,8 +2023,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             }
             // Bind a reused listener to the exact DLL bytes in the paired
             // guard. A separate, preceding read could miss a replacement.
-            const proofs=reusing&&!perRoot?.has(roots[reusing.side])?
+            let proofs=reusing&&!perRoot?.has(roots[reusing.side])?
               new Map(perRoot).set(roots[reusing.side],{}):perRoot;
+            // Hash the same DLL bytes, without a second inventory. A later
+            // check of a surviving host must not read the lost project.
+            const watchPeers=inspectHost&&spec.test&&job.mask===3&&loaded&&!reusing&&['script','census'].includes(spec.kind)&&
+              atEntry.length===2&&atEntry.every(s=>s.playing===false&&s.dirty===false);
+            if(watchPeers){
+              proofs=new Map(proofs);
+              for(const {side} of atEntry)if(!proofs.has(roots[side]))proofs.set(roots[side],{});
+            }
             let assemblies;
             try{assemblies=runtime.assemblies(job.mask,proofs);}
             catch(error){
@@ -2035,6 +2044,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               db.complete(id,'stale',{code:1,reason:'Restored listener assemblies unconfirmed before the test. Test not started.'});
               return;
             }
+            if(watchPeers)peerAssemblies=Object.fromEntries(atEntry.map(({side})=>
+              [side,proofs.get(roots[side]).assemblies]));
             budget.guard={version,assemblies};
           }
           const prerequisitesChanged=spec.test&&prepareTest&&await preparation.check(spec,true);
@@ -2103,6 +2114,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             // Use the actual final observation, never submission-time
             // assumptions about a listener. No additional CLI round trip.
             const entry=entryContext(atEntry.filter(s=>masks[s.side]&job.mask),loaded,budget.guard,shared.metadata);
+            if(peerAssemblies)entry.peerAssemblies=peerAssemblies;
             if(spec.retryCases){
               // Recheck after compilation and before arming the script. The
               // original failed ticket remains failed, including on success.
@@ -2892,7 +2904,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'source-only <pending edit id> <held migration id> --verified (exchange your edit for an independent source batch)\n'+
         'resolve <id> --verified --player-receipt <absolute private receipt> (exited Editor, confirmed original job only)\n'+
         'finish <id> --closed <role> (single exclusive edit after confirmed shutdown, no compile) | resolve <id> --verified --closed-edit <role> (stopped release review only)\n'+
-        'resolve <id> --verified [--closed [role] | --reopened <role> | --stable-peer <role> | --restored-edit <role>] (partial recovery only for your exited test, no replay)\n'+
+        'resolve <id> --verified [--closed [role] | --reopened <role> | --stable-peer <role> | --idle-peer <role> | --restored-edit <role>] (partial recovery only for your exited test, no replay)\n'+
         'recover-listener <review id> [--peer <original PID> Assets/...unity] --verified (owner only, failed idle startup)\n'+
         'finish <migration id> compile --until-repair | repair-root <id> <candidate> <role> Assets/<private directory> (only for needs-root on this pass)\n'+
         'repair <migration id> <open pass> [--recompile [--keep-verify <queued test id>]] (private C# JSON on stdin, keep one protected test only on a single-side repair)\n'+

@@ -9,6 +9,8 @@ description: "Operate Unity through official CLI/Pipeline, repair CLI faults, ad
 
 ## CLI 故障立即修复，缺失能力直接补齐
 
+- 维护正在共用的队列模块时按[等待期间更新工具](references/editor-queue.md#等待期间更新工具)逐文件预检静态依赖。新增导出后再接入调用者，移除最后一个调用后再删除导出。
+
 - 已授权任务遇到 CLI 调用、连接、绑定、catalog/schema、错误映射、持久 Job 或调用端问题时，立即归因并修复；所需 CLI 功能缺失时，直接在权威 owner 补齐正式能力，再继续原任务。不要询问用户“要不要修 CLI”“要不要补命令”或“是否改用手工操作”，不要把问题登记、建议或临时绕行当作完成。
 - 先核对当前 help、catalog、请求、revision 和原生错误，区分调用误用、暂时未就绪、真实缺陷与能力缺口。修正误用的调用方，保留暂时中断的原 Job；确认缺陷或缺口后修对应 producer/contract，不把正常业务拒绝当成 CLI Bug，也不盲目重发变更请求。
 - 读取 [CLI 修复与能力补齐](references/cli-repair-and-extension.md)，闭合实现、注册、typed schema、错误与生命周期、受影响 consumer、聚焦回归和文档；按当前请求及适用规则已授权的范围完成发布、接入和正式请求重跑，不为这些技术处理再次提问。
