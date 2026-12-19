@@ -33,7 +33,7 @@ export function inputChanges(roots,file,before,after){
     const prior=before.files.get(name);
     const change=!prior?(before.truncated?null:'added'):
       now.digest!==prior.digest?'content':now.size!==prior.size?'size':
-      now.mtime!==prior.mtime?'mtime':null;
+      now.mtime!==prior.mtime?'mtime':now.revision!==prior.revision?'file-identity':null;
     if(change)record(sides.get(now.root),name.slice(now.root.length+1),change);
   }
   // An early release drops one side from the final scan. It is no longer
@@ -87,7 +87,8 @@ export function inputRevision(roots,spec,shared){
     if(trace)trace.entry=script;
     hash.update(script);
   }
-  const buffer=spec.test?Buffer.allocUnsafe(1024*1024):null;
+  const player=spec.playerBuild===true;
+  const buffer=spec.test||player?Buffer.allocUnsafe(1024*1024):null;
   let count=0,chars=0,bytes=0;
   for(const root of roots){
     // A finish binds a compile without the script. A retained test side
@@ -99,6 +100,7 @@ export function inputRevision(roots,spec,shared){
     // names and over-budget inventories never route a generated stack.
     let contacts=shared?.sourceNames&&new Map();
     const assets=path.join(root,'Assets')+path.sep;
+    const generated=player&&new Set((spec.playerOutputs??[]).map(name=>path.join(root,name)));
     const stack=['Assets','ProjectSettings','Packages'].map(key=>[path.join(root,key),0]);
     while(stack.length){
       const [dir,depth]=stack.pop();
@@ -119,7 +121,8 @@ export function inputRevision(roots,spec,shared){
           // The repair manifest independently verifies every diagnosed
           // replacement and its metadata. Never omit the containing folder.
           if(spec.omitSources?.has(file))continue;
-          if(!spec.ordinaryBoundary&&!/\.(cs|asmdef|asmref|rsp|dll|hlsl|cginc|shader|compute|bytes|unity|prefab|uxml|uss|json)$/i.test(file)&&
+          if(player&&(entry.name==='.git'||generated.has(file)))continue;
+          if(!spec.ordinaryBoundary&&!player&&!/\.(cs|asmdef|asmref|rsp|dll|hlsl|cginc|shader|compute|bytes|unity|prefab|uxml|uss|json)$/i.test(file)&&
               !file.startsWith(path.join(root,'ProjectSettings')+path.sep))continue;
           const stat=fs.lstatSync(file,{bigint:true});
           const source=/\.(cs|shader|hlsl|cginc|compute)$/i.test(file);
@@ -136,7 +139,9 @@ export function inputRevision(roots,spec,shared){
             if(contacts.size>=32768)contacts=null;
             else contacts.set(name,contacts.has(name)?null:'Assets/'+file.slice(assets.length).split(path.sep).join('/'));
           }
-          const identity=file+'\0'+stat.size+'\0'+stat.mtimeNs+'\n';
+          if(player&&!stat.isFile())throw Error('Unknown Player input '+file);
+          const revision=player?stat.ino+'\0'+stat.ctimeNs+'\0':'';
+          const identity=file+'\0'+revision+stat.size+'\0'+stat.mtimeNs+'\n';
           destination.update(identity);
           if(part)(destination===sources?projectSources:project).update(identity);
           if(metadata&&destination===hash)metadata.update(identity);
@@ -148,7 +153,7 @@ export function inputRevision(roots,spec,shared){
             if(track)individual=createHash('sha256');
             addContent(sources,file,Number(stat.size),buffer,individual,projectSources);
           }
-          if(track)trace.files.set(file,{root,size:stat.size,mtime:stat.mtimeNs,digest:individual?.digest('hex')});
+          if(track)trace.files.set(file,{root,size:stat.size,mtime:stat.mtimeNs,revision,digest:individual?.digest('hex')});
         }
       }finally{stream.closeSync();}
     }

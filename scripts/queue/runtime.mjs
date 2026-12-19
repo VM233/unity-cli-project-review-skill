@@ -34,7 +34,13 @@ export function serialReason(roots,{serial=process.env.UNITY_QUEUE_SERIAL_COMPIL
   return free>=minimumFree?'':memoryReason;
 }
 
-export function createRuntime({roots,masks,names,primary,actions,defaultScope,inspectHost}){
+export function createRuntime({roots,masks,names,primary,actions,defaultScope,inspectHost,playerOutputs=[]}){
+  // A project may name exact, regenerated XML/binary build outputs. No
+  // directory exclusions or exceptions to existing script and asset guards.
+  if(!Array.isArray(playerOutputs)||playerOutputs.length>64||playerOutputs.some(file=>
+    typeof file!=='string'||file.length>512||!/^Assets\/(?:[\w.-]+\/)*[\w.-]+\.(?:xml|bin)(?:\.meta)?$/.test(file)||
+    file.split('/').some(part=>part.startsWith('.'))))
+    throw Error('Declare only exact generated Player .xml or .bin outputs and their sidecars under Assets.');
   const unity=path.join(os.homedir(),'AppData/Local/Unity/bin/unity.exe');
   const pause=delay;
   const selected=mask=>Object.entries(roots).filter(([key])=>masks[key]&mask).map(([,root])=>root);
@@ -179,7 +185,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     const plan=casePlan(key,contract.caseSources,roots,masks,mask,contract.caseKeys);
     const playerBuild=mask!==3&&(contract.playerBuild===true||action.playerBuild?.(args,key)===true);
     return {kind,mask,file,args,release,watch,...(play?{playMask:masks[play]}:{}),...(plan?{casePlan:plan}:{}),...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
-      ...(playerBuild?{playerBuild:true}:{}),
+      ...(playerBuild?{playerBuild:true,playerOutputs}:{}),
       ...(action.untrackedPlayer?.(args)===true?{untrackedPlayer:true}:{}),
       allowHost:!playerBuild&&action.allowHost?.(args)===true,releaseHost:action.releaseHost?.(args)===true};
   }
@@ -311,7 +317,16 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   // A single polling loop owns one official NDJSON shell per Editor. Only
   // status runs there. Each request still discovers and validates the main
   // instance. Dynamic commands keep their separate one-shot envelopes.
-  function statusSession({statusResult,pipelineStopped,observedReload,editorResult}={},now=clockMs){
+  function statusSession({statusResult,pipelineStopped,observedReload,editorResult,recoveryUntil}={},now=clockMs){
+    // A final Player build can leave discovery waiting for work on a
+    // different Editor. Spend the existing recovery window on a single
+    // bound read, leaving the normal budget for the main-thread check.
+    function readBudget(stage){
+      if(recoveryUntil==null)return stage==='status'?statusTimeoutMs:30000;
+      const left=Math.floor(recoveryUntil-now());
+      if(left<1)throw Error('Player recovery window expired before '+stage+'.');
+      return stage==='status'?Math.min(150000,left,Math.max(statusTimeoutMs,left-30000)):Math.min(left,30000);
+    }
     let client,root,unreachableBeforeReload=false;
     function close(){client?.close();client=undefined;}
     async function read(project,expectedPid){
@@ -321,7 +336,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       client??=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
       let outcome='error',rechecking=false,unavailable=false;
       try{
-        const status=await client.request(['status','--project-path',root],{timeoutMs:statusTimeoutMs});
+        const status=await client.request(['status','--project-path',root],{timeoutMs:readBudget('status')});
         const instances=status.envelope.data.instances;
         if(Array.isArray(instances)&&!instances.length){
           const missing=pendingInstance(expectedPid);
@@ -357,7 +372,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     }
     // Keep main-thread state reads separate from instance discovery. A
     // reachable status is not an idle reply, even on the same PID.
-    return {read,close,pipelineStopped,now,editorResult};
+    return {read,close,pipelineStopped,now,editorResult,readBudget};
   }
 
   // Only a fresh, complete negative *status* for each exact project can
@@ -384,8 +399,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     if(failed)throw failed.reason;
   }
 
-  async function inspect(root,step,session,expectedPid,returnToEdit=false,restorationTicket){
-    const polling=session??statusSession();
+  async function inspect(root,step,session,expectedPid,returnToEdit=false,restorationTicket,recoveryUntil){
+    const polling=session??statusSession({recoveryUntil});
     const connection=createUnityCliClient({commandMode:'oneshot',projectPath:root,executablePath:unity});
     let instance,readingAt,hostRead=false;
     function editorResult(outcome){
@@ -410,7 +425,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       step?.('vm_auto_editor_state');
       if(polling.editorResult)readingAt=polling.now();
       const {result:s}=await readState(root,'vm_auto_editor_state',()=>
-        connection.automation('vm_auto_editor_state',{}, {timeoutMs:30000}));
+        connection.automation('vm_auto_editor_state',{}, {timeoutMs:polling.readBudget?.('vm_auto_editor_state')??30000}));
       if(!s?.projectPath||path.relative(root,s.projectPath)||typeof s.isPlaying!=='boolean')
         throw Error('Unconfirmed Editor identity for '+root);
       const state={side:nameOf(root),pid:instance.pid,playing:s.isPlaying,paused:s.isPaused,
@@ -461,10 +476,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(!session)polling.close();
     }
   }
-  const inspectEditors=(mask,observe,{session,before,restoring=false,restorationTicket}={})=>Promise.all(selected(mask).map(async root=>{
+  const inspectEditors=(mask,observe,{session,before,restoring=false,restorationTicket,recoveryUntil}={})=>Promise.all(selected(mask).map(async root=>{
     const side=nameOf(root),pid=boundPid(before,root);
     const returnToEdit=restoring&&validPid(pid)&&before.find(s=>s.side===side)?.playing===false;
-    const editor=await inspect(root,step=>observe?.(side,step),session,pid,returnToEdit,restorationTicket);
+    const editor=await inspect(root,step=>observe?.(side,step),session,pid,returnToEdit,restorationTicket,recoveryUntil);
     observe?.(side,'observed',editor);
     return editor;
   }));

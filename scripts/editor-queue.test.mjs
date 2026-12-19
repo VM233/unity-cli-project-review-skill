@@ -112,15 +112,201 @@ test('Player builds keep post-build project setting drift separate from CLI comp
   assert.deepEqual(info.inputChanges.changes,paths.map(path=>({side:'right',path,change:'size'})));
 });
 
-for(const scenario of ['reloading','compiler done','peer done','headroom','already building','high memory','limit','pending launch','cancel'])
+for(const scenario of ['steady','temporary switch','registered script','ordinary test','missing receipt','dirty','scene',
+  'assembly','content','rewind','second call','no restore','incomplete','bad target','no GUID','failed process'])
+test('Player refresh proof: '+scenario,async t=>{
+  const {api,db,runtime,projects}=fixture(t,true);
+  const test=['registered script','ordinary test'].includes(scenario),file=import.meta.filename;
+  const kind=test?'script':'automation';
+  const id=db.create({kind,mask:2,version:test?api.services.entryRevision({file}):stamp(),token});
+  const client=createUnityCliClient({projectPath:projects.right,commandMode:'oneshot',executablePath:'test',spawnProcess:assert.fail});
+  t.after(()=>client.close());
+  const identity={jobId:'original',jobType:'player-build'};
+  const polling={command:'vm_job_status',arguments:{job_id:'original',job_type:'player-build'}};
+  const target='StandaloneWindows64',temporary=scenario==='temporary switch';
+  const selection={restored:scenario!=='no restore',editorCompilationRestoreRequested:temporary,
+    requestedGroup:'Standalone',requestedTarget:target,requestedStandaloneSubtarget:'Server'};
+  for(const key of ['Before','DuringBuild','After']){
+    selection['standaloneTarget'+key]=target;
+    selection['selectedGroup'+key]='Standalone';
+    selection['development'+key]=false;
+    selection['standaloneSubtarget'+key]=temporary&&key!=='DuringBuild'?'Player':'Server';
+  }
+  const build={success:true,result:'Succeeded',totalErrors:0,buildGUID:scenario==='no GUID'?'':'a'.repeat(32),
+    platform:scenario==='bad target'?'Other':target,requestedTarget:target,requestedStandaloneSubtarget:'Server',
+    nativeDiagnostics:{complete:scenario!=='incomplete'},buildSelection:selection};
+  t.mock.method(client,'command',async name=>name==='vm_automation_call'?{ok:true,result:identity,polling}:
+    {...identity,status:'succeeded',success:true,result:{success:true,run:null,build}});
+  let built=false;
+  runtime.inspectEditors=async()=>[{...ready,side:'right',pid:5,scene:built&&scenario==='scene'?'Other':'Main',
+    dirty:built&&scenario==='dirty'}];
+  runtime.refreshState=async()=>[{...state,side:'right',imports:built?61:54,
+    compilations:built?scenario==='rewind'?44:49:45,domains:built?14:12}];
+  runtime.assemblies=()=>built&&scenario==='assembly'?stamp('d'):stamp();
+  runtime.revision=(_,shared)=>{
+    if(shared?.trace){shared.trace.entry=api.services.entryRevision({file});shared.trace.roots=[projects.right];}
+    return built&&scenario==='content'?stamp('e'):stamp();
+  };
+  runtime.execute=async()=>{
+    if(scenario!=='missing receipt'){
+      for(let i=0;i<(scenario==='second call'?2:1);i++)await api.nativeJob(async settled=>{
+        const submitted=await client.automation('vm_auto_build_start');
+        return settled.waitForJob(client,submitted.polling,{timeoutMs:5000,intervalMs:1});
+      },db,id,token);
+    }
+    built=true;
+    return {code:scenario==='failed process'?1:0,output:'built'};
+  };
+  await api.work(db,id,token,{kind,mask:2,test,file,args:[],playerBuild:scenario!=='ordinary test'},runtime);
+  const info=api.info(db,db.read(id));
+  assert.equal(built,true,info.reason);
+  if(['steady','temporary switch','registered script'].includes(scenario)){
+    assert.equal(info.state,'succeeded',info.reason);
+    assert.deepEqual(info.playerResults[0].refresh,{before:{imports:54,compilations:45,domains:12},
+      after:{imports:61,compilations:49,domains:14}});
+  }else{
+    assert.ok(['stale','review'].includes(info.state),info.state+' '+info.reason);
+    assert.equal(info.playerResults?.[0]?.refresh,undefined);
+  }
+});
+
+test('Player admission and automatic restoration keep the read budget and original PID through a slow peer',async t=>{
+  const {api,db,runtime,projects}=fixture(t,true);
+  const id=db.create({kind:'automation',mask:2,version:stamp(),token});
+  const steps=[];
+  // Model a 74.5 s status with a separate five-second main-thread read,
+  // without sleeping or changing the real CLI or an Editor.
+  let built=false;
+  runtime.inspectEditors=api.services.inspectEditors;
+  runtime.refreshState=async()=>[{...state,side:'right'}];
+  t.mock.method(UnityCliClient.prototype,'request',async function(argv,{timeoutMs}){
+    assert.equal(db.db.isTransaction,false);
+    assert.deepEqual(argv,['status','--project-path',projects.right]);
+    assert.ok(timeoutMs>=74525&&timeoutMs<=150000);
+    assert.match(db.read(id).reason,built?/Restoring Player build.*status/:/Admitting Player build.*status/);
+    steps.push('status');
+    return {envelope:{data:{instances:[{role:'main',projectPath:projects.right,state:'ready',pid:71}]}}};
+  });
+  t.mock.method(UnityCliClient.prototype,'automation',async function(name,args,{timeoutMs}){
+    assert.equal(name,'vm_auto_editor_state');
+    assert.ok(timeoutMs>=5000&&timeoutMs<=30000);
+    assert.match(db.read(id).reason,/Checking vm_auto_editor_state/);
+    steps.push('state');
+    return {result:{projectPath:this.projectPath,isPlaying:false,isPaused:false,isIdle:true,isCompiling:false,
+      isUpdating:false,isChangingPlayMode:false,sceneDirty:false,activeScenePath:'Assets/Main.unity'}};
+  });
+  runtime.execute=async()=>{
+    built=true;
+    steps.push('build');
+    db.sql('INSERT INTO player_results(id,side,observed,result,sites) VALUES(?,?,?,?,?)')
+      .run(id,'right',Date.now(),'{"status":"succeeded"}','[]');
+    return {code:0,output:'built'};
+  };
+  await api.work(db,id,token,{kind:'automation',mask:2,playerBuild:true},runtime);
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.deepEqual(steps,['status','state','build','status','state']);
+});
+
+for(const scenario of ['stable','wrong PID','wrong project','late','second probe'])
+test('Player status budget stays on the original Editor: '+scenario,async t=>{
+  const {api,projects}=fixture(t,true);
+  let now=1000,reads=0;
+  const projectPath=projects.right;
+  t.mock.method(UnityCliClient.prototype,'request',async function(argv,{timeoutMs}){
+    assert.deepEqual(argv,['status','--project-path',projectPath]);
+    assert.equal(timeoutMs,reads===0?150000:75475);
+    now+=scenario==='late'?180001:74525;
+    reads++;
+    return {envelope:{data:{instances:[{role:'main',projectPath:scenario==='wrong project'?projects.left:projectPath,
+      state:'ready',pid:scenario==='wrong PID'?73:72}]}}};
+  });
+  const session=api.services.statusSession({recoveryUntil:now+180000},()=>now);
+  t.after(()=>session.close());
+  let stateReads=0;
+  t.mock.method(UnityCliClient.prototype,'automation',async function(name,args,{timeoutMs}){
+    assert.equal(name,'vm_auto_editor_state');
+    assert.equal(timeoutMs,30000);
+    stateReads++;
+    return {result:{projectPath,isPlaying:false,isPaused:false,isIdle:true,isCompiling:false,
+      isUpdating:false,isChangingPlayMode:false,sceneDirty:false,activeScenePath:'Assets/Main.unity'}};
+  });
+  const read=()=>api.services.inspectEditors(2,undefined,{session,before:[{side:'right',pid:72}]});
+  if(['stable','second probe'].includes(scenario)){
+    assert.equal((await read())[0].pid,72);
+    if(scenario==='second probe')assert.equal((await read())[0].stable,true);
+    assert.equal(stateReads,reads);
+  }else{
+    await assert.rejects(read(),/instance changed|Expected one bound Editor|recovery window expired/);
+    assert.equal(stateReads,0);
+  }
+});
+
+test('manual review of an exited Player build accepts slow discovery only for failed retirement',async t=>{
+  const {db,id,api,resolve,automation}=await stoppedTest(t,{paired:false});
+  db.sql("UPDATE jobs SET kind='automation' WHERE id=?").run(id);
+  db.sql('INSERT INTO player_results(id,side,observed,result,sites) VALUES(?,?,?,?,?)')
+    .run(id,'project',Date.now(),'{"status":"succeeded"}','[]');
+  let probes=0;
+  UnityCliClient.prototype.request.mock.mockImplementation(async function(argv,{timeoutMs}){
+    assert.equal(db.db.isTransaction,false);
+    assert.deepEqual(argv,['status','--project-path',this.projectPath]);
+    assert.ok(timeoutMs>=74525&&timeoutMs<=150000);
+    probes++;
+    return {envelope:{data:{instances:[{role:'main',projectPath:this.projectPath,state:'ready',pid:71}]}}};
+  });
+  automation.mock.mockImplementation(async function(name){
+    assert.equal(name,'vm_auto_editor_state');
+    return {result:{projectPath:this.projectPath,isPlaying:false,isPaused:false,isIdle:true,isCompiling:false,
+      isUpdating:false,isChangingPlayMode:false,sceneDirty:false,activeScenePath:'Assets/Main.unity'}};
+  });
+  assert.equal(await resolve(),0);
+  assert.equal(probes,1);
+  assert.equal(api.info(db,db.read(id)).state,'failed');
+  assert.equal(db.result(id).output,'original receipt');
+});
+
+test('Player inputs bind ordinary assets and metadata but omit only exact registered outputs',t=>{
+  const root=path.resolve('player-build-fixture'),assets=path.join(root,'Assets');
+  const files=['Other.asset','Other.asset.meta','Generated.xml','Generated.xml.meta','Sibling.xml'];
+  let changed,link;
+  t.mock.method(fs,'opendirSync',dir=>{
+    const list=dir===assets?[...files]:[];
+    return {closeSync(){},readSync(){
+      const name=list.shift();
+      if(name)return {name,isSymbolicLink:()=>link===name,isDirectory:()=>false};
+    }};
+  });
+  mockLstat(t,file=>({isSymbolicLink:()=>false,isFile:()=>true,ino:1n,ctimeNs:changed===path.basename(file)?2n:1n,
+    mtimeNs:1n,size:90n}));
+  const spec={playerBuild:true,playerOutputs:['Assets/Generated.xml','Assets/Generated.xml.meta']};
+  const scan=()=>{const trace=inputTrace();return {trace,stamp:inputRevision([root],spec,{trace})};};
+  const initial=scan();
+  for(changed of files){
+    const next=scan();
+    const generated=changed.startsWith('Generated.');
+    assert.equal(initial.stamp===next.stamp,generated,changed);
+    const report=inputChanges({player:root},null,initial.trace,next.trace);
+    assert.deepEqual(report.changes,generated?[]:[{side:'player',path:'Assets/'+changed,change:'file-identity'}]);
+  }
+  link='Generated.xml';
+  assert.throws(scan,/Link in Editor inputs/);
+});
+
+for(const file of ['Assets/Code.cs','Assets/../escape.xml','Assets/*.bin','Assets/x.bin.meta.meta'])
+test('Player output configuration rejects '+file,t=>{
+  assert.throws(()=>fixture(t,true,{playerOutputs:[file]}),/output/i);
+});
+
+for(const scenario of ['reloading','compiler done','peer done','headroom','already building','native overlap','native restoring','high memory','limit','pending launch','cancel'])
 test('single Editor Player admission: '+scenario,async t=>{
   const {api,db,runtime}=fixture(t,true);
-  const peer=db.create({kind:'compile',mask:1,version:null,token,who:'other'});
+  const peer=db.create({kind:'compile',mask:1,version:null,token,who:scenario.startsWith('native')?api.owner:'other'});
   assert.ok(db.register(peer,token)&&db.claim(peer,token));
   let now=Date.now();
-  const player=scenario==='already building';
+  const player=scenario==='already building'||scenario.startsWith('native');
   if(player)assert.equal(playerAdmission(db,peer,token,now,3700*MiB).mode,'single');
   assert.ok(db.seal(peer,token)&&db.start(peer,token,stamp()));
+  if(scenario.startsWith('native'))db.native(peer,token,true);
   if(!player)db.child(peer,null,{side:'left',phase:scenario==='reloading'||scenario==='compiler done'?'succeeded':'compiling',
     timing:{step:'pipeline_stopped',cliStatus:'completed',...(scenario==='compiler done'?{verifiedAt:now}:{})}});
   const id=db.create({kind:'automation',mask:2,version:stamp(),token});
@@ -129,7 +315,7 @@ test('single Editor Player admission: '+scenario,async t=>{
   const waits=[],dispatches=[];
   runtime.now=()=>now;
   runtime.freeBytes=()=>MiB*(scenario==='high memory'||scenario==='headroom'&&waits.length?7000:
-    scenario==='pending launch'?4500:scenario==='peer done'&&waits.length?2400:671);
+    scenario.startsWith('native')?2048:scenario==='pending launch'?4500:scenario==='peer done'&&waits.length?2400:671);
   runtime.inspectEditors=async()=>[{...ready,side:'right',pid:5}];
   runtime.refreshState=async()=>[{...state,side:'right'}];
   runtime.pause=async ms=>{
@@ -137,7 +323,7 @@ test('single Editor Player admission: '+scenario,async t=>{
     assert.equal(db.read(id).state,'waiting');
     assert.equal(db.window(id),undefined);
     assert.equal(ms,2000);
-    assert.ok(waits.length<10);
+    assert.ok(waits.length<90);
     const admission=api.info(db,db.read(id)).playerAdmission;
     assert.equal(admission.mode,'waiting');
     if(!waits.length){
@@ -153,6 +339,17 @@ test('single Editor Player admission: '+scenario,async t=>{
       if(scenario==='cancel')db.complete(id,'cancelled',{code:1},['waiting']);
       if(scenario==='peer done')db.complete(peer,'succeeded',{code:0});
     }
+    if(scenario.startsWith('native')&&waits.length===10){
+      assert.equal(admission.phase,'player-native');
+      assert.equal(admission.limitMs,180000);
+      db.native(peer,token,false);
+      if(scenario==='native overlap')db.complete(peer,'succeeded',{code:0});
+      else db.sql('INSERT INTO player_results(id,side,observed,result,sites) VALUES(?,?,?,?,?)').run(peer,'left',now,'{}','[]');
+    }
+    if(scenario==='native restoring'&&waits.length>10){
+      assert.equal(admission.phase,'player-restoring');
+      assert.equal(admission.elapsedMs,waits.length*2000);
+    }
     waits.push(ms);
     now+=ms;
   };
@@ -166,13 +363,13 @@ test('single Editor Player admission: '+scenario,async t=>{
   assert.equal(row.state,scenario==='cancel'?'cancelled':'succeeded',row.reason);
   assert.deepEqual(dispatches,scenario==='cancel'?[]:[2]);
   const expected=['compiler done','high memory'].includes(scenario)?0:scenario==='headroom'?3:
-    ['cancel','peer done'].includes(scenario)?1:10;
+    ['cancel','peer done'].includes(scenario)?1:scenario==='already building'?10:scenario==='native overlap'?11:90;
   assert.equal(waits.length,expected);
   const final=api.info(db,row).playerAdmission;
-  if(expected===10)assert.equal(final.mode,'bounded');
+  if(expected===10||expected===90)assert.equal(final.mode,'bounded');
   if(scenario==='headroom')assert.equal(final.mode,'recovered');
   if(scenario==='high memory')assert.equal(final.mode,'parallel');
-  if(player)db.complete(peer,'succeeded',{code:0});
+  if(player&&db.read(peer).state==='running')db.complete(peer,'succeeded',{code:0});
   if(player||scenario==='peer done')assert.ok(db.offlineBudget(1,2,500,16000*MiB,now).grant>0);
 });
 

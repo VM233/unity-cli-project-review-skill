@@ -2047,6 +2047,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
         'UPDATE test_runners SET native_since=? WHERE id=?':
         'UPDATE test_runners SET native_since=NULL,native_returns=native_returns+1,last_return=? WHERE id=? AND native_since IS NOT NULL')
         .run(Date.now(),id);
+      if(begin)this.sql("UPDATE player_admissions SET decision=json_set(decision,'$.nativeCalls',"+
+        "COALESCE(json_extract(decision,'$.nativeCalls'),0)+1) WHERE id=? AND admitted=1").run(id);
       this.sql('DELETE FROM native_operations WHERE id=?').run(id);
     }
     requestMigration(id,stage,who=owner){

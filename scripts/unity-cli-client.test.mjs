@@ -5,6 +5,40 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createUnityCliClient, redactCapabilities, observeUnityDispatch } from './unity-cli-client.mjs';
 
+test('only bound read-only status can use the extended Player recovery deadline', async () => {
+  const {client,child} = fixture();
+  const root = client.projectPath;
+  const status = ['status', '--project-path', root];
+  try {
+    for (const argv of [['status'], [...status,'--other'], ['status','--project-path',root + '-other'], ['recompile','--project-path',root]])
+      await assert.rejects(client.request(argv,{timeoutMs:74525}),{code:'invalid_deadline'});
+    await assert.rejects(client.request(status,{timeoutMs:150001}),{code:'invalid_deadline'});
+    const response = client.request(status,{timeoutMs:150000});
+    assert.equal(child.requests.length,1);
+    child.reply(child.requests[0].id,{});
+    await response;
+  } finally { client.close(); }
+});
+
+for (const commandMode of ['shell', 'oneshot']) {
+  for (const action of ['timeout', 'close']) {
+    test(commandMode + ' retires open pipes on ' + action + ' without waiting for inherited handles', async () => {
+      const child = new FakeProcess();
+      const client = createUnityCliClient({ executablePath: 'test', projectPath: process.cwd(),
+        commandMode, spawnProcess: () => child });
+      const request = client.command('vm_job_status', {}, { timeoutMs: action === 'timeout' ? 10 : 5000 });
+      // The CLI can exit without a close event if another process owns
+      // the far end. The pending command is still an unknown outcome.
+      child.exitCode = 0;
+      if (action === 'close') client.close();
+      await assert.rejects(request, { code: action === 'timeout' ? 'cli_deadline' : 'client_closed' });
+      for (const stream of [child.stdin, child.stdout, child.stderr]) assert.equal(stream.destroyed, true);
+      assert.equal(child.exitCode, 0);
+      client.close();
+    });
+  }
+}
+
 test('shell preflight reports dispatch only once the request can be sent',async()=>{
   const {client,child}=fixture();
   let sends=0;

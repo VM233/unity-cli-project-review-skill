@@ -266,9 +266,12 @@ export function playerAdmission(db,id,token,now=Date.now(),free=availableBytes()
   return db.transaction(()=>{
     const job=db.read(id);
     if(job.state!=='checking'||!db.ownsWorker(id,token))return;
-    const peer=db.sql(`SELECT j.seq,CASE WHEN b.id IS NOT NULL THEN 'player'
+    const peer=db.sql(`SELECT j.seq,CASE WHEN b.id IS NOT NULL THEN
+          CASE WHEN j.requested='native' THEN 'player-native'
+            WHEN r.id IS NOT NULL THEN 'player-restoring' ELSE 'player' END
         ELSE c.phase END AS phase
       FROM jobs j LEFT JOIN player_admissions b ON b.id=j.id AND b.admitted=1
+      LEFT JOIN player_results r ON r.id=j.id
       LEFT JOIN editor_compilers c ON c.id=j.id LEFT JOIN compiler_times t ON t.id=c.id AND t.side=c.side
       WHERE j.finished IS NULL AND (j.mask & ?)=0 AND j.state IN ('checking','running','finishing')
         AND (b.id IS NOT NULL OR c.phase IN ('preparing','compiling','confirming') OR
@@ -285,13 +288,18 @@ export function playerAdmission(db,id,token,now=Date.now(),free=availableBytes()
       (prior.recovered??0)+Number(now-prior.at>=2000):0;
     const defer=peer?(prior?.mode==='waiting'?recovered<3:availableMiB<floorMiB):
       prior?.mode==='waiting'&&availableMiB<floorMiB;
-    const delayMs=defer?Math.max(0,Math.min(2000,serialLimitMs-elapsedMs)):0;
+    // A known in-flight operation has not yet released its working set.
+    // Use the Editor recovery window only during that overlap. The budget
+    // never restarts across phase changes or a different peer.
+    const busy=peer&&['player-native','player-restoring','compiling','confirming','succeeded'].includes(peer.phase);
+    const limitMs=busy?180000:serialLimitMs;
+    const delayMs=defer?Math.max(0,Math.min(2000,limitMs-elapsedMs)):0;
     const mode=delayMs?'waiting':defer?'bounded':!peer?'single':recovered?'recovered':'parallel';
-    const decision={mode,at:now,since,elapsedMs,limitMs:serialLimitMs,availableMiB,
+    const decision={mode,at:now,since,elapsedMs,limitMs,availableMiB,
       pendingMiB:pending/MiB,floorMiB,recovered,peer:peer?.seq,phase:peer?.phase,delayMs};
     if(delayMs&&!db.park(id,token,'Player build waiting before dispatch. '+
       (peer?'Peer #'+peer.seq+' '+peer.phase+'. ':'')+availableMiB+' MiB after reservations. '+
-      'Target '+floorMiB+' MiB. '+elapsedMs+' / '+serialLimitMs+' ms. No Editor held.'))return;
+      'Target '+floorMiB+' MiB. '+elapsedMs+' / '+limitMs+' ms. No Editor held.'))return;
     db.sql('INSERT OR REPLACE INTO player_admissions(id,admitted,decision) VALUES(?,?,?)')
       .run(id,Number(!delayMs),JSON.stringify(decision));
     return decision;

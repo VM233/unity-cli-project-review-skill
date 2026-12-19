@@ -1,6 +1,7 @@
 // A stopped test can never regain continuity after its Editors exit. Verify
 // just the requested roles and settle as failed, without replaying any work.
 import {alive,owner} from './store.mjs';
+import {clockMs} from './compiler-timing.mjs';
 import {endReviewWait} from './hold-progress.mjs';
 import {resumeCandidate} from './listener-recovery.mjs';
 
@@ -170,7 +171,10 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services}){
     await confirm();
     message='Verified original stable '+side+' after test exit. Lost Editor remains in review.';
   }else{
-    const states=await services.inspectEditors(mask);
+    // This can retire a verified interrupted ticket only as failed. Older
+    // builds have no saved PID here. Never invent one or promote a result.
+    const player=!mode&&mask!==3&&db.playerResults(id)?.length===1;
+    const states=await services.inspectEditors(mask,undefined,player?{recoveryUntil:clockMs()+180000}:undefined);
     // A live, resumable migration has an unfinished source pass. A fresh
     // idle observation alone must not expose it to the next Editor job.
     if(!mode&&row.kind==='migration'&&['checkpoint','final'].includes(row.requested)){

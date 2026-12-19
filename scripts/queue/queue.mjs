@@ -21,7 +21,7 @@ import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {claimRisks,directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,retainedClaims} from './file-claims.mjs';
 import {waitForFiles} from './file-wait.mjs';
 import {toolActivity,warnToolActivity,warnToolPlans,guardEntry,releaseEntry} from './tool-activity.mjs';
-import {compilerNotices,priorCompilerNotice,compilerSites} from './compile-notices.mjs';
+import {compilerNotices,priorCompilerNotice,compilerSites,confirmPlayerRefresh} from './compile-notices.mjs';
 import {errorReceipt} from './compiler-errors.mjs';
 import {acceptedDrift,callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,requesterInspections,sectionPreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
@@ -84,7 +84,7 @@ function automationRequest(roots,argv){
   return {role,project,tool,args:{...args,expectedProjectPath:project},timeout,saved,build};
 }
 
-export function createEditorQueue({projects,entry,entryArgs=[],directory,actions={},inspectHost,inspectFailedHost,prepareTest,checkStorage=()=>{}}){
+export function createEditorQueue({projects,entry,entryArgs=[],directory,actions={},playerOutputs,inspectHost,inspectFailedHost,prepareTest,checkStorage=()=>{}}){
   const roles=Object.keys(projects);
   if(!roles.length||roles.length>2)throw Error('Select one Editor or a paired group.');
   const roots=Object.fromEntries(roles.map(role=>[role,canonical(projects[role])]));
@@ -99,7 +99,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   const {Queue,nativeJob:dispatchNative,nativePending,polls}=createStore(folder,masks[defaultScope],roots,presentJobs);
   Queue.listenerRecoveryEnabled=typeof inspectFailedHost==='function';
   const {nativeJob,take:takeEvidence,clear:clearEvidence}=caseEvidence(dispatchNative,roots,masks);
-  const services=createRuntime({roots,masks,names,primary,actions,defaultScope,inspectHost});
+  const services=createRuntime({roots,masks,names,primary,actions,defaultScope,inspectHost,playerOutputs});
   const binding=Queue.projectBinding;
   const preparation=testPreparation(prepareTest,roots,masks,actions);
   const {describe,revision,entryRevision,loadedRevision,pendingSources,refreshState,
@@ -1186,7 +1186,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         .map(role=>[role,compileStamp(role,content)]));
       const changed=(versions,mask,content=true)=>roles.find(role=>
         (masks[role]&mask)&&versions[role]!==compileStamp(role,content));
-      let before,loaded,link,protection,edited,repairInputs,reusing,offeredListener,admissionTrace,adopted=0;
+      let before,loaded,playerStart,link,protection,edited,repairInputs,reusing,offeredListener,admissionTrace,adopted=0;
       function sameAssembly(parts,side=reusing?.side,expected=reusing?.reuse.assemblies){
         if(!side)return true;
         try{
@@ -1194,13 +1194,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           return proof===expected;
         }catch{return false;}
       }
+      function playerStep(phase){
+        const report=step=>db.note(id,phase+' Player build. Checking '+step+'.');
+        report('status');
+        return (_,step)=>{if(step==='vm_auto_editor_state')report(step);};
+      }
       let version;
       for(;;){
         while(!spec.recovery){
           if(db.read(id).state!=='checking'&&!await acquire())return;
           const update=outdated();
           if(update)return await reload(update);
-          if(spec.playerBuild&&roles.length===2&&!db.window(id)){
+          if(spec.playerBuild&&!db.window(id)){
             const admission=playerAdmission(db,id,token,(runtime.now??clockMs)(),runtime.freeBytes?.());
             if(!admission)return;
             if(admission.delayMs){
@@ -1266,7 +1271,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             spec={...spec,build:host.build};
           }
           const probeStart=Date.now();
-          before=(await runtime.inspectEditors(job.mask,undefined,confirmedOffer?{before:confirmedOffer}:undefined)).map(s=>{
+          // Use the real admission budget. A slow peer may delay status
+          // well beyond the regular 20 s probe even in stable Edit Mode.
+          const playerProbe=spec.playerBuild&&job.mask!==3;
+          const inspection=confirmedOffer?{before:confirmedOffer}:playerProbe?
+            {recoveryUntil:Math.min(limit,probeStart+180000)}:undefined;
+          before=(await runtime.inspectEditors(job.mask,playerProbe?playerStep('Admitting'):undefined,inspection)).map(s=>{
             const listenerOrigin=db.listenerOrigin(s);
             return listenerOrigin?{...s,listenerOrigin}:s;
           });
@@ -1603,10 +1613,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(!handoff)timer?.save();
       const child=(pid,progress)=>db.child(id,pid,progress);
       const now=runtime.now??clockMs;
+      const playerReturned=()=>spec.playerBuild&&job.mask!==3&&db.playerResults(id)?.length===1;
       function checkEditors(phase,tracking){
+        const recoveryUntil=tracking&&playerReturned()?now()+180000:undefined;
         return editorChecks({
           sides:roles.filter(role=>masks[role]&job.mask),now,sleep:runtime.pause,interval:checkInterval,
-          openStatus:observer=>services.statusSession(observer,now),
+          openStatus:observer=>services.statusSession(recoveryUntil?{...observer,recoveryUntil}:observer,now),
           read:async(role,step,session)=>{
             tracking?.step(role,'status');
             const current=await runtime.inspectEditors(masks[role],(name,key,state)=>{
@@ -1670,9 +1682,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           return states;
         }
         const deadline=now()+180000;
+        const recoveryUntil=phase==='Restoring'&&playerReturned()?deadline:undefined;
         for(;;){
           const started=now();
-          const states=await runtime.inspectEditors(job.mask,undefined,{before});
+          const states=await runtime.inspectEditors(job.mask,recoveryUntil?playerStep(phase):undefined,{before,recoveryUntil});
           const issue=obstacle(spec,states,before);
           if(!issue){db.note(id,'');return states;}
           db.note(id,phase+': '+issue);
@@ -1894,9 +1907,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
                before.some(s=>s.side===editor.side&&s.pid===editor.pid))confirmed.set(editor.side,snapshot);
           });
           let perRoot;
-          if(spec.test){
+          if(spec.test||spec.playerBuild){
             const states=runtime.manualRequested?.(job.mask)!==false?await testCounters(confirmed):null;
             if(states)loaded=loadedRevision(states);
+            if(spec.playerBuild)playerStart={editors:atEntry,states};
             if(reusing){
               const live=atEntry.find(s=>s.side===reusing.side),prior=before.find(s=>s.side===reusing.side);
               if(!live?.playing||live.idleHost!==true||live.pid!==prior.pid||live.scene!==prior.scene||live.dirty!==false||
@@ -2112,7 +2126,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const sites=db.startupSites(id)?.filter(s=>masks[s.side]&job.mask);
         if(sites?.length)outcome.reason=[...sites.map(failureMessage),outcome.reason].filter(Boolean).join(' ');
       }
-      const observed=loaded&&loadedRevision(await testCounters(undefined,true));
+      const finalCounters=loaded&&await testCounters(undefined,true);
+      const observed=loaded&&loadedRevision(finalCounters);
       // When compilation failed, the final read is still a pre-test comparison.
       const restoredInputs=baseline||admissionTrace?{trace:inputTrace()}:undefined;
       const after=runtime.revision(spec,restoredInputs);
@@ -2123,9 +2138,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(conflict)drift.push(conflict);
       if(edited&&changed(edited,job.mask))drift.push('edit compilation inputs');
       if(after!==version)drift.push(pending?'source files':'Editor inputs');
-      if(loaded&&observed!==loaded)drift.push('import/compile counts '+loaded+' -> '+observed);
       if(budget.guard&&assemblies!==budget.guard.assemblies)drift.push('script assemblies');
       if(budget.guard&&db.window(id)?.pending===2)drift.push('pre-Play or release version check');
+      if(loaded&&observed!==loaded){
+        const ownRefresh=playerStart&&outcome.code===0&&!outcome.stale&&!drift.length&&assemblies&&
+          confirmPlayerRefresh(db,id,spec,playerStart.editors,restored,playerStart.states,finalCounters);
+        if(!ownRefresh)drift.push('import/compile counts '+loaded+' -> '+observed);
+      }
       if(outcome.stale||drift.length){
         const changes=after===version||!restoredInputs?undefined:baseline?
           inputChanges(roots,spec.file,baseline,restoredInputs.trace):

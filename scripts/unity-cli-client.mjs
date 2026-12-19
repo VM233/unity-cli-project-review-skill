@@ -6,6 +6,14 @@ const maximumFrameBytes = 8 * 1024 * 1024;
 const maximumRequestBytes = 4 * 1024 * 1024;
 const maximumPendingRequests = 8;
 
+// An inherited pipe can outlive a CLI process. Once the response is
+// discarded, release this client's pipe endpoints even if 'close' never
+// arrives. Keep the process handle referenced until the CLI actually exits.
+function retireProcess(child) {
+  if (child.exitCode === null) child.kill();
+  for (const stream of [child.stdin, child.stdout, child.stderr]) stream?.destroy?.();
+}
+
 // Scope dispatch evidence to one operation, including nested asynchronous
 // calls. A poll refers to an earlier submission even if this poll is invalid.
 const dispatchObserver = new AsyncLocalStorage();
@@ -129,6 +137,7 @@ export class UnityCliClient {
     child.on('error', error => retire('cli_process_error', error.message));
     child.stdin.on('error', error => retire('cli_pipe_error', error.message));
     child.stdout.on('error', error => retire('cli_pipe_error', error.message));
+    child.stderr.on('error', error => retire('cli_pipe_error', error.message));
     child.stdout.on('end', () => retire('cli_eof',
       this.#frameLength ? 'Official CLI ended inside an NDJSON frame.' : 'Official CLI closed its response stream.'));
     child.on('exit', (exitCode, signal) => retire('cli_exited',
@@ -167,8 +176,10 @@ export class UnityCliClient {
     if (!Array.isArray(argv) || argv.length > 256 || argv.some(value => typeof value !== 'string'))
       throw new UnityCliError('invalid_argv', 'Use at most 256 string argv entries.');
     this.#checkTestScope(argv);
-    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
-      throw new UnityCliError('invalid_deadline', 'timeoutMs must be an integer in 1..60000.');
+    const scopedStatus = argv.length === 3 && argv[0] === 'status' && argv[1] === '--project-path' && argv[2] === this.projectPath;
+    const limit = scopedStatus ? 150000 : 60000;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > limit)
+      throw new UnityCliError('invalid_deadline', 'timeoutMs must be an integer in 1..' + limit + '.');
     if (this.#pending.size === maximumPendingRequests)
       throw new UnityCliError('client_request_limit', 'At most eight requests may be in flight.');
     const id = String(++this.#sequence);
@@ -211,7 +222,7 @@ export class UnityCliClient {
         if (!this.#pending.delete(id)) return;
         clearTimeout(timer);
         reject(new UnityCliError(code, message, { ...details, commandMode: 'oneshot', stderrTail: stderr.toString('utf8') }));
-        if (child.exitCode === null) child.kill();
+        retireProcess(child);
       };
       const timer = setTimeout(() => fail('cli_deadline',
         'Official CLI command timed out; preserve receipts and do not replay mutations.', { requestId: id }), timeoutMs);
@@ -423,14 +434,13 @@ export class UnityCliClient {
       this.#pending.delete(id);
       clearTimeout(pending.timer);
       pending.reject(this.#failure);
-      if (pending.child?.exitCode === null) pending.child.kill();
+      if (pending.child) retireProcess(pending.child);
     }
     this.#frame = Buffer.alloc(0);
     if (!this.#child) return;
     const child = this.#child;
     this.#child = undefined;
-    child.stdin.end();
-    if (child.exitCode === null) child.kill();
+    retireProcess(child);
   }
 }
 

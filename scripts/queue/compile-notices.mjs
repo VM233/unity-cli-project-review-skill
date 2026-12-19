@@ -142,7 +142,19 @@ export function recordPlayerResult(db,id,side,root,job){
     after:subtarget(selection.standaloneSubtargetAfter),restored:selection.restored===true,
     compilationRestoreRequested:selection.editorCompilationRestoreRequested===true
   }:undefined;
-  const result={status:job.status,selection:selectionReport,
+  const verified=job.status==='succeeded'&&job.success===true&&job.result?.success===true&&!job.result.run&&
+    build?.success===true&&build.result==='Succeeded'&&build.totalErrors===0&&build.nativeDiagnostics?.complete===true&&
+    typeof build.buildGUID==='string'&&/^[a-f0-9]{32}$/i.test(build.buildGUID)&&!/^0+$/.test(build.buildGUID)&&
+    selectionReport?.restored===true&&selectionReport.before!=null&&selectionReport.before===selectionReport.after&&
+    selectionReport.during!=null&&selectionReport.during===build.requestedStandaloneSubtarget&&
+    selection.requestedStandaloneSubtarget===selectionReport.during&&
+    selection.editorCompilationRestoreRequested===(selectionReport.before!==selectionReport.during)&&
+    selection.requestedGroup==='Standalone'&&selection.selectedGroupDuringBuild==='Standalone'&&
+    selection.standaloneTargetDuringBuild===build.requestedTarget&&selection.requestedTarget===build.requestedTarget&&
+    build.platform===build.requestedTarget&&typeof build.platform==='string'&&
+    ['development','standaloneTarget','selectedGroup'].every(key=>selection[key+'Before']!=null&&
+      selection[key+'Before']===selection[key+'After']);
+  const result={status:job.status,selection:selectionReport,...(verified?{verified:true}:{}),
     errors:Number.isSafeInteger(build?.totalErrors)&&build.totalErrors>=0?build.totalErrors:undefined};
   // Keep only validated source locations. Ignore raw stacks, external paths
   // and the Editor console history which can predate this Player job.
@@ -161,6 +173,28 @@ export function recordPlayerResult(db,id,side,root,job){
   const sites=compilerSites(root,{messages});
   db.sql('INSERT OR REPLACE INTO player_results(id,side,observed,result,sites) VALUES(?,?,?,?,?)')
     .run(id,side,Date.now(),JSON.stringify(result),JSON.stringify(sites));
+}
+
+// Only a single, registered Player operation can explain its own refresh.
+// The caller checks the complete input and assembly stamps independently.
+// Never infer success from a particular number of imports or compilations.
+export function confirmPlayerRefresh(db,id,spec,prior,restored,from,to){
+  if(!spec.playerBuild||spec.mask===3||spec.playMask||spec.casePlan||spec.watch||spec.release||
+     spec.allowHost||spec.releaseHost||prior?.length!==1||restored?.length!==1||from?.length!==1||to?.length!==1)return false;
+  const a=prior[0],b=restored[0],x=from[0],y=to[0];
+  if(!Number.isSafeInteger(a.pid)||a.pid<=0||a.pid!==b.pid||!a.scene||a.scene!==b.scene||
+     ![a,b].every(e=>e.side===a.side&&e.stable===true&&e.playing===false&&e.paused===false&&e.dirty===false)||
+     ![x,y].every(e=>e.side===a.side&&e.manual===true&&e.domains>=1&&
+       [e.imports,e.compilations,e.domains].every(n=>Number.isSafeInteger(n)&&n>=0))||
+     y.imports<x.imports||y.compilations<x.compilations||y.domains<x.domains)return false;
+  const evidence=db.playerResults(id),admission=db.playerAdmission(id);
+  if(evidence?.length!==1||evidence[0].side!==a.side||!evidence[0].verified||
+     admission?.nativeCalls!==1||admission.mode==='waiting')return false;
+  const counts=s=>({imports:s.imports,compilations:s.compilations,domains:s.domains});
+  const refresh=JSON.stringify({before:counts(x),after:counts(y)});
+  return db.sql("UPDATE player_results SET result=json_set(result,'$.refresh',json(?)) WHERE id=? AND side=? "+
+    "AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND mask=? AND state='running' AND requested IS NULL AND child IS NULL)")
+    .run(refresh,id,a.side,id,spec.mask).changes===1;
 }
 
 function playerNotice(db,side,who,now,claims){
