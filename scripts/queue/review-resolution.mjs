@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {originalPlayerPoll,verifyPlayerRetirement} from './native-operation.mjs';
 import {alive,owner} from './store.mjs';
+import {conversationEnds} from './file-owners.mjs';
 import {clockMs} from './compiler-timing.mjs';
 import {endReviewWait} from './hold-progress.mjs';
 import {resumeCandidate} from './listener-recovery.mjs';
@@ -265,6 +266,32 @@ async function retirePlayer(db,row,file,{roots,binding,services,masks}){
   });
 }
 
+// An expired writer can be retired by a successor. This never lends the
+// old write grant, transfers an active job or certifies its source changes.
+export function expiredEdit(row){
+  return row.kind==='edit'&&row.state==='review'&&row.requested===null&&
+    row.reason==='Edit batch left open. Verify the writer has finished before resolving.';
+}
+
+export function stoppedWriter(db,row,now=Date.now(),observe=conversationEnds){
+  if(!expiredEdit(row)||row.child!==null||!validPid(row.pid)||!row.started||row.finished!==null||
+     db.hasLiveProcess(row)||db.listener(row.id)||db.compilers(row.id,false).length)return;
+  const held=db.sql(`SELECT h.since FROM edit_holds h JOIN verification_workers w USING(id)
+    WHERE h.id=? AND h.event='granted' AND h.reviewAt<=? AND w.pid=?
+    AND NOT EXISTS (SELECT 1 FROM native_operations WHERE id=h.id)
+    AND NOT EXISTS (SELECT 1 FROM native_editors WHERE id=h.id AND
+      (operation IS NOT NULL OR receipt IS NOT NULL OR cleanup IS NOT NULL))
+    AND NOT EXISTS (SELECT 1 FROM listener_plans WHERE id=h.id)
+    AND NOT EXISTS (SELECT 1 FROM ticket_handoffs WHERE id=h.id)
+    AND NOT EXISTS (SELECT 1 FROM jobs WHERE owner=? AND id<>h.id AND finished IS NULL)
+    AND NOT EXISTS (SELECT 1 FROM git_publications WHERE owner=?)
+    AND NOT EXISTS (SELECT 1 FROM entry_guards WHERE owner=? AND expires>?)`)
+    .get(row.id,now,row.pid,row.owner,row.owner,row.owner,now);
+  if(held?.since!==row.started)return;
+  const ended=observe(new Set([row.owner]),now).get(row.owner);
+  if(ended?.at>=held.since&&ended.at<=now)return ended;
+}
+
 export async function resolveReview(db,id,args,{roles,masks,binding,services,roots}){
   const [verified,mode,side]=args;
   if(mode==='--player-receipt'){
@@ -294,6 +321,9 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services,roo
     if(!origin||origin.side!==side)throw Error('Requires your interrupted single-side release, original Editor gone and no pending work.');
     return origin;
   };
+  const successor=row.owner!==owner&&expiredEdit(row);
+  const ended=successor&&stoppedWriter(db,row);
+  if(successor&&!ended)throw Error('Verify the original conversation has stopped and all edit work has ended.');
   const proof=mode&&validate(row);
   const stillCurrent=current=>current.state==='review'&&current.owner===row.owner&&
     current.mask===row.mask&&current.pid===row.pid&&current.started===row.started&&
@@ -350,6 +380,11 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services,roo
     }
     const reason=services.obstacle({kind:'script',test:true,allowHost:true},states);
     if(reason)throw Error(reason);
+  }
+  if(successor){
+    const current=stoppedWriter(db,db.read(id));
+    if(current?.at!==ended.at||current.state!==ended.state)throw Error('Original writer changed during review.');
+    message='Verified expired edit recovery by '+owner+'. No compilation or test.';
   }
   const reason=message+(row.reason?' Original issue: '+row.reason:'');
   // No SQL transaction spans a CLI call. Two simultaneous resolutions may

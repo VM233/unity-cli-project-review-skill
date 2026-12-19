@@ -3,7 +3,7 @@
 import {resumeCandidate,listenerFailureAdvice,outsidePlay} from './listener-recovery.mjs';
 import {incomingSections,requesterInspections} from './file-sections.mjs';
 import {directPath} from './file-claims.mjs';
-import {restartAdvice,closedEditReview} from './review-resolution.mjs';
+import {restartAdvice,closedEditReview,expiredEdit,stoppedWriter} from './review-resolution.mjs';
 import {nativeAdvice} from './native-review.mjs';
 import {deviceNotice} from './device-loss.mjs';
 import {repairInfo,repairWaitReason} from './migration-repair.mjs';
@@ -19,7 +19,7 @@ export function reviewSummary(db,row,roles,now=Date.now()){
   const warning=acknowledged!==null?(now-acknowledged>=delay?'review-update-due':'review-acknowledged'):
     ageMs>=delay?'long-review':ageMs===null?'review-time-unknown':'review-needed';
   const gpuDeviceLoss=has(db,'test_entries')?deviceNotice(db,row,roles):undefined;
-  return {seq:row.seq,reviewBy:'ticket-owner',entered,ageMs,acknowledged,warning,...(gpuDeviceLoss?{gpuDeviceLoss}:{})};
+  return {seq:row.seq,reviewBy:expiredEdit(row)?'check-writer-status':'ticket-owner',entered,ageMs,acknowledged,warning,...(gpuDeviceLoss?{gpuDeviceLoss}:{})};
 }
 
 export function reviewView(db,row,roles,who,now=Date.now()){
@@ -33,7 +33,17 @@ export function reviewView(db,row,roles,who,now=Date.now()){
   if(!live&&!listener&&row.kind==='edit'){
     try{offline=closedEditReview(db,row,roles);}catch{} // Older schemas and unknown PID status give no recovery advice.
   }
-  const recovery=offline?(row.owner===who?{
+  let ended;
+  if(expiredEdit(row)){
+    if(row.owner!==who&&!live&&!listener){
+      try{ended=stoppedWriter(db,row,now);}catch{} // Unverifiable legacy state stays with the holder.
+    }
+    summary.reviewBy=ended?'verified-successor':'ticket-owner';
+  }
+  const recovery=ended?{
+    writer:ended.state,ifVerified:['resolve',row.id,'--verified'],
+    verifyFirst:'Confirm the original work stopped and the Editors are stable. Records failure only. Request new write access separately.'
+  }:offline?(row.owner===who?{
     ifClosed:['resolve',row.id,'--verified','--closed-edit',offline.side],
     ifReopened:['resolve',row.id,'--verified'],
     verifyFirst:'Check the original writer has stopped and the project is closed or reopened and stable. Recovery records failure. Prepare local plugins separately after release.'
@@ -41,7 +51,7 @@ export function reviewView(db,row,roles,who,now=Date.now()){
     restartAdvice(db,row,roles,row.owner===who):undefined;
   const native=nativePending?nativeAdvice(row,row.owner===who,live):undefined;
   const {gpuDeviceLoss}=summary;
-  const hint=offline?'check-closed-edit':native?.hint??(live?'check-worker-first':recovery?'check-exited-test':
+  const hint=ended?'verify-stopped-writer':offline?'check-closed-edit':native?.hint??(live?'check-worker-first':recovery?'check-exited-test':
     (!listener||has(db,'listener_peers'))&&hold&&resumeCandidate(db,row,roles,true)?'resume-migration':
     listener?.stage==='restoring'?'check-original-listener':'verify-original-work');
   // Expose only a recognised public condition. Arbitrary worker reasons

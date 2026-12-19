@@ -26,11 +26,16 @@ test('local lifecycle reads only a complete terminal event or explicit archive, 
       line('token_count'),line('task_complete'),line('task_complete'),'archived'].entries()){
     const id=idFor(i),who=digest(id).slice(0,16);
     owners.add(who);
-    const file=path.join(home,i===6?'elsewhere':'sessions','rollout-'+id+'.jsonl');
-    db.prepare('INSERT INTO threads VALUES(?,?,?,?)').run(id,Number(i===8),Math.floor(now/1000)-1,file);
+    const stem='rollout-'+id+(i===0?'_'+idFor(3):'');
+    const file=path.join(home,i===6?'elsewhere':'sessions',stem+'.jsonl');
+    db.prepare('INSERT INTO threads VALUES(?,?,?,?)').run(id,Number(i===8),Math.floor(now/1000)-1,
+      i===0||i===1?path.toNamespacedPath(file):file);
     if(i!==7)events.set(file,Buffer.from(content));
     if([0,1,8].includes(i))expected.set(who,i===8?'archived':i===1?'completed':'stopped');
   }
+  const other=idFor(9),wrong=path.join(home,'sessions','rollout-'+idFor(8)+'_'+other+'.jsonl');
+  db.prepare('INSERT INTO threads VALUES(?,0,NULL,?)').run(other,wrong);
+  owners.add(digest(other).slice(0,16));events.set(wrong,Buffer.from(ended));
   const fake={isFile:()=>true,isSymbolicLink:()=>false,nlink:1};
   const stat=fd=>({...fake,size:events.get(fd).length,mtimeMs:now});
   t.mock.method(fs,'lstatSync',()=>fake);

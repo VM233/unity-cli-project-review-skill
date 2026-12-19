@@ -11,6 +11,7 @@ const {owner,digest}=await import('./queue/store.mjs');
 const {handoff}=await import('./queue/handoff.mjs');
 const {reviews,acknowledge,fileWaits}=await import('./queue/review-progress.mjs');
 const {reserveResume}=await import('./queue/listener-recovery.mjs');
+const {stoppedWriter}=await import('./queue/review-resolution.mjs');
 const {heldView}=await import('./queue/hold-progress.mjs');
 const {sectionList}=await import('./queue/file-sections.mjs');
 const roles=['one','two'],scope=n=>['','one','two','both'][n],token='old',fresh='new';
@@ -53,6 +54,32 @@ function fixture(t,from=owner){
   }
   return {db,api,id,next,left,right,remaining,expire,advance:n=>time+=n};
 }
+
+test('expired source edit requires a stopped writer, no other activity and an intact grant',t=>{
+  const {db,advance}=fixture(t);
+  const who=digest(randomUUID()).slice(0,16);
+  const id=db.create({kind:'edit',mask:1,token,who,version:null});
+  const start=Date.now();
+  db.sql("UPDATE jobs SET state='held',pid=2147483640,started=? WHERE id=?").run(start,id);
+  db.startEditHold(id,start);
+  db.sql('UPDATE verification_workers SET pid=2147483640 WHERE id=?').run(id);
+  advance(1800001);
+  const ended={state:'stopped',at:start+1};
+  const read=(event=ended)=>stoppedWriter(db,db.read(id),Date.now(),()=>new Map([[who,event]]));
+  assert.equal(read(),undefined);
+  db.complete(id,'review',{reason:'Edit batch left open. Verify the writer has finished before resolving.'},['held']);
+  assert.deepEqual(read(),ended);
+  assert.equal(read(null),undefined);
+  assert.equal(read({...ended,at:start-1}),undefined);
+  assert.equal(read({...ended,at:Date.now()+1}),undefined);
+  db.sql('UPDATE jobs SET child=42 WHERE id=?').run(id);
+  assert.equal(read(),undefined);
+  db.sql('UPDATE jobs SET child=NULL WHERE id=?').run(id);
+  assert.deepEqual(read(),ended);
+  db.create({kind:'compile',mask:2,token,who,version:null});
+  assert.equal(read(),undefined);
+  assert.equal(db.read(id).state,'review');
+});
 
 test('only writable time counts across checkpoints, late finishes cannot outrun the deadline',t=>{
   const {db,id,remaining,advance}=fixture(t);

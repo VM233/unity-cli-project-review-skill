@@ -21,8 +21,14 @@ function terminal(row,home){
   if(row.archived===1&&Number.isSafeInteger(row.archived_at)&&row.archived_at>0)
     return {state:'archived',at:row.archived_at*1000};
   if(row.archived!==0||!row.rollout_path)return;
-  const file=path.resolve(row.rollout_path);
-  if(!path.basename(file).endsWith('-'+row.id+'.jsonl')||
+  // Codex stores both ordinary and extended drive paths on Windows. Never
+  // strip device paths or UNC prefixes. A resumed rollout can append a UUID
+  // to the thread UUID; the registered thread must remain the first one.
+  const recorded=row.rollout_path;
+  const file=path.resolve(process.platform==='win32'&&/^\\\\\?\\[a-z]:\\/i.test(recorded)?recorded.slice(4):recorded);
+  const base=path.basename(file,'.jsonl'),suffix=base.slice(-36);
+  if(path.extname(file)!=='.jsonl'||!(base.endsWith('-'+row.id)||
+       uuid.test(suffix)&&base.endsWith('-'+row.id+'_'+suffix))||
      !file.startsWith(path.join(home,'sessions')+path.sep)||!plain(file)||
      fs.realpathSync.native(file)!==file)return;
   const fd=fs.openSync(file,'r');
