@@ -9344,6 +9344,151 @@ const burstLine='(0,0): Burst error BC1063: Unsupported parameter in function Ex
 const domainLog=(root,extra='')=>'Begin MonoManager ReloadAssembly\nPipeline: Descriptor written to '+
   path.join(root,'Library','Pipeline','.unity-pipeline-port')+'\n'+extra+'Domain Reload Profiling: 132ms\n';
 
+const dxRemoved='D3D12Fence::Wait(63233) error: got 18446744073709551615. Device removal.\r\n'+
+  'd3d12: Device failed error (887a0006).\r\nd3d12: Device removed reason (887a0006).\r\n';
+const dxFatal='d3d12: Unrecoverable GPU device error! Run with -force-d3d12-debug and see logs for more info.\r\n';
+const dxBlock=dxRemoved+'private-machine-detail\r\n'+dxFatal;
+for(const mode of ['live','native','restore','final read','old','prior reason','partial','rotated','wrong PID',
+  'ambiguous','restarted','fatal only','reason only','unrelated','over budget','next ticket'])
+test('D3D12 device loss uses the active Editor interval and preserves native ownership: '+mode,async t=>{
+  const {api,db,runtime,root,create}=fixture(t);
+  const id=create('script'),spec={kind:'script',mask:1,test:true},name='EditorCli.log';
+  const header=(mode==='wrong PID'?burstHeader.replace('Upm-4','Upm-5'):burstHeader)+domainLog(root);
+  const initial=header+(mode==='old'?dxBlock:mode==='prior reason'?dxRemoved:'');
+  const log=editorLog(t,name,initial);
+  if(mode==='ambiguous')log.add('Editor.log',initial);
+  let tick,reads=0,waiting;
+  t.mock.method(globalThis,'setInterval',fn=>{tick=fn;return {unref(){}};});
+  t.mock.method(globalThis,'clearInterval',()=>{tick=null;});
+  const output=[],warnings=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',(...s)=>warnings.push(s.join(' ')));
+  const matched=['live','native','restore','final read','next ticket'].includes(mode);
+  const active=()=>api.info(db,db.read(id));
+  const code='0x887a0006';
+  runtime.execute=async(_spec,_id,_token,_child,budget)=>{
+    reads++;
+    const text=JSON.stringify(budget.guard);
+    if(mode==='restore'){
+      runtime.inspectEditors=async()=>{log.append(dxBlock);tick();tick();assert.equal(active().gpuDeviceLoss.code,code);return [ready];};
+      return {code:0};
+    }
+    if(mode==='native')db.native(id,token,true);
+    if(mode==='rotated')log.rotate();
+    if(mode==='restarted')log.append('COMMAND LINE ARGUMENTS:\nUnity.exe\n');
+    if(mode==='final read'){log.append(dxBlock);return {code:0};}
+    if(!['rotated','ambiguous','wrong PID'].includes(mode))api.testBoundary(text);
+    if(!['fatal only','prior reason','old'].includes(mode))log.append(dxRemoved);
+    tick();
+    assert.equal(active().gpuDeviceLoss,undefined);
+    if(mode==='over budget')log.append(('x'.repeat(8192)+'\n').repeat(9));
+    if(mode==='unrelated')log.append('Debug: ');
+    if(!['old','reason only'].includes(mode))log.append(dxFatal.trimEnd());
+    tick();
+    assert.equal(active().gpuDeviceLoss,undefined);
+    if(!['partial','old','reason only'].includes(mode))log.append('\r\n');
+    tick();
+    if(matched){
+      const mine=active();
+      assert.equal(mine.state,'running');
+      assert.equal(mine.gpuDeviceLoss.pid,4);
+      assert.equal(mine.gpuDeviceLoss.code,code);
+      assert.equal(mine.gpuDeviceLoss.file,name);
+      assert.equal(mine.gpuDeviceLoss.binding,'test-delta');
+      assert.equal(mine.gpuDeviceLoss.offset,Buffer.byteLength(initial)+dxRemoved.indexOf('d3d12: Device removed'));
+      assert.equal(mine.nativePending,mode==='native');
+      assert.equal(await api.main(['wait',id,'0','--until-progress'],db),3);
+      assert.equal(output.at(-1).waitReason,'gpu-device-lost');
+      assert.ok(warnings.some(s=>s.includes(code)));
+      if(mode!=='next ticket'){
+        waiting=create('compile','other');
+        const blocker=api.info(db,db.read(waiting)).blockingDeviceLoss;
+        assert.deepEqual(blocker,{seq:mine.seq,side:'project',code,kind:'gpu-device-lost'});
+        assert.equal(db.read(waiting).state,'queued');
+      }
+      if(mode==='live'){
+        const fatal=error=>error.code==='fatal_editor_exception'&&error.gpuDeviceLoss?.code===code;
+        assert.throws(()=>api.testBoundary(text),fatal);
+        assert.throws(()=>checkPlayRequest({arguments_json:'{"action":"play"}'},text),fatal);
+        assert.throws(()=>api.checkStartup('project',db,id,token),fatal);
+        checkPlayRequest({arguments_json:'{"action":"stop"}'},text);
+      }
+    }
+    return {code:0};
+  };
+  await api.work(db,id,token,spec,runtime);
+  assert.equal(reads,1);
+  const view=active();
+  assert.equal(!!view.gpuDeviceLoss,matched,view.reason);
+  assert.doesNotMatch(JSON.stringify(view.gpuDeviceLoss??{}),/private-machine|debug|fixture/);
+  if(!matched)return;
+  assert.equal(view.scriptExitCode,0);
+  if(mode==='native'){
+    assert.equal(view.state,'review');
+    assert.equal(view.review.nativeIssue,'dispatch');
+    assert.equal(view.nativePending,true);
+    assert.match(view.review.deviceRecovery,/Do not repeat/);
+    assert.doesNotThrow(()=>api.checkStartup('project',db,id,token));
+    const other=api.info(db,db.read(waiting)).blockingReview;
+    assert.equal(other.gpuDeviceLoss.code,code);
+    assert.equal(db.read(waiting).state,'queued');
+    assert.equal(db.blocker(db.read(waiting)).id,id);
+    assert.equal(other.hint,'verify-native-dispatch');
+    return;
+  }
+  assert.equal(view.state,'failed',view.reason);
+  assert.match(view.reason,/D3D12 GPU device lost \(0x887a0006\)/);
+  if(mode==='next ticket'){
+    const next=create('script');
+    runtime.execute=async()=>({code:0});
+    await api.work(db,next,token,spec,runtime);
+    assert.equal(db.read(next).state,'succeeded');
+    assert.equal(api.info(db,db.read(next)).gpuDeviceLoss,undefined);
+  }
+});
+
+test('D3D12 loss keeps individual reports but rules out a case-only retry',async t=>{
+  const {run,suite,review}=retryFixture(t);
+  const root=path.resolve('single-project-fixture');
+  const log=editorLog(t,'Editor.log',burstHeader+domainLog(root));
+  const row=await run(suite,publish=>{
+    const reports=[{key:'alpha',passed:true},{key:'beta',passed:false},{key:'gamma',passed:true}];
+    for(const r of reports)publish(r.key,r.passed);
+    log.append(dxBlock);
+    return {code:1,output:JSON.stringify({passed:false,reports})};
+  });
+  assert.equal(row.state,'failed',row.reason);
+  const result=await review(row.id);
+  assert.equal(result.gpuDeviceLoss.code,'0x887a0006');
+  assert.equal(result.reported,3);
+  assert.equal(result.passed,2);
+  assert.deepEqual(result.failed,['beta']);
+  assert.equal(result.retryKeys,undefined);
+  assert.match(result.blocked,/GPU device lost/);
+});
+
+test('D3D12 legacy log hints need the original project, process, review interval and a final message',async t=>{
+  const {deviceLogHint}=await import('./queue/burst-evidence.mjs');
+  const root=path.resolve('fixture'),roots={project:root},file='EditorCli.log';
+  const launch='COMMAND LINE ARGUMENTS:\r\nUnity.exe\r\n-projectpath\r\n'+root+'\r\n-logFile\r\n'+
+    path.join(root,'Logs',file)+'\r\nSuccessfully changed project path to: '+root+'\r\n';
+  let modified=30;
+  const log=editorLog(t,file,launch+'##utp:{"type":"ProjectInfo","time":10,"processId":4}\r\n'+dxBlock,()=>modified);
+  const detail={mine:true,startedAt:20,initialEditors:{project:{pid:4}},review:{entered:40,nativePending:true},
+    burst:[{side:'project',stage:'during-test',state:'clear',file}]};
+  const read=(extra={},projects=roots)=>deviceLogHint(projects,{...detail,...extra});
+  assert.equal(read().binding,'instance-log-only');
+  assert.equal(read().code,'0x887a0006');
+  assert.equal(read({mine:false}),undefined);
+  assert.equal(read({review:undefined}),undefined);
+  assert.equal(read({startedAt:9}),undefined);
+  assert.equal(read({initialEditors:{project:{pid:5}}}),undefined);
+  assert.equal(read({},{project:root+'2'}),undefined);
+  modified=19;assert.equal(read(),undefined);
+  modified=41;assert.equal(read(),undefined);
+  modified=30;log.append('Later activity\n');assert.equal(read(),undefined);
+});
+
 function nativeCrash(root){
   const local=path.join(root,'Assets','Runtime','Owner.cs');
   return 'Crash!!!\n'+('private module\n'.repeat(270))+'========== OUTPUTTING STACK TRACE ==================\n'+

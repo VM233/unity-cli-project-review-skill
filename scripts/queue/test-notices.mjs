@@ -6,6 +6,7 @@ import {availableBytes,physicalSamples} from './compile-budget.mjs';
 import {saveCasePolls} from './case-polls.mjs';
 import {requestWaits} from './test-evidence.mjs';
 import {validSource,exceptionReader,sourceHint} from './repeated-exceptions.mjs';
+import {recordDeviceLoss} from './device-loss.mjs';
 
 const label=name=>typeof name==='string'&&/^[A-Za-z0-9_][\w.-]{0,79}$/.test(name);
 const has=(db,name)=>db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
@@ -151,6 +152,8 @@ export function exceptions(db,id){
 // This boundary belongs only in an owned Play's read-only startup wait.
 export function startupIncident(db,id,token,side,mask){
   if(!mask||!db.owns(id,token,mask)||db.read(id).requested!=null||db.testReport(id).scriptExitCode!==null)return;
+  const loss=db.testEntry(id)?.gpuDeviceLoss;
+  if(loss?.side===side)return {gpuDeviceLoss:loss};
   return exceptions(db,id)?.find(e=>e.side===side&&(e.count>=3||e.fatal==='invalid-il'));
 }
 
@@ -172,7 +175,7 @@ export function previousStartup(db,id,signature,entry,playMask){
 }
 
 // Tests with an exception reader already need a one-second heartbeat.
-// Share it until script return, then sample only memory during restoration.
+// Keep reading the same bound interval through restoration, even if the CLI hangs.
 // No per-tick persistence, no CLI calls and no extra timer for case suites.
 export function watchTest(db,id,logs,masks,sourceNames,trace,observe){
   const errors=watchExceptions(db,id,logs,masks,sourceNames,trace);
@@ -191,7 +194,7 @@ export function watchTest(db,id,logs,masks,sourceNames,trace,observe){
       physical.sample(step,Date.now());
       if(step==='script')graphics?.sample();
     }
-    if(step==='script')errors?.observe();
+    if(step==='script'||ticks%2===0)errors?.observe();
   },errors?data.intervalMs/2:data.intervalMs);
   timer.unref?.();
   function stop(){
@@ -245,7 +248,8 @@ function watchExceptions(db,id,logs,masks,sourceNames,trace){
     };
     const waits=requestWaits(),groups=[];
     let saved=0;
-    entry.poll=exceptionReader(root,cursor,first=>{entry.first=entry.describe(first);},false,waits.observe);
+    entry.poll=exceptionReader(root,cursor,first=>{entry.first=entry.describe(first);},false,waits.observe,
+      fault=>{entry.device=fault;});
     entry.saveWaits=(mask,now)=>{
       if(!waits.pairs.size)return;
       // Write once per new pair and once if the first stack arrives later.
@@ -276,6 +280,10 @@ function watchExceptions(db,id,logs,masks,sourceNames,trace){
       const mask=masks[entry.side];
       if(!(mask&row.mask))continue;
       const report=entry.poll(final?undefined:512*1024);
+      if(entry.device){
+        recordDeviceLoss(db,id,mask,entry.device);
+        entry.device=undefined;
+      }
       const now=Date.now();
       // Read the receipt state after scanning. This is an observation, not
       // the time of the exception or proof that a native job caused it.

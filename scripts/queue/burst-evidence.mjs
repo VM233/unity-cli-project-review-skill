@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import {createHash} from 'node:crypto';
 import {startupTrace} from './test-context.mjs';
+import {deviceReader,deviceMessage} from './device-loss.mjs';
 import {exceptionReader,exceptionMessage} from './repeated-exceptions.mjs';
 import path from 'node:path';
 import {boundary,withLog,readLogDelta,startEvidence,forcedWait} from './test-evidence.mjs';
@@ -141,6 +142,40 @@ function closedLogTrace(root,row,entry,report,pid){
       if(final.size===end&&final.mtimeMs===modified)return trace.result();
     });
   }catch{/* The original instance log may already have rotated. */}
+}
+
+// Older workers saved the filename and PID but no live device observation.
+// Only on explicit owner status, look for a terminal diagnostic on that
+// instance. No byte cursor survives, so this cannot affect the ticket.
+export function deviceLogHint(roots,detail){
+  if(!detail.mine||!detail.review?.nativePending||detail.gpuDeviceLoss||
+     !Number.isSafeInteger(detail.startedAt)||!Number.isSafeInteger(detail.review.entered))return;
+  for(const {side,file,stage} of detail.burst??[]){
+    const pid=detail.initialEditors?.[side]?.pid,root=roots[side];
+    if(!root||stage!=='during-test'||!Number.isSafeInteger(pid)||pid<1)continue;
+    try{
+      const hint=withLog(root,file,(fd,end)=>{
+        const modified=fs.fstatSync(fd).mtimeMs;
+        if(!Number.isFinite(modified)||modified<detail.startedAt||modified>detail.review.entered||end>2*1024*1024)return;
+        const data=bytes(fd,0,end);
+        if(data.indexOf('COMMAND LINE ARGUMENTS:')!==data.lastIndexOf('COMMAND LINE ARGUMENTS:')||
+           !logArguments(data,root,file).explicit)return;
+        const headers=[...data.matchAll(/^##utp:(\{"type":"ProjectInfo",.{1,8192}\})\r?$/gm)];
+        if(headers.length!==1)return;
+        const info=JSON.parse(headers[0][1]);
+        if(info.processId!==pid||!Number.isSafeInteger(info.time)||info.time<=0||info.time>detail.startedAt)return;
+        const from=Math.max(data.lastIndexOf('\n',Math.max(0,end-65536))+1,headers[0].index+headers[0][0].length);
+        let result;
+        const read=deviceReader({side,name:file,waitFrom:from},fault=>{result=fault;});
+        for(const line of data.slice(from).matchAll(/^([^\r\n]*)\r?\n/gm))read(line[1],from+line.index);
+        if(!result||data.slice(result.fatalOffset).trimEnd().includes('\n'))return;
+        const final=fs.fstatSync(fd);
+        if(final.size===end&&final.mtimeMs===modified)return {...result,pid,binding:'instance-log-only',
+          advice:'Last message in the original Editor log. Timing within this test is not proven. Verify original receipts before recovery.'};
+      });
+      if(hint)return hint;
+    }catch{/* Rotated or unbound logs are not evidence. */}
+  }
 }
 
 export function editorCrashes(roots,row,entry,reports){
@@ -371,15 +406,21 @@ export function testBoundary(text=process.env.UNITY_QUEUE_TEST_INPUTS,atBoundary
     const key=JSON.stringify([root,cursor.identity,cursor.offset,cursor.hash]);
     const last=progress.get(key);
     if(last?.error)throw last.error;
-    const poll=last?.poll??exceptionReader(root,cursor);
+    const device=last?.device??{};
+    const poll=last?.poll??exceptionReader(root,cursor,undefined,false,undefined,fault=>{device.fault=fault;});
     const finding=poll();
+    if(device.fault){
+      const error=Object.assign(Error(deviceMessage(device.fault)),{code:'fatal_editor_exception',gpuDeviceLoss:device.fault});
+      progress.set(key,{error});
+      throw error;
+    }
     if(finding){
       const error=Object.assign(Error(exceptionMessage(finding)),{code:finding.fatal?'fatal_editor_exception':'repeated_editor_exception'});
       progress.set(key,{error});
       throw error;
     }
     const from=last?.cursor??cursor;
-    progress.set(key,{poll,cursor:from});
+    progress.set(key,{poll,cursor:from,device});
     const tail=startEvidence(root,cursor.side,undefined,cursor.name);
     const report=burstSince(root,from);
     if(report.state!=='clear'){
@@ -388,7 +429,7 @@ export function testBoundary(text=process.env.UNITY_QUEUE_TEST_INPUTS,atBoundary
       throw error;
     }
     if(!tail.missing&&tail.identity===cursor.identity&&tail.offset>=from.offset&&!tail.partial){
-      progress.set(key,{cursor:tail,poll});
+      progress.set(key,{cursor:tail,poll,device});
       atBoundary?.(ticket,root,tail);
     }
   }

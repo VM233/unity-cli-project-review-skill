@@ -794,6 +794,10 @@ C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复
 2. 请求只登记在原票。执行脚本下次核对同一非终态快照时，使用原凭据调用一次 `vm_auto_jobs_cancel`（`jobs/cancel`）。`cancellation` 的 `requested`、`sent`、`unconfirmed` 分别表示待处理、已尝试和回包未确认。任何一个都不足以归还 Editor。断线不重发，只轮询原 `vm_job_status`。如原快照已标记 `cancellationRequested`，则显示 `observed` 并撤去本地取消入口。已有任务先完成时，以原任务的实际终态和完成证据为准。
 3. 如已进入 `review`，由原持票人读 `review.nativeRecovery` 和原私有回执。旧脚本、接续存量回执、Play 和监听切换不会获得新取消入口。仅在本人确认原工作仍可取消、此前未发送取消时，才可按原项目正式契约调用 `vm_auto_jobs_cancel`，传原 `jobId`、`jobType` 和 `jobAccessToken`。重读原轮询，核实原进程结束、清理完成、本人启动的 Play 已恢复且他人的监听未受影响，再按原票 `resolve <票 id> --verified` 失败收尾。身份或终态不明时保留隔离。
 
+**D3D12 设备丢失。** 从派发到恢复，队列复用本票绑定的 Editor 日志增量。完整的 `Device removed reason` 和 `Unrecoverable GPU device error!` 在同一端相距不超过 64 KiB 时，`status <id>`、`wait` 和 `cases` 在 `gpuDeviceLoss` 保留首个错误码及位置。后票从 `blockingDeviceLoss` 或 `blockingReview.gpuDeviceLoss` 查看受影响端、票号和错误码。运行中 `wait --until-progress` 可返回 `gpu-device-lost` 和退出码 3。日志失联、轮转、超出读取预算或不满足绑定条件时不能排除故障。
+
+发生设备丢失后，下一次安全检查拦住新进场，保留分项回执，弃用本轮计时。原生轮询、退出和清理继续按原流程。原作业已结束且恢复检查通过才可按失败归还。若仍在 `review`，持票人按 `review.deviceRecovery` 核对原实例、作业终态、清理和另一端监听。无回执时切勿重放或凭日志放票。旧工具没有记录增量时，本人单独查询原生复核票有时会看到 `gpuDeviceHint`，它只表示原实例最后的日志线索，不能证明故障发生在本票中。该信号不判断外部游戏干扰或设备丢失的原因。
+
 若脚本中断，`review.nativeIssue` 和后票的 `blockingReview.nativeIssue` 帮助区分原生操作停在哪一步。分类仅供诊断，不能证明操作执行与否。只有持票人能看到 `nativeRecovery`。
 
 - `fatal-gpu`、`modal`、`play-mode` 表示切换 Play 时 CLI 没有返回内容且未登记可轮询任务。前两项分别识别到致命 GPU 弹窗、其他阻塞弹窗。先核实原 Editor 日志、进程、Play 和另一端监听，逐项核对先前任务及清理。不要套用上一项的回执，不要重发切换。原实例已退出时也须确认现场恢复，原票只能按失败收尾。

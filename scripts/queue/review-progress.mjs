@@ -5,6 +5,7 @@ import {incomingSections,requesterInspections} from './file-sections.mjs';
 import {directPath} from './file-claims.mjs';
 import {restartAdvice,closedEditReview} from './review-resolution.mjs';
 import {nativeAdvice} from './native-review.mjs';
+import {deviceNotice} from './device-loss.mjs';
 import {repairInfo,repairWaitReason} from './migration-repair.mjs';
 
 const has=(db,name)=>!!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
@@ -29,6 +30,7 @@ export function reviewView(db,row,roles,who,now=Date.now()){
   }:undefined):!nativePending&&!live&&!listener&&row.kind!=='migration'&&has(db,'test_entries')?
     restartAdvice(db,row,roles,row.owner===who):undefined;
   const native=nativePending?nativeAdvice(row,row.owner===who,live):undefined;
+  const gpuDeviceLoss=has(db,'test_entries')?deviceNotice(db,row,roles):undefined;
   const hint=offline?'check-closed-edit':native?.hint??(live?'check-worker-first':recovery?'check-exited-test':
     (!listener||has(db,'listener_peers'))&&hold&&resumeCandidate(db,row,roles,true)?'resume-migration':
     listener?.stage==='restoring'?'check-original-listener':'verify-original-work');
@@ -46,6 +48,9 @@ export function reviewView(db,row,roles,who,now=Date.now()){
     elapsedSinceDeadlineMs,event:hold?.event,workerOrChildLive:live,nativePending,warning,hint,recovery,
     obstacle,resume,reviewBy:'ticket-owner',
     nativeIssue:native?.nativeIssue,nativeRecovery:native?.nativeRecovery,
+    ...(gpuDeviceLoss?{gpuDeviceLoss,deviceRecovery:row.owner===who?
+      'Do not repeat the operation. Check the original PID, scene, Play state, listener and any native job or cleanup. '+
+      'Keep the ticket while the worker is live or any outcome is uncertain. Device loss alone never proves retirement.':undefined}:{}),
     listenerFailure:row.owner===who?listenerFailureAdvice(db,row,roles,listener,live):undefined,
     listener:listener?{side:listener.side,stage:listener.stage}:undefined};
 }

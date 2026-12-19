@@ -36,7 +36,8 @@ import {observePlayerInputs} from './player-inputs.mjs';
 import {caseEvidence,waitReportStage,caseWaitSource,caseWaitReport} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems,caseDetails,testMemory} from './case-retry.mjs';
 import {caseResults,recordCase,recordBoundary,startupIncident,previousStartup,exceptions,recordException,testNotices,warnTests,watchTest,playRisks,requestedPlay,requestedListener,caseListener,warnRisks,loadId} from './test-notices.mjs';
-import {editorPreflight,editorCrashes,burstSince,burstMessage,afterCompileBurst,noticeTestBurst,repeatedBurst,burstNotices,
+import {deviceNotice,deviceMessage,recordDeviceLoss} from './device-loss.mjs';
+import {editorPreflight,editorCrashes,deviceLogHint,burstSince,burstMessage,afterCompileBurst,noticeTestBurst,repeatedBurst,burstNotices,
   testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
@@ -492,6 +493,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(!Object.hasOwn(roots,side))throw Error('Expected an Editor role for startup.');
     const read=db=>startupIncident(db,id,token,side,masks[side]);
     const signal=store?read(store):Queue.snapshot(read);
+    // This is a local startup stop, never a reusable game exception.
+    if(signal?.gpuDeviceLoss)throw Object.assign(Error(deviceMessage(signal.gpuDeviceLoss)),
+      {code:'fatal_editor_exception',gpuDeviceLoss:signal.gpuDeviceLoss});
     if(!signal?.sha256)return;
     const db=store??new Queue();
     try{
@@ -995,6 +999,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       errorPreview:details?errorPreview(row,compilers,row.requested==='final'&&row.mask===3&&!exclusiveListener):undefined,
       repairs:row.kind==='migration'&&row.owner===owner&&details?repairInfo(db,row):undefined,
       testEnvironment:entry?.testEnvironment,
+      gpuDeviceLoss:entry?.gpuDeviceLoss?{...entry.gpuDeviceLoss,pid:entry.initialEditors?.[entry.gpuDeviceLoss.side]?.pid}:
+        details&&row.state==='running'&&!ownTest?deviceNotice(db,row,roles):undefined,
+      blockingDeviceLoss:details&&blocking?.state==='running'?deviceNotice(db,blocking,roles):undefined,
       editorCrashes:ownTest?editorCrashes(roots,row,entry,burst):undefined,
       burst:burst?.map(({waits,crash,...result})=>result),editorWaits:editorWaits?.length?editorWaits:undefined,
       testMemory:entry&&(terminal(row.state)||row.state==='review')?testMemory(db,row.id,undefined,entry):undefined,
@@ -1050,7 +1057,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const evidence=plan.log?[finishEvidence(roots[side],plan.log)]:[];
       const burst=plan.burst??[];
       for(const entry of burst)if(entry.cursor.side===side){
-        const incident=exceptionReader(roots[side],entry.cursor)();
+        let loss;
+        const incident=exceptionReader(roots[side],entry.cursor,undefined,false,undefined,fault=>{loss=fault;})();
+        if(loss){
+          recordDeviceLoss(db,id,masks[side],loss);
+          throw Error(deviceMessage(loss));
+        }
         if(incident)recordException(db,id,incident,masks[side]);
         db.recordBurst(id,burstSince(roots[side],entry.cursor,site=>db.recordStartup(id,site)));
       }
@@ -2122,7 +2134,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(baseline.entry)budget.guard.expectedEntry=baseline.entry;
             budget.guard.initialEditors=entry.initialEditors;
             if(entry.startupNotices)budget.guard.startupNotices=entry.startupNotices;
-            db.armTest(id,token,plan,{...entry,binding,crashWatch:true,casePlan:spec.casePlan,retry,entrySha256:baseline.entry});
+            db.armTest(id,token,plan,{...entry,binding,crashWatch:true,deviceWatch:true,casePlan:spec.casePlan,retry,entrySha256:baseline.entry});
           }
           if(spec.kind!=='open')db.pinNativeEditors(id,token,atEntry,spec.settingsWrite);
           if(spec.playerBuild)budget.guard.player={kind:spec.kind,test:!!spec.test,playerOutputs:spec.playerOutputs};
@@ -2200,7 +2212,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const cases=spec.casePlan&&caseResults(db,id);
         const failed=cases?.filter(r=>!r.passed);
         const incomplete=retry&&(cases?.length!==retry.keys.length||cases.some(c=>!retry.keys.includes(c.key)));
-        const problems=[first&&exceptionMessage(first),failed?.length&&failedCasesReason(failed.length),
+        const device=db.testEntry(id)?.gpuDeviceLoss;
+        const problems=[device&&deviceMessage(device),first&&exceptionMessage(first),failed?.length&&failedCasesReason(failed.length),
           incomplete&&'Reported cases differ from the requested retry. Check caseResults.',
           ...caseProblems(spec.casePlan,cases,outcome,scriptFailed)];
         if(problems.some(Boolean))outcome={...outcome,code:outcome.code||1,
@@ -2539,6 +2552,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       lastVersion=current;
       warnRisks(summary.playRisks,reported);
       warnPatchListeners(summary.patchListeners,reported);
+      const device=summary.gpuDeviceLoss??summary.blockingDeviceLoss??summary.blockingReview?.gpuDeviceLoss;
+      const deviceSeq=device?.seq??summary.seq;
+      if(device&&!reported.has('gpu-device:'+deviceSeq)){
+        reported.add('gpu-device:'+deviceSeq);
+        console.error('Editor queue #'+deviceSeq,deviceMessage(device));
+        if(untilProgress&&!done&&summary.blockingState!=='review'){
+          printTicket(db,{...summary,waitReason:'gpu-device-lost'},options);
+          return 3;
+        }
+      }
       const warning=summary.playerInputWarning;
       if(!done&&warning&&!reported.has('player-inputs:'+warning.changes.length)){
         reported.add('player-inputs:'+warning.changes.length);
@@ -3528,6 +3551,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           warnRisks(detail?.playRisks);
           warnPatchListeners(detail?.patchListeners);
           if(detail){
+            if(detail.mine&&detail.review?.nativePending&&!db.testEntry(id)?.deviceWatch)
+              detail.gpuDeviceHint=deviceLogHint(roots,detail);
             const warning=patchWarning(db,detail);
             if(warning)detail.patchInputWarning=warning;
             printTicket(db,detail);

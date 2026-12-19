@@ -193,7 +193,9 @@ export function caseReview(db,id,binding,history=false){
     if(traces.length)view.firstExceptions=traces;
   }
   if(history&&result&&!summary)view.partial=partialReport(db,row,entry,rows,result);
+  if(entry.gpuDeviceLoss)view.gpuDeviceLoss=entry.gpuDeviceLoss;
   if(row.state==='stale')view.blocked='Inputs changed. Discard all measurements, including passed cases.';
+  else if(entry.gpuDeviceLoss)view.blocked='GPU device lost. Discard measurements. Verify Editor recovery before a new run.';
   else if(row.state!=='failed')view.blocked='Requires a finished failed ticket.';
   else if(caseMismatch(coverage))view.blocked='Reported cases differ from the registered selection.';
   else if(!summary)view.blocked='Missing or inconsistent final case summary.';

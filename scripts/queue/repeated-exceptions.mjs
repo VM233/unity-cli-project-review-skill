@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {withLog,boundary} from './test-evidence.mjs';
+import {deviceReader} from './device-loss.mjs';
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const maxStack=32768,block=65536;
@@ -78,7 +79,8 @@ export function sourceHint(report,index){
   return {...report,generatedPath:report.path,path:candidate};
 }
 
-export function exceptionReader(root,start,onFirst,hashFirst=false,onWait){
+export function exceptionReader(root,start,onFirst,hashFirst=false,onWait,onDevice){
+  const device=deviceReader(start,onDevice);
   const {name,side,identity}=start;
   const prefix=path.join(root,'Assets').replaceAll('\\','/')+'/';
   const project=prefix.slice(0,-'Assets/'.length);
@@ -113,6 +115,7 @@ export function exceptionReader(root,start,onFirst,hashFirst=false,onWait){
   function line(raw,at,end,fd){
     const text=Buffer.from(raw,'latin1').toString('utf8').trim()
       .replace(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.\dZ:+-]*\s+/,'');
+    device?.(text,at);
     if(onWait&&at>=start.waitFrom&&raw.length<4096&&text.startsWith('[ForcedWait] '))
       onWait(text,at,end);
     const exception=/^([A-Za-z_][\w.]{0,124}Exception):(?:\s|$)/.exec(text);
