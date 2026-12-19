@@ -2864,7 +2864,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           return {id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,
             pendingSections:row.pendingSections,admissionCheck,blockedBySeq:blocking?.seq,
             lastCheckReason:!admissionCheck&&playSource(row.reason)?row.reason:undefined,
-            preparation:preparationMilestone(preparation)??undefined,withdrawTest:db.withdrawCommand(row),
+            preparation:preparationMilestone(preparation,true)??undefined,withdrawTest:db.withdrawCommand(row),
             playerAdmission:db.playerAdmission(id),
             nativeProgress:nativeProgress(db,row,progress.get(id)),
             testProgress:progress.get(id),testPhysicalMemory:test?physical:undefined,compilation,

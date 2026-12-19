@@ -93,7 +93,10 @@ export function preparationView(db,row,actions={},masks={}){
     const {id,began}=view.relatedBuild?candidates[0]:p;
     const plan=db.sql(`SELECT original,compile,cacheHits,shared FROM preparation_plans
       WHERE id=? AND began=? AND product=? AND total=?`).get(id,began,p.product,counts.total);
-    if(plan)counts.plan={...plan};
+    if(plan){
+      counts.plan={...plan};
+      view.countBasis=counts.total===plan.compile?'compilation':'scheduled';
+    }
   }
   if(counts?.total&&counts.updated!=null)view.countAgeMs=Math.max(0,(p.ended??Date.now())-counts.updated);
   if(p.phase==='waiting'&&!view.relatedBuild){
@@ -114,11 +117,15 @@ export function preparationView(db,row,actions={},masks={}){
 }
 
 // Only change on work, never on a heartbeat, a budget sample or a clock.
-export function preparationMilestone(view){
+export function preparationMilestone(view,details=false){
   if(!view||view.ended!=null)return null;
   const p=view.relatedBuild??view.progress,t=view.relatedStep??view.possibleExport??view.ticket;
   return {phase:view.phase,product:view.product,builderSeq:view.relatedBuild?.seq,builderPhase:view.relatedBuild?.phase,
-    observed:p?.observed,total:p?.total,stepSeq:t?.seq,stepState:t?.state};
+    observed:p?.observed,total:p?.total,stepSeq:t?.seq,stepState:t?.state,
+    // Compare list and status at the builder's actual count timestamp.
+    // Age, plan details and sample times must never wake --until-progress.
+    ...(details&&p?.total?{updated:p.updated,countAgeMs:view.countAgeMs,countBasis:view.countBasis,
+      plan:p.plan,inputsChanged:p.inputsChanged}:{})};
 }
 
 function expansionLimit(view){

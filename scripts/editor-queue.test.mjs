@@ -16411,6 +16411,51 @@ for(const mode of ['valid','malformed','wrong side','bad code','untrusted path',
   });
 }
 
+test('one builder and eight waiters show identical count basis, age and source update for each list snapshot',async t=>{
+  const {db,api}=fixture(t,true),id=preparingProduct(db),others=[];
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const report=(n,total=126,phase='building')=>preparationProgress(db,id,phase,'Renderer',String(n),String(total),
+    '378','126','188','64');
+  report(1);
+  for(let i=0;i<8;i++){
+    const waiting=preparingProduct(db);
+    others.push(waiting);
+    preparationProgress(db,waiting,'waiting','Renderer');
+  }
+  const snapshots=[];
+  t.mock.method(console,'log',s=>snapshots.push(JSON.parse(s)));
+  async function verify(observed,countBasis,age,inputsChanged){
+    await api.main(['list'],db);
+    const rows=snapshots.at(-1);
+    assert.equal(rows.length,9);
+    const info=api.info(db,db.read(others[0])).preparation;
+    const builder=info.relatedBuild;
+    for(const {seq,preparation:p} of rows){
+      assert.equal(p.builderSeq,seq===1?undefined:1);
+      assert.equal(p.observed,observed);
+      assert.equal(p.observed,builder.observed);
+      assert.equal(p.total,builder.total);
+      assert.equal(p.updated,builder.updated);
+      assert.equal(p.countAgeMs,age);
+      assert.equal(p.countBasis,countBasis);
+      assert.equal(info.countBasis,countBasis);
+      assert.equal(p.inputsChanged,inputsChanged);
+      assert.deepEqual(p.plan,{original:378,compile:126,cacheHits:188,shared:64});
+    }
+  }
+  await verify(1,'compilation',0);
+  t.mock.timers.tick(12000);
+  report(1);
+  await verify(1,'compilation',12000);
+  report(3,126,'building-changed');
+  await verify(3,'compilation',0,true);
+  assert.equal(snapshots[0][1].preparation.observed,1);
+  assert.notEqual(snapshots[0][1].preparation.updated,snapshots[2][1].preparation.updated);
+  t.mock.timers.tick(700);
+  report(3,138);
+  await verify(3,'scheduled',0);
+});
+
 test('a passive product waiter sees both bottlenecks, stale samples, progress age and the real publication phase',async t=>{
   const {db,api}=fixture(t,true),id=preparingProduct(db),other=preparingProduct(db);
   t.mock.timers.enable({apis:['Date'],now:Date.now()});
