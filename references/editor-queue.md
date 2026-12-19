@@ -79,6 +79,10 @@ try {
 
 ## 跨票文件归属
 
+文件登记随本地对话的工作状态生效。队列按登记人的身份摘要只读核对本机归档记录，或核对该对话最后一条完整事件是否明确中断或结束本轮。本人仍在执行命令、该对话还有未结束的票、发布权、入口写入保护或终态之后的新登记时，保留控制权。缺少可核实的身份或记录、尾行未写完、对话已重开、状态库忙时沿用原登记。不能用等待时长、窗口状态或 Git 干净推定已停止。
+
+`files check` 中的 `inactiveRegistrations` 表示此次查询已排除的旧登记。只读预览和等待不改原记录。下次登记、分段或发布操作会再检查活动任务，将确认已失效的旧登记及其发出的请求按到期处理。唯一原登记人退出后，尚未审批的申请停止等待，重新检查同路径的有效登记和 Git 差异。已审批或已写入的分段仍须核实原文、索引及交接。队列不代批，不移交原票，不处理磁盘改动。接手方按当前差异登记自己的范围，用原文匹配的补丁写入，只提交自己的改动。
+
 本节和分段申请适用于 Unity 输入。[可直接编辑的文件](#直接并行编辑)跳过这些步骤。编辑器票管导入和测试。文件登记用于说明哪个对话还在处理哪些路径，写票结束、测试完成或队列清空后仍可查询。拆分、移动时同时列出旧路径与新路径。先在票外查目标与现有改动，再登记要处理的部分。提交前再查一次，逐段核对实际差异和暂存区。只提交本人负责的改动，完成提交或明确交接后归还登记。
 
 ```powershell
@@ -980,7 +984,7 @@ Windows 读取 [GPU 性能计数器](https://learn.microsoft.com/en-us/windows/w
 
 准备返回后，原票重新确认 Editor 状态并封闭写入，按原保护清单、原入口、原最终编译和完整测试范围复核。编译后进场前再次检查。仍失效时按 `stale` 退回，在本人详细回执的 `prerequisites.issues` 查完整清单。`prerequisites.stage` 区分到号时的 `admission`、准备期间的 `preparation` 和编译后的 `before-test`。源码冲突同时保留在 `protectedChanges`。构建器抛错时为 `failed`。最近子票编译成功只说明脚本已编译，发布申请被拒时先核对本人的在途写票或复核票，再查看本人回执 `errors` 末尾的导出、构建或发布错误，核清保护项后再重投。`plan` 不做准备。
 
-项目准备器可以用 `input-error` 表示同版输入已被编译器明确拒绝，正在等待修正。期间应先归还产品锁，不占用 Editor。修正后仍走正常编译、发布和测试准入，等待本身不能证明新版本可用。项目可选的同步只读函数 `prepareTest.diagnose({errors,issues})` 只能解析留存的脱敏错误，返回首错的 `stage, side, product, path, line, column, code, message`，可附 `endColumn, workspace, log`。路径用相对路径，日志相对工作目录。只有原申请人的失败票详情显示 `preparation.failure`，原子票和原错误照常保留。如果还没有产品进度或子票，首行能明确识别的脚本符号错误会出现在原申请人的 `preparation.startupError`。无法解析时用 `wait <id> 0` 查看本人 `errors`。该函数不参与排队、撤销、放行或重试。
+项目准备器可以用 `input-error` 表示同版输入已被编译器明确拒绝，正在等待修正。期间应先归还产品锁，不占用 Editor。修正后仍走正常编译、发布和测试准入，等待本身不能证明新版本可用。项目可选的同步只读函数 `prepareTest.diagnose({errors,issues})` 只能解析留存的脱敏错误，返回首错的 `stage, side, product, path, line, column, code, message`，可附 `endColumn, workspace, log`。二进制校验中的容量错误可用 `program, target, field, capacity, limit` 代替源码位置，容量必须确实超过上限。路径用相对路径，日志相对工作目录。只有原申请人的失败票详情显示 `preparation.failure`，原子票和原错误照常保留。如果还没有产品进度或子票，首行能明确识别的脚本符号错误会出现在原申请人的 `preparation.startupError`。无法解析时用 `wait <id> 0` 查看本人 `errors`。该函数不参与排队、撤销、放行或重试。
 
 `check` 可在 `inputs-changed` 项附 `baseline: 'verified'` 和 `inputs: [{path,change}]`。路径相对该端项目，变化用 `added`、`changed` 或 `removed`，缺少逐文件依据时只给 `baseline: 'unavailable'`。本人详细回执的 `prerequisites.issues` 最多列 64 个变化，`omitted` 记录省略数。准备失败时，`inputs-changed` 描述的是最初检查与已安装产物的差异。要判断构建期间是否又有变动，应核对本次导出的摘要、后续步骤和本人 `errors`。路径取检查时的快照，`claims` 为查询时仍有效的文件登记，不据此认定实际修改人。公共状态与构建允许清单只用端、产品和原因码，逐文件明细不参与授权。
 

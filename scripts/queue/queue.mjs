@@ -20,6 +20,7 @@ import {sectionPatch,sectionPatchView,planSectionPatch,pollSectionPatch,checkSec
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {claimRisks,directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,retainedClaims} from './file-claims.mjs';
 import {waitForFiles} from './file-wait.mjs';
+import {inspectFileOwners} from './file-owners.mjs';
 import {checkTaskTag} from './task-tag.mjs';
 import {toolActivity,warnToolActivity,warnToolPlans,guardEntry,releaseEntry} from './tool-activity.mjs';
 import {compilerNotices,priorCompilerNotice,compilerSites,confirmPlayerRefresh} from './compile-notices.mjs';
@@ -908,8 +909,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const cause=preparation.diagnose(errors,prepared.issues);
       if(cause){
         prepared.failure=cause;
-        diagnostic.reason=cause.stage+' '+cause.code+' '+cause.path+'('+cause.line+','+cause.column+'): '+
-          cause.message+'. '+row.reason;
+        const site=cause.program?cause.program+' '+cause.target+' '+cause.field+' '+cause.capacity+' > '+cause.limit:
+          cause.path+'('+cause.line+','+cause.column+')';
+        diagnostic.reason=cause.stage+' '+cause.code+' '+site+': '+cause.message+'. '+row.reason;
       }else if(publicationIssue(errors)){
         prepared.publicationError=publicationIssue(errors);
         if(!row.reason.includes(prepared.publicationError))diagnostic.reason=prepared.publicationError+' '+row.reason;
@@ -2742,6 +2744,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     process.exit(process.exitCode);
   }
 
+  const fileViews={snapshot:read=>Queue.snapshot(read,db=>inspectFileOwners(db,owner,'snapshot'))};
   async function main([action,id,...args],store){
     if(action==='list'){
       if(id!==undefined)throw Error('Use list for active tickets or status <id> for one ticket.');
@@ -2918,7 +2921,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return 0;
     }
     if(action==='files'&&id==='wait'){
-      const report=await waitForFiles(store??Queue,roots,owner,args);
+      const report=await waitForFiles(store??fileViews,roots,owner,args);
       print(report);
       return report.waitReason==='unclaimed'?0:3;
     }
@@ -2937,8 +2940,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const tag=options[1];
       if(options.length)checkTaskTag(tag);
       const sides=roles.filter(role=>masks[role]&masks[scope]);
-      const claimReview=await retainedClaims(store??Queue,roots,owner,sides,undefined,tag);
-      printCoordination(store??Queue,{owner,scope,tag,claimReview},[]);
+      const claimReview=await retainedClaims(store??fileViews,roots,owner,sides,undefined,tag);
+      printCoordination(store??fileViews,{owner,scope,tag,claimReview},[]);
       return 0;
     }
     if(action==='files'&&id==='close'&&args.length<=2&&args.at(-1)==='--help'){
@@ -2956,13 +2959,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(action==='files'&&id==='overlaps'){
       if(args.length)throw Error('Use files overlaps.');
       const read=db=>fileOverlaps(db,owner,roles,true)?.files??[];
-      print(store?read(store):Queue.snapshot(read));
+      print(store?read(store):fileViews.snapshot(read));
       return 0;
     }
     if(action==='files'&&id==='pending'){
       if(args.length)throw Error('Use files pending.');
       const read=db=>pendingSections(db,owner,roles,Date.now(),true)??[];
-      print(store?read(store):Queue.snapshot(read));
+      print(store?read(store):fileViews.snapshot(read));
       return 0;
     }
     // Old callers may still try to reserve a document. Answer simple
@@ -2977,12 +2980,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     if(action==='files'&&id==='callers'){
       if(args.length!==1)throw Error('Use files callers <section id>.');
-      print(await callerPreview(store??Queue,roots,owner,args[0]));
+      print(await callerPreview(store??fileViews,roots,owner,args[0]));
       return 0;
     }
     if(action==='files'&&id==='lines'){
-      const preview=await sectionPreview(store??Queue,roots,owner,args);
-      printCoordination(store??Queue,preview,preview.sides??[preview]);
+      const preview=await sectionPreview(store??fileViews,roots,owner,args);
+      printCoordination(store??fileViews,preview,preview.sides??[preview]);
       return 0;
     }
     if(action==='handoff'&&id==='plan'){
@@ -3113,7 +3116,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             view.waitReason='file-overlap';
           return view;
         };
-        const current=store?poll(store):Queue.snapshot(poll);
+        const current=store?poll(store):fileViews.snapshot(poll);
         if(Array.isArray(current)){
           if(files){print({waitReason:'idle',sectionRequests:[]});return 0;}
           if(ticket==='--mine'){print({waitReason:'idle',tickets:[]});return 0;}
@@ -3138,12 +3141,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     if(action==='publish'&&id==='scan'){
       const result=await scanPublication(roots,args,undefined,plan=>store?
-        publicationOrder(store,owner,plan):Queue.snapshot(db=>publicationOrder(db,owner,plan)));
-      printCoordination(store??Queue,result);
+        publicationOrder(store,owner,plan):fileViews.snapshot(db=>publicationOrder(db,owner,plan)));
+      printCoordination(store??fileViews,result);
       return result.conflicts.length?3:0;
     }
     const db=store??new Queue();
     try{
+      if(!store&&(action==='files'&&!['guard-entry','release-entry'].includes(id)||action==='publish'||
+          (action==='run'||action==='submit')&&id==='patch')){
+        const viewing=action==='files'&&(!id||id==='list'||id==='check');
+        const retired=inspectFileOwners(db,owner,viewing);
+        if(viewing&&retired.length)db.retiredOwners=new Map(retired.map(item=>[item.owner,item.state]));
+      }
       if(action==='_preparation'){
         const parent=process.env.UNITY_QUEUE_PREPARATION_ID;
         if(!parent||process.env.UNITY_QUEUE_PREPARING_TEST!=='1'||process.env.UNITY_QUEUE_TICKET)
@@ -3238,6 +3247,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           return result.conflicts?.length?3:0;
         }
         const result=await fileCommand(db,roots,owner,id?[id,...args]:[]);
+        if(id==='check'&&db.retiredOwners)for(const file of result.files){
+          const inactive=db.sql('SELECT owner FROM main.file_claims WHERE side=? AND name=? AND expires>?')
+            .all(file.side,file.path.toLowerCase(),Date.now()).map(c=>db.retiredOwners.get(c.owner)).filter(Boolean);
+          if(inactive.length)file.inactiveRegistrations=inactive;
+        }
         if(id==='request-release'){printCoordination(db,result,[]);return 0;}
         if(result.route==='direct'){print(result);return 0;}
         if(result.direct?.length&&!result.conflicts.length&&!(result.changed?.length||

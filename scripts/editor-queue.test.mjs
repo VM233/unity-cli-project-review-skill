@@ -15706,6 +15706,18 @@ test('preparation diagnostics highlight the offline failure only for the ticket 
     answer={...site,...bad};
     assert.equal(own().preparation.failure,undefined);
   }
+  const reflection={side:'left',product:'Renderer',stage:'offline-reflection',code:'E_INVALIDARG',
+    message:'Symbol exceeds capacity',program:'Plants/Pass/A;B',target:'ps_5_0',field:'_Directions',
+    capacity:11520,limit:4096,workspace:'Logs/build',log:'parts/0.stderr'};
+  answer={...reflection,secret:'private'};
+  assert.deepEqual(own().preparation.failure,reflection);
+  assert.match(own().reason,/offline-reflection.*Plants.*_Directions 11520 > 4096/);
+  assert.doesNotMatch(JSON.stringify(api.info(db,{...row,owner:'other'})),/_Directions|11520|parts\/0/);
+  for(const invalid of [{program:'../private'},{field:'a/b'},{line:1},{limit:0},{target:'bad name'},
+      {capacity:4096},{capacity:1.5},{program:'x'.repeat(385)}]){
+    answer={...reflection,...invalid};
+    assert.equal(own().preparation.failure,undefined);
+  }
   answer=Error('diagnostic unavailable');
   assert.equal(own().reason,row.reason);
   assert.equal(db.result(id).errors,'private log');

@@ -87,12 +87,14 @@ export function createStore(directory,allMask,roots={},presentJobs){
       AND (origin.mask & j.mask)=j.mask`;
   class Queue {
     static projectBinding=digest(JSON.stringify(roots));
-    static snapshot(read){
+    static snapshot(read,prepare){
       const file=databasePath(true);
       if(!file)return [];
       const db=new Queue(file,true);
       try{
+        const project=prepare?.(db);
         db.db.exec('BEGIN');
+        if(typeof project==='function')project();
         return read(db);
       }finally{db.close();}
     }

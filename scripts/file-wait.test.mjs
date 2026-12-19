@@ -9,6 +9,86 @@ import {createStore} from './queue/store.mjs';
 import {waitForFiles} from './queue/file-wait.mjs';
 import {inspectLines,linePreview,sectionCommand,sectionList,incomingSections} from './queue/file-sections.mjs';
 
+import {inspectFileOwners,conversationEnds} from './queue/file-owners.mjs';
+import {DatabaseSync} from 'node:sqlite';
+import {digest} from './queue/store.mjs';
+import path from 'node:path';
+
+test('local lifecycle reads only a complete terminal event or explicit archive, never a stale idle timestamp',t=>{
+  const db=new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE threads(id TEXT,archived INTEGER,archived_at INTEGER,rollout_path TEXT)');
+  const home=path.resolve('fake-home'),events=new Map(),owners=new Set(),expected=new Map();
+  const now=Date.now(),idFor=i=>'01a2795b-ffa3-7fe1-8fb0-344a69dd0d7'+i;
+  const line=type=>JSON.stringify({timestamp:new Date(now-500).toISOString(),ordinal:4,
+    type:'event_msg',payload:{type,turn_id:idFor(1)}})+'\n';
+  const ended=line('turn_aborted');
+  for(const [i,content] of [ended,line('task_complete'),ended+line('task_started'),ended+'{',ended.slice(0,-1),
+      line('token_count'),line('task_complete'),line('task_complete'),'archived'].entries()){
+    const id=idFor(i),who=digest(id).slice(0,16);
+    owners.add(who);
+    const file=path.join(home,i===6?'elsewhere':'sessions','rollout-'+id+'.jsonl');
+    db.prepare('INSERT INTO threads VALUES(?,?,?,?)').run(id,Number(i===8),Math.floor(now/1000)-1,file);
+    if(i!==7)events.set(file,Buffer.from(content));
+    if([0,1,8].includes(i))expected.set(who,i===8?'archived':i===1?'completed':'stopped');
+  }
+  const fake={isFile:()=>true,isSymbolicLink:()=>false,nlink:1};
+  const stat=fd=>({...fake,size:events.get(fd).length,mtimeMs:now});
+  t.mock.method(fs,'lstatSync',()=>fake);
+  t.mock.method(fs.realpathSync,'native',file=>file);
+  t.mock.method(fs,'openSync',file=>file);
+  t.mock.method(fs,'fstatSync',stat);
+  t.mock.method(fs,'readSync',(fd,buffer)=>events.get(fd).copy(buffer));
+  t.mock.method(fs,'closeSync',()=>{});
+  const read=()=>conversationEnds(owners,now,home,()=>db);
+  assert.deepEqual(new Map([...read()].map(([id,r])=>[id,r.state])),expected);
+  assert.equal(conversationEnds(owners,now,home,()=>{throw Error('busy')}).size,0);
+});
+
+for(const mode of ['snapshot','write'])test('inactive file control ends on '+mode+' without closing tickets or authorizing work',t=>{
+  const f=setup(t),{db}=f,now=Date.now();
+  const ended='a'.repeat(16),live='b'.repeat(16),unknown='c'.repeat(16),active='d'.repeat(16);
+  const waiting='e'.repeat(16),next='f'.repeat(16),publishing='1'.repeat(16);
+  const until=now+86400000-5000;
+  f.claim('author',file,ended,until);
+  f.claim('peer',file,ended,until);
+  f.claim('peer',file,live,until);
+  for(const name of [active,unknown,publishing,next])f.claim('author',other,name,name===next?now+86400000:until);
+  db.sql("INSERT INTO jobs(id,owner,kind,mask,state,proof,created) VALUES('active',?,'edit',1,'held','x',?)").run(active,now);
+  db.sql("INSERT INTO git_publications(id,owner,started,mask,scope) VALUES('pub',?,?,1,'author')").run(publishing,now);
+  const put=(id,side,who,state)=>db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)').run(id,side,
+    file.toLowerCase(),who,until,JSON.stringify({state,pendingSince:now-8000}));
+  put('alone','author',waiting,'pending');
+  put('mixed','peer',waiting,'pending');
+  put('reviewed','author',live,'reviewed');
+  put('abandoned','peer',ended,'pending');
+  const observe=owners=>{
+    assert.equal(db.db.isTransaction,false);
+    return new Map([...owners].filter(c=>c!==unknown&&c!==live).map(c=>[c,{state:'archived',at:now-2000}]));
+  };
+  const result=inspectFileOwners(db,waiting,mode==='snapshot'?'snapshot':false,observe,now);
+  if(mode==='snapshot'){db.db.exec('BEGIN');result();}
+  assert.deepEqual(db.sql('SELECT DISTINCT owner FROM file_claims WHERE expires>? ORDER BY owner').all(now).map(x=>x.owner),
+    [publishing,live,unknown,active,next]);
+  assert.deepEqual(db.sql('SELECT id FROM file_sections WHERE expires>? ORDER BY id').all(now).map(x=>x.id),['mixed','reviewed']);
+  assert.equal(db.read('active').state,'held');
+  assert.equal(db.sql('SELECT COUNT(*) n FROM git_publications').get().n,1);
+  if(mode==='snapshot'){
+    assert.equal(db.sql('SELECT COUNT(*) n FROM main.file_claims WHERE expires>?').get(now).n,7);
+    db.db.exec('ROLLBACK');
+  }
+});
+
+test('an owner starting a job during lifecycle inspection keeps its file',t=>{
+  const f=setup(t),db=f.db,who='a'.repeat(16);
+  f.claim('author',file,who);
+  const result=inspectFileOwners(db,'other',false,()=>{
+    db.sql("INSERT INTO jobs(id,owner,kind,mask,state,proof,created) VALUES('racing',?,'script',1,'running','x',0)").run(who);
+    return new Map([[who,{state:'stopped',at:10}]]);
+  },20);
+  assert.deepEqual(result,[]);
+  assert.equal(db.sql('SELECT expires FROM file_claims').get().expires,100000);
+});
+
 const roots={author:'one',peer:'two'},file='Assets/Shared/Code.cs',other='Assets/Other.cs';
 const before='1'.repeat(40),after='2'.repeat(40);
 function setup(t){

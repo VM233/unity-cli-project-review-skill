@@ -266,9 +266,20 @@ export function testPreparation(hook,projects,masks,actions){
       if(!result)return;
       const {stage,side,product,path,line,column,endColumn,code:id,message,workspace,log}=result;
       if(!issues.some(i=>i.side===side&&i.product===product)||!code(stage)||!code(id)||
-          !relative(path)||!positive(line)||!positive(column)||endColumn!=null&&(!positive(endColumn)||endColumn<column)||
           typeof message!=='string'||!message.length||message.length>384||/[\x00-\x1f\x7f]/.test(message)||
           workspace!=null&&!relative(workspace)||log!=null&&!relative(log))return;
+      // Reflection and other binary validators identify a program and
+      // field. Do not invent source positions or forward arbitrary stderr.
+      if(result.program!=null){
+        const {program,target,field,capacity,limit}=result;
+        if(path!=null||line!=null||column!=null||endColumn!=null||
+           typeof program!=='string'||!/^[A-Za-z0-9_][A-Za-z0-9_./;+,-]{0,383}$/.test(program)||
+           program.includes('..')||program.includes('//')||!code(target)||
+           typeof field!=='string'||!/^@?[A-Za-z_$][A-Za-z0-9_$]{0,127}$/.test(field)||
+           !positive(capacity)||!positive(limit)||capacity<=limit)return;
+        return {stage,side,product,program,target,field,capacity,limit,code:id,message,workspace,log};
+      }
+      if(!relative(path)||!positive(line)||!positive(column)||endColumn!=null&&(!positive(endColumn)||endColumn<column))return;
       return {stage,side,product,path,line,column,endColumn,code:id,message,workspace,log};
     }catch{return;}
   }
