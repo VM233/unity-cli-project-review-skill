@@ -42,6 +42,47 @@ export function sourceDigest(root,relative,budget){
   return readSource(root,relative,budget).base;
 }
 
+// Translate a length in the LF search view to a boundary in the original
+// string. An LF that represents CRLF starts at the CR and consumes both.
+function advance(text,start,length){
+  let end=start+length;
+  for(let i=text.indexOf('\r\n',start);i>=0&&i<end;i=text.indexOf('\r\n',i+2))end++;
+  return end;
+}
+
+function replaceContext(text,find,replace,relative){
+  // Literal single-line searches need no copy of the source. Never prefer
+  // an exact match if a second (even overlapping) match differs only by EOL.
+  const folded=/[\r\n]/.test(find)&&text.includes('\r\n');
+  const source=folded?text.replace(/\r\n/g,'\n'):text;
+  const match=find.replaceAll('\r\n','\n'),at=source.indexOf(match);
+  if(at<0||source.indexOf(match,at+1)>=0)throw Error('Source context missing or ambiguous in '+relative);
+  const value=replace.replaceAll('\r\n','\n');
+  // Leave common context on both ends intact, including its original
+  // separators when whole lines are inserted or removed in the middle.
+  let left=0,right=match.length,stop=value.length;
+  while(left<right&&left<stop&&match[left]===value[left])left++;
+  while(right>left&&stop>left&&match[right-1]===value[stop-1]){right--;stop--;}
+  const start=folded?advance(text,0,at+left):at+left;
+  const end=folded?advance(text,start,right-left):at+right;
+  let middle=value.slice(left,stop);
+  if(middle.includes('\n')){
+    const ending=i=>text[i-1]==='\r'?'\r\n':'\n';
+    let next=text.indexOf('\n',start);
+    // Pair changed breaks in order. Extra lines inherit the last local
+    // break, or the current line's terminator, then the preceding line's.
+    let local=ending(left&&text[start-1]==='\n'?start-1:next>=0?next:text.lastIndexOf('\n',start-1));
+    middle=middle.replace(/\n/g,()=>{
+      if(next>=0&&next<end){
+        local=ending(next);
+        next=text.indexOf('\n',next+1);
+      }
+      return local;
+    });
+  }
+  return text.slice(0,start)+middle+text.slice(end);
+}
+
 export function preparePatch(roots,masks,mask,bytes,authorize){
   let edits;
   try{edits=JSON.parse(bytes.toString().replace(/^\uFEFF/,''));}
@@ -52,7 +93,7 @@ export function preparePatch(roots,masks,mask,bytes,authorize){
   for(const edit of edits){
     const {path:relative,find,replace,side=Object.keys(roots).find(s=>masks[s]===mask)}=edit??{};
     if(typeof side!=='string'||!Object.hasOwn(roots,side)||!(masks[side]&mask)||typeof relative!=='string'||typeof find!=='string'||
-       typeof replace!=='string'||!find||find===replace||replace.includes('\0')||!replace.isWellFormed())
+       typeof replace!=='string'||!find||!find.isWellFormed()||find===replace||replace.includes('\0')||!replace.isWellFormed())
       throw Error('Expected side, path, unique find and replace in the selected scope.');
     used|=masks[side];
     const key=side+'\0'+relative;
@@ -64,10 +105,7 @@ export function preparePatch(roots,masks,mask,bytes,authorize){
       files.set(key,item);
       version.update(item.base);
     }
-    const normalize=s=>item.text.includes('\r\n')?s.replace(/\r?\n/g,'\r\n'):s.replaceAll('\r\n','\n');
-    const match=normalize(find),at=item.text.indexOf(match);
-    if(at<0||item.text.indexOf(match,at+1)>=0)throw Error('Source context missing or ambiguous in '+relative);
-    item.text=item.text.slice(0,at)+normalize(replace)+item.text.slice(at+match.length);
+    item.text=replaceContext(item.text,find,replace,relative);
     if(Buffer.byteLength(item.text)>maxFile)throw Error('Patched source exceeds 4 MiB.');
   }
   if(used!==mask)throw Error('Select only the Editors affected by this patch.');

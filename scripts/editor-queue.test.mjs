@@ -17441,6 +17441,68 @@ for(const conflict of [false,true])test('deferred paired patch waits for final P
   assert.deepEqual([...files.values()],conflict?[original,original+'// concurrent edit']:[changed,changed]);
 });
 
+for(const [name,original,find,replace,expected] of [
+  ['LF section','\uFEFF// 中文 🌱\r\nfoo\nbar\n// end\r\n','foo\r\nbar\r\n','🌲\r\n$&\r\n','\uFEFF// 中文 🌱\r\n🌲\n$&\n// end\r\n'],
+  ['CRLF section','// start\nfoo\r\nbar\r\nend','foo\nbar\n','new\nline\n','// start\nnew\r\nline\r\nend'],
+  ['across styles','x\r\nx\nA\r\nB\nC\r\nD\nz','A\nB\r\nC\nD','P\nQ\nR\nS','x\r\nx\nP\r\nQ\nR\r\nS\nz'],
+  ['leading break','a\r\nb\nc\r\nd','\nb\nc\n','\nX\nY\n','a\r\nX\nY\r\nd'],
+  ['remove complete separator','begin\nx\r\ny\nz','\ny\n','','begin\nxz'],
+  ['insert before retained suffix','first\none\r\ntwo\nend','one\ntwo\nend','one\nadded\ntwo\nend','first\none\r\nadded\r\ntwo\nend'],
+  ['remove before retained suffix','a\r\nb\nc\r\nd','a\nb\nc\nd','a\nc\nd','a\r\nc\r\nd'],
+  ['single-line expansion','header\r\nfoo\ntail','foo','foo\r\nextra','header\r\nfoo\nextra\ntail'],
+  ['last line','header\nfoo\r\nbar','bar','bar\nextra','header\nfoo\r\nbar\r\nextra'],
+  ['lone CR is literal','a\rb\r\nc\n','a\rb','ok','ok\r\nc\n'],
+  ['no line endings','foo','foo','x\r\ny','x\ny'],
+  ['pure LF','x\ny\n','x\r\ny','1\r\n2','1\n2\n'],
+  ['pure CRLF','x\r\ny\r\n','x\ny','1\n2','1\r\n2\r\n']
+])test('patch maps normalized context back to exact source bytes: '+name,t=>{
+  const {files,plan,projects,staged}=patchFixture(t);
+  const file='Assets/Layer.hlsl',target=path.join(projects.left,file);
+  files.set(target,original);
+  const result=plan([{path:file,find,replace}],1).files[0];
+  assert.deepEqual(Buffer.from(result.text),Buffer.from(expected));
+  assert.equal(result.base,createHash('sha256').update(original).digest('hex'));
+  assert.equal(files.get(target),original);
+  assert.equal(staged.size,0);
+});
+
+test('patch rejects every duplicate after folding line endings including exact and overlapping hits',t=>{
+  const {files,plan,projects,staged}=patchFixture(t),target=path.join(projects.left,'Assets/A.cs');
+  const patch=find=>plan([{path:'Assets/A.cs',find,replace:'new'}],1);
+  for(const source of ['A\r\nB\r\nx\nA\nB\n','A\nB\nx\r\nA\r\nB\r\n']){
+    files.set(target,source);
+    for(const find of ['A\r\nB\r\n','A\nB\n','A\nB\r\n'])assert.throws(()=>patch(find),/ambiguous/);
+  }
+  files.set(target,'A\r\nA\nA');
+  assert.throws(()=>patch('A\nA'),/ambiguous/);
+  assert.throws(()=>patch('A\r'),/missing/);
+  assert.throws(()=>patch('\r'),/missing/);
+  assert.throws(()=>patch('\uD800'),/unique find/);
+  assert.equal(staged.size,0);
+});
+
+for(const drift of ['none','EOL only','duplicate'])
+test('queued patch repeats normalized matching and checks the raw version before publishing: '+drift,async t=>{
+  const {api,db,plan,files,projects,runtime,staged}=patchFixture(t);
+  const file='Assets/Terrain.hlsl',target=path.join(projects.left,file);
+  const original='\uFEFF头\r\nold\nline\nx\r\ny';
+  files.set(target,original);
+  const edits=[{path:file,find:'old\nline',replace:'new\nline'},
+    {path:file,find:'new\r\nline\nx\r\ny',replace:'new\nbody\nz\ntail'}];
+  const bytes=await readPatch([Buffer.from(JSON.stringify(edits))]);
+  const version=plan(edits,1).version,id=db.create({kind:'patch',mask:1,token,version});
+  const current=drift==='none'?original:drift==='EOL only'?original.replace('头\r\n','头\n'):original+'\nold\r\nline';
+  files.set(target,current);
+  if(drift==='EOL only')assert.notEqual(plan(edits,1).version,version);
+  await api.work(db,id,token,{kind:'patch',mask:1,bytes},runtime);
+  const result=db.read(id);
+  assert.equal(result.state,drift==='none'?'succeeded':'stale',result.reason);
+  if(drift!=='none')assert.match(result.reason,drift==='duplicate'?/ambiguous/:/changed since submission/);
+  assert.equal(files.get(target),drift==='none'?'\uFEFF头\r\nnew\nbody\nz\r\ntail':current);
+  assert.equal(fs.renameSync.mock.callCount(),drift==='none'?1:0);
+  assert.equal(staged.size,0);
+});
+
 test('patch refuses out-of-scope edits, ambiguous context, links and oversized input',async t=>{
   const {plan,edits}=patchFixture(t);
   for(const invalid of [{path:'Assets/../A.cs'},{path:'Assets/A.prefab'},{path:'Assets/A.cs:bad.cs'},
