@@ -199,11 +199,19 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure,isAliv
     if(origin&&origin.binding!==db.constructor.projectBinding)throw mismatch();
     return origin;
   }
-  function beforeAutomation(client){
+  let settings;
+  function beforeAutomation(client,command,declared){
     if(current)originalLive(current);
     const index=Object.values(roots).indexOf(client.projectPath);
-    if(index<0||!db.owns(id,token,1<<index)||db.read(id).requested!=='native')
+    const job=db.read(id);
+    if(index<0||!db.owns(id,token,1<<index)||job.requested!=='native')
       throw new UnityCliError('outside_test_scope','The native operation does not own this Editor.');
+    settings=job.kind==='automation'&&db.settingsWrite(id);
+    if(settings){
+      const first=db.sql('UPDATE settings_writes SET calls=calls+1 WHERE id=? AND calls=0').run(id).changes;
+      if(!first||!declared||settings.tool!==command||settings.side!==Object.keys(roots)[index])
+        throw new UnityCliError('outside_test_scope','Expected a single matching writesProjectFiles contract. No dispatch.');
+    }
     if(!current){
       const origin=originFor(Object.keys(roots)[index]);
       let absent=false;
@@ -212,6 +220,13 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure,isAliv
     }
   }
   function admitted(client,command,receipt,requested,reportPath){
+    if(settings&&!receipt.polling&&!requested&&receipt.result&&typeof receipt.result==='object'&&
+        !receipt.result.jobId&&receipt.ok===true&&command===settings.tool&&client.projectPath===roots[settings.side]){
+      // Compare the adapter's final JSON with the synchronous native
+      // readback. No raw settings, credentials or job payloads go to SQL.
+      const proof=createHash('sha256').update(JSON.stringify(redactCapabilities(receipt.result))).digest('hex');
+      db.sql('UPDATE settings_writes SET receipt=? WHERE id=? AND calls=1 AND receipt IS NULL').run(proof,id);
+    }
     if(!receipt.polling||command===cancelTool)return;
     bind(client,receipt.polling,command,requested,receipt.result);
     // Only a freshly bound test has a submitted report destination. Never

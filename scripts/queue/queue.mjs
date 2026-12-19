@@ -782,6 +782,26 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   function blockerReason(row){
     return 'Waiting for #'+row.seq+' ('+row.kind+', '+row.state+').'+(openProgress(row)?' '+row.reason:'');
   }
+  function settingsIssue(db,id,spec,prior,current,before,restored,outcome,changed){
+    const {tool,side,file}=spec.settingsWrite;
+    const proof=db.settingsWrite(id),rule=actions.automation?.settingsWrites?.[tool];
+    if(!proof?.receipt||proof.calls!==1||proof.side!==side||proof.tool!==tool||proof.file!==file||
+        !rule||rule.file!==file||rule.scope!==side||outcome.reason||typeof outcome.output!=='string'||
+        digest(outcome.output.trim())!==proof.receipt)return 'unconfirmed native settings receipt';
+    const start=before.find(s=>s.side===side),end=restored.find(s=>s.side===side);
+    if(!start?.scene||start.pid!==end?.pid||start.scene!==end.scene||start.dirty!==false||end.dirty!==false||
+        start.playing!==false||end.playing!==false)return 'settings Editor or saved scene changed';
+    if(!prior?.otherInputs||prior.otherInputs!==current?.otherInputs)
+      return 'other Editor inputs changed during settings write';
+    if(changed&&prior.setting===current.setting)return 'settings file identity changed without a content change';
+    const issue='settings delta or readback outside '+tool+' contract';
+    try{
+      const result=JSON.parse(outcome.output);
+      if(!services.rejectedResult(result)&&rule.verify({before:prior.setting,after:current.setting,result})===true)return;
+    }catch{/* A missing, malformed or unverifiable receipt cannot authorize a write. */}
+    return issue;
+  }
+
   function info(db,row,details=true,includeNotices=details,present=alive,progress,inbox=requestsForMe,overlaps=overlapsForMe,projection){
     const blocking=terminal(row.state)?null:projection?projection.blocker(row):db.blocker(row);
     const admissionCheck=projection?projection.latest.get(row.id):db.admissionCheck(row.id,details);
@@ -789,6 +809,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(row.state==='running'||blocking?.state==='running')progress??=testProgressSnapshot(db);
     const window=db.window(row.id),link=db.verification(row.id),report=db.testReport(row.id);
     const ownTest=details&&row.owner===owner&&(row.kind==='script'||actions[row.kind]?.test);
+    const setting=details&&row.owner===owner&&row.kind==='automation'&&db.settingsWrite(row.id);
     const entry=ownTest&&db.testEntry(row.id);
     const incidents=entry?exceptions(db,row.id):undefined;
     const fatal=incidents?.filter(r=>r.fatal),repeated=incidents?.filter(r=>!r.fatal);
@@ -887,6 +908,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       admission:['queued','waiting','checking'].includes(row.state)?
         (['edit','migration'].includes(row.kind)?offerWindow(db,row):automaticWindow(db,row)):undefined,
       blockingHold:blocking?.state==='held'?heldView(db,blocking.id):undefined,
+      settingsWrite:setting?{side:setting.side,tool:setting.tool,file:setting.file,verified:row.state==='succeeded'}:undefined,
       playerAdmission:details?db.playerAdmission(row.id):undefined,
       playerResults:details&&row.owner===owner?db.playerResults(row.id):undefined,
       nativeProgress:nativeProgress(db,row,progress?.get(row.id)),
@@ -1186,7 +1208,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         .map(role=>[role,compileStamp(role,content)]));
       const changed=(versions,mask,content=true)=>roles.find(role=>
         (masks[role]&mask)&&versions[role]!==compileStamp(role,content));
-      let before,loaded,playerStart,link,protection,edited,repairInputs,reusing,offeredListener,admissionTrace,adopted=0;
+      let before,loaded,settingsDomain,playerStart,link,protection,edited,repairInputs,reusing,offeredListener,admissionTrace,adopted=0;
       function sameAssembly(parts,side=reusing?.side,expected=reusing?.reuse.assemblies){
         if(!side)return true;
         try{
@@ -1375,7 +1397,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const prerequisites=blockedInputs?{stage:'admission',issues:blockedInputs.privateIssues??blockedInputs.issues}:undefined;
         // Derive linked compile stamps from this scan. With dirty products
         // there is no joint version yet. Check the exact roles independently.
-        const admission=(spec.test||spec.playerBuild)&&!blockedInputs?{trace:inputTrace(),perRoot:link?
+        const admission=(spec.test||spec.playerBuild||spec.kind==='automation')&&!blockedInputs?{trace:inputTrace(),perRoot:link?
           new Map(roles.filter(role=>link.mask&masks[role]).map(role=>[roots[role],{}])):undefined}:undefined;
         if(!blockedInputs)version=runtime.revision(spec,admission);
         const observed=spec.test?entryRevision(spec):version;
@@ -1907,9 +1929,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
                before.some(s=>s.side===editor.side&&s.pid===editor.pid))confirmed.set(editor.side,snapshot);
           });
           let perRoot;
-          if(spec.test||spec.playerBuild){
+          if(spec.test||spec.playerBuild||spec.settingsWrite){
             const states=runtime.manualRequested?.(job.mask)!==false?await testCounters(confirmed):null;
             if(states)loaded=loadedRevision(states);
+            if(spec.settingsWrite)settingsDomain=states?.[0]?.domains;
             if(spec.playerBuild)playerStart={editors:atEntry,states};
             if(reusing){
               const live=atEntry.find(s=>s.side===reusing.side),prior=before.find(s=>s.side===reusing.side);
@@ -1948,20 +1971,22 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             budget.guard={version,assemblies};
           }
           const prerequisitesChanged=spec.test&&prepareTest&&await preparation.check(spec,true);
-          const shared=spec.test?{sourceNames:new Map(),trace:inputTrace(),perRoot}:undefined;
+          const shared=spec.test?{sourceNames:new Map(),trace:inputTrace(),perRoot}:
+            spec.settingsWrite||build&&admissionTrace?{trace:inputTrace()}:undefined;
           // Verify the script used in the full stamp, even if a separate
           // entry read straddled a save and temporarily saw approved bytes.
-          const versionChanged=!prerequisitesChanged&&(build||spec.test)&&
-            (runtime.revision(spec,shared)!==version||shared?.trace.entry&&shared.trace.entry!==job.version);
+          const versionChanged=!prerequisitesChanged&&(build||spec.test||spec.settingsWrite)&&
+            (runtime.revision(spec,shared)!==version||spec.test&&shared.trace.entry&&shared.trace.entry!==job.version);
           const changes=versionChanged&&admissionTrace?
-            beforeTestChanges(roots,spec.file,admissionTrace,shared.trace,job.version):undefined;
-          if(spec.playerBuild&&!spec.test)baseline=admissionTrace;
+            beforeTestChanges(roots,spec.file,admissionTrace,shared.trace,spec.test?job.version:admissionTrace.entry):undefined;
+          if(!spec.test&&(spec.playerBuild||spec.kind==='automation'))baseline=admissionTrace;
+          if(spec.settingsWrite)baseline=shared.trace;
           admissionTrace=undefined;
           const {conflict,protectedReport}=checkProtected(job.mask,protection,'before-test');
           if(conflict||prerequisitesChanged||versionChanged){
             const reason=conflict||(prerequisitesChanged?'Test prerequisites changed during compilation':
-              'Inputs changed during compilation');
-            db.complete(id,'stale',{code:1,reason:reason+'.'+(prerequisitesChanged?.detail??'')+' Test not started.',protectedReport,inputChanges:changes,
+              spec.settingsWrite?'Inputs changed before the settings command':'Inputs changed during compilation');
+            db.complete(id,'stale',{code:1,reason:reason+'.'+(prerequisitesChanged?.detail??'')+(spec.settingsWrite?' No dispatch.':' Test not started.'),protectedReport,inputChanges:changes,
               prerequisites:prerequisitesChanged&&{stage:'before-test',issues:prerequisitesChanged.privateIssues??prerequisitesChanged.issues}});
             return;
           }
@@ -2044,7 +2069,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(entry.startupNotices)budget.guard.startupNotices=entry.startupNotices;
             db.armTest(id,token,plan,{...entry,binding,crashWatch:true,casePlan:spec.casePlan,retry,entrySha256:baseline.entry});
           }
-          if(spec.kind!=='open')db.pinNativeEditors(id,token,atEntry);
+          if(spec.kind!=='open')db.pinNativeEditors(id,token,atEntry,spec.settingsWrite);
           const waits=scriptWaitMonitor(spec),scriptStart=Date.now();
           if(spec.kind==='open')budget.onScriptError=openingMonitor(db,id,job.mask);
           else if(waits)budget.onScriptError=waits.write;
@@ -2138,9 +2163,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const {conflict,protectedReport}=checkProtected(job.mask,protection,'restore');
       if(conflict)drift.push(conflict);
       if(edited&&changed(edited,job.mask))drift.push('edit compilation inputs');
-      if(after!==version)drift.push(pending?'source files':'Editor inputs');
+      if(spec.settingsWrite&&outcome.code===0&&!outcome.stale){
+        const issue=settingsIssue(db,id,spec,baseline,restoredInputs?.trace,before,restored,outcome,after!==version);
+        if(issue&&after!==version)drift.push(issue);
+        else if(issue)outcome={...outcome,code:1,reason:issue};
+      }else if(after!==version)drift.push(pending?'source files':'Editor inputs');
       if(budget.guard&&assemblies!==budget.guard.assemblies)drift.push('script assemblies');
       if(budget.guard&&db.window(id)?.pending===2)drift.push('pre-Play or release version check');
+      if(settingsDomain!==undefined&&settingsDomain!==finalCounters?.[0]?.domains)drift.push('settings command reloaded the domain');
       if(loaded&&observed!==loaded){
         const ownRefresh=playerStart&&outcome.code===0&&!outcome.stale&&!drift.length&&assemblies&&
           confirmPlayerRefresh(db,id,spec,playerStart.editors,restored,playerStart.states,finalCounters);
@@ -2149,9 +2179,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(outcome.stale||drift.length){
         const changes=after===version||!restoredInputs?undefined:baseline?
           inputChanges(roots,spec.file,baseline,restoredInputs.trace):
-          beforeTestChanges(roots,spec.file,admissionTrace,restoredInputs.trace,job.version);
+          beforeTestChanges(roots,spec.file,admissionTrace,restoredInputs.trace,spec.test?job.version:admissionTrace.entry);
         if(changes?.changes.some(c=>c.change==='script'))drift.push('test entry script');
-        const verdict=spec.playerBuild?' Do not adopt this build. Check playerResults and inputChanges.':' Discard measurements.';
+        const verdict=spec.playerBuild?' Do not adopt this build. Check playerResults and inputChanges.':
+          spec.kind==='automation'?' Review inputChanges and the original receipt before retrying.':' Discard measurements.';
         db.complete(id,'stale',{...outcome,pending,protectedReport,inputChanges:changes,code:1,reason:'Inputs changed while the Editor was in use ('+
           (drift.join(', ')||'compile')+').'+verdict});
       }else{

@@ -266,6 +266,138 @@ test('manual review of an exited Player build accepts slow discovery only for fa
   assert.equal(db.result(id).output,'original receipt');
 });
 
+test('precompiled automation reports setting drift before dispatch without a spurious entry change',async t=>{
+  const {api,db,runtime,projects}=fixture(t,true);
+  const spec={kind:'automation',mask:2,build:2,file:import.meta.filename};
+  const id=db.create({kind:spec.kind,mask:2,version:stamp(),token});
+  let compiled=false;
+  runtime.inspectEditors=async()=>[{...ready,side:'right',pid:5}];
+  runtime.compile=async()=>{compiled=true;return {code:0,output:'compiled'};};
+  runtime.execute=async()=>assert.fail('Changed inputs cannot be dispatched.');
+  runtime.revision=(_,shared)=>{
+    const root=projects.right;
+    if(shared?.trace){
+      shared.trace.entry=api.services.entryRevision(spec);
+      shared.trace.roots=[root];
+      shared.trace.files.set(path.join(root,'ProjectSettings','Options.asset'),{root,size:compiled?20:10});
+    }
+    return compiled?stamp('e'):stamp();
+  };
+  await api.work(db,id,token,spec,runtime);
+  const info=api.info(db,db.read(id));
+  assert.equal(info.state,'stale',info.reason);
+  assert.deepEqual(info.inputChanges.changes,[{side:'right',path:'ProjectSettings/Options.asset',change:'size'}]);
+});
+
+const settingPath='ProjectSettings/Player.asset';
+const setCommand='vm_pt_select_renderer';
+const settingActions=()=>({automation:{scope:'right',file:'Run.mjs',settingsWrites:{
+  [setCommand]:{scope:'right',file:settingPath,verify:({before,after,result})=>
+    after==='api=12'&&before===(result.changed?'api=11':after)&&result.api===12}
+}}});
+
+for(const scenario of ['wrong side','path traversal','asset','asynchronous','verify','player','registered'])
+test('settings registration: '+scenario,t=>{
+  const actions=settingActions(),action=actions.automation;
+  if(scenario==='wrong side')action.scope='left';
+  if(scenario==='path traversal')action.settingsWrites[setCommand].file='ProjectSettings/../Player.asset';
+  if(scenario==='asset')action.settingsWrites[setCommand].file='Assets/Player.asset';
+  if(scenario==='verify')action.verify=true;
+  if(scenario==='player')action.playerBuild=()=>true;
+  const {api,projects}=fixture(t,true,{actions});
+  t.mock.method(fs,'realpathSync',name=>name);
+  const args=[setCommand,JSON.stringify({expectedProjectPath:projects.right,runAsJob:scenario==='asynchronous'})];
+  const describe=()=>api.services.describe('automation',args);
+  if(scenario!=='registered')return assert.throws(describe,/settings write/);
+  const spec=describe();
+  assert.deepEqual(spec.settingsWrite,{side:'right',file:settingPath,tool:setCommand});
+  assert.equal(spec.mask,2);
+  assert.equal(api.services.describe('automation',['vm_pt_other',args[1]]).settingsWrite,undefined);
+  assert.match(api.services.obstacle(spec,[{...ready,side:'right',dirty:true}]),/unsaved/);
+});
+
+for(const scenario of ['expected','unchanged','unregistered','no native call','missing declaration','additional effects',
+    'wrong command','failed command','different output','wrong value','false change','false no-op','same file extra key',
+    'second setting','asset metadata','assembly','counter','domain','dirty','scene','before dispatch','failed process','truncated trace'])
+test('settings native proof: '+scenario,async t=>{
+  const {api,db,runtime,projects}=fixture(t,true,{actions:settingActions()});
+  const root=projects.right,asset=path.join(root,settingPath),extra=path.join(root,'ProjectSettings','Other.asset');
+  const meta=path.join(root,'Assets','Art.asset.meta');
+  const spec={kind:'automation',mask:2,file:import.meta.filename,args:[setCommand,'{}']};
+  if(scenario!=='unregistered')spec.settingsWrite={side:'right',file:settingPath,tool:setCommand};
+  const initial=['unchanged','false change'].includes(scenario)?'api=12':'api=11';
+  let current=initial,other,executed=false,dispatches=0;
+  const read=fs.readFileSync;
+  t.mock.method(fs,'readFileSync',(name,...args)=>name===asset?Buffer.from(current):read(name,...args));
+  const open=fs.openSync,readFd=fs.readSync,statFd=fs.fstatSync,close=fs.closeSync;
+  t.mock.method(fs,'openSync',(file,...args)=>file===asset||file===extra?file:open(file,...args));
+  t.mock.method(fs,'readSync',(fd,buf,...args)=>fd===asset||fd===extra?
+    Buffer.from(fd===asset?current:other===extra?'new=01':'old=01').copy(buf):readFd(fd,buf,...args));
+  t.mock.method(fs,'fstatSync',(fd,...args)=>fd===asset||fd===extra?{size:6}:statFd(fd,...args));
+  t.mock.method(fs,'closeSync',fd=>{if(fd!==asset&&fd!==extra)close(fd);});
+  t.mock.method(fs,'opendirSync',dir=>{
+    const list=[asset,extra,meta].filter(file=>path.dirname(file)===dir);
+    return {closeSync(){},readSync(){
+      const file=list.shift();
+      if(file)return {name:path.basename(file),isDirectory:()=>false,isSymbolicLink:()=>false};
+    }};
+  });
+  mockLstat(t,(file,...args)=>file.startsWith(root)?{isSymbolicLink:()=>false,isFile:()=>true,
+    nlink:1n,size:6n,mode:420n,ino:1n,mtimeNs:1n,ctimeNs:file===other&&other===meta?2n:1n}:nativeLstat(file,...args));
+  const id=db.create({kind:spec.kind,mask:2,version:api.services.revision(spec),token});
+  runtime.revision=(s,shared)=>{
+    if(shared?.trace&&scenario==='truncated trace')shared.trace.truncated=true;
+    return api.services.revision(s,shared);
+  };
+  runtime.inspectEditors=async()=>[{...ready,pid:5,side:'right',
+    scene:executed&&scenario==='scene'?'Moved':'Main',dirty:executed&&scenario==='dirty'}];
+  runtime.refreshState=async()=>{
+    if(scenario==='before dispatch')current='api=10';
+    return [{...state,side:'right',imports:executed&&scenario==='counter'?4:3,domains:executed&&scenario==='domain'?2:1}];
+  };
+  runtime.assemblies=()=>executed&&scenario==='assembly'?stamp('d'):stamp();
+  t.mock.method(process,'kill',(pid,signal)=>{assert.equal(signal,0);assert.ok([process.pid,5].includes(pid));return true;});
+  const client=createUnityCliClient({projectPath:root,commandMode:'oneshot',executablePath:'test',spawnProcess:assert.fail});
+  t.after(()=>client.close());
+  const result={changed:!['unchanged','false no-op'].includes(scenario),api:scenario==='wrong value'?11:12};
+  const sideEffects=['readsProjectState','writesProjectFiles'];
+  if(scenario==='missing declaration')sideEffects.pop();
+  if(scenario==='additional effects')sideEffects.push('writesAssets');
+  t.mock.method(client,'command',async name=>{
+    if(name==='vm_catalog_get')return {found:true,contract:{sideEffects}};
+    assert.equal(name,'vm_automation_call');
+    dispatches++;
+    if(scenario==='failed command')return {ok:false,error:{code:'fail',message:'failed'}};
+    return {ok:true,result};
+  });
+  runtime.execute=async()=>{
+    executed=true;
+    if(scenario!=='no native call'){
+      await client.contract(setCommand);
+      try{await api.nativeJob(()=>client.automation(scenario==='wrong command'?'vm_pt_other':setCommand),db,id,token);}
+      catch(error){return {code:1,errors:error.message};}
+    }
+    current=scenario==='same file extra key'?'bad=12':'api=12';
+    if(scenario==='second setting')other=extra;
+    if(['asset metadata','truncated trace'].includes(scenario))other=meta;
+    return {code:scenario==='failed process'?1:0,output:JSON.stringify(scenario==='different output'?{...result,extra:true}:result)+'\n'};
+  };
+  await api.work(db,id,token,spec,runtime);
+  const info=api.info(db,db.read(id));
+  const denied=['missing declaration','additional effects','wrong command'].includes(scenario);
+  assert.equal(executed,scenario!=='before dispatch',info.reason);
+  assert.equal(dispatches,denied||!executed||scenario==='no native call'?0:1,info.reason);
+  const success=['expected','unchanged'].includes(scenario);
+  assert.equal(info.state,success?'succeeded':denied||['failed command','false change'].includes(scenario)?'failed':'stale',info.reason);
+  if(scenario!=='unregistered'&&executed)assert.equal(info.settingsWrite.verified,success);
+  if(info.settingsWrite)assert.equal(JSON.stringify(info.settingsWrite).includes('api='),false);
+  if(other)assert.match(info.reason,/other Editor inputs/);
+  if(scenario==='asset metadata')assert.ok(info.inputChanges.changes.some(change=>change.path==='Assets/Art.asset.meta'));
+  if(scenario==='unregistered')assert.equal(info.inputChanges.changes[0].change,'content');
+  if(scenario==='before dispatch')assert.equal(info.inputChanges.stage,'before-test');
+  assert.equal(db.read(id).requested,null);
+});
+
 test('Player inputs bind ordinary assets and metadata but omit only exact registered outputs',t=>{
   const root=path.resolve('player-build-fixture'),assets=path.join(root,'Assets');
   const files=['Other.asset','Other.asset.meta','Generated.xml','Generated.xml.meta','Sibling.xml'];

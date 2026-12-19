@@ -79,7 +79,9 @@ export function inputRevision(roots,spec,shared){
   // script prefix when comparing loads across different consumers.
   const metadata=shared&&spec.test&&!spec.ordinaryBoundary?createHash('sha256'):undefined;
   const hash=createHash('sha256'),sources=createHash('sha256');
-  const trace=(spec.test||spec.playerBuild)&&shared?.trace;
+  const settings=spec.settingsWrite;
+  const automation=spec.kind==='automation';
+  const trace=(spec.test||spec.playerBuild||automation)&&shared?.trace;
   if(trace)trace.roots=roots;
   const script=entryRevision(spec);
   if(script){
@@ -88,7 +90,12 @@ export function inputRevision(roots,spec,shared){
     hash.update(script);
   }
   const player=spec.playerBuild===true;
-  const buffer=spec.test||player?Buffer.allocUnsafe(1024*1024):null;
+  const strict=player||!!settings;
+  const buffer=spec.test||strict||automation?Buffer.allocUnsafe(1024*1024):null;
+  // The declared file is still part of the ticket version. Keep its bytes
+  // on this worker only and compare a separate, untruncated peer digest.
+  const target=settings&&path.join(roots[0],settings.file);
+  let targetStamp;
   let count=0,chars=0,bytes=0;
   for(const root of roots){
     // A finish binds a compile without the script. A retained test side
@@ -100,6 +107,7 @@ export function inputRevision(roots,spec,shared){
     // names and over-budget inventories never route a generated stack.
     let contacts=shared?.sourceNames&&new Map();
     const assets=path.join(root,'Assets')+path.sep;
+    const settingsRoot=path.join(root,'ProjectSettings')+path.sep;
     const generated=player&&new Set((spec.playerOutputs??[]).map(name=>path.join(root,name)));
     const stack=['Assets','ProjectSettings','Packages'].map(key=>[path.join(root,key),0]);
     while(stack.length){
@@ -121,8 +129,8 @@ export function inputRevision(roots,spec,shared){
           // The repair manifest independently verifies every diagnosed
           // replacement and its metadata. Never omit the containing folder.
           if(spec.omitSources?.has(file))continue;
-          if(player&&(entry.name==='.git'||generated.has(file)))continue;
-          if(!spec.ordinaryBoundary&&!player&&!/\.(cs|asmdef|asmref|rsp|dll|hlsl|cginc|shader|compute|bytes|unity|prefab|uxml|uss|json)$/i.test(file)&&
+          if(strict&&(entry.name==='.git'||generated&&generated.has(file)))continue;
+          if(!spec.ordinaryBoundary&&!strict&&!/\.(cs|asmdef|asmref|rsp|dll|hlsl|cginc|shader|compute|bytes|unity|prefab|uxml|uss|json)$/i.test(file)&&
               !file.startsWith(path.join(root,'ProjectSettings')+path.sep))continue;
           const stat=fs.lstatSync(file,{bigint:true});
           const source=/\.(cs|shader|hlsl|cginc|compute)$/i.test(file);
@@ -139,16 +147,40 @@ export function inputRevision(roots,spec,shared){
             if(contacts.size>=32768)contacts=null;
             else contacts.set(name,contacts.has(name)?null:'Assets/'+file.slice(assets.length).split(path.sep).join('/'));
           }
-          if(player&&!stat.isFile())throw Error('Unknown Player input '+file);
-          const revision=player?stat.ino+'\0'+stat.ctimeNs+'\0':'';
+          if(strict&&!stat.isFile())throw Error('Unknown '+(settings?'Editor':'Player')+' input '+file);
+          const revision=strict?stat.ino+'\0'+stat.ctimeNs+'\0':'';
           const identity=file+'\0'+revision+stat.size+'\0'+stat.mtimeNs+'\n';
+          if(file===target){
+            if(targetStamp||roots.length!==1||stat.nlink!==1n||stat.size>1048576n)
+              throw Error('Expected one unlinked project setting of at most 1 MiB.');
+            const raw=fs.readFileSync(file);
+            const text=raw.toString('utf8'),end=fs.lstatSync(file,{bigint:true});
+            if(!raw.equals(Buffer.from(text))||text.includes('\0')||BigInt(raw.length)!==stat.size||
+              !end.isFile()||end.ino!==stat.ino||end.ctimeNs!==stat.ctimeNs||end.mtimeNs!==stat.mtimeNs||
+              end.nlink!==1n||end.mode!==stat.mode)throw Error('Project setting changed during readback or is not UTF-8.');
+            const digest=createHash('sha256').update(raw).digest('hex');
+            hash.update('setting\0'+file+'\0'+stat.mode+'\n');
+            targetStamp=identity+digest;
+            if(trace){
+              trace.setting=text;
+              trace.files.set(file,{root,size:stat.size,mtime:stat.mtimeNs,revision,digest});
+            }
+            continue;
+          }
           destination.update(identity);
           if(part)(destination===sources?projectSources:project).update(identity);
           if(metadata&&destination===hash)metadata.update(identity);
           if(trace&&(trace.files.size>=32768||(trace.chars+=file.length)>2097152))trace.truncated=true;
           const track=trace&&!trace.truncated;
           let individual;
-          if(buffer&&destination===sources){
+          // Even an unregistered automation must not be able to change
+          // equal-length settings under a preserved timestamp.
+          if(automation&&destination===hash&&file.startsWith(settingsRoot)){
+            if(!stat.isFile()||(bytes+=Number(stat.size))>1024**3)throw Error('Invalid or oversized settings inventory.');
+            if(track)individual=createHash('sha256');
+            addContent(hash,file,Number(stat.size),buffer,individual);
+          }
+          if((spec.test||strict)&&destination===sources){
             if(!stat.isFile()||(bytes+=Number(stat.size))>1024**3)throw Error('Invalid or oversized test source inventory.');
             if(track)individual=createHash('sha256');
             addContent(sources,file,Number(stat.size),buffer,individual,projectSources);
@@ -162,6 +194,11 @@ export function inputRevision(roots,spec,shared){
   }
   if(metadata)shared.metadata=metadata.digest('hex');
   const sourceStamp=sources.digest('hex');
+  if(settings){
+    if(!targetStamp)throw Error('Missing registered project setting '+settings.file);
+    if(trace)trace.otherInputs=hash.copy().digest('hex')+'.'+sourceStamp;
+    hash.update(targetStamp);
+  }
   if(trace){
     // Retain the two independent digests even beyond the inventory cap.
     trace.metadata=shared.metadata;

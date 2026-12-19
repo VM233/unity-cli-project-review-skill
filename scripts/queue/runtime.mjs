@@ -184,7 +184,18 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       throw Error('Register Play notices for a tested role within the action scope.');
     const plan=casePlan(key,contract.caseSources,roots,masks,mask,contract.caseKeys);
     const playerBuild=mask!==3&&(contract.playerBuild===true||action.playerBuild?.(args,key)===true);
-    return {kind,mask,file,args,release,watch,...(play?{playMask:masks[play]}:{}),...(plan?{casePlan:plan}:{}),...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
+    const tool=args[0],writes=action.settingsWrites;
+    let settingsWrite;
+    if(writes&&Object.hasOwn(writes,tool)){
+      const rule=writes[tool];
+      if(kind!=='automation'||!/^vm_pt_[a-z0-9_]{1,90}$/.test(tool)||mask===3||scope!==rule.scope||
+          action.test||action.verify||action.prepare||action.allowHost||action.releaseHost||playerBuild||
+          typeof rule.verify!=='function'||typeof rule.file!=='string'||!/^ProjectSettings\/[A-Za-z0-9_-]{1,128}\.asset$/.test(rule.file)||
+          JSON.parse(args[1])?.runAsJob)
+        throw Error('A project settings write needs a synchronous command, one registered Edit Mode role and an exact ProjectSettings asset.');
+      settingsWrite={tool,side:scope,file:rule.file};
+    }
+    return {kind,mask,file,args,release,watch,...(settingsWrite?{settingsWrite}:{}),...(play?{playMask:masks[play]}:{}),...(plan?{casePlan:plan}:{}),...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
       ...(playerBuild?{playerBuild:true,playerOutputs}:{}),
       ...(action.untrackedPlayer?.(args)===true?{untrackedPlayer:true}:{}),
       allowHost:!playerBuild&&action.allowHost?.(args)===true,releaseHost:action.releaseHost?.(args)===true};
@@ -540,7 +551,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         if(!sharedHost)return s.side+' '+outsidePlay;
       }
       if(old&&!old.closed&&old.playing&&!s.playing&&!spec.releaseHost)throw Error('A pre-existing listener was stopped.');
-      if(!before&&(s.dirty&&spec.test||spec.prepare&&s.dirty!==false))return s.side+' has an unsaved scene';
+      if(!before&&(s.dirty&&spec.test||(spec.prepare||spec.settingsWrite)&&s.dirty!==false))return s.side+' has an unsaved scene';
     }
     return '';
   }

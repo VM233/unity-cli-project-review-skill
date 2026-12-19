@@ -114,6 +114,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasListenerRequests=exists('verification_listener_requests');
       this.hasWithoutListener=exists('verification_without_listener');
       this.hasRepairLinks=exists('verification_repairs');
+      this.hasSettingsWrites=exists('settings_writes');
       this.hasNativeOperations=exists('native_operations');
       this.hasPlayerAdmissions=exists('player_admissions');
       this.hasPlayerResults=exists('player_results');
@@ -148,6 +149,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS native_editors(
           id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,binding TEXT NOT NULL,
           pid INTEGER NOT NULL,operation TEXT,receipt TEXT,cleanup TEXT,PRIMARY KEY(id,side)
+        );
+        CREATE TABLE IF NOT EXISTS settings_writes(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          side TEXT NOT NULL,tool TEXT NOT NULL,file TEXT NOT NULL,calls INTEGER NOT NULL DEFAULT 0,receipt TEXT
         );
         CREATE TABLE IF NOT EXISTS native_operations(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,operation TEXT NOT NULL,side TEXT NOT NULL,
@@ -2035,7 +2040,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         this.sql('UPDATE refresh_windows SET loaded=? WHERE id=?').run(loaded+'@'+assemblies,id);
       });
     }
-    pinNativeEditors(id,token,editors){
+    settingsWrite(id){
+      if(this.hasSettingsWrites)return this.sql('SELECT side,tool,file,calls,receipt FROM settings_writes WHERE id=?').get(id);
+    }
+    pinNativeEditors(id,token,editors,settings){
       // Keep the verified project/PID on the ticket, not in a child-provided
       // receipt. Never refresh an original identity from subsequent discovery.
       this.transaction(()=>{
@@ -2047,6 +2055,13 @@ export function createStore(directory,allMask,roots={},presentJobs){
              !Number.isInteger(pid)||pid<=0||pid>0x7fffffff)continue;
           this.sql('INSERT INTO native_editors(id,side,binding,pid) VALUES(?,?,?,?)')
             .run(id,side,Queue.projectBinding,pid);
+        }
+        if(settings){
+          const {side,tool,file}=settings;
+          if(job.kind!=='automation'||job.mask!==1<<Object.keys(roots).indexOf(side)||
+             !this.sql('SELECT 1 FROM native_editors WHERE id=? AND side=?').get(id,side))
+            throw Error('A settings write requires a bound original Editor.');
+          this.sql('INSERT INTO settings_writes(id,side,tool,file) VALUES(?,?,?,?)').run(id,side,tool,file);
         }
       });
     }

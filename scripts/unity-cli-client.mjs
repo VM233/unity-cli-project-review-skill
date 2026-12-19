@@ -96,6 +96,7 @@ export class UnityCliClient {
   #executablePath;
   #spawnProcess;
   #commandMode;
+  #settingsTool;
 
   constructor({ executablePath, projectPath, spawnProcess = spawn, commandMode = 'shell' }) {
     if (!['shell', 'oneshot'].includes(commandMode))
@@ -301,9 +302,15 @@ export class UnityCliClient {
   }
 
   async contract(name, options) {
+    this.#settingsTool = undefined;
     const owner = await this.command('vm_catalog_get', { name }, options);
-    if (owner?.found === true && owner.contract && typeof owner.contract === 'object')
+    if (owner?.found === true && owner.contract && typeof owner.contract === 'object') {
+      const effects = owner.contract.sideEffects;
+      if (Array.isArray(effects) && effects.includes('writesProjectFiles') &&
+          effects.every(effect => effect === 'readsProjectState' || effect === 'writesProjectFiles'))
+        this.#settingsTool = { name, project: this.projectPath };
       return owner.contract;
+    }
     if (owner?.found === false && typeof owner.errorCode === 'string' && typeof owner.errorMessage === 'string')
       throw new UnityCliError('cli_contract_unavailable', `${owner.errorCode}: ${owner.errorMessage}`, { owner });
     throw new UnityCliError('cli_protocol_invalid', 'Native catalog did not publish a contract or a structured missing-contract result.', { owner });
@@ -329,7 +336,10 @@ export class UnityCliClient {
         throw new UnityCliError(code, error.message);
       }
     }
-    dispatchObserver.getStore()?.operation?.beforeAutomation?.(this);
+    const declared = this.#settingsTool;
+    this.#settingsTool = undefined;
+    dispatchObserver.getStore()?.operation?.beforeAutomation?.(this, command,
+      !requested && !!source.arguments_json && declared?.name === command && declared?.project === this.projectPath);
     const owner = await this.command('vm_automation_call', {
       command, ...source,
       expected_project_path: this.projectPath
