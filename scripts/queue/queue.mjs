@@ -13,7 +13,7 @@ import {bindTestListener} from '../unity-cli-client.mjs';
 import {borrowedListener} from './borrowed-listener.mjs';
 import {idleMemory} from './idle-memory.mjs';
 import {handoff} from './handoff.mjs';
-import {resolveReview} from './review-resolution.mjs';
+import {resolveReview,requestClosedEdit,finishClosedEdit} from './review-resolution.mjs';
 import {reviewView,reviews,watchMine,watchFiles,watchesFiles,acknowledge,pendingSections,fileWaits,finishFailure,sectionReminder} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
 import {sectionPatch,sectionPatchView,planSectionPatch,pollSectionPatch,checkSectionPatch} from './section-patch.mjs';
@@ -1634,7 +1634,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         catch{return null;} // no trustworthy source-only boundary, keep this edit isolated
       }
       const boundary=spec.kind==='edit'&&!isolated&&db.pendingPatch(job)?editBoundary():null;
-      if(!handoff&&!spec.recovery&&!db.start(id,token,version,adopted))return; // cancellation won the final race
+      const editOrigin=spec.kind==='edit'&&before?.length===1?before[0]:undefined;
+      if(!handoff&&!spec.recovery&&!db.start(id,token,version,adopted,editOrigin))return; // cancellation won the final race
       if(!handoff)timer?.save();
       const child=(pid,progress)=>db.child(id,pid,progress);
       const now=runtime.now??clockMs;
@@ -1901,6 +1902,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         const request=db.read(id);
         if(request.state!=='finishing')return;
+        if(request.requested==='release-closed'){
+          await finishClosedEdit(db,request,roles,runtime);
+          return;
+        }
         const stable=await awaitStable('Waiting to finish edit');
         if(request.requested==='compile'){
           if(!await collectPatches(stable))return;
@@ -2801,6 +2806,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'resume-migration <review id> --verified (owner only, paused editing or a timed out read after terminal compiler replies)\n'+
         'source-only <pending edit id> <held migration id> --verified (exchange your edit for an independent source batch)\n'+
         'resolve <id> --verified --player-receipt <absolute private receipt> (exited Editor, confirmed original job only)\n'+
+        'finish <id> --closed <role> (single exclusive edit after confirmed shutdown, no compile) | resolve <id> --verified --closed-edit <role> (stopped release review only)\n'+
         'resolve <id> --verified [--closed [role] | --reopened <role> | --stable-peer <role> | --restored-edit <role>] (partial recovery only for your exited test, no replay)\n'+
         'recover-listener <review id> [--peer <original PID> Assets/...unity] --verified (owner only, failed idle startup)\n'+
         'finish <migration id> compile --until-repair | repair-root <id> <candidate> <role> Assets/<private directory> (only for needs-root on this pass)\n'+
@@ -3384,6 +3390,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           db.requestMigration(id,'checkpoint');
           return await wait(db,id,waitSeconds,{untilRequest:args.includes('--until-request'),untilErrors:args.includes('--until-errors')});
         case 'finish':{
+          if(args[0]==='--closed'){
+            if(!id||args.length!==2||!roles.includes(args[1]))throw Error('Use finish <id> --closed <role>.');
+            beforeFinish(db,db.mine(id));
+            requestClosedEdit(db,id,roles,args[1]);
+            return await wait(db,id,waitSeconds);
+          }
           // The combined form returns a new ticket immediately. Preserve
           // every script argument, including tokens that look like wait flags.
           if(args[0]==='compile'&&args[1]==='--submit-verify'){

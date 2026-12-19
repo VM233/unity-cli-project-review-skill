@@ -1621,20 +1621,30 @@ export function createStore(directory,allMask,roots={},presentJobs){
         throw Error('A current ready ticket from this conversation is required.');
       this.sql('INSERT OR IGNORE INTO listener_times(id,taken) SELECT id,? FROM listener_plans WHERE id=?').run(at,id);
     }
-    start(id,token,version,adopted=0){
+    start(id,token,version,adopted=0,editOrigin){
       if(adopted)return this.transaction(()=>{
         if(!this.start(id,token,version))return false;
         if(!this.sql('UPDATE verification_policies SET adopted=? WHERE id=? AND (allowed & ?)=? AND guard IS NOT NULL')
             .run(adopted,id,adopted,adopted).changes)throw Error('Verification scope changed.');
         return true;
       });
-      if(!this.db.isTransaction)return this.transaction(()=>this.start(id,token,version));
+      if(!this.db.isTransaction)return this.transaction(()=>this.start(id,token,version,0,editOrigin));
       const at=Date.now();
       const grant=this.sql(`UPDATE jobs SET state=CASE WHEN kind IN ('edit','migration') THEN 'held' ELSE 'running' END,
         started=?,reason='',version=? WHERE id=? AND proof=? AND pid=? AND state='checking' RETURNING state`)
         .get(at,version,id,digest(token),process.pid);
       if(grant)this.sampleMemory(id,'admitted',at);
-      if(grant?.state==='held')this.startEditHold(id,at);
+      if(grant?.state==='held'){
+        this.startEditHold(id,at);
+        // A later offline release needs the exact project and process from
+        // admission. Never reconstruct this from the last Editor we saw.
+        const e=editOrigin;
+        if(e?.stable===true&&!e.closed&&e.paused===false&&e.playing===false&&e.dirty===false&&
+           Number.isInteger(e.pid)&&e.pid>0&&e.pid<=0x7fffffff&&Object.hasOwn(roots,e.side))
+          this.sql(`INSERT INTO native_editors(id,side,binding,pid)
+            SELECT id,?,?,? FROM jobs WHERE id=? AND kind='edit' AND mask=?`)
+            .run(e.side,Queue.projectBinding,e.pid,id,1<<Object.keys(roots).indexOf(e.side));
+      }
       return !!grant;
     }
     startEditHold(id,at,event){

@@ -8,8 +8,63 @@ import {clockMs} from './compiler-timing.mjs';
 import {endReviewWait} from './hold-progress.mjs';
 import {resumeCandidate} from './listener-recovery.mjs';
 
-const usage='Use resolve <id> --verified [--closed [role] | --reopened <role> | --stable-peer <role> | --restored-edit <role>].';
+const usage='Use resolve <id> --verified [--closed [role] | --closed-edit <role> | --reopened <role> | --stable-peer <role> | --restored-edit <role>].';
 const validPid=pid=>Number.isInteger(pid)&&pid>0&&pid<=0x7fffffff;
+
+// A planned shutdown can release just a single ordinary, uncompiled
+// exclusive edit. The original worker and any later review use the same
+// proof. No fuzzy inference from a log, an empty reply or a dead PID.
+const closureIssue='Closed edit verification failed. ';
+function offlineOrigin(db,row,roles,side){
+  const {id}=row,index=roles.indexOf(side);
+  if(index<0||row.mask!==(1<<index)||row.kind!=='edit'||!row.started||row.finished!=null||
+     !validPid(row.pid)||row.child!==null||db.listener(id)||db.writer(row.mask)||db.compilers(id,false).length)return;
+  const origins=db.sql(`SELECT e.side,e.pid,e.binding FROM native_editors e
+    JOIN verification_workers w USING(id) JOIN edit_holds h USING(id) JOIN refresh_windows r USING(id)
+    WHERE e.id=? AND e.operation IS NULL AND e.receipt IS NULL AND e.cleanup IS NULL
+    AND w.pid=? AND h.event='granted' AND h.since=? AND r.loaded IS NULL AND r.pending=0
+    AND NOT EXISTS (SELECT 1 FROM ticket_handoffs WHERE id=e.id)
+    AND NOT EXISTS (SELECT 1 FROM listener_plans WHERE id=e.id)
+    AND NOT EXISTS (SELECT 1 FROM native_operations WHERE id=e.id)
+    AND NOT EXISTS (SELECT 1 FROM test_entries WHERE id=e.id)
+    AND NOT EXISTS (SELECT 1 FROM test_reports WHERE id=e.id)
+    AND NOT EXISTS (SELECT 1 FROM verification_links WHERE parent=e.id)`).all(id,row.pid,row.started);
+  const [e]=origins;
+  if(origins.length===1&&e.side===side&&e.binding===db.constructor.projectBinding&&validPid(e.pid)&&!alive(e.pid))
+    return {side,key:JSON.stringify([row.owner,row.pid,row.started,e.binding,side,e.pid])};
+}
+
+export function requestClosedEdit(db,id,roles,side){
+  if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+    throw Error('Request a closed edit release from the owning conversation.');
+  db.transaction(()=>{
+    const row=db.mine(id);
+    if(row.state!=='held'||row.requested!==null||!offlineOrigin(db,row,roles,side)||!alive(row.pid))
+      throw Error('Requires your single exclusive edit, original saved Edit Mode and the original Editor process gone. Check status first.');
+    db.sql("UPDATE jobs SET requested='release-closed',state='finishing' WHERE id=?").run(id);
+  });
+}
+
+export async function finishClosedEdit(db,row,roles,services){
+  const side=roles.find((_,i)=>row.mask===(1<<i));
+  const proof=current=>current.state==='finishing'&&current.requested==='release-closed'&&current.pid===process.pid&&
+    current.owner===owner&&offlineOrigin(db,current,roles,side);
+  const original=proof(row);
+  if(!original)throw Error('Missing original closed edit release proof.');
+  try{await services.verifyClosed(row.mask);}
+  catch(error){throw Error(closureIssue+error.message);}
+  if(!db.complete(row.id,'succeeded',{code:0,reason:'Verified offline release of '+side+' edit. No compilation or test.',
+    reviewCheck:current=>proof(current)?.key===original.key},['finishing']))
+    throw Error('Edit ticket changed during closed release.');
+}
+
+export function closedEditReview(db,row,roles){
+  if(row.kind!=='edit'||row.state!=='review'||db.hasLiveProcess(row))return;
+  const side=roles.find((_,i)=>row.mask===(1<<i));
+  if(!side||!(row.requested==='release'&&row.reason===side+' Editor closed. Open the project first.'||
+    row.requested==='release-closed'&&row.reason?.startsWith(closureIssue)))return;
+  return offlineOrigin(db,row,roles,side);
+}
 
 function stoppedEntry(db,row,binding){
   const {id}=row,entry=db.testEntry(id);
@@ -187,10 +242,13 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services,roo
       throw Error('Use resolve <id> --verified --player-receipt <absolute private receipt>.');
     return retirePlayer(db,db.mine(id),side,{roots,binding,services,masks});
   }
-  if(verified!=='--verified'||args.length>3||args.length>1&&!['--closed','--reopened','--stable-peer','--restored-edit'].includes(mode)||
+  if(verified!=='--verified'||args.length>3||args.length>1&&!['--closed','--closed-edit','--reopened','--stable-peer','--restored-edit'].includes(mode)||
      mode&&mode!=='--closed'&&side===undefined||side!==undefined&&!roles.includes(side)||
      process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)throw Error(usage);
   const row=mode?db.mine(id):db.read(id);
+  if(row.owner!==owner&&row.kind==='edit'&&['release','release-closed'].includes(row.requested)&&
+     (row.requested==='release-closed'||roles.some(s=>row.reason===s+' Editor closed. Open the project first.')))
+    throw Error('Only the original holder can verify an interrupted closed edit.');
   if(row.owner!==owner&&db.sql('SELECT 1 FROM ticket_handoffs WHERE id=?').get(id))
     throw Error('This ticket was handed over. Only its current owner can resolve it.');
   if(row.state!=='review'||db.hasLiveProcess(row))
@@ -200,7 +258,12 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services,roo
   const mask=side===undefined?row.mask:masks[side];
   const sides=roles.filter(name=>mask&masks[name]);
   if(!mask||!sides.length||(mask&row.mask)!==mask||mask>=(1<<roles.length))throw Error(usage);
-  const validate=current=>exitedTest(db,current,binding,sides,mode,roles);
+  const validate=current=>{
+    if(mode!=='--closed-edit')return exitedTest(db,current,binding,sides,mode,roles);
+    const origin=closedEditReview(db,current,roles);
+    if(!origin||origin.side!==side)throw Error('Requires your interrupted single-side release, original Editor gone and no pending work.');
+    return origin;
+  };
   const proof=mode&&validate(row);
   const stillCurrent=current=>current.state==='review'&&current.owner===row.owner&&
     current.mask===row.mask&&current.pid===row.pid&&current.started===row.started&&
@@ -208,9 +271,10 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services,roo
     (!mode||validate(current).key===proof.key);
 
   let message='Verified recovery after interruption.';
-  if(mode==='--closed'){
+  if(mode==='--closed'||mode==='--closed-edit'){
     await services.verifyClosed(mask);
-    message='Verified closed Editors ('+sides.join(', ')+') after test exit.';
+    message=mode==='--closed-edit'?'Verified offline '+side+' edit recovery. No compilation or test.':
+      'Verified closed Editors ('+sides.join(', ')+') after test exit.';
   }else if(mode==='--restored-edit'){
     await confirmRestoredEdit(services,row,proof.peer);
     message='Verified original Edit Mode for '+side+'. '+proof.peer.listener+' listener remains in review.';

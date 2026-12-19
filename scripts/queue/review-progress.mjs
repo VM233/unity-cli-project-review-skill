@@ -3,7 +3,7 @@
 import {resumeCandidate,listenerFailureAdvice,outsidePlay} from './listener-recovery.mjs';
 import {incomingSections,requesterInspections} from './file-sections.mjs';
 import {directPath} from './file-claims.mjs';
-import {restartAdvice} from './review-resolution.mjs';
+import {restartAdvice,closedEditReview} from './review-resolution.mjs';
 import {nativeAdvice} from './native-review.mjs';
 import {repairInfo,repairWaitReason} from './migration-repair.mjs';
 
@@ -18,16 +18,26 @@ export function reviewView(db,row,roles,who,now=Date.now()){
   const elapsedSinceDeadlineMs=hold?.reviewAt!=null&&hold.reviewAt<=now?now-hold.reviewAt:null;
   const listener=db.listener(row.id);
   const nativePending=row.requested==='native',live=db.hasLiveProcess(row);
-  const recovery=!nativePending&&!live&&!listener&&row.kind!=='migration'&&has(db,'test_entries')?
+  let offline;
+  if(!live&&!listener&&row.kind==='edit'){
+    try{offline=closedEditReview(db,row,roles);}catch{} // Older schemas and unknown PID status give no recovery advice.
+  }
+  const recovery=offline?(row.owner===who?{
+    ifClosed:['resolve',row.id,'--verified','--closed-edit',offline.side],
+    ifReopened:['resolve',row.id,'--verified'],
+    verifyFirst:'Check the original writer has stopped and the project is closed or reopened and stable. Recovery records failure. Prepare local plugins separately after release.'
+  }:undefined):!nativePending&&!live&&!listener&&row.kind!=='migration'&&has(db,'test_entries')?
     restartAdvice(db,row,roles,row.owner===who):undefined;
   const native=nativePending?nativeAdvice(row,row.owner===who,live):undefined;
-  const hint=native?.hint??(live?'check-worker-first':recovery?'check-exited-test':
+  const hint=offline?'check-closed-edit':native?.hint??(live?'check-worker-first':recovery?'check-exited-test':
     (!listener||has(db,'listener_peers'))&&hold&&resumeCandidate(db,row,roles,true)?'resume-migration':
     listener?.stage==='restoring'?'check-original-listener':'verify-original-work');
   // Expose only a recognised public condition. Arbitrary worker reasons
   // may contain the other holder's CLI output or project paths.
   const side=roles.find(s=>row.reason===s+' '+outsidePlay);
-  const obstacle=side?{side,kind:'outside-queue-play',reason:row.reason,
+  const obstacle=offline?{side:offline.side,kind:'closed-edit',reason:'Editor closed during exclusive edit release.',
+    next:'Wait for the ticket owner to verify closure or stable reopen. Do not start nested preparation.'}:
+    side?{side,kind:'outside-queue-play',reason:row.reason,
     next:'Wait for normal Play exit. Do not stop it. The ticket owner must recheck the original Editors.'}:undefined;
   const resume=hint==='resume-migration'&&row.owner===who?['resume-migration',row.id,'--verified']:undefined;
   const warning=acknowledged!==null?(now-acknowledged>=delay?'review-update-due':'review-acknowledged'):

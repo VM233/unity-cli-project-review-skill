@@ -9,6 +9,7 @@ import {setImmediate as flush} from 'node:timers/promises';
 import {standalone,bind,createEditorQueue} from './editor-queue.mjs';
 import {createRuntime,serialReason} from './queue/runtime.mjs';
 import {graphicsSummary} from './queue/graphics-load.mjs';
+import {reviewView} from './queue/review-progress.mjs';
 import {reserveRecovery,failedListenerMessage} from './queue/listener-recovery.mjs';
 import {compilerTiming,timingView,compilerDurations,recheckTail,editorChecks} from './queue/compiler-timing.mjs';
 import {testPreparation,preparationProgress,preparationLabel,preparationTiming} from './queue/test-preparation.mjs';
@@ -4321,6 +4322,123 @@ test('a busy main thread after a paired migration only retries reads of the orig
 
 // A real SQLite test receipt, no access to a live Editor. The first status
 // comes from the interrupted test. Only later calls belong to its owner.
+async function closedEditFixture(t,{planned=false,refused=false,pid=71}={}){
+  const {api,db,runtime,projects}=fixture(t,true);
+  const id=db.create({kind:'edit',who:api.owner,token,mask:1,version:null});
+  const next=db.create({kind:'compile',who:'next',token,mask:3,version:null});
+  const live=new Set([process.pid,pid]),calls=[],output=[];
+  t.mock.method(process,'kill',(n,signal)=>{
+    assert.equal(signal,0);
+    if(live.has(n))return true;
+    throw Object.assign(Error('gone'),{code:'ESRCH'});
+  });
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  t.mock.method(console,'error',()=>{});
+  t.mock.method(UnityCliClient.prototype,'automation',assert.fail);
+  const reply={warn:refused};
+  t.mock.method(UnityCliClient.prototype,'request',async function(argv){
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(this.projectPath,projects.left);
+    assert.deepEqual(argv,['status','--project-path',projects.left]);
+    calls.push(this.projectPath);
+    reply.change?.();
+    if(reply.running)return {data:{instances:[{pid}]}};
+    const error=noInstances();
+    Object.assign(error.details.response.envelope,{command:'status',warnings:reply.warn?['enumeration unavailable']:[],
+      data:{count:0,instances:[],items:[],total:0,nextPage:null,partial:false}});
+    throw error;
+  });
+  runtime.inspectEditors=async()=>[live.has(pid)?{...ready,side:'left',pid,dirty:false}:{side:'left',closed:true}];
+  runtime.compile=runtime.execute=assert.fail;
+  runtime.verifyClosed=api.services.verifyClosed;
+  let finish;
+  runtime.pause=async()=>{
+    assert.equal(db.read(id).state,'held');
+    if(planned){
+      await assert.rejects(api.main(['finish',id,'--closed','left'],db),/original Editor process gone/);
+      assert.equal(db.read(id).state,'held');
+    }
+    live.delete(pid);
+    if(planned){
+      finish=api.main(['finish',id,'--closed','left'],db);
+      await flush();
+    }else db.finishEdit(id,false);
+  };
+  await api.work(db,id,token,{kind:'edit',mask:1},runtime);
+  if(finish)await finish;
+  if(db.read(id).state==='review'){
+    // The process executing the isolated worker fixture has now returned.
+    db.sql('UPDATE jobs SET pid=73 WHERE id=?').run(id);
+    db.sql('UPDATE verification_workers SET pid=73 WHERE id=?').run(id);
+  }
+  return {api,db,id,next,live,calls,reply,output,resolve:(...flags)=>api.main(['resolve',id,'--verified',...flags],db)};
+}
+
+test('offline edit release uses only the original project status and does not claim a compilation',async t=>{
+  const {db,id,calls}=await closedEditFixture(t,{planned:true});
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.match(db.read(id).reason,/No compilation/);
+  assert.equal(calls.length,1);
+  assert.equal(db.compilers(id,false).length,0);
+});
+
+for(const planned of [false,true]){
+  test('offline edit release review preserves isolation until owner verifies closure: '+(planned?'warning':'unexpected exit'),async t=>{
+    const {db,api,id,next,calls,reply,resolve}=await closedEditFixture(t,{planned,refused:planned});
+    const row=db.read(id);
+    assert.equal(row.state,'review',row.reason);
+    const view=api.info(db,row).review;
+    assert.equal(view.hint,'check-closed-edit',row.reason);
+    assert.deepEqual(view.recovery.ifClosed,['resolve',id,'--verified','--closed-edit','left']);
+    assert.equal(db.register(next,token),true);
+    assert.equal(db.claim(next,token),false);
+    const other=reviewView(db,row,['left','right'],'next');
+    assert.equal(other.recovery,undefined);
+    assert.equal(other.obstacle.kind,'closed-edit');
+    assert.equal(JSON.stringify(other).includes('enumeration unavailable'),false);
+    await assert.rejects(resolve('--closed-edit'));
+    await assert.rejects(resolve('--closed-edit','right'));
+    await assert.rejects(resolve('--closed','left'));
+    assert.equal(calls.length,Number(planned));
+    reply.warn=false;
+    assert.equal(await resolve('--closed-edit','left'),0);
+    assert.equal(db.read(id).state,'failed');
+    assert.equal(db.read(id).code,1);
+    assert.equal(calls.length,Number(planned)+1);
+    assert.equal(db.claim(next,token),true);
+  });
+}
+
+for(const obstacle of ['other owner','worker','editor','child','dual','migration','compile','no binding','changed project',
+    'operation','pending','wrong reason','warned','listed','PID returned','owner changed','window changed']){
+  test('offline edit release rejects ambiguous evidence: '+obstacle,async t=>{
+    const {db,id,calls,reply,live,resolve}=await closedEditFixture(t);
+    const set=clause=>db.sql('UPDATE jobs SET '+clause+' WHERE id=?').run(id);
+    switch(obstacle){
+      case 'other owner':set("owner='other'");break;
+      case 'worker':live.add(73);break;
+      case 'editor':live.add(71);break;
+      case 'child':set('child=77');break;
+      case 'dual':set('mask=3');break;
+      case 'migration':set("kind='migration'");break;
+      case 'compile':set("requested='compile'");break;
+      case 'no binding':db.sql('DELETE FROM native_editors WHERE id=?').run(id);break;
+      case 'changed project':db.sql("UPDATE native_editors SET binding='other' WHERE id=?").run(id);break;
+      case 'operation':db.sql("UPDATE native_editors SET operation='native' WHERE id=?").run(id);break;
+      case 'pending':db.sql('UPDATE refresh_windows SET pending=1 WHERE id=?').run(id);break;
+      case 'wrong reason':set("reason='Unknown'");break;
+      case 'warned':reply.warn=true;break;
+      case 'listed':reply.running=true;break;
+      case 'PID returned':reply.change=()=>live.add(71);break;
+      case 'owner changed':reply.change=()=>set("owner='other'");break;
+      case 'window changed':reply.change=()=>db.sql('UPDATE refresh_windows SET pending=1 WHERE id=?').run(id);break;
+    }
+    await assert.rejects(resolve('--closed-edit','left'));
+    assert.equal(calls.length,reply.change||reply.warn||reply.running?1:0);
+    assert.equal(db.read(id).state,'review');
+  });
+}
+
 async function stoppedTest(t,{paired=true,code=0,host=false,verifiedLoad=false,inspectHost,detached}={}){
   const {api,db,create,runtime,projects}=fixture(t,paired,{inspectHost});
   if(verifiedLoad){
