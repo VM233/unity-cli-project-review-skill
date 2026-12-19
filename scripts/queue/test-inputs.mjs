@@ -91,7 +91,8 @@ export function inputRevision(roots,spec,shared){
   }
   const player=spec.playerBuild===true;
   const strict=player||!!settings;
-  const buffer=spec.test||strict||automation?Buffer.allocUnsafe(1024*1024):null;
+  const bindSources=spec.test||strict||!!spec.exportProduct;
+  const buffer=bindSources||automation?Buffer.allocUnsafe(1024*1024):null;
   // The declared file is still part of the ticket version. Keep its bytes
   // on this worker only and compare a separate, untruncated peer digest.
   const target=settings&&path.join(roots[0],settings.file);
@@ -180,7 +181,7 @@ export function inputRevision(roots,spec,shared){
             if(track)individual=createHash('sha256');
             addContent(hash,file,Number(stat.size),buffer,individual);
           }
-          if((spec.test||strict)&&destination===sources){
+          if(bindSources&&destination===sources){
             if(!stat.isFile()||(bytes+=Number(stat.size))>1024**3)throw Error('Invalid or oversized test source inventory.');
             if(track)individual=createHash('sha256');
             addContent(sources,file,Number(stat.size),buffer,individual,projectSources);

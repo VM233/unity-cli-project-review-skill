@@ -650,6 +650,8 @@ node Tools/Verification/EditorQueue.mjs finish $id compile
 
 同端多票遇到稳定的队外 Play 时，旧流程分别睡眠和探测，醒得早的后票可能先取到 Editor。沿用原有 5 秒重试间隔，只共用尚在等待的原票对该端的阻塞观察。到期时给较早且可准入的票一个轮询周期优先唤醒。睡眠中的票不长期占位。醒来后若已有长任务运行，按原序号等它交还，双端申请只在遇到 Play 的那一端恢复顺位。未涉及的端、探针、监听交接不继承此观察。每次放行仍须实际核查所需各端、版本和手动刷新。重复探测不减少、旧票阻塞独立端、借用旧状态放行或影响已持票者均视为失败。
 
+已核实的空闲监听也会挡住要求该端处于 Edit 的编译、普通补丁和带该端编译的测试。只在监听稳定、场景已保存、未暂停、没有在途工作或会话时，这几类票可在同一重试间隔共用受阻结果。允许复用监听的任务、借还监听、探针、打开项目和 Player 构建仍各自检查。不会代停 Play、替申请者缩小编译范围或让后票沿用旧检查进场。
+
 `status <id>` 的 `admissionCheck` 保留最近六次受阻观察，含时间、原始探测耗时、原因、来源票号和重试时间。共用观察沿用首次时间，不推迟到期。列表只显示最近一次。上次观察不代表当前 Editor 状态，有其他持票人时先看 `blockedBySeq`。
 
 `status` 的 `blockingSource` 为 `ticket` 时看 `blockedBySeq`、`blockedByKind` 和 `blockingState`。让行时已有其他票占用，`status` 和 `wait` 的 `reason` 显示当前阻塞票，`lastCheckReason` 单列上次检查结果。恢复排队或重新检查时清除旧原因。`idle-listener` 表示检测到了空闲监听，提示里的票号只表示最近在同一进程和场景确认过监听的启动或恢复票。`outside-queue-play` 表示检查时未发现其他票占用，但观察到了 Play，不能判定由用户还是队列外脚本发起。任何历史记录都不能代替实时检查。已登记的单独停监听动作执行时也会占用双端复查，单独启动监听仍只需监听端。
@@ -992,14 +994,18 @@ Windows 读取 [GPU 性能计数器](https://learn.microsoft.com/en-us/windows/w
 - 普通测试默认只准备一次。绑定精确版本的后继测试不自动重做。只有显式 `--follow-latest`、保护项和精确端核对通过、每个缺项都是 `inputs-changed` 且所属端均在保护范围和本轮重编范围内，后继才可自动准备一次。匿名失败、缺失文件、回执或导入配置异常照常拦截。已经开始测试编译的票不再准备。
 - `prepare` 额外收到 `env`、`run`、`issues` 和 `report`。跟随新版时，准备范围收窄至需重建的端。已有独立准备命令时，把 `env` 传给子进程。此环境移除 Editor 执行票据、权限和测试版本，并标记禁止递归测试。`UNITY_QUEUE_PREPARATION_ID` 仅用于关联，跟随新版时 `UNITY_QUEUE_PREPARATION_INPUTS` 是允许重做的缺项 JSON 数组。取得同产物构建锁后再检查，已就绪直接返回，遇到清单以外的变化停止。导出和独占发布分别申请票，离线生成不持票。不可在已持票脚本中再申请票、调用测试或停止 Play。
 - 离线构建器在编译期间重新计算输入摘要，发现变化时用 `report('building-changed', product, observed, total)` 报告，可附与 `building` 相同的计划计数。构建者的 `progress.inputsChanged` 与等待者的 `relatedBuild.inputsChanged` 会提前提示。计数未变时不刷新进度时间，阶段、顺位和内存保护不变。再次核对摘要一致后报告普通 `building` 可撤下提示。发布仍须重新核对输入。
-- 调用 `report('waiting', product)`、`report('building', product, observed, total)` 或 `report('publishing', product)` 报告阶段。独立进程可带上述环境运行同一队列入口 `_preparation building <product> <observed> <total>`，等待和发布阶段只传阶段与产品。计数可省略，提供时用不超过九位的非负整数。`building` 可在两个计数后附加 `original compile cacheHits shared`，即原总量、计划编译数、缓存命中数和重复输入共享数。后三项之和必须等于原总量。`progress.plan` 和 `relatedBuild.plan` 只说明计划，`observed/total` 是已观察到的处理进度，可能含复用项。`preparation` 显示阶段、累计毫秒、缺项、最近关联票和已报告进度。仅有一张同端、同产品的活动构建或发布票时，等待者可见 `relatedBuild`。未报告计数时只显示阶段，无法唯一确定时显示 `builder=unreported` 或 `ambiguous`。原测试撤销后，离线进程可能仍持有产品锁。相同产品名不能证明同一输入，拿锁后仍须复核本地回执。构建者失去派工资格时，项目工具可留存一份有界、已校验的中间结果，交给下次独立核验。不得借用原票身份或根据进度发布。
+- 调用 `report('waiting', product)`、`report('building', product, observed, total)` 或 `report('publishing', product)` 报告阶段。独立进程可带上述环境运行同一队列入口 `_preparation building <product> <observed> <total>`，等待和发布阶段只传阶段与产品。计数可省略，提供时用不超过九位的非负整数。`building` 可在两个计数后附加 `original compile cacheHits shared`，即原总量、计划编译数、缓存命中数和重复输入共享数。后三项之和必须等于原总量。`progress.plan` 和 `relatedBuild.plan` 只说明计划，`observed/total` 是已观察到的处理进度，可能含复用项。`preparation` 显示阶段、累计毫秒、缺项、最近关联票和已报告进度。同端同产品只有一张活动构建或发布票时，等待者可见 `relatedBuild`，有在途关联步骤时看 `relatedStep` 的票号、状态、顺位和前方阻塞票。若没有关联构建，只有一个已登记的同端同产品独立导出在途，显示 `builder=independent-candidate` 和 `possibleExport`。这条线索不证明锁归属，也不改变顺位。没有可见进度或有多个候选时显示 `builder=unreported` 或 `ambiguous`。原测试撤销后，离线进程可能仍持有产品锁。相同产品名不能证明同一输入，拿锁后仍须复核本地回执。构建者失去派工资格时，项目工具可留存一份有界、已校验的中间结果，交给下次独立核验。不得借用原票身份或根据进度发布。
 - `list` 提供简明阶段和计数。`status` 另列 `countAgeMs`，表示最近一次不同计数距今多久。长等期间 `wait` 约每 15 秒提示准备时长、最近计数变化和仍新鲜的扩容限制跨度，计数不动不代表进程已挂起。
 
 也可登记 `actions.publishLibrary = {file:'Build/Publish.ps1', scope:'client', prepare:true}` 后，在 `prepare` 中用 `await run('publishLibrary', [])`。独立发布票在所需端稳定 Edit 且先前测试、写入都归还后执行。发布脚本先复核版本，其他对话已发布同版就直接成功退出。只在票内替换正式输入。
 
 若关联的构建子票在**派发前**只因源码版本改变而 `stale`，可免一次手工重投。仅适用于 `building` 阶段已登记产品、尚未报告分片进度且准备原因均为 `inputs-changed` 的票。子票返回退出码 75 及 `stage=source-changed-before-dispatch`、`parent`、`dispatched=false`。构建器须先核对所属准备票和回执，终止本次准备并释放构建锁后，才向队列传回数值 `error.code=75`。队列同时查验子票身份、未派工状态和退出码。单凭错误文本或退出码不能重试。
 
+准备子进程最终检查失败时，可在标准输出单独返回 `{"queuePrerequisites":{"ready":false,"issues":[...]}}` 并以非零状态退出。沿用 `check` 的端、产品和原因校验。原票的 `preparation.issues` 保留初始缺项，`prerequisites.issues` 给出最后阻塞项。详细输入路径只给原持票人。无有效明细时保留原始错误，不追加扫描。
+
 独立构建可把注册的非测试 Edit 操作与编译合在一张票。为操作声明 `verify:true`，用 `submit verify <角色> <操作> ...` 提交，再用 `wait <id>` 读取原票。先核对输入，随后在同票内编译、等重载、复查版本再派发操作。建议到操作真正启动才分配输出目录。只因源码变动在派发前终止时，退出码仍为 1，`output` 的 JSON 含 `stage=source-changed-before-dispatch`、`ticket`、`seq` 和 `dispatched=false`。只接受本人原票的终态 `stale`，核对编号、顺序号、操作、范围和 `startedAt=null`。构建器须重新核实自身依赖，限次回队尾。脚本自己打印的同名内容、编译失败、已派发或结果不明均不授权重放。
+
+单端固定范围的专用导出操作还可声明 `exportProduct: {name, matches(args)}`，用只读同步函数核对提交时绑定的全部产品依赖。仅在同端 `verify` 还未派发、只有源码摘要变化且依赖核对明确返回 `true` 时，原票在当前顺位绑定新版本。持票人的 `exportRecheck` 记录产品名及 `submitted`、`admitted` 两个版本。仍须通过本票编译、域重载核验、依赖复查及全版本核对。项目导出器在创建输出前再查原始依赖，接收成功回执时核对原票、版本和已复核的编译结果。通用自动化、测试、跨端操作和监听复用不适用。
 
 原票按原顺位重新核对入口、前票、保护项和精确端。若已有同版成品则复用，否则只可为原产品和原因再准备一次。查看 `preparation.recheck` 中原导出子票的编号及耗时。再次发生同类变化则以 `stale` 结束。已经派工、回执不明、真正编译失败或发布异常均不自动重放。
 

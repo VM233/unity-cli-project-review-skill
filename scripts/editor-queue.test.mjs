@@ -2592,6 +2592,75 @@ test('registered test plans and idle listener advice keep the explicit build mas
   await assert.rejects(api.main(['plan','compile','both']),/registered test/);
 });
 
+test('idle listener cohorts share one refusal and keep due order only on the blocked side',async t=>{
+  const {api,db,runtime,create}=fixture(t,true,{inspectHost:()=>true});
+  let now=Date.now(),reads=0;
+  t.mock.method(Date,'now',()=>now);
+  const id=create('script'),next=create('script');
+  const spec={kind:'script',mask:3,build:3,test:true,allowHost:true};
+  const read=runtime.inspectEditors;
+  runtime.inspectEditors=async mask=>{
+    const states=await read(mask);
+    if(++reads===1)Object.assign(states[1],{playing:true,idleHost:true,dirty:false,scene:'Assets/Right.unity'});
+    return states;
+  };
+  runtime.pause=async ms=>{
+    assert.equal(ms,5000);
+    const check=db.admissionCheck(id);
+    assert.equal(check.idleSide,'right');
+    now+=1600;
+    const wake=Promise.withResolvers(),waiting=Promise.withResolvers();
+    const follow=api.work(db,next,token,{...spec},{...runtime,pause:async ms=>{
+      waiting.resolve(ms);
+      await wake.promise;
+    }});
+    assert.equal(await Promise.race([waiting.promise,follow.then(()=>db.read(next).reason)]),3400);
+    assert.equal(reads,1);
+    assert.equal(db.admissionCheck(next).shared,true);
+    assert.equal(db.admissionCheck(next).retryAt,check.retryAt);
+    assert.match(db.read(next).reason,/requires Edit Mode on right/);
+    const eligible=scope=>{
+      const ticket=db.create({kind:'script',mask:scope,token,who:'works'+scope,version:null});
+      db.register(ticket,token);
+      return ticket;
+    };
+    const compatible=eligible(3);
+    // A script that can reuse the listener never inherits an Edit-only refusal.
+    assert.ok(db.claim(compatible,token,false,{mask:3,editOnly:1,interval:5000}));
+    db.complete(compatible,'succeeded',{code:0},['checking']);
+    const later=eligible(2),free=eligible(1);
+    now=check.retryAt;
+    assert.equal(db.claim(later,token),false);
+    assert.equal(db.blocker(db.read(later)).id,id);
+    assert.ok(db.claim(free,token));
+    db.complete(free,'succeeded',{code:0},['checking']);
+    db.cancel(next);
+    wake.resolve();
+    await follow;
+  };
+  await api.work(db,id,token,spec,runtime);
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+});
+
+for(const mode of ['unclean','active','host error','paused','unconfirmed pid']){
+  test('idle listener cohorts never pool an uncertain observation: '+mode,async t=>{
+    const {api,db,runtime,create}=fixture(t,true);
+    const id=create('script'),inspect=runtime.inspectEditors;
+    runtime.inspectEditors=async mask=>{
+      const states=await inspect(mask);
+      Object.assign(states[1],{playing:true,idleHost:true,dirty:mode==='unclean',paused:mode==='paused',
+        failedHost:mode==='host error',hostActivity:mode==='active'?'active':undefined,pid:mode==='unconfirmed pid'?null:5});
+      return states;
+    };
+    runtime.pause=async()=>{
+      assert.equal(db.admissionCheck(id).idleSide,undefined);
+      db.cancel(id);
+    };
+    await api.work(db,id,token,{kind:'script',mask:3,test:true,allowHost:true,build:3},runtime);
+    assert.equal(db.read(id).state,'cancelled',db.read(id).reason);
+  });
+}
+
 test('one external Play observation defers same-side probes, then the oldest eligible worker checks again first',async t=>{
   const {db,api,runtime,create}=fixture(t,true);
   let now=Date.now(),probes=0,executed=0;
@@ -13547,11 +13616,13 @@ test('test source checks include bytes even if a rewrite preserves size and modi
   t.mock.method(fs,'fstatSync',()=>({size:3}));
   t.mock.method(fs,'closeSync',()=>{});
   const prior=inputRevision(roots,{test:true});
+  const sealed=inputRevision(roots,{exportProduct:'Renderer'});
   const shared={sourceNames:new Map()};
   assert.equal(inputRevision(roots,{test:true},shared),prior);
   assert.equal(shared.sourceNames.get(roots[0]).get('a.cs'),'Assets/A.cs');
   bytes=Buffer.from('new');
   assert.notEqual(prior,inputRevision(roots,{test:true}));
+  assert.notEqual(sealed,inputRevision(roots,{exportProduct:'Renderer'}));
 });
 
 function patchFixture(t,listener=false,options={}){
@@ -15914,6 +15985,62 @@ test('an open ticket reports bounded startup evidence to waiters without authori
   assert.equal(db.blocker(db.read(next)),undefined);
 });
 
+for(const mode of ['same product','different seal','empty input','non-source change','different entry',
+  'after compile','during compile','wrong product','unregistered','rejected compile','cancelled','asynchronous']){
+  test('sealed export retains its rank only across source drift before dispatch: '+mode,async t=>{
+    let matches=0,compiles=0,exports=0;
+    const product={name:'Renderer',matches:args=>{
+      assert.deepEqual(args,['--export','original']);
+      assert.equal(db.db.isTransaction,false);
+      matches++;
+      if(mode==='cancelled')db.cancel(id);
+      return mode==='asynchronous'?Promise.resolve(true):mode!=='different seal'&&!(mode==='after compile'&&compiles);
+    }};
+    const actions={emit:{scope:'left',file:'Emit.mjs',verify:true,exportProduct:product}};
+    const {api,db,runtime}=fixture(t,true,{actions});
+    t.mock.method(fs,'realpathSync',file=>file);
+    const args=['left','emit','--export','original'];
+    const spec=api.dispatchSpec('verify',args);
+    assert.equal(spec.exportProduct,product.name);
+    for(const bad of ['right','both'])assert.throws(()=>api.dispatchSpec('verify',[bad,...args.slice(1)]),/one fixed/);
+    if(mode==='wrong product')spec.exportProduct='Other';
+    if(mode==='unregistered')delete spec.exportProduct;
+    const submitted=mode==='empty input'?null:stamp(),admitted=stamp('a','d');
+    const id=db.create({...spec,token,version:submitted}),seq=db.read(id).seq;
+    const next=db.create({kind:'compile',mask:1,version:null,who:'other',token});
+    db.register(next,token);
+    runtime.revision=()=>mode==='non-source change'||mode==='different entry'?stamp('c','d'):
+      mode==='during compile'&&compiles?stamp('a','e'):admitted;
+    runtime.compile=async(mask,record)=>{
+      assert.equal(mask,1);
+      assert.equal(db.read(id).version,admitted);
+      assert.equal(db.claim(next,token),false);
+      compiles++;
+      record(null,{side:'left',phase:mode==='rejected compile'?'failed':'succeeded',timing:{verifiedAt:50,exitToResultMs:1}});
+      return {code:mode==='rejected compile'?1:0,output:'compiled'};
+    };
+    runtime.execute=async()=>{
+      assert.equal(matches,2);
+      assert.equal(compiles,1);
+      exports++;
+      return {code:0,output:'exported'};
+    };
+    await api.work(db,id,token,spec,runtime);
+    const row=db.read(id),receipt=api.info(db,row);
+    const started=['same product','during compile','after compile','rejected compile'].includes(mode);
+    assert.equal(row.seq,seq);
+    assert.equal(row.state,mode==='same product'?'succeeded':mode==='cancelled'?'cancelled':
+      mode==='rejected compile'?'failed':'stale',row.reason);
+    assert.equal(compiles,Number(started));
+    assert.equal(exports,Number(mode==='same product'));
+    assert.equal(db.read(next).state,'queued');
+    if(started)assert.deepEqual({...receipt.exportRecheck},{product:'Renderer',submitted,admitted});
+    else assert.equal(receipt.exportRecheck,undefined);
+    assert.equal(api.info(db,{...row,owner:'other'}).exportRecheck,undefined);
+    assert.ok(db.claim(next,token));
+  });
+}
+
 for(const mode of ['sources','other inputs','unverified action','compiler failed','during compile','success','spoof'])
 test('a standalone compile and Edit action proves only pre-dispatch source drift: '+mode,async t=>{
   const {api,db,runtime}=fixture(t);
@@ -16216,6 +16343,73 @@ test('input drift reaches the builder and its waiters without resetting progress
   preparationProgress(db,id,'building','Renderer');
   assert.equal(view(other).relatedBuild.inputsChanged,undefined);
 });
+
+test('a product waiter sees a queued standalone export and its blocker without inheriting their tickets',t=>{
+  const actions={produce:{scope:'left',exportProduct:{name:'Renderer'}},other:{scope:'right',exportProduct:{name:'Renderer'}}};
+  const {api,db}=fixture(t,true,{actions});
+  const first=preparingProduct(db),wait=preparingProduct(db);
+  preparationProgress(db,first,'waiting','Renderer');
+  preparationProgress(db,wait,'waiting','Renderer');
+  const add=(kind,mask,preparingFor)=>{
+    const id=db.create({kind,mask,token,version:null,preparingFor});
+    db.register(id,token);
+    return id;
+  };
+  const view=()=>api.info(db,db.read(wait)).preparation;
+  const busy=add('compile',1);
+  assert.ok(db.claim(busy,token)&&db.start(busy,token,null));
+  const unrelated=add('other',2);
+  assert.equal(view().possibleExport,undefined);
+  const exportId=add('produce',1),seq=db.read(exportId).seq;
+  assert.deepEqual(view().possibleExport,{seq,kind:'produce',state:'queued',orderSeq:seq,blockedBySeq:db.read(busy).seq});
+  assert.equal(view().ticket,undefined);
+  assert.equal(db.preparationOrder(exportId),undefined);
+  assert.match(preparationLabel(view()),/independent export.*#5 produce queued behind #3/);
+  assert.ok(!JSON.stringify(view()).includes(exportId));
+  const extra=add('produce',1);
+  assert.equal(view().builder,'ambiguous');
+  assert.equal(view().possibleExport,undefined);
+  for(const id of [extra,unrelated,exportId])db.cancel(id);
+  preparationProgress(db,first,'building','Renderer');
+  const linked=add('compile',1,first);
+  const actual=db.read(linked);
+  assert.deepEqual(view().relatedStep,{seq:actual.seq,kind:'compile',state:'queued',orderSeq:1,blockedBySeq:3});
+  assert.match(preparationLabel(view()),/same product #1 building.*compile queued order #1 behind #3/);
+  db.complete(busy,'succeeded',{code:0});
+  assert.ok(db.claim(linked,token)&&db.start(linked,token,null));
+  assert.equal(view().relatedStep.state,'running');
+  db.complete(linked,'succeeded',{code:0});
+  assert.equal(view().relatedStep,undefined);
+});
+
+for(const mode of ['valid','malformed','wrong side','bad code','untrusted path','oversized']){
+  test('final product check preserves original preparation and limits failure diagnostics: '+mode,async t=>{
+    const file=mode==='untrusted path'?'../hidden':'Tools/Native/Render.cpp';
+    const issue={side:mode==='wrong side'?'right':'left',product:mode==='bad code'?'../bad':'Native',
+      reason:'inputs-changed',baseline:'verified',inputs:[{change:'changed',path:file}]};
+    const stdout=mode==='malformed'?'{':mode==='oversized'?'x'.repeat(131073):
+      JSON.stringify({queuePrerequisites:{ready:false,issues:[issue]}});
+    const {api,db,runtime}=fixture(t,true,{prepareTest:{
+      check:()=>({ready:false,issues:[{side:'left',product:'Renderer',reason:'inputs-changed'}]}),
+      prepare:()=>{throw Object.assign(Error('Preparation failed'),{stdout});}
+    }});
+    const spec={kind:'script',mask:1,build:1,test:true};
+    const id=db.create({...spec,token,trackPreparation:true,version:null});
+    runtime.execute=runtime.compile=assert.fail;
+    await api.work(db,id,token,spec,runtime);
+    const row=db.read(id),view=api.info(db,row);
+    assert.equal(row.state,'failed',row.reason);
+    assert.equal(row.started,null);
+    assert.equal(view.preparation.issues[0].product,'Renderer');
+    const reported=mode==='valid'||mode==='untrusted path';
+    assert.equal(view.prerequisites.issues[0].product,reported?'Native':'Renderer');
+    if(reported)assert.match(row.reason,/Final prerequisite check showed left\/Native .*Initial prerequisite check showed left\/Renderer/);
+    if(mode==='valid')assert.equal(view.prerequisites.issues[0].inputs[0].path,file);
+    if(mode==='untrusted path')assert.deepEqual(view.prerequisites.issues[0].inputs,[]);
+    assert.equal(api.info(db,{...row,owner:'foreign'}).prerequisites,undefined);
+    assert.ok(!row.reason.includes(file));
+  });
+}
 
 test('a passive product waiter sees both bottlenecks, stale samples, progress age and the real publication phase',async t=>{
   const {db,api}=fixture(t,true),id=preparingProduct(db),other=preparingProduct(db);

@@ -119,12 +119,25 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
        spec.recovery||['probe','open'].includes(spec.kind))return 0;
     return spec.allowHost?spec.mask&(spec.build|spec.playMask):spec.mask;
   }
-  function rejectedCheck(states,reason,since,eligible){
+  // Borrowing, probing, restoring or reusing a listener always needs
+  // its own live observation. Share only a refusal, never permission.
+  function admissionProbe(spec,interactive,confirmation){
+    const mask=externalProbeMask(spec,interactive,confirmation);
+    const editOnly=spec.autoListener||spec.offer||spec.playerBuild?0:
+      spec.kind==='patch'||spec.kind==='compile'?mask:spec.test?mask&(spec.build??0):0;
+    return {mask,editOnly,interval:checkInterval,idleReason:(side,seq)=>
+      side+' '+idlePlay+' (observed by #'+seq+'). This request requires Edit Mode on '+side+
+      '. Waiting for a fresh check.'};
+  }
+  function rejectedCheck(states,reason,since,probe){
     const at=Date.now();
     const external=states.find(s=>reason===s.side+' '+outsidePlay&&s.stable===true&&s.paused===false&&
       s.playing===true&&!s.idleHost&&!s.hostActivity&&!s.pending&&Number.isSafeInteger(s.pid)&&s.pid>0);
-    return {at,elapsedMs:Math.max(0,at-since),retryAt:at+checkInterval,
-      mask:external?masks[external.side]&eligible:0};
+    const idle=probe.editOnly&&states.find(s=>(masks[s.side]&probe.editOnly)&&
+      reason.startsWith(s.side+' '+idlePlay)&&s.stable===true&&s.paused===false&&s.dirty===false&&
+      s.playing===true&&s.idleHost===true&&!s.hostActivity&&!s.failedHost&&!s.pending&&Number.isSafeInteger(s.pid)&&s.pid>0);
+    return {at,elapsedMs:Math.max(0,at-since),retryAt:at+checkInterval,...(idle?{idleSide:idle.side}:{}),
+      mask:idle?masks[idle.side]:external?masks[external.side]&probe.mask:0};
   }
   function sampleEntry(file){
     try{
@@ -886,7 +899,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(blocking&&(row.state==='waiting'&&!window||row.state==='queued'&&!row.reason)){
       if(row.reason)diagnostic.lastCheckReason=row.reason;
       diagnostic.reason=blockerReason(blocking);
-    }else if(admissionCheck&&row.state==='waiting'&&!row.requested&&row.reason===admissionCheck.reason&&
+    }else if(admissionCheck&&row.state==='waiting'&&!row.requested&&row.reason.slice(0,256)===admissionCheck.reason&&
              Date.now()>=admissionCheck.retryAt){
       diagnostic.lastCheckReason=row.reason;
       diagnostic.reason='Waiting to recheck Editor availability.';
@@ -921,7 +934,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
       }
     }
-    const prepared=preparationView(db,row);
+    const prepared=preparationView(db,row,actions,masks);
     const preparing=row.requested==='preparing'&&preparationLabel(prepared);
     if(preparing)diagnostic.reason=[diagnostic.reason,preparing].filter(Boolean).join(' ');
     if(prepared?.phase==='failed'&&details&&row.owner===owner){
@@ -955,6 +968,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       fileOverlaps:row.owner===owner&&(details||ownRun(row))?overlaps(db):undefined,
       ...diagnostic,
       queuedAt:row.created,startedAt:row.started,finishedAt:row.finished,version:row.version,
+      exportRecheck:details&&row.owner===owner&&row.started&&db.hasExportChecks&&actions[row.kind]?.exportProduct?
+        db.sql('SELECT product,submitted,admitted FROM export_checks WHERE id=?').get(row.id):undefined,
       expiresAt:row.state==='ready'?Number(row.requested):undefined,
       hold:row.state==='held'?heldView(db,row.id):undefined,
       admission:['queued','waiting','checking'].includes(row.state)?
@@ -1238,7 +1253,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               return false;
             }
           }
-          const probe={mask:externalProbeMask(spec,interactive,confirmedOffer),interval:checkInterval};
+          const probe=admissionProbe(spec,interactive,confirmedOffer);
           if(!pending&&!waitingPatch&&!parked&&db.claim(id,token,spec.offer,probe)){
             if(!watchEntry||!waited||entryReady(db.read(id)))break;
           }
@@ -1282,7 +1297,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         report('status');
         return (_,step)=>{if(step==='vm_auto_editor_state')report(step);};
       }
-      let version;
+      let version,recheckedExport;
+      const exportMatches=()=>{
+        const rule=actions[spec.kind]?.exportProduct;
+        return !!rule&&spec.exportProduct===rule.name&&rule.matches(Object.freeze([...spec.args]))===true;
+      };
       for(;;){
         while(!spec.recovery){
           if(db.read(id).state!=='checking'&&!await acquire())return;
@@ -1432,7 +1451,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(interactive)throw Error(reason+'. Retry begin when ready. No edit was granted.');
           if(Date.now()>=limit)throw Error('Editor remained unavailable: '+reason);
           db.unseal(id);
-          const check=rejectedCheck(before,reason,probeStart,externalProbeMask(spec,interactive,confirmedOffer));
+          const check=rejectedCheck(before,reason,probeStart,admissionProbe(spec,interactive,confirmedOffer));
           if(!db.park(id,token,reason,check))return;
           waited=true;
           await runtime.pause(checkInterval);
@@ -1462,7 +1481,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           new Map(roles.filter(role=>link.mask&masks[role]).map(role=>[roots[role],{}])):undefined}:undefined;
         if(!blockedInputs)version=runtime.revision(spec,admission);
         const observed=spec.test?entryRevision(spec):version;
-        if(spec.kind!=='compile'&&job.version!==observed){
+        // A sealed product export always compiles in this ticket. Only
+        // unrelated source drift can advance at this one pre-dispatch check.
+        // Keep the original input stamp and never retry a submitted command.
+        recheckedExport=spec.exportProduct&&!spec.test&&spec.build===job.mask&&job.mask!==3&&!link&&!protection&&
+          !spec.prepare&&!spec.playerBuild&&!spec.allowHost&&!spec.releaseHost&&job.started===null&&job.child===null&&
+          [job.version,version].every(s=>/^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(s))&&
+          pendingSources(job.version,version)&&exportMatches();
+        if(spec.kind!=='compile'&&job.version!==observed&&!recheckedExport){
           const sourceOnly=!spec.test&&pendingSources(job.version,version);
           const detail=sourceOnly?'Source files in the selected Editor scope changed':
             spec.test?'The queued test entry changed':'Versioned Editor inputs changed';
@@ -1599,7 +1625,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               ' could start. No further automatic preparation. Test not started.',
               prerequisites:{stage:'preparation',issues:drift.issues}},['waiting']);
           }else{
-            db.complete(id,'failed',preparationFailure(db,id,blockedInputs,error,redact),['waiting']);
+            db.complete(id,'failed',preparationFailure(db,id,blockedInputs,error,redact,
+              preparation.finalCheck({...spec,mask},error)),['waiting']);
           }
           return;
         }
@@ -1694,7 +1721,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       const boundary=spec.kind==='edit'&&!isolated&&db.pendingPatch(job)?editBoundary():null;
       const editOrigin=spec.kind==='edit'&&before?.length===1?before[0]:undefined;
-      if(!handoff&&!spec.recovery&&!db.start(id,token,version,adopted,editOrigin))return; // cancellation won the final race
+      if(!handoff&&!spec.recovery&&!(recheckedExport?db.startExport(id,token,job.version,version,spec.exportProduct):
+        db.start(id,token,version,adopted,editOrigin)))return; // cancellation won the final race
       if(!handoff)timer?.save();
       const child=(pid,progress)=>db.child(id,pid,progress);
       const now=runtime.now??clockMs;
@@ -2047,6 +2075,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(watchPeers)peerAssemblies=Object.fromEntries(atEntry.map(({side})=>
               [side,proofs.get(roots[side]).assemblies]));
             budget.guard={version,assemblies};
+          }
+          if(recheckedExport&&!exportMatches()){
+            db.complete(id,'stale',{code:1,reason:'Product dependencies changed during compilation. No export dispatched.'});
+            return;
           }
           const prerequisitesChanged=spec.test&&prepareTest&&await preparation.check(spec,true);
           const shared=spec.test?{sourceNames:new Map(),trace:inputTrace(),perRoot}:
@@ -2825,7 +2857,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const test=progress.has(id);
           const steps=!test&&['running','finishing'].includes(state)?db.compilerSteps(id):[];
           const compilation=compilerActivity(seq,steps);
-          const preparation=row.requested==='preparing'?preparationView(db,row):undefined;
+          const preparation=row.requested==='preparing'?preparationView(db,row,actions,masks):undefined;
           const admissionCheck=projection.latest.get(id);
           const retrying=opening||admissionCheck||playSource(row.reason);
           const blocking=retrying&&['waiting','queued'].includes(state)&&!row.requested?projection.blocker(row):undefined;

@@ -41,7 +41,18 @@ export function preparationProgress(db,id,phase,product,...counts){
   });
 }
 
-export function preparationView(db,row){
+// Show a dependency only when its step is still active. A separate
+// registered exporter is a lead, never proof of a held lock or input match.
+function pendingStep(db,ticket){
+  if(!ticket||!['queued','waiting','checking','running','held','ready','finishing','review'].includes(ticket.state))return;
+  const {id,seq,kind,state}=ticket,step={seq,kind,state};
+  if(['queued','waiting','checking'].includes(state)){
+    step.orderSeq=db.preparationOrder(id)??seq;
+    step.blockedBySeq=db.blocker(db.read(id))?.seq;
+  }
+  return step;
+}
+export function preparationView(db,row,actions={},masks={}){
   const p=db.preparation(row.id);
   if(!p)return;
   const prior=db.preparationRecheck(row.id);
@@ -62,12 +73,13 @@ export function preparationView(db,row){
   // A shared product name alone does not prove identical inputs. Only
   // point to one live candidate. Include export and publication even
   // when the builder has no stage count to report yet.
-  const candidates=p.phase==='waiting'&&db.sql(`SELECT j.seq,p.id,p.phase,p.began,p.observed,p.total,p.updated FROM test_preparations p
+  const candidates=p.phase==='waiting'&&db.sql(`SELECT j.seq,p.id,p.phase,p.began,p.observed,p.total,p.updated,p.ticket FROM test_preparations p
     JOIN jobs j ON j.id=p.id WHERE j.state='waiting' AND j.requested='preparing' AND p.phase IN ('building','publishing')
     AND p.ended IS NULL AND p.product=? AND (p.mask & ?)<>0 LIMIT 2`).all(p.product,p.mask);
   if(candidates.length===1){
-    const {id,began,...progress}=candidates[0];
+    const {id,began,ticket:linked,...progress}=candidates[0];
     view.relatedBuild=progress;
+    if(linked)view.relatedStep=pendingStep(db,db.sql('SELECT id,seq,kind,state FROM jobs WHERE id=?').get(linked));
     if(progress.phase==='building')view.lastOffline=db.lastOffline(id,began,p.product);
   }else if(p.phase==='building'&&p.product)view.lastOffline=db.lastOffline(row.id,p.began,p.product);
   if(p.total)view.progress={observed:p.observed,total:p.total,updated:p.updated};
@@ -84,14 +96,27 @@ export function preparationView(db,row){
     if(plan)counts.plan={...plan};
   }
   if(counts?.total&&counts.updated!=null)view.countAgeMs=Math.max(0,(p.ended??Date.now())-counts.updated);
-  if(p.phase==='waiting'&&!view.relatedBuild)view.builder=candidates.length?'ambiguous':'unreported';
+  if(p.phase==='waiting'&&!view.relatedBuild){
+    view.builder=candidates.length?'ambiguous':'unreported';
+    if(!candidates.length&&p.ended==null&&p.product){
+      const scope=view.issues.reduce((bits,i)=>i.product===p.product?bits|(masks[i.side]??0):bits,0)&p.mask;
+      const exports=scope?db.sql(`SELECT id,seq,kind,state,mask FROM jobs j WHERE finished IS NULL AND (mask & ?)<>0
+        AND NOT EXISTS(SELECT 1 FROM test_preparations link WHERE link.ticket=j.id)`).all(scope).filter(j=>
+        Object.hasOwn(actions,j.kind)&&actions[j.kind].exportProduct?.name===p.product&&
+        masks[actions[j.kind].scope]===j.mask):[];
+      if(exports.length===1){
+        view.possibleExport=pendingStep(db,exports[0]);
+        if(view.possibleExport)view.builder='independent-candidate';
+      }else if(exports.length>1)view.builder='ambiguous';
+    }
+  }
   return view;
 }
 
 // Only change on work, never on a heartbeat, a budget sample or a clock.
 export function preparationMilestone(view){
   if(!view||view.ended!=null)return null;
-  const p=view.relatedBuild??view.progress,t=view.ticket;
+  const p=view.relatedBuild??view.progress,t=view.relatedStep??view.possibleExport??view.ticket;
   return {phase:view.phase,product:view.product,builderSeq:view.relatedBuild?.seq,builderPhase:view.relatedBuild?.phase,
     observed:p?.observed,total:p?.total,stepSeq:t?.seq,stepState:t?.state};
 }
@@ -116,12 +141,14 @@ export function preparationTiming(view){
 
 export function preparationLabel(view){
   if(!view||view.ended!=null)return '';
-  const p=view.relatedBuild??view.progress,t=view.ticket,b=expansionLimit(view);
+  const p=view.relatedBuild??view.progress,t=view.relatedStep??view.possibleExport??view.ticket,b=expansionLimit(view);
   const limit=b&&[b.editorBusy&&'Editor compiling or reloading',b.shortfallMiB==null?'memory unknown':
     b.shortfallMiB>0&&'below '+b.requiredFreeMiB+' MiB for next worker'].filter(Boolean).join(', ');
   return [view.phase,view.product,view.phase==='input-error'&&'waiting for corrected inputs',view.recheck&&'rechecked after #'+view.recheck.seq,
     view.relatedBuild&&'same product #'+p.seq+' '+p.phase,
-    view.builder==='unreported'&&'no active builder reporting',view.builder==='ambiguous'&&'multiple possible builders',
+    view.possibleExport?'possible independent export (lock owner unconfirmed)':
+      view.builder==='unreported'&&'no linked build progress; check independent preparation',
+    view.builder==='ambiguous'&&'multiple possible builders',
     p?.inputsChanged&&'build inputs changed, recheck required before publication',
     p?.total&&p.observed+'/'+p.total,
     p?.plan&&'planned compile '+p.plan.compile+'/'+p.plan.original+', cached '+p.plan.cacheHits+', shared '+p.plan.shared,
@@ -161,7 +188,7 @@ export function publicationIssue(errors){
     return 'Publication ticket acquisition failed before installation. Check the original queue error.';
 }
 
-export function preparationFailure(db,id,blocked,error,redact){
+export function preparationFailure(db,id,blocked,error,redact,finalCheck){
   const p=db.activePreparation(id);
   const ticket=p?.ticket&&db.sql('SELECT seq,kind,state FROM jobs WHERE id=?').get(p.ticket);
   const step=ticket?' Last step #'+ticket.seq+' ('+ticket.kind+') '+ticket.state+'.':
@@ -175,6 +202,11 @@ export function preparationFailure(db,id,blocked,error,redact){
   // slicing, including secrets that would straddle a truncation boundary.
   const errors=text.length<=4096?text:text.slice(0,480)+'\n…\n'+text.slice(-3600);
   const initial=blocked.detail?' Initial prerequisite check showed'+blocked.detail:'';
+  // The successful step and the terminal product check can concern
+  // different components. Keep the initial issues on the preparation.
+  if(finalCheck?.issues.length)return {reason:'Test preparation failed before dispatch. Final prerequisite check showed'+
+    finalCheck.detail+step+initial+' Review the final inputs before resubmitting.',errors,
+    prerequisites:{stage:'preparation',issues:finalCheck.privateIssues}};
   return {reason:'Test preparation failed before dispatch.'+initial+step+next+
     ' Review prerequisites and protected inputs before resubmitting.',errors,
     prerequisites:{stage:'preparation',issues:blocked.privateIssues??blocked.issues}};
@@ -192,7 +224,18 @@ export function testPreparation(hook,projects,masks,actions){
   async function check(spec,evidence=false){
     if(!hook||!spec.test)return;
     const ctx=context(spec),editors=[...ctx.editors];
-    const result=await hook.check(ctx);
+    return checked(await hook.check(ctx),editors,evidence);
+  }
+  // A failing preparation can return its last actual readiness check on
+  // stdout. No extra disk scan. Invalid evidence cannot change the outcome.
+  function finalCheck(spec,error){
+    if(!hook||!spec.test||typeof error?.stdout!=='string'||error.stdout.length>131072)return;
+    try{
+      const report=JSON.parse(error.stdout).queuePrerequisites;
+      if(report?.ready===false)return checked(report,context(spec).editors,true);
+    }catch{/* Keep the original failure. */}
+  }
+  function checked(result,editors,evidence){
     if(result===true)return;
     if(result===false)return {issues:[],detail:''};
     if(result?.ready!==false||!Array.isArray(result.issues)||!result.issues.length||result.issues.length>64||
@@ -295,5 +338,5 @@ export function testPreparation(hook,projects,masks,actions){
       return {stage,side,product,path,line,column,endColumn,code:id,message,workspace,log};
     }catch{return;}
   }
-  return {before,check,preview,scope,diagnose,inside:()=>!!preparing.getStore()};
+  return {before,check,preview,scope,diagnose,finalCheck,inside:()=>!!preparing.getStore()};
 }

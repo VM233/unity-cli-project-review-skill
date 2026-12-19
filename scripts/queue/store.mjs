@@ -106,6 +106,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       const exists=name=>!readOnly||tables.has(name);
       this.hasClaimRequests=exists('claim_requests');
       this.hasChecks=exists('admission_checks');
+      this.hasExportChecks=exists('export_checks');
       this.hasTestRunners=exists('test_runners');
       this.hasSectionPatches=exists('section_patches');
       this.hasPatchLinks=exists('patch_dependencies');
@@ -139,6 +140,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
           requested TEXT,version TEXT,output TEXT,errors TEXT
         );
         CREATE INDEX IF NOT EXISTS active_jobs ON jobs(seq) WHERE finished IS NULL;
+        CREATE TABLE IF NOT EXISTS export_checks(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          product TEXT NOT NULL,submitted TEXT NOT NULL,admitted TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS admission_checks(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           mask INTEGER NOT NULL,retryAt INTEGER NOT NULL,history TEXT NOT NULL
@@ -1585,12 +1590,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
       for(const r of recent){
         const check=JSON.parse(r.history).at(-1);
         if(check.shared||check.sourceSeq!==r.seq||check.at>now)continue;
+        // A listener is compatible with some callers which would still
+        // have to wait for an unrelated Play. Never defer those here.
+        if(check.idleSide&&(!(probe.editOnly&r.mask)||!probe.idleReason))continue;
         if(!this.ownsWorker(row.id,token))return false;
         probe.until=check.retryAt;
         const last=this.admissionCheck(row.id);
         if(row.state==='waiting'&&last?.shared&&last.sourceSeq===r.seq&&last.at===check.at)return true;
-        this.sql("UPDATE jobs SET state='waiting',reason=? WHERE id=?").run(check.reason,row.id);
-        this.#recordCheck(row.id,r.mask,{...check,shared:true});
+        const reason=check.idleSide?probe.idleReason(check.idleSide,r.seq):check.reason;
+        this.sql("UPDATE jobs SET state='waiting',reason=? WHERE id=?").run(reason,row.id);
+        this.#recordCheck(row.id,r.mask,{...check,reason,shared:true});
         return true;
       }
       return false;
@@ -1651,6 +1660,15 @@ export function createStore(directory,allMask,roots={},presentJobs){
           AND state='ready' AND CAST(requested AS INTEGER)>?`).run(id,who,at).changes)
         throw Error('A current ready ticket from this conversation is required.');
       this.sql('INSERT OR IGNORE INTO listener_times(id,taken) SELECT id,? FROM listener_plans WHERE id=?').run(at,id);
+    }
+    startExport(id,token,submitted,admitted,product){
+      return this.transaction(()=>{
+        if(this.read(id).version!==submitted)throw Error('Export ticket changed before admission.');
+        if(!this.start(id,token,admitted))return false;
+        this.sql('INSERT INTO export_checks(id,product,submitted,admitted) VALUES(?,?,?,?)')
+          .run(id,product,submitted,admitted);
+        return true;
+      });
     }
     start(id,token,version,adopted=0,editOrigin){
       if(adopted)return this.transaction(()=>{

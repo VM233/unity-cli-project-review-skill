@@ -131,7 +131,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         throw Error('--accept-listener requires a paired test supporting idle listeners and a peer or auto build.');
       if(requireAll&&(task.mask&~masks[scope]))
         throw Error('--require-all needs an explicit compile scope covering the full test. No test submitted.');
-      return {...task,build:autoListener?3:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{}),
+      const product=actions[operation]?.exportProduct;
+      if(product!==undefined&&(!product||typeof product.name!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$/.test(product.name)||
+         typeof product.matches!=='function'||['open','script','automation'].includes(operation)||task.test||task.prepare||
+         task.playerBuild||task.settingsWrite||task.allowHost||task.releaseHost||task.mask===3||task.mask!==masks[scope]||
+         actions[operation].scope!==scope||!task.file||!task.args.length))
+        throw Error('A product export requires one fixed Edit Mode role, a dependency check and compilation of that role.');
+      return {...task,...(product?{exportProduct:product.name}:{}),build:autoListener?3:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{}),
         ...(acceptListener?{acceptListener}:{}),...(autoListener?{autoListener:true}:{}),...(unlessRepeat?{unlessRepeat}:{}),...(retryCases?{retryCases}:{}),
         ...(afterPatch?{afterPatch}:{}),...(afterFinish?{afterFinish}:{}),...(queueExact?{queueExact}:{}),...(requireAll?{requireAll}:{})};
     }
