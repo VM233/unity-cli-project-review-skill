@@ -27,7 +27,7 @@ import {compilerNotices,priorCompilerNotice,compilerSites,confirmPlayerRefresh} 
 import {errorReceipt} from './compiler-errors.mjs';
 import {acceptedDrift,callerPreview,checkPendingFiles,closedSections,fileOverlaps,incomingSections,requesterInspections,sectionPreview,sectionCommand,sectionList,releasedSections} from './file-sections.mjs';
 import {publicationCommand,publicationOrder,scanPublication} from './publication.mjs';
-import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,holdLimit,restorationProgress,testProgressSnapshot,testProgressMessage,startRunnerHeartbeat} from './hold-progress.mjs';
+import {heldView,holdDeadline,holdMessage,holdSnapshot,reportProgress,offerWindow,automaticWindow,admissionAlerts,holdLimit,restorationProgress,testProgressSnapshot,testProgressMessage,startRunnerHeartbeat} from './hold-progress.mjs';
 import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,finishRepairs,verifyRepairRetry,retainedVerification} from './migration-repair.mjs';
 import {startEvidence,finishEvidence,scriptWaitMonitor,scriptWaitDiagnostic} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
@@ -2729,7 +2729,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(throughReview&&review&&update!==reviewNotice)
         console.error('Waiting through review. Do not preempt the holder.',JSON.stringify(review));
       reviewNotice=update;
+      const alert=summary.admission?.warning;
+      if(alert&&!reported.has(alert)){
+        reported.add(alert);
+        console.error('Editor queue',id,alert,Math.ceil(summary.admission.remainingMs/1000)+
+          's left before dispatch deadline. Check status and the active blocker. Do not duplicate a waiting ticket.');
+      }
       if(untilProgress&&(throughReview||summary.blockingState!=='review')){
+        if(alert){
+          printTicket(db,{...summary,waitReason:alert},options);
+          return 3;
+        }
         const prep=preparationMilestone(summary.preparation);
         if(initialPrep===undefined)initialPrep=prep;
         else if(JSON.stringify(prep)!==JSON.stringify(initialPrep)){
@@ -2786,7 +2796,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       // Print the live memory with the existing 15-second timing update.
       // A changing MiB value alone must not wake or flood a waiting CLI.
       const stableReason=text=>live&&text?.endsWith(live)?text.slice(0,-live.length).trimEnd():text;
-      const progress=[row.state,stableReason(summary.reason),credit?'prior-work='+Math.round(credit/1000)+'s through #'+summary.admission.lastCompleted:'',
+      const progress=[row.state,stableReason(summary.reason),credit?'prior-work='+Math.round(credit/1000)+'s through #'+summary.admission.lastProgress:'',
         summary.afterPatch?'patch=#'+summary.afterPatch.seq+' '+(summary.afterPatch.state??'missing'):'',
         summary.blockedBy,holdMessage(summary.blockingHold),
         native&&!summary.testProgress&&!summary.blockingTest&&'operation='+native.status,
@@ -2863,7 +2873,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const read=db=>{
         const rows=db.list(true),projection=db.admissionView();
         const opening=rows.some(r=>r.kind==='open'&&r.state==='running');
-        const notices=new Map(),now=Date.now();
+        const notices=new Map(),now=Date.now(),alerts=admissionAlerts(db,now);
         let reviewing=0;
         for(const row of rows)if(row.state==='review'){
           notices.set(row.id,reviewSummary(db,row,roles,now));
@@ -2882,7 +2892,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const blocking=retrying&&['waiting','queued'].includes(state)&&!row.requested?projection.blocker(row):undefined;
           return {id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,
             pendingSections:row.pendingSections,admissionCheck,blockedBySeq:blocking?.seq,
-            review:notices.get(id),blockingReview:notices.get(blocking?.id),
+            review:notices.get(id),blockingReview:notices.get(blocking?.id),admission:alerts.get(id),
             gpuDeviceLoss:test?runningDeviceLoss(db,row,roles):undefined,
             lastCheckReason:!admissionCheck&&playSource(row.reason)?row.reason:undefined,
             preparation:preparationMilestone(preparation,true)??undefined,withdrawTest:db.withdrawCommand(row),

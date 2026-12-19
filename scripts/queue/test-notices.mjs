@@ -7,6 +7,7 @@ import {saveCasePolls} from './case-polls.mjs';
 import {requestWaits} from './test-evidence.mjs';
 import {validSource,exceptionReader,sourceHint} from './repeated-exceptions.mjs';
 import {recordDeviceLoss} from './device-loss.mjs';
+import {advanceAdmissions} from './hold-progress.mjs';
 
 const label=name=>typeof name==='string'&&/^[A-Za-z0-9_][\w.-]{0,79}$/.test(name);
 const has=(db,name)=>db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
@@ -104,6 +105,13 @@ export function recordCase(db,id,token,key,passed,stage,total,evidence,polls,lis
       'SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM test_cases WHERE id=?)<128')
       .run(id,plan.entry,key,+passed,JSON.stringify(files),observed,id);
     if(!added.changes)throw Error('Duplicate case or case limit exceeded.');
+    // A dynamic suite can declare its size without publishing a fixed
+    // list of names. Only actual, distinct verdicts inside that bound count.
+    const size=entry.caseProgress?.total??total;
+    const declared=Number.isSafeInteger(size)&&size>0&&size<=128;
+    const counted=plan.keys?plan.keys.includes(key):declared?
+      db.sql('SELECT count(*) AS n FROM test_cases WHERE id=?').get(id).n<=size:Object.hasOwn(plan.cases,key);
+    if(counted)advanceAdmissions(db,row,'settled-case',observed);
     // The case is authoritative. Recheck the active role after reading
     // the optional report, including any handoff of a paired Editor.
     if(!passed&&evidence&&(row.mask&evidence.mask))

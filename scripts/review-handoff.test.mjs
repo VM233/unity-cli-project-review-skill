@@ -462,7 +462,7 @@ test('review age and acknowledgment distinguish an older deadline, include real 
 });
 
 for(const mode of ['just late','hard limit','automatic','ordinary wait'])
-test('only a confirmed offer gets bounded credit for a direct review blocker: '+mode,async t=>{
+test('direct review pauses offers and automatic admission only up to their hard limit: '+mode,async t=>{
   const {db,api,id,next,left,right,advance,expire}=fixture(t,'another');
   db.cancel(next,'waiting');
   if(mode!=='ordinary wait')expire();
@@ -489,6 +489,16 @@ test('only a confirmed offer gets bounded credit for a direct review blocker: '+
         assert.equal(db.complete(id,'failed',{reason:'simulated recovery'},['review']),true);
         // Suspend the waiter past its former absolute deadline.
         advance(20*60000+12000);
+      }else if(automatic){
+        assert.equal(view.admission.paused,steps===1);
+        if(steps===1){
+          advance(1800001);
+          const budget=api.info(db,db.read(ticket)).admission;
+          assert.equal(budget.paused,false);
+          assert.equal(budget.reviewExcludedMs,1800000);
+          assert.equal(budget.remainingMs,1799999);
+          assert.equal(budget.deadline,budget.latestDeadline);
+        }else advance(1800000);
       }else{
         assert.equal(!!view.admission?.paused,mode==='hard limit');
         advance(mode==='hard limit'?3600001:1800001);

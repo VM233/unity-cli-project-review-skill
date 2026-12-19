@@ -5,11 +5,13 @@ import {nativeView} from './native-operation.mjs';
 export const holdLimit=30*60*1000;
 const longHold=5*60*1000;
 
-// Credit only time blocked by an actual review and only for offers that
-// still require an explicit take. A late worker never extends an expired
-// ticket. Closing the edge on recovery also covers a paused waiting worker.
+// A review pauses only a directly blocked admission. Close the interval
+// even when the waiting worker has not polled since the last recovery.
 export function endReviewWait(db,blocker,now=Date.now(),remaining=0){
   // A partial recovery ends only waits that no longer intersect the review.
+  db.sql(`UPDATE admission_progress SET through=max(through,?) WHERE id IN
+    (SELECT o.id FROM offer_waits o JOIN jobs j ON j.id=o.id WHERE o.blocker=? AND (j.mask & ?)=0)`)
+    .run(now,blocker,remaining);
   db.sql('UPDATE offer_waits SET credit=min(?,credit+max(0,?-since)),since=NULL,blocker=NULL WHERE blocker=? '+
     'AND NOT EXISTS(SELECT 1 FROM jobs WHERE jobs.id=offer_waits.id AND (mask & ?)<>0)')
     .run(holdLimit,now,blocker,remaining);
@@ -29,34 +31,75 @@ export function trackReviewWait(db,row,blocking,now=Date.now()){
   if((prior?.blocker??null)===active)return;
   const spent=prior?.since!=null?Math.max(0,now-prior.since):0;
   const credit=Math.min(holdLimit,(prior?.credit??0)+spent);
-  const next=credit<holdLimit&&now<row.created+holdLimit+credit?active:null;
+  const automatic=automaticWindow(db,row,now);
+  const deadline=automatic?.deadline??row.created+holdLimit+credit;
+  const next=credit+(automatic?.progressMs??0)<holdLimit&&now<deadline?active:null;
+  if(spent&&automatic)db.sql('UPDATE admission_progress SET through=max(through,?) WHERE id=?').run(now,row.id);
   if(prior||next)db.sql('INSERT OR REPLACE INTO offer_waits VALUES(?,?,?,?)').run(row.id,next,next?now:null,credit);
 }
 
-// Only a completed predecessor returns time to an automatic waiter.
-// A later-finishing parallel job can contribute only its uncovered tail.
-// Never renew a stalled worker, a review, or an already expired wait.
-export function advanceAdmissions(db,prior,state,end){
-  if(!['succeeded','failed'].includes(state)||prior.started==null||prior.started>=end||
-     ['write','probe'].includes(prior.kind)||db.sql('SELECT 1 FROM review_events WHERE id=?').get(prior.id))return;
-  db.sql(`UPDATE admission_progress AS a SET
-      credit=min(?,a.credit+?-max(a.through,?)),through=?,via=?
-    FROM jobs AS w WHERE w.id=a.id AND w.seq>? AND (w.mask & ?)<>0 AND w.started IS NULL
-      AND w.state='queued' AND w.requested IS NULL AND w.finished IS NULL
-      AND a.through<? AND a.credit<? AND w.created+?+a.credit>?
-      AND NOT EXISTS(SELECT 1 FROM test_preparations p WHERE p.id=w.id AND p.began IS NOT NULL)
-      AND NOT EXISTS(SELECT 1 FROM preparation_rechecks r WHERE r.id=w.id)`)
-    .run(holdLimit,end,prior.started,end,prior.seq,db.preparationOrder(prior.id)??prior.seq,prior.mask,end,holdLimit,holdLimit,end);
+// One clock for the worker, status, and progress updates. The two
+// preparation intervals have their own lifecycle. Completed Editor work and
+// time directly blocked by review share a single bounded extension.
+const clocks=`SELECT a.id,a.credit,a.through,a.via,w.created,w.requested,w.state,
+    p.began,p.ended,r.began AS firstStart,r.elapsed,
+    o.since,o.credit AS excluded,v.finished AS viaFinished
+  FROM admission_progress a JOIN jobs w ON w.id=a.id
+  LEFT JOIN test_preparations p ON p.id=a.id
+  LEFT JOIN preparation_rechecks r ON r.id=a.id
+  LEFT JOIN offer_waits o ON o.id=a.id
+  LEFT JOIN jobs v ON v.seq=a.via`;
+
+function clockView(a,now){
+  const prepared=(a.elapsed??0)+(a.began==null?0:Math.max(0,(a.ended??now)-a.began));
+  const review=Math.min(holdLimit-a.credit,(a.excluded??0)+(a.since==null?0:Math.max(0,now-a.since)));
+  const deadline=a.created+holdLimit+a.credit+prepared+review;
+  const remainingMs=Math.max(0,deadline-now);
+  const paused=a.since!=null&&a.credit+review<holdLimit;
+  const warning=!paused&&a.requested==null&&remainingMs<=longHold?
+    (remainingMs?'admission-expiring':'admission-expired'):undefined;
+  return {progressMs:a.credit,lastProgress:a.via,lastCompleted:a.viaFinished==null?null:a.via,
+    preparationMs:prepared,reviewExcludedMs:review,paused,remainingMs,warning,
+    deadline,latestDeadline:a.created+2*holdLimit+prepared};
 }
 
 export function automaticWindow(db,row,now=Date.now()){
-  const progress=db.sql('SELECT credit,via FROM admission_progress WHERE id=?').get(row.id);
-  if(!progress)return;
-  const p=db.preparation(row.id);
-  const prepared=p?(db.preparationRecheck(row.id)?.elapsed??0)+
-    (p.began==null?0:Math.max(0,(p.ended??now)-p.began)):0;
-  return {progressMs:progress.credit,lastCompleted:progress.via,preparationMs:prepared,
-    deadline:row.created+holdLimit+progress.credit+prepared,latestDeadline:row.created+2*holdLimit+prepared};
+  const a=db.sql(clocks+' WHERE a.id=?').get(row.id);
+  if(a)return clockView(a,now);
+}
+
+export function admissionAlerts(db,now){
+  const alerts=new Map();
+  if(db.sql(`SELECT count(*) AS n FROM sqlite_schema WHERE type='table'
+    AND name IN ('admission_progress','test_preparations','preparation_rechecks','offer_waits')`).get().n!==4)return alerts;
+  for(const a of db.sql(clocks+` WHERE w.finished IS NULL AND w.started IS NULL
+      AND w.state IN ('queued','waiting','checking') AND w.requested IS NULL AND w.created<=?`).all(now-holdLimit+longHold)){
+    const view=clockView(a,now);
+    if(view.warning)alerts.set(a.id,view);
+  }
+  return alerts;
+}
+
+// Only a settled job or a distinct, declared case can advance this clock.
+// Cut off overlaps with parallel work, preparation, owner input review and
+// other tickets' reviews. A late receipt cannot revive an expired ticket.
+export function advanceAdmissions(db,prior,state,end){
+  if(!['succeeded','failed','settled-case'].includes(state)||prior.started==null||prior.started>=end||
+     ['write','probe'].includes(prior.kind)||db.sql('SELECT 1 FROM review_events WHERE id=?').get(prior.id))return;
+  const rank=db.preparationOrder(prior.id)??prior.seq;
+  const pending=db.sql(clocks+`
+    LEFT JOIN admission_returns b ON b.id=w.id AND b.blocker=?
+    WHERE (w.seq>? OR b.id IS NOT NULL) AND (w.mask & ?)<>0 AND w.started IS NULL
+      AND w.state='queued' AND w.requested IS NULL AND w.finished IS NULL AND o.since IS NULL
+      AND a.through<? AND a.credit<? AND (p.began IS NULL OR p.ended IS NOT NULL)`)
+    .all(prior.id,rank,prior.mask,end,holdLimit);
+  for(const a of pending){
+    const view=clockView(a,end);
+    const from=Math.max(prior.started,a.through,a.ended??0,(a.firstStart??0)+(a.elapsed??0));
+    const delta=Math.min(end-from,holdLimit-view.reviewExcludedMs-a.credit);
+    if(delta>0&&view.remainingMs>0)db.sql('UPDATE admission_progress SET credit=credit+?,through=?,via=? WHERE id=?')
+      .run(delta,end,prior.seq,a.id);
+  }
 }
 
 export function startHold(db,id,at,event='granted'){

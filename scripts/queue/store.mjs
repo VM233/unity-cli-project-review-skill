@@ -425,6 +425,11 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS admission_progress(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,credit INTEGER NOT NULL,through INTEGER NOT NULL,via INTEGER
         );
+        CREATE TABLE IF NOT EXISTS admission_returns(
+          id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          blocker TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          since INTEGER NOT NULL,PRIMARY KEY(id,blocker)
+        );
         CREATE TABLE IF NOT EXISTS offer_waits(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,blocker TEXT,since INTEGER,credit INTEGER NOT NULL
         );
@@ -1268,6 +1273,17 @@ export function createStore(directory,allMask,roots={},presentJobs){
     preparation(id){
       return this.sql('SELECT * FROM test_preparations WHERE id=?').get(id);
     }
+    // Capture only the jobs which took a shared side while this test
+    // was yielding. Never promote an arbitrary later ticket to a predecessor.
+    #rejoinAdmission(id,now){
+      this.sql('DELETE FROM admission_returns WHERE id=?').run(id);
+      this.sql('UPDATE admission_progress SET through=max(through,?) WHERE id=?').run(now,id);
+      this.sql(`INSERT INTO admission_returns(id,blocker,since)
+        SELECT w.id,h.id,? FROM jobs w JOIN jobs h ON h.seq>w.seq AND (w.mask & h.mask)<>0
+        WHERE w.id=? AND w.started IS NULL AND w.state='queued' AND w.requested IS NULL
+        AND h.finished IS NULL AND h.kind NOT IN ('write','probe')
+        AND h.state IN ('checking','running','ready','held','finishing')`).run(now,id);
+    }
     preparationRecheck(id){
       return this.sql('SELECT ticket,seq,kind,began,elapsed FROM preparation_rechecks WHERE id=?').get(id);
     }
@@ -1298,6 +1314,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         // Reacquire in original order, revalidate the entry and protected
         // inputs, then use normal preparation only if still necessary.
         this.sql("UPDATE test_preparations SET phase='rechecking',began=NULL,ended=NULL WHERE id=?").run(id);
+        this.#rejoinAdmission(id,Date.now());
         return {retry:true};
       });
     }
@@ -1325,7 +1342,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(!this.activePreparation(id)||!this.sql(`UPDATE jobs SET state='queued',requested=NULL,reason=''
           WHERE id=? AND proof=? AND pid=? AND started IS NULL AND child IS NULL`).run(id,digest(token),process.pid).changes)
           return false;
-        this.sql("UPDATE test_preparations SET ended=?,phase='returned' WHERE id=?").run(Date.now(),id);
+        const now=Date.now();
+        this.sql("UPDATE test_preparations SET ended=?,phase='returned' WHERE id=?").run(now,id);
+        this.#rejoinAdmission(id,now);
         return true;
       });
     }
@@ -1512,7 +1531,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const row=this.read(id);
         if(row.state!=='checking'||this.window(id)||!this.ownsWorker(id,token))return false;
         const prior=this.#pendingBlocker(row);
-        const returned=prior?.state==='queued'&&this.preparation(prior.id)?.phase==='returned';
+        const returned=prior?.state==='queued'&&(this.preparation(prior.id)?.phase==='returned'||
+          this.sql('SELECT 1 FROM admission_returns WHERE id=? AND blocker=?').get(prior.id,id));
         if((prior?.inheritedSeq||returned)&&row.started===null&&row.child===null&&row.requested===null){
           // An empty reason lets status follow the live blocker as multiple
           // tests return from the same build, possibly in reverse order.
@@ -1638,15 +1658,17 @@ export function createStore(directory,allMask,roots={},presentJobs){
         .run(id,owner,digest(token),process.pid).changes===1;
     }
     claim(id,token,offer=false,probe){
-      // Use the same first occupied role as blocker(). An offer needs a
-      // write only on a review transition, not every half second while a
-      // script runs. This snapshot can only decline, never grant or credit.
-      const busy=this.sql(`SELECT CASE WHEN h.state='review' THEN h.id END AS review,o.blocker
+      // A waiting worker writes only on a review transition. A read-only
+      // observation can decline but cannot grant or award time.
+      const busy=this.sql(`SELECT CASE WHEN h.state='review' THEN h.id END AS review,o.blocker,
+          w.state='queued' AND w.requested IS NULL AND w.started IS NULL
+            AND a.credit+coalesce(o.credit,0)<? AS automatic
         FROM jobs w JOIN jobs h ON (w.mask & h.mask)<>0 LEFT JOIN offer_waits o ON o.id=w.id
+        LEFT JOIN admission_progress a ON a.id=w.id
         WHERE w.id=? AND w.kind<>'write' AND w.state IN ('queued','waiting') AND h.finished IS NULL
         AND h.kind<>'write' AND h.state NOT IN ('queued','waiting') AND h.requested IS NOT 'entry-review'
-        ORDER BY h.seq LIMIT 1`).get(id);
-      if(busy&&(!offer||busy.review===busy.blocker))return false;
+        ORDER BY h.seq LIMIT 1`).get(holdLimit,id);
+      if(busy&&(busy.review===busy.blocker||!offer&&!(probe&&busy.automatic)))return false;
       if(this.entryGuard(id))return false;
       // FIFO among eligible jobs. A younger job may already own the Editor
       // when an older parked ticket wakes up. Never preempt that owner.
@@ -1654,8 +1676,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const row=this.read(id);
         if(!['queued','waiting'].includes(row.state)||['section','preparing','entry-review','input-review'].includes(row.requested))return false;
         const blocking=this.blocker(row);
-        if(offer&&['edit','migration'].includes(row.kind)&&this.ownsWorker(id,token))
-          trackReviewWait(this,row,blocking);
+        const track=offer&&['edit','migration'].includes(row.kind)||probe&&row.state==='queued'&&
+          row.requested===null&&row.started===null&&blocking?.state==='review'&&
+          this.sql('SELECT 1 FROM admission_progress WHERE id=?').get(id);
+        if(track&&this.ownsWorker(id,token))trackReviewWait(this,row,blocking);
         if(blocking||this.#deferProbe(row,token,probe))return false;
         const acquired=this.sql(`UPDATE jobs SET state='checking',reason='' WHERE id=? AND proof=? AND pid=?
           AND state IN ('queued','waiting')`).run(id,digest(token),process.pid).changes===1;
@@ -2504,8 +2528,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
             !this.sql('UPDATE verification_policies SET guard=? WHERE id=? AND guard=? AND allowed=? AND adopted IS NULL')
               .run(JSON.stringify(proposal.next),id,JSON.stringify(guard),guard.mask).changes)
           throw Error('Input review changed or expired. Inspect status again.');
-        this.sql(`UPDATE ${this.#reviewTable(id)} SET confirmed=? WHERE id=?`).run(Date.now(),id);
+        const now=Date.now();
+        this.sql(`UPDATE ${this.#reviewTable(id)} SET confirmed=? WHERE id=?`).run(now,id);
         this.sql("UPDATE jobs SET state='queued',requested=NULL,reason='' WHERE id=?").run(id);
+        this.#rejoinAdmission(id,now);
       });
     }
     // An unresolved child must remain queued for its parent's settlement,
@@ -2529,6 +2555,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
         }
         const unresolved=this.sql('SELECT 1 FROM verification_links WHERE id=? AND versions IS NULL').get(id);
         const state=unresolved?'queued':'waiting';
+        // Waiting for the caller's own consent never pauses admission.
+        trackReviewWait(this,row,null);
         this.unseal(id);
         if(!prior||prior.observedSha256!==observed)
           this.sql('INSERT OR REPLACE INTO test_entry_reviews VALUES(?,?,?,?,?,?)')

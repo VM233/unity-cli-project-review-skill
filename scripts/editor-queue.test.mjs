@@ -1597,7 +1597,7 @@ async function sharedInputFixture(t,{db,api,files,projects,writer,mode,stamp}){
 
 for(const mode of ['latest','original','auto','exclusive','two writers','decline','lost proof','peer unverified',
   'entry drift','source drift','assembly drift','another listener','meta','late meta','expired','unrelated turn','single guard',
-  'proof replaced','lost consent','different project','same input','rollback','lost receipt'])
+  'proof replaced','lost consent','different project','same input','rollback','lost receipt','checking successor','sealed successor'])
 test('listener replacement during offline preparation needs the original owner and one current proof: '+mode,async t=>{
   const files=new Map(),original=stamp(),current=stamp('a','c'),assembly='c'.repeat(64);
   let dirty=true,child,writer,seq,left=original,rightVersion=original,confirmations=0,starts=0,builds=0;
@@ -1691,8 +1691,12 @@ test('listener replacement during offline preparation needs the original owner a
       const otherWork=db.create({kind:'compile',who:'neighbour',token,mask:3,version:null});
       db.register(otherWork,token);
       assert.ok(db.claim(otherWork,token));
-      db.start(otherWork,token,null);
-      db.complete(otherWork,'succeeded',{code:0});
+      const racing=mode.endsWith(' successor');
+      if(mode==='sealed successor')assert.ok(db.sealAfterInspection(otherWork,token));
+      if(!racing){
+        db.start(otherWork,token,null);
+        db.complete(otherWork,'succeeded',{code:0});
+      }
       await assert.rejects(api.main(['review-inputs',child,'7'.repeat(64),'--verified'],db),/No matching/);
       if(mode==='expired'){
         t.mock.method(Date,'now',()=>review.deadline+1);
@@ -1706,8 +1710,23 @@ test('listener replacement during offline preparation needs the original owner a
         assert.equal(db.verification(child).listener.choice,undefined);
       }
       if(['lost proof','late meta','decline'].includes(mode))return void db.cancel(child);
+      const before=api.info(db,db.read(child)).admission.progressMs;
       await api.main(review.confirm,db);
       assert.equal(db.read(child).seq,position);
+      if(mode==='checking successor'){
+        assert.equal(db.sealAfterInspection(otherWork,token),'queued');
+        assert.equal(db.claim(otherWork,token),false);
+        assert.equal(db.blocker(db.read(otherWork)).id,child);
+      }
+      if(mode==='sealed successor'){
+        let now=Date.now();
+        t.mock.method(Date,'now',()=>now);
+        assert.ok(db.start(otherWork,token,null));
+        assert.equal(db.claim(child,token),false);
+        now+=403315;
+        db.complete(otherWork,'failed',{code:1});
+        assert.equal(api.info(db,db.read(child)).admission.progressMs,before+403315);
+      }
       const link=db.verification(child,true);
       assert.equal(link.listener.choice.id,writer);
       assert.equal(link.listener.request.via,'preparation-review');
@@ -1724,7 +1743,7 @@ test('listener replacement during offline preparation needs the original owner a
     compile:async mask=>{assert.equal(mask,1);builds++;return {code:0,output:'peer'};},
     execute:async task=>{assert.equal(task.build,1);starts++;return {code:0};}
   });
-  const row=db.read(child),ok=['original','latest','auto','exclusive','two writers','same input'].includes(mode);
+  const row=db.read(child),ok=['original','latest','auto','exclusive','two writers','same input','checking successor','sealed successor'].includes(mode);
   const cancelled=['lost proof','late meta','decline'].includes(mode);
   assert.equal(row.state,ok?'succeeded':cancelled?'cancelled':'stale',row.reason);
   const reviewed=ok&&mode!=='same input'||cancelled||['expired','entry drift','lost receipt','lost consent','proof replaced'].includes(mode);
@@ -14267,6 +14286,147 @@ for(const kind of ['patch','compile','script'])test('completed work protects the
   assert.equal(result.started,created+1820000);
   assert.equal(db.claim(tail,token),true);
   if(patch)assert.match(files.get(path.join(projects.left,'Assets/A.cs')),/class B/);
+});
+
+test('admission clock resumes after shared preparation and observes only direct review time before the next long test',t=>{
+  const {api,db}=fixture(t,true);
+  const start=10000000;
+  let now=start-82281;
+  t.mock.method(Date,'now',()=>now);
+  const prior=Array.from({length:8},(_,i)=>{
+    const id=db.create({kind:'script',who:'prior'+i,test:true,mask:3,token,version:null});
+    assert.ok(db.register(id,token));return id;
+  });
+  assert.ok(db.claim(prior[0],token)&&db.start(prior[0],token,null));
+  const waiters=[0,7514,8551].map(offset=>{
+    now=start+offset;
+    const id=db.create({kind:'script',test:true,trackPreparation:true,mask:3,version:null,token});
+    assert.ok(db.register(id,token));return id;
+  });
+  const claim=id=>db.claim(id,token,false,{mask:3,interval:5000});
+  const run=(i,at)=>{
+    now=start+at;
+    assert.ok(db.claim(prior[i],token)&&db.start(prior[i],token,null));
+  };
+  const end=(i,at)=>{now=start+at;assert.ok(db.complete(prior[i],'succeeded',{code:0}));};
+  // Relative to the first waiter. Replay three different Opaque waits
+  // ending together, not three full copies of the builder's elapsed time.
+  end(0,176749);
+  run(1,205289);end(1,213121);
+  run(2,225056);end(2,270138);
+  const prep=[767291,751540,738005];
+  for(const [i,id] of waiters.entries()){
+    db.sql("UPDATE test_preparations SET began=?,ended=?,phase='returned' WHERE id=?")
+      .run(start+[345067,360715,374127][i],start+[1112358,1112255,1112132][i],id);
+  }
+  run(3,1119395);end(3,1384646);
+  run(4,1394148);end(4,1456528);
+  run(5,1464454);
+  now=start+1745744;
+  db.complete(prior[5],'review',{});
+  const admission=id=>api.info(db,db.read(id)).admission;
+  for(const id of waiters)assert.equal(claim(id),false);
+  const writes=t.mock.method(db,'transaction');
+  now+=150000;
+  for(const id of waiters)for(let i=0;i<12;i++)assert.equal(claim(id),false);
+  assert.equal(writes.mock.callCount(),0);
+  for(const id of waiters){
+    assert.equal(admission(id).reviewExcludedMs,150000);
+    assert.equal(admission(id).paused,true);
+  }
+  now+=114885;
+  db.complete(prior[5],'failed',{},['review']);
+  run(6,2021931);end(6,2189269);
+  run(7,2204457);end(7,2365017);
+  now=start+2803318;
+  for(const [index,id] of waiters.entries()){
+    const view=admission(id);
+    assert.equal(view.progressMs,[229663,222149,221112][index]+655529);
+    assert.equal(view.preparationMs,prep[index]);
+    assert.equal(view.reviewExcludedMs,264885);
+    assert.equal(view.paused,false);
+    assert.equal(view.remainingMs,1800000+prep[index]+885192+264885-2803318);
+    assert.ok(view.remainingMs>0);
+    assert.equal(view.latestDeadline,db.read(id).created+3600000+prep[index]);
+  }
+  assert.equal(claim(waiters[1]),false);
+  assert.ok(claim(waiters[0]));
+});
+
+test('admission clock excludes overlap with both preparation passes and never revives an expired ticket',t=>{
+  const {api,db}=fixture(t,true);
+  let now=10000000;
+  t.mock.method(Date,'now',()=>now);
+  const prior=startBatch(db,'compile',1,'early');
+  const add=()=>db.create({kind:'script',mask:1,token,trackPreparation:true,test:true,version:null});
+  const first=add(),second=add(),expired=add();
+  for(const id of [first,second])db.sql('INSERT INTO preparation_rechecks VALUES(?,?,?,?,?,?)')
+    .run(id,prior,1,'compile',now+5000,600000);
+  db.sql("UPDATE test_preparations SET began=?,ended=?,phase='returned' WHERE id=?").run(now+800000,now+1600000,second);
+  now+=1850000;
+  db.complete(prior,'succeeded',{code:0});
+  const view=id=>api.info(db,db.read(id)).admission;
+  assert.equal(view(first).progressMs,1245000);
+  assert.equal(view(second).progressMs,250000);
+  assert.equal(view(second).preparationMs,1400000);
+  assert.equal(view(expired).progressMs,0);
+  assert.equal(view(expired).remainingMs,0);
+});
+
+for(const mode of ['fixed','declared total','missing total'])
+test('admission clock renews at verified case boundaries and once at completion, never for a heartbeat or duplicate: '+mode,async t=>{
+  const {api,db,runtime,create,root}=fixture(t);
+  let now=10000000;
+  t.mock.method(Date,'now',()=>now);
+  const id=create('script'),next=create('compile','waiting');
+  const plan=casePlan('Suite.mjs',{}, {project:root},{project:1},1,mode==='fixed'?['alpha','beta']:undefined);
+  const view=()=>api.info(db,db.read(next)).admission;
+  const report=key=>api.reportCase(key,true,mode==='declared total'?{total:2}:{},db,id,token);
+  runtime.execute=async()=>{
+    now+=1200000;
+    assert.equal(view().progressMs,0);
+    report('alpha');
+    if(mode==='missing total'){
+      assert.equal(view().progressMs,0);
+      now+=700000;
+      return {code:0};
+    }
+    assert.equal(view().progressMs,1200000);
+    assert.equal(view().lastProgress,db.read(id).seq);
+    now+=350000;
+    assert.throws(()=>report('alpha'),/Duplicate/);
+    assert.equal(view().progressMs,1200000);
+    now+=350000;
+    report('beta');
+    assert.equal(view().progressMs,1800000);
+    return {code:0};
+  };
+  await api.work(db,id,token,{kind:'script',mask:1,test:true,casePlan:plan},runtime);
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.equal(view().progressMs,mode==='missing total'?0:1800000);
+  assert.equal(view().remainingMs,mode==='missing total'?0:1700000);
+});
+
+test('admission clock gives a bounded warning before expiry without changing rank or the deadline',async t=>{
+  const {api,db,create}=fixture(t);
+  let now=10000000;
+  t.mock.method(Date,'now',()=>now);
+  const id=create('compile'),deadline=now+1800000;
+  db.register(id,token);
+  const lines=[],warnings=[];
+  t.mock.method(console,'log',text=>lines.push(JSON.parse(text)));
+  t.mock.method(console,'error',(...args)=>warnings.push(args.join(' ')));
+  now+=1499999;
+  assert.equal(api.info(db,db.read(id)).admission.warning,undefined);
+  now++;
+  await api.main(['list'],db);
+  assert.equal(lines.at(-1)[0].admission.warning,'admission-expiring');
+  assert.equal(await api.main(['wait',id,'0','--until-progress'],db),3);
+  assert.equal(lines.at(-1).waitReason,'admission-expiring');
+  assert.equal(lines.at(-1).admission.deadline,deadline);
+  assert.equal(lines.at(-1).admission.remainingMs,300000);
+  assert.ok(warnings.some(line=>line.includes('admission-expiring')));
+  assert.equal(db.read(id).state,'queued');
 });
 
 test('admission credit is bounded and excludes disjoint, overlapping, reviewed and expired waits',t=>{
