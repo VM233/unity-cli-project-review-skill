@@ -10,11 +10,21 @@ import {repairInfo,repairWaitReason} from './migration-repair.mjs';
 
 const has=(db,name)=>!!db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 const delay=300000;
-export function reviewView(db,row,roles,who,now=Date.now()){
+// A list poll needs no PID probes, receipt parsing or recovery commands.
+export function reviewSummary(db,row,roles,now=Date.now()){
   if(row.state!=='review')return;
   const event=has(db,'review_events')&&db.sql('SELECT entered,acknowledged FROM review_events WHERE id=?').get(row.id);
   const entered=event?.entered??null,acknowledged=event?.acknowledged??null;
   const ageMs=entered===null?null:Math.max(0,now-entered);
+  const warning=acknowledged!==null?(now-acknowledged>=delay?'review-update-due':'review-acknowledged'):
+    ageMs>=delay?'long-review':ageMs===null?'review-time-unknown':'review-needed';
+  const gpuDeviceLoss=has(db,'test_entries')?deviceNotice(db,row,roles):undefined;
+  return {seq:row.seq,reviewBy:'ticket-owner',entered,ageMs,acknowledged,warning,...(gpuDeviceLoss?{gpuDeviceLoss}:{})};
+}
+
+export function reviewView(db,row,roles,who,now=Date.now()){
+  const summary=reviewSummary(db,row,roles,now);
+  if(!summary)return;
   const hold=has(db,'edit_holds')&&db.sql('SELECT reviewAt,event FROM edit_holds WHERE id=?').get(row.id);
   const elapsedSinceDeadlineMs=hold?.reviewAt!=null&&hold.reviewAt<=now?now-hold.reviewAt:null;
   const listener=db.listener(row.id);
@@ -30,7 +40,7 @@ export function reviewView(db,row,roles,who,now=Date.now()){
   }:undefined):!nativePending&&!live&&!listener&&row.kind!=='migration'&&has(db,'test_entries')?
     restartAdvice(db,row,roles,row.owner===who):undefined;
   const native=nativePending?nativeAdvice(row,row.owner===who,live):undefined;
-  const gpuDeviceLoss=has(db,'test_entries')?deviceNotice(db,row,roles):undefined;
+  const {gpuDeviceLoss}=summary;
   const hint=offline?'check-closed-edit':native?.hint??(live?'check-worker-first':recovery?'check-exited-test':
     (!listener||has(db,'listener_peers'))&&hold&&resumeCandidate(db,row,roles,true)?'resume-migration':
     listener?.stage==='restoring'?'check-original-listener':'verify-original-work');
@@ -42,13 +52,11 @@ export function reviewView(db,row,roles,who,now=Date.now()){
     side?{side,kind:'outside-queue-play',reason:row.reason,
     next:'Wait for normal Play exit. Do not stop it. The ticket owner must recheck the original Editors.'}:undefined;
   const resume=hint==='resume-migration'&&row.owner===who?['resume-migration',row.id,'--verified']:undefined;
-  const warning=acknowledged!==null?(now-acknowledged>=delay?'review-update-due':'review-acknowledged'):
-    ageMs>=delay?'long-review':ageMs===null?'review-time-unknown':'review-needed';
-  return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===who,kind:row.kind,entered,ageMs,acknowledged,
-    elapsedSinceDeadlineMs,event:hold?.event,workerOrChildLive:live,nativePending,warning,hint,recovery,
-    obstacle,resume,reviewBy:'ticket-owner',
+  return {id:row.id,owner:row.owner,mine:row.owner===who,kind:row.kind,...summary,
+    elapsedSinceDeadlineMs,event:hold?.event,workerOrChildLive:live,nativePending,hint,recovery,
+    obstacle,resume,
     nativeIssue:native?.nativeIssue,nativeRecovery:native?.nativeRecovery,
-    ...(gpuDeviceLoss?{gpuDeviceLoss,deviceRecovery:row.owner===who?
+    ...(gpuDeviceLoss?{deviceRecovery:row.owner===who?
       'Do not repeat the operation. Check the original PID, scene, Play state, listener and any native job or cleanup. '+
       'Keep the ticket while the worker is live or any outcome is uncertain. Device loss alone never proves retirement.':undefined}:{}),
     listenerFailure:row.owner===who?listenerFailureAdvice(db,row,roles,listener,live):undefined,
@@ -132,6 +140,10 @@ export function watchFiles(db,sides,who,now=Date.now()){
 
 const active=db=>db.sql('SELECT id,seq,kind,state,owner,mask,created,requested FROM jobs WHERE finished IS NULL ORDER BY seq').all();
 
+export function runningDeviceLoss(db,row,roles){
+  if(row.state==='running'&&has(db,'test_entries'))return deviceNotice(db,row,roles);
+}
+
 // One conversation can submit several long tests before anyone proposes a
 // section. Watch all of its live tickets without acquiring or renewing one.
 export function watchMine(db,roles,who){
@@ -142,13 +154,14 @@ export function watchMine(db,roles,who){
     const blockingReview=b?.state==='review'?reviewView(db,db.read(b.id),roles,who):undefined;
     const repairs=row.kind==='migration'&&row.state==='finishing'&&row.requested==='final'?
       repairInfo(db,db.read(row.id))?.filter(r=>r.state==='open'||r.state==='needs-root'):undefined;
-    return {id:row.id,seq:row.seq,kind:row.kind,state:row.state,review,blockingReview,repairs,
+    const gpuDeviceLoss=runningDeviceLoss(db,row,roles);
+    return {id:row.id,seq:row.seq,kind:row.kind,state:row.state,review,blockingReview,repairs,gpuDeviceLoss,
       entryReview:row.requested==='entry-review'?db.entryReview(row.id):undefined,
       inputReview:row.requested==='input-review'?db.inputReview(row.id):undefined,
       expiresAt:row.state==='ready'?Number(row.requested):undefined};
   });
   const waitReason=tickets.some(t=>t.state==='ready')?'ready':tickets.some(t=>t.review)?'review':
-    repairWaitReason(tickets.flatMap(t=>t.repairs??[]))??
+    tickets.some(t=>t.gpuDeviceLoss)?'gpu-device-lost':repairWaitReason(tickets.flatMap(t=>t.repairs??[]))??
     (tickets.some(t=>t.entryReview)?'entry-review':tickets.some(t=>t.inputReview)?'input-review':sectionRequests?'section-request':
       tickets.some(t=>t.blockingReview)?'blocking-review':tickets.length?undefined:'idle');
   const fileWatch=waitReason==='idle'&&watchesFiles(db,who,roles,Date.now())?['files','watch']:undefined;

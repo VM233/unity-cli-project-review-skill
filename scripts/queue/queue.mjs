@@ -14,7 +14,7 @@ import {borrowedListener} from './borrowed-listener.mjs';
 import {idleMemory} from './idle-memory.mjs';
 import {handoff} from './handoff.mjs';
 import {resolveReview,requestClosedEdit,finishClosedEdit} from './review-resolution.mjs';
-import {reviewView,reviews,watchMine,watchFiles,watchesFiles,acknowledge,pendingSections,fileWaits,finishFailure,sectionReminder} from './review-progress.mjs';
+import {reviewSummary,reviewView,runningDeviceLoss,reviews,watchMine,watchFiles,watchesFiles,acknowledge,pendingSections,fileWaits,finishFailure,sectionReminder} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
 import {sectionPatch,sectionPatchView,planSectionPatch,pollSectionPatch,checkSectionPatch} from './section-patch.mjs';
 import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
@@ -125,7 +125,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const mask=externalProbeMask(spec,interactive,confirmation);
     const editOnly=spec.autoListener||spec.offer||spec.playerBuild?0:
       spec.kind==='patch'||spec.kind==='compile'?mask:spec.test?mask&(spec.build??0):0;
-    return {mask,editOnly,interval:checkInterval,idleReason:(side,seq)=>
+    const reopen=!interactive&&!confirmation&&!spec.recovery&&!spec.listener&&!spec.guardPeer&&!spec.releaseHost&&
+      (spec.test||spec.kind==='compile'||!!spec.exportProduct)&&!['probe','open'].includes(spec.kind);
+    return {mask,editOnly,reopen,interval:checkInterval,idleReason:(side,seq)=>
       side+' '+idlePlay+' (observed by #'+seq+'). This request requires Edit Mode on '+side+
       '. Waiting for a fresh check.'};
   }
@@ -1413,7 +1415,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               spec={...spec,build:host.build};
             }
           }
-          const reason=obstacle(spec,before,confirmedOffer);
+          // Only a prior, verified closed-test release plus a new live
+          // observation may defer the usual closed-project failure. Never
+          // carry this allowance into a dispatch, a restore or a new job.
+          const probe=admissionProbe(spec,interactive,confirmedOffer);
+          let closedBy,closedSide;
+          if(probe.reopen)for(const s of before)if(s.closed){
+            closedBy=db.testClosure(id,masks[s.side]);
+            if(closedBy){closedSide=s.side;break;}
+          }
+          const reason=closedBy?closedSide+' Editor still closed after verified exit of #'+closedBy+
+            '. Waiting for reopen and fresh admission. No test dispatched.':obstacle(spec,before,confirmedOffer);
           if(confirmedOffer&&(reason||!sealedConfirmation(before)||!sameEditors(confirmedOffer,before))){
             db.complete(id,'stale',{reason:'Editor changed while refreshing the confirmed offer. No dispatch.'},notStarted);
             return;
@@ -1451,7 +1463,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(interactive)throw Error(reason+'. Retry begin when ready. No edit was granted.');
           if(Date.now()>=limit)throw Error('Editor remained unavailable: '+reason);
           db.unseal(id);
-          const check=rejectedCheck(before,reason,probeStart,admissionProbe(spec,interactive,confirmedOffer));
+          const check=rejectedCheck(before,reason,probeStart,probe);
+          if(closedBy)Object.assign(check,{mask:masks[closedSide],closedBy,closedSide});
           if(!db.park(id,token,reason,check))return;
           waited=true;
           await runtime.pause(checkInterval);
@@ -2850,6 +2863,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const read=db=>{
         const rows=db.list(true),projection=db.admissionView();
         const opening=rows.some(r=>r.kind==='open'&&r.state==='running');
+        const notices=new Map(),now=Date.now();
+        let reviewing=0;
+        for(const row of rows)if(row.state==='review'){
+          notices.set(row.id,reviewSummary(db,row,roles,now));
+          reviewing|=row.mask;
+        }
         const progress=rows.some(row=>row.state==='running')?testProgressSnapshot(db):new Map();
         const physical=progress.size?testPhysicalReading():undefined;
         return rows.map(row=>{
@@ -2859,10 +2878,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const compilation=compilerActivity(seq,steps);
           const preparation=row.requested==='preparing'?preparationView(db,row,actions,masks):undefined;
           const admissionCheck=projection.latest.get(id);
-          const retrying=opening||admissionCheck||playSource(row.reason);
+          const retrying=opening||admissionCheck||playSource(row.reason)||(reviewing&mask);
           const blocking=retrying&&['waiting','queued'].includes(state)&&!row.requested?projection.blocker(row):undefined;
           return {id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,
             pendingSections:row.pendingSections,admissionCheck,blockedBySeq:blocking?.seq,
+            review:notices.get(id),blockingReview:notices.get(blocking?.id),
+            gpuDeviceLoss:test?runningDeviceLoss(db,row,roles):undefined,
             lastCheckReason:!admissionCheck&&playSource(row.reason)?row.reason:undefined,
             preparation:preparationMilestone(preparation,true)??undefined,withdrawTest:db.withdrawCommand(row),
             playerAdmission:db.playerAdmission(id),
@@ -2870,7 +2891,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             testProgress:progress.get(id),testPhysicalMemory:test?physical:undefined,compilation,
             openProgress:openProgress(row)??openProgress(blocking),
             reason:compilerWait(compilation)||preparationLabel(preparation)||
-              (blocking?blockerReason(blocking):openProgress(row)?row.reason:undefined),
+              (blocking?blockerReason(blocking):openProgress(row)||
+                state==='waiting'&&admissionCheck?.closedBy&&admissionCheck.reason===row.reason?row.reason:undefined),
             workerObservation:test||compilation?workerObservation(row,steps,test?physical?.freeMiB:compilation.freePhysicalMiB,alive):undefined,
             entryGuard:['queued','waiting'].includes(state)?db.entryGuard(id):undefined};
         });
@@ -3197,11 +3219,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const entryReview=row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(ticket):undefined;
           const inputReview=row.requested==='input-review'&&!terminal(row.state)?db.inputReview(ticket):undefined;
           const issues=row.state==='running'?testInbox(db)?.filter(n=>n.seq===row.seq&&live(n)):undefined;
+          const gpuDeviceLoss=runningDeviceLoss(db,row,roles);
           const waitReason=entryReview?'entry-review':inputReview?'input-review':row.state==='ready'?'ready':
+            gpuDeviceLoss?'gpu-device-lost':
             issues?.length?issueReason(issues):
             sectionRequests&&!terminal(row.state)&&row.state!=='review'?'section-request':undefined;
           const failure=row.state==='stale'&&finishFailure(db,row,roles,owner,db.verification(ticket));
-          return {id:ticket,seq:row.seq,state:row.state,entryReview,inputReview,review:reviewView(db,row,roles,owner),
+          return {id:ticket,seq:row.seq,state:row.state,entryReview,inputReview,gpuDeviceLoss,review:reviewView(db,row,roles,owner),
             testNotices:issues?.length?issues:undefined,after:failure?{listenerFailure:failure}:undefined,
             expiresAt:row.state==='ready'?Number(row.requested):undefined,sectionRequests,waitReason};
         };

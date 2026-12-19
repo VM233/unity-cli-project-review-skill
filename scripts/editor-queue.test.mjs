@@ -4862,6 +4862,163 @@ for(const mode of ['idle','edit','scene','dirty','live world','wrong role','wron
   });
 }
 
+test('review listing shows only the affected waiters, GPU code and acknowledgement without exposing the original evidence',async t=>{
+  const {api,db,id,messages,queued,live,resolve}=await stoppedTest(t);
+  db.sql("UPDATE test_entries SET context=json_set(context,'$.gpuDeviceLoss',json(?)) WHERE id=?")
+    .run(JSON.stringify({side:'left',code:'0x887a0006',file:'private-path',offset:500}),id);
+  const next=queued(3,'paired-waiter'),other=queued(2,'peer-waiter');
+  const listing=async()=>{
+    assert.equal(await api.main(['list'],db),0);
+    return new Map(messages.at(-1).map(row=>[row.id,row]));
+  };
+  const first=await listing(),review=first.get(id).review;
+  assert.equal(review.reviewBy,'ticket-owner');
+  assert.equal(review.acknowledged,null);
+  assert.equal(review.gpuDeviceLoss.code,'0x887a0006');
+  assert.deepEqual(first.get(next).blockingReview,review);
+  assert.equal(first.get(next).blockedBySeq,review.seq);
+  assert.match(first.get(next).reason,/review/);
+  assert.doesNotMatch(JSON.stringify(messages.at(-1)),/private-path|offset|original receipt|existing diagnostics|recovery|workerOrChildLive/);
+  assert.equal(await api.main(['reviews','ack',id],db),0);
+  const updated=await listing();
+  assert.ok(updated.get(next).blockingReview.acknowledged>=review.entered);
+  assert.equal(updated.get(other).blockingReview.warning,'review-acknowledged');
+  assert.equal(db.claim(next,token),false);
+  live.add(72);
+  await resolve('--closed','left');
+  const partial=await listing();
+  assert.equal(partial.get(id).editors,'right');
+  assert.equal(partial.get(next).blockingReview.seq,review.seq);
+  const left=queued(1,'independent');
+  assert.equal((await listing()).get(left).blockingReview,undefined);
+  assert.equal(db.read(id).state,'review');
+});
+
+for(const change of ['ready','revision drift','still offline'])test('verified test closure parks only previously queued work until fresh admission: '+change,async t=>{
+  const {db,api,id,resolve,projects}=await stoppedTest(t,{paired:false});
+  const file=path.join(projects.left,'Tools','Suite.mjs');
+  let body='entry';
+  for(const [method,read] of [['realpathSync',()=>file],['statSync',()=>({size:body.length,isFile:()=>true})],
+    ['readFileSync',()=>Buffer.from(body)]]){
+    const real=fs[method];
+    t.mock.method(fs,method,(name,...args)=>name===file?read():real(name,...args));
+  }
+  const spec={kind:'script',file,mask:1,test:true,build:0};
+  const create=()=>db.create({...spec,token,version:api.services.entryRevision(spec)});
+  const first=create(),second=create();
+  assert.equal(db.blocker(db.read(first)).id,id);
+  assert.equal(db.blocker(db.read(second)).id,id);
+  assert.equal(await resolve('--closed'),0);
+  assert.equal(db.read(id).state,'failed');
+  let now=Date.now(),closed=true,executed=0,pauses=0,probes=0;
+  t.mock.method(Date,'now',()=>now);
+  const runtime={
+    assemblies:()=>stamp(),refreshState:async()=>[state],checkStorage(){},
+    inspectEditors:async()=>{
+      probes++;
+      if(!closed&&change==='revision drift')body='changed on recheck';
+      return closed?[{side:'project',closed:true}]:[ready];
+    },
+    revision:()=>stamp(),
+    execute:async()=>{executed++;return {code:0};},
+    pause:async ms=>{
+      assert.equal(++pauses,1);
+      assert.equal(ms,5000);
+      assert.equal(db.read(first).state,'waiting');
+      assert.equal(db.read(first).started,null);
+      assert.equal(db.window(first),undefined);
+      assert.equal(db.admissionCheck(first).closedBy,db.read(id).seq);
+      assert.equal(executed,0);
+      const probe={mask:1,interval:5000,reopen:true};
+      assert.equal(db.register(second,token),true);
+      assert.equal(db.claim(second,token,false,probe),false);
+      assert.equal(db.admissionCheck(second).shared,true);
+      const opening=db.create({kind:'open',mask:1,version:null,token,who:'maintenance'});
+      assert.ok(db.register(opening,token));
+      assert.ok(db.claim(opening,token));
+      assert.equal(db.claim(second,token),false);
+      db.complete(opening,'failed',{reason:'fixture'},['checking']);
+      closed=change==='still offline';
+      now+=closed?86400000:ms;
+    }
+  };
+  await api.work(db,first,token,spec,runtime);
+  const result=db.read(first);
+  assert.equal(pauses,1,result.reason);
+  assert.equal(result.state,change==='ready'?'succeeded':change==='revision drift'?'stale':'failed',result.reason);
+  assert.equal(executed,change==='ready'?1:0);
+  if(change==='revision drift')assert.match(result.reason,/entry changed/);
+  if(change==='still offline')assert.match(result.reason,/expired|remained unavailable/);
+  assert.ok(probes>=1);
+  assert.equal(db.read(second).started,null);
+  assert.equal(db.result(id).output,'original receipt');
+});
+
+test('verified test closure on one side leaves its peer and open operable and cannot defer later callers',async t=>{
+  const {api,db,id,resolve,messages}=await stoppedTest(t);
+  const spec={kind:'script',mask:3,test:true,allowHost:true,build:2};
+  const ticket=db.create({...spec,token,version:null});
+  const second=db.create({...spec,token,version:null});
+  const peer=db.create({kind:'compile',who:'peer',mask:2,token,version:null});
+  await resolve('--closed','left');
+  assert.equal(db.read(id).state,'review');
+  assert.equal(db.testClosure(ticket,1),db.read(id).seq);
+  assert.equal(db.testClosure(ticket,2),null);
+  assert.equal(db.blocker(db.read(ticket)).id,id);
+  await resolve('--closed','right');
+  let pauses=0;
+  const runtime={
+    inspectEditors:async()=>[{side:'left',closed:true},{...ready,side:'right'}],
+    execute:assert.fail,compile:assert.fail,
+    pause:async ms=>{
+      assert.equal(++pauses,1);
+      assert.equal(ms,5000);
+      await api.main(['list'],db);
+      const waiting=messages.at(-1).find(r=>r.id===ticket);
+      assert.match(waiting.reason,/left Editor still closed after verified exit/);
+      assert.equal(waiting.admissionCheck.closedSide,'left');
+      assert.equal(db.register(second,token),true);
+      assert.equal(db.claim(second,token,false,{mask:2,interval:5000,reopen:true}),false);
+      assert.equal(db.admissionCheck(second).shared,true);
+      assert.ok(db.register(peer,token)&&db.claim(peer,token));
+      const fresh=db.create({kind:'compile',mask:1,token,version:null,who:'new'});
+      assert.ok(db.register(fresh,token)&&db.claim(fresh,token,false,{mask:1,interval:5000,reopen:true}));
+      assert.equal(db.admissionCheck(fresh),undefined);
+      db.complete(ticket,'cancelled',{},['waiting']);
+    }
+  };
+  await api.work(db,ticket,token,spec,runtime);
+  assert.equal(pauses,1);
+  assert.equal(db.read(ticket).state,'cancelled');
+  assert.equal(db.read(ticket).started,null);
+});
+
+test('verified test closure follows only the active scoped preparation, never a later retry without its own turn',async t=>{
+  const {db,id,resolve}=await stoppedTest(t);
+  const parent=db.create({kind:'script',mask:1,token,test:true,trackPreparation:true,version:null});
+  await resolve('--closed','left');
+  assert.ok(db.register(parent,token)&&db.claim(parent,token));
+  db.seal(parent,token);
+  assert.ok(db.beginPreparation(parent,token,1,[{side:'left',product:'Renderer',reason:'inputs-changed'}]));
+  preparationProgress(db,parent,'building','Renderer');
+  const child=()=>db.create({kind:'compile',mask:1,token,version:null,preparingFor:parent});
+  const first=child();
+  assert.equal(db.testClosure(first,1),db.read(id).seq);
+  assert.equal(db.testClosure(first,2),null);
+  db.complete(first,'failed',{},['queued']);
+  assert.equal(db.testClosure(child(),1),null);
+});
+
+test('a new ticket after verified test closure still fails fast on a closed project',async t=>{
+  const {api,db,resolve}=await stoppedTest(t,{paired:false});
+  await resolve('--closed');
+  const spec={kind:'script',mask:1,test:true};
+  const id=db.create({...spec,token,version:null});
+  await api.work(db,id,token,spec,{inspectEditors:async()=>[{side:'project',closed:true}],pause:assert.fail,execute:assert.fail});
+  assert.equal(db.read(id).state,'failed');
+  assert.match(db.read(id).reason,/Editor closed/);
+});
+
 for(const paired of [true,false])test('closed recovery preserves original script evidence and fails once: '+paired,async t=>{
   const {db,id,projects,calls,messages,resolve,queued}=await stoppedTest(t,{paired,code:paired?0:1});
   const next=queued(1);
@@ -9598,6 +9755,16 @@ test('D3D12 device loss uses the active Editor interval and preserves native own
       assert.equal(await api.main(['wait',id,'0','--until-progress'],db),3);
       assert.equal(output.at(-1).waitReason,'gpu-device-lost');
       assert.ok(warnings.some(s=>s.includes(code)));
+      if(mode==='native'){
+        assert.equal(await api.main(['list'],db),0);
+        assert.deepEqual(output.at(-1).find(r=>r.id===id).gpuDeviceLoss,{seq:mine.seq,side:'project',code,kind:'gpu-device-lost'});
+        for(const target of [id,'--mine']){
+          assert.equal(await api.main(['reviews','watch',target,'0'],db),3);
+          const watched=output.at(-1);
+          assert.equal(watched.waitReason,'gpu-device-lost');
+          assert.deepEqual((watched.tickets?.[0]??watched).gpuDeviceLoss,{seq:mine.seq,side:'project',code,kind:'gpu-device-lost'});
+        }
+      }
       if(mode!=='next ticket'){
         waiting=create('compile','other');
         const blocker=api.info(db,db.read(waiting)).blockingDeviceLoss;

@@ -354,13 +354,14 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services,roo
   const reason=message+(row.reason?' Original issue: '+row.reason:'');
   // No SQL transaction spans a CLI call. Two simultaneous resolutions may
   // not shrink different sides using the same previous mask.
-  if(mask!==row.mask){
-    db.transaction(()=>{
+  db.transaction(()=>{
+    if(mask!==row.mask){
       if(!stillCurrent(db.read(id)))throw Error('Ticket changed during review.');
       const keep=row.mask&~mask;
       db.sql('UPDATE jobs SET mask=?,reason=? WHERE id=?').run(keep,reason.slice(0,1200),id);
       endReviewWait(db,id,Date.now(),keep);
-    });
-  }else if(!db.complete(id,'failed',{...db.result(id,row.owner),reason,reviewOwner:row.owner,
-    reviewCheck:stillCurrent},['review']))throw Error('Ticket changed during review.');
+    }else if(!db.complete(id,'failed',{...db.result(id,row.owner),reason,reviewOwner:row.owner,
+      reviewCheck:stillCurrent},['review']))throw Error('Ticket changed during review.');
+    if(mode==='--closed')for(const role of sides)db.recordTestClosure(row.seq,masks[role]);
+  });
 }

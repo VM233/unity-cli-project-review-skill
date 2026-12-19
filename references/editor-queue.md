@@ -805,7 +805,7 @@ C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复
 2. 请求只登记在原票。执行脚本下次核对同一非终态快照时，使用原凭据调用一次 `vm_auto_jobs_cancel`（`jobs/cancel`）。`cancellation` 的 `requested`、`sent`、`unconfirmed` 分别表示待处理、已尝试和回包未确认。任何一个都不足以归还 Editor。断线不重发，只轮询原 `vm_job_status`。如原快照已标记 `cancellationRequested`，则显示 `observed` 并撤去本地取消入口。已有任务先完成时，以原任务的实际终态和完成证据为准。
 3. 如已进入 `review`，由原持票人读 `review.nativeRecovery` 和原私有回执。旧脚本、接续存量回执、Play 和监听切换不会获得新取消入口。仅在本人确认原工作仍可取消、此前未发送取消时，才可按原项目正式契约调用 `vm_auto_jobs_cancel`，传原 `jobId`、`jobType` 和 `jobAccessToken`。重读原轮询，核实原进程结束、清理完成、本人启动的 Play 已恢复且他人的监听未受影响，再按原票 `resolve <票 id> --verified` 失败收尾。身份或终态不明时保留隔离。
 
-**D3D12 设备丢失。** 从派发到恢复，队列复用本票绑定的 Editor 日志增量。完整的 `Device removed reason` 和 `Unrecoverable GPU device error!` 在同一端相距不超过 64 KiB 时，`status <id>`、`wait` 和 `cases` 在 `gpuDeviceLoss` 保留首个错误码及位置。后票从 `blockingDeviceLoss` 或 `blockingReview.gpuDeviceLoss` 查看受影响端、票号和错误码。运行中 `wait --until-progress` 可返回 `gpu-device-lost` 和退出码 3。日志失联、轮转、超出读取预算或不满足绑定条件时不能排除故障。
+**D3D12 设备丢失。** 从派发到恢复，队列复用本票绑定的 Editor 日志增量。完整的 `Device removed reason` 和 `Unrecoverable GPU device error!` 在同一端相距不超过 64 KiB 时，`status <id>`、`wait` 和 `cases` 在 `gpuDeviceLoss` 保留首个错误码及位置。后票从 `blockingDeviceLoss` 或 `blockingReview.gpuDeviceLoss` 查看受影响端、票号和错误码。运行中 `wait --until-progress`、本人 `reviews watch <id>` 和 `reviews watch --mine` 可返回 `gpu-device-lost` 和退出码 3，无需等脚本退出。它们只在本地命令运行时提醒。日志失联、轮转、超出读取预算或不满足绑定条件时不能排除故障。
 
 发生设备丢失后，下一次安全检查拦住新进场，保留分项回执，弃用本轮计时。原生轮询、退出和清理继续按原流程。原作业已结束且恢复检查通过才可按失败归还。若仍在 `review`，持票人按 `review.deviceRecovery` 核对原实例、作业终态、清理和另一端监听。无回执时切勿重放或凭日志放票。旧工具没有记录增量时，本人单独查询原生复核票有时会看到 `gpuDeviceHint`，它只表示原实例最后的日志线索，不能证明故障发生在本票中。该信号不判断外部游戏干扰或设备丢失的原因。
 
@@ -1023,8 +1023,9 @@ Windows 读取 [GPU 性能计数器](https://learn.microsoft.com/en-us/windows/w
 
 - `reviews` 用本地只读快照列出复核票、本人是否持票、直接等待者、监听阶段、进程存活迹象和原生任务标记。遇到阻塞时，等待者的 `blockingReview` 也有这些状态和编译进度。新票记录实际转入复核的时间 `entered`。旧票没有可靠记录时 `ageMs=null`，不能用开工时间或原定复核时刻冒充实际进入时间。
 - 进入复核达到五分钟尚未确认时显示 `long-review`。本人在 `status`、`files`、申请、等待、编译收尾和发布时会收到本地提示。执行 `reviews ack <id>` 表示已看到，五分钟后仍未处理会再次提示。它不续期、不放票，也不证明对话持续在线。缺少报告和 PID 消失都不能作为抢票依据。
-- 多票用 `reviews watch --mine [秒数]`。每秒只读一次本机队列，跨票交接继续检查本人未完事项。本人有待领取票、复核票、[失败端修复许可或待声明私有目录的候选](#双端最终编译期间提前修复失败端)、测试入口变化、待确认分段或被复核票直接阻塞时返回 3，`waitReason` 依次优先报告 `ready`、`review`、`repair`、`repair-root`、`entry-review`、`section-request` 或 `blocking-review`。同时检查 `tickets` 和 `sectionRequests`，尤其留意 `ready` 的领取期限。没有更高优先级的事项时，运行中的测试命中本人登记文件的异常或连续请求等待会返回 3 和 `source-exception` 或 `request-wait`，等待期间收到[新增失败关联](#分项结果与源码联系人)时返回 3 和 `case-contact`。等待超时返回 3 和 `timeout`，没有本人活动票、待确认申请或当前异常时返回 0 和 `idle`。仍有文件登记时，`fileWatch` 给出跨票等待命令。已结束各票的结果用原 ID 读取。等待不会接票、接受申请或续期。
-- 原对话可在独立终端运行 `reviews watch <id> [秒数]`，默认一小时。每秒只读一次本地状态，待领取、进入复核、测试入口变化、有分段请求或等待超时返回 3。`waitReason=section-request` 时原票继续执行，查看 `sectionRequests` 并处理后再等待。票已结束返回 0 并给出实际状态。交接后旧持有人不再可读。命令不联系 Editor，不常驻、不发送聊天消息，不会唤醒已关闭的对话。
+- `list` 的运行票可见 `gpuDeviceLoss`。进入复核后看 `review`，直接等它的票看 `blockedBySeq` 和 `blockingReview`。摘要给出票号、复核责任方、进入时间、已确认时间、提醒状态和已记录的设备故障端及错误码。确认只表示有人看过，归还以原票核验结果为准。恢复条件及本人可用命令见 `reviews`。
+- 多票用 `reviews watch --mine [秒数]`。每秒只读一次本机队列，跨票交接继续检查本人未完事项。本人有待领取票、复核票、运行票设备丢失、[失败端修复许可或待声明私有目录的候选](#双端最终编译期间提前修复失败端)、测试入口变化、待确认分段或被复核票直接阻塞时返回 3，`waitReason` 依次优先报告 `ready`、`review`、`gpu-device-lost`、`repair`、`repair-root`、`entry-review`、`input-review`、`section-request` 或 `blocking-review`。同时检查 `tickets` 和 `sectionRequests`，尤其留意 `ready` 的领取期限。没有更高优先级的事项时，运行中的测试命中本人登记文件的异常或连续请求等待会返回 3 和 `source-exception` 或 `request-wait`，等待期间收到[新增失败关联](#分项结果与源码联系人)时返回 3 和 `case-contact`。等待超时返回 3 和 `timeout`，没有本人活动票、待确认申请或当前异常时返回 0 和 `idle`。仍有文件登记时，`fileWatch` 给出跨票等待命令。已结束各票的结果用原 ID 读取。等待不会接票、接受申请或续期。
+- 原对话可在独立终端运行 `reviews watch <id> [秒数]`，默认一小时。每秒只读一次本地状态，待领取、进入复核、运行票设备丢失、测试入口或受保护输入变化、有分段请求或等待超时返回 3。`waitReason=section-request` 时原票继续执行，查看 `sectionRequests` 并处理后再等待。票已结束返回 0 并给出实际状态。交接后旧持有人不再可读。命令不联系 Editor，不常驻、不发送聊天消息，不会唤醒已关闭的对话。
 - `files` 和 `files check` 的 `activeContacts` 把登记者与当前活动票并列展示。同一所有者不表示该票写过该文件。`blockedByMe` 仅在调度器确认该联系人被本对话直接挡住时出现。排队、等领取和复核期间，`sectionRequests` 也会提示需要本人答复的分段请求。先在票外核对 `files`、接受或关闭请求，独立部分继续准备。不要先等对方取得被自己挡住的票，也不要因文件登记或分段同意就直接写盘。
 
 ### 单端独占编辑后的离线维护
@@ -1053,6 +1054,8 @@ Editor 意外退出时，持票人先看 `status <id>` 或 `wait` 里的 `editor
 | 客户端原进程消失，服务端从 Edit 进入 Play，退出脚本后仍在空闲监听 | `node $q --project $p resolve $ticket --verified --idle-peer server` |
 
 只接受进入测试时已登记项目绑定与原实例、脚本确已退出且没有待确认请求的测试复核票。`--closed` 和 `--reopened` 都要求所选端原 PID 已退出。关闭核验按项目绝对路径并行查询官方 `status`，逐端要求唯一的 `STATUS_NO_INSTANCES`、完整空列表、无告警。重开核验要求同一项目的新主实例、已保存的稳定 Edit 或已核实空闲的监听。提交时还会复核持票人、范围、回执和进程状态。
+
+原持票人按 `--closed` 核实测试退出时，队列在归还该端的同一事务中记录当时仍在排队的相关票。先前的测试、编译和持有该测试准备顺位的编译或导出步骤，若准入时又查到该端关闭，会先让出资源，按原时限等重开。`admissionCheck.closedBy` 标明原复核票号，`closedSide` 标明离线端。同组只在一次检查间隔内共用“尚未重开”的观察，不共用放行结论。可另排 `open`，可用端仍可独立工作。重开后照常核对实例、测试入口、受保护的输入和编译结果。新提交的请求不继承这次等待，原失败票不会重放。设备报错、原进程消失或签收提醒都不能单独触发归还。
 
 当双端测试已退出，原空闲监听仍在等待唯一已卸载世界的会话完成关闭，持票人可查看 `review.recovery.ifRestoredEdit`。先核实原测试和清理回执，确认没有在途任务。仅在恢复时已记录单个关闭会话摘要且两端原 PID 在场的情况下提供 `--restored-edit`。两次只读检查须确认原实例、已保存的原场景、稳定 Edit 和同一关闭会话，中间复核双端手动刷新、导入与编译计数和程序集摘要。身份变化、多会话、仍有世界、缺少原证据或无法读回都会保留双端隔离。仅归还原来处于 Edit 的一端。服务端及依赖它的双端票继续等待。会话摘要只证明两次观察一致，不能证明会话归属，也不授权停止 Play。待监听确认空闲后再复核剩余端。
 

@@ -148,6 +148,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           mask INTEGER NOT NULL,retryAt INTEGER NOT NULL,history TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS test_reopen_waits(
+          id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          mask INTEGER NOT NULL,closed_by INTEGER NOT NULL,PRIMARY KEY(id,mask)
+        );
         CREATE TABLE IF NOT EXISTS player_input_observations(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,report TEXT NOT NULL
         );
@@ -1551,6 +1555,22 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(!this.complete(id,'cancelled',{reason:'Verified interrupted writer before acquisition at '+interruptedAt+'s. Reacquire before editing.',code:130},['held']))
         throw Error('Source batch already changed.');
     }
+    // Record the exact waiting cohort in the same transaction that returns
+    // a verified closed side. This is permission to defer a refusal only.
+    recordTestClosure(seq,mask){
+      if(!this.db.isTransaction)throw Error('A closed test must be resolved atomically.');
+      this.sql(`INSERT OR REPLACE INTO test_reopen_waits(id,mask,closed_by)
+        SELECT id,?,? FROM jobs WHERE (mask&?)<>0 AND state IN ('queued','waiting')
+          AND started IS NULL AND finished IS NULL AND child IS NULL
+          AND kind NOT IN ('write','edit','migration','patch','probe','open')`).run(mask,seq,mask);
+    }
+    testClosure(id,mask){
+      // A live preparation step can inherit its parent's wait, never an
+      // unrelated job's. A closed side cannot defer work on the free peer.
+      return this.sql(`SELECT max(w.closed_by) AS seq FROM jobs j ${turnJoin}
+        JOIN test_reopen_waits w ON (w.id=j.id OR w.id=origin.id) AND w.mask=?
+        WHERE j.id=? AND (j.mask&?)<>0 AND j.started IS NULL AND j.finished IS NULL`).get(mask,id,mask).seq;
+    }
     admissionCheck(id,details=false){
       if(!this.hasChecks)return;
       const row=this.sql('SELECT history FROM admission_checks WHERE id=?').get(id);
@@ -1580,16 +1600,21 @@ export function createStore(directory,allMask,roots={},presentJobs){
     // Only a live, directly observed refusal can defer a second probe.
     // Never extend the observation by passing it along a chain of waiters.
     #deferProbe(row,token,probe){
-      if(!probe?.mask||row.requested!==null||row.started!==null||row.child!==null||this.window(row.id))return false;
+      if(!(probe?.mask||probe?.reopen)||row.requested!==null||row.started!==null||row.child!==null||this.window(row.id))return false;
       const now=Date.now();
       const recent=this.sql(`SELECT a.mask,a.history,j.seq FROM admission_checks a JOIN jobs j ON j.id=a.id
         WHERE j.state='waiting' AND j.started IS NULL AND j.requested IS NULL AND j.finished IS NULL
         AND j.id<>? AND j.pid IS NOT NULL AND (a.mask&?)<>0 AND a.retryAt>? AND a.retryAt<=?
         AND NOT EXISTS(SELECT 1 FROM refresh_windows w WHERE w.id=j.id)
-        ORDER BY a.retryAt DESC`).all(row.id,probe.mask&row.mask,now,now+probe.interval);
+        ORDER BY a.retryAt DESC`).all(row.id,probe.reopen?row.mask:probe.mask&row.mask,now,now+probe.interval);
       for(const r of recent){
         const check=JSON.parse(r.history).at(-1);
         if(check.shared||check.sourceSeq!==r.seq||check.at>now)continue;
+        // An idle-host consumer can also wait for its closed host. It must
+        // never inherit an incompatible Play or Edit-only refusal instead.
+        if(check.closedBy){
+          if(!probe.reopen||this.testClosure(row.id,r.mask)!==check.closedBy)continue;
+        }else if(!(probe.mask&r.mask))continue;
         // A listener is compatible with some callers which would still
         // have to wait for an unrelated Play. Never defer those here.
         if(check.idleSide&&(!(probe.editOnly&r.mask)||!probe.idleReason))continue;
