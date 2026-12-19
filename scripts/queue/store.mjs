@@ -118,6 +118,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasNativeOperations=exists('native_operations');
       this.hasPlayerAdmissions=exists('player_admissions');
       this.hasPlayerResults=exists('player_results');
+      this.hasPlayerInputs=exists('player_input_observations');
       this.hasEntryGuards=exists('entry_guards');
       this.hasPreparationPlans=exists('preparation_plans');
       this.hasPreparationBudgets=exists('preparation_budgets');
@@ -137,6 +138,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS admission_checks(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           mask INTEGER NOT NULL,retryAt INTEGER NOT NULL,history TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS player_input_observations(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,report TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS player_results(
           id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,
@@ -1860,6 +1864,18 @@ export function createStore(directory,allMask,roots={},presentJobs){
         }
         return row;
       }));
+    }
+    recordPlayerInputs(id,token,report){
+      this.sql(`INSERT OR REPLACE INTO player_input_observations(id,report)
+        SELECT j.id,? FROM jobs j JOIN player_admissions p ON p.id=j.id
+        WHERE j.id=? AND j.proof=? AND j.pid=? AND j.state='running' AND p.admitted=1`)
+        .run(JSON.stringify(report),id,digest(token),process.pid);
+    }
+    playerInputWarning(id){
+      if(!this.hasPlayerInputs)return;
+      const row=this.sql(`SELECT p.report FROM player_input_observations p JOIN jobs j ON j.id=p.id
+        WHERE p.id=? AND j.owner=?`).get(id,owner);
+      if(row)return JSON.parse(row.report);
     }
     playerResults(id){
       if(!this.hasPlayerResults)return;

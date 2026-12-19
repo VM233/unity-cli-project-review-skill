@@ -233,6 +233,18 @@ export function assemblyRevision(roots,perRoot){
   return hash.digest('hex');
 }
 
+// The adapter can spend time in catalog discovery and storage checks after
+// the worker's admission scan. Reject drift at the last local boundary,
+// before calling BuildPlayer. No additional Editor request is needed.
+export function checkPlayerInputs(text,project){
+  const {roots,file,version,assemblies,player}=JSON.parse(text);
+  if(!player)return;
+  if(roots.length!==1||path.relative(roots[0],project))throw Error('Wrong Player project. No build dispatched.');
+  const spec={kind:player.kind,file,test:player.test,playerBuild:true,playerOutputs:player.playerOutputs};
+  if(inputRevision(roots,spec)!==version)throw Error('Player inputs changed before submission. No build dispatched.');
+  if(assemblyRevision(roots)!==assemblies)throw Error('Player assemblies changed before submission. No build dispatched.');
+}
+
 export function checkPlayInputs(text){
   const {roots,file,version,assemblies,expectedEntry}=JSON.parse(text);
   if(inputRevision(roots,{file,test:true,expectedEntry})!==version)throw Error('Test inputs changed before Play.');

@@ -30,6 +30,7 @@ import {offerRepair,declareRepairRoot,repairInfo,repairWaitReason,repairSource,f
 import {startEvidence,finishEvidence,scriptWaitMonitor,scriptWaitDiagnostic} from './test-evidence.mjs';
 import {exceptionReader,exceptionMessage,exceptionLocation,firstStack} from './repeated-exceptions.mjs';
 import {inputTrace,inputChanges,beforeTestChanges} from './test-inputs.mjs';
+import {observePlayerInputs} from './player-inputs.mjs';
 import {caseEvidence,waitReportStage,caseWaitSource,caseWaitReport} from './case-stack.mjs';
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems,caseDetails,testMemory} from './case-retry.mjs';
 import {caseResults,recordCase,recordBoundary,startupIncident,previousStartup,exceptions,recordException,testNotices,warnTests,watchTest,playRisks,requestedPlay,requestedListener,caseListener,warnRisks,loadId} from './test-notices.mjs';
@@ -809,6 +810,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(row.state==='running'||blocking?.state==='running')progress??=testProgressSnapshot(db);
     const window=db.window(row.id),link=db.verification(row.id),report=db.testReport(row.id);
     const ownTest=details&&row.owner===owner&&(row.kind==='script'||actions[row.kind]?.test);
+    const player=details?db.playerAdmission(row.id):undefined;
     const setting=details&&row.owner===owner&&row.kind==='automation'&&db.settingsWrite(row.id);
     const entry=ownTest&&db.testEntry(row.id);
     const incidents=entry?exceptions(db,row.id):undefined;
@@ -909,8 +911,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         (['edit','migration'].includes(row.kind)?offerWindow(db,row):automaticWindow(db,row)):undefined,
       blockingHold:blocking?.state==='held'?heldView(db,blocking.id):undefined,
       settingsWrite:setting?{side:setting.side,tool:setting.tool,file:setting.file,verified:row.state==='succeeded'}:undefined,
-      playerAdmission:details?db.playerAdmission(row.id):undefined,
+      playerAdmission:player,
       playerResults:details&&row.owner===owner?db.playerResults(row.id):undefined,
+      playerInputWarning:player&&row.owner===owner?db.playerInputWarning(row.id):undefined,
       nativeProgress:nativeProgress(db,row,progress?.get(row.id)),
       blockingNative:details&&blocking?nativeProgress(db,blocking,progress?.get(blocking.id)):undefined,
       testProgress:row.state==='running'?progress.get(row.id):undefined,
@@ -2070,14 +2073,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             db.armTest(id,token,plan,{...entry,binding,crashWatch:true,casePlan:spec.casePlan,retry,entrySha256:baseline.entry});
           }
           if(spec.kind!=='open')db.pinNativeEditors(id,token,atEntry,spec.settingsWrite);
+          if(spec.playerBuild)budget.guard.player={kind:spec.kind,test:!!spec.test,playerOutputs:spec.playerOutputs};
           const waits=scriptWaitMonitor(spec),scriptStart=Date.now();
           if(spec.kind==='open')budget.onScriptError=openingMonitor(db,id,job.mask);
           else if(waits)budget.onScriptError=waits.write;
           if(spec.test)monitor=watchTest(db,id,burst,masks,shared?.sourceNames,shared?.trace,
             ()=>runtime.observeGraphics?.(budget.guard.initialEditors,spec.untrackedPlayer));
           let executed;
+          const stopObserving=spec.playerBuild&&observePlayerInputs(baseline,scopeName(job.mask),db.read(id).started,
+            report=>db.recordPlayerInputs(id,token,report));
           try{executed=await runtime.execute(spec,id,token,child,budget);}
-          finally{monitor?.returned(executed);}
+          finally{if(stopObserving)stopObserving();monitor?.returned(executed);}
           outcome=executed;
           if(outcome.interrupted||outcome.code==null)throw Error('Test process interrupted. Inspect its original receipts.');
           if(spec.test){
@@ -2169,7 +2175,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         else if(issue)outcome={...outcome,code:1,reason:issue};
       }else if(after!==version)drift.push(pending?'source files':'Editor inputs');
       if(budget.guard&&assemblies!==budget.guard.assemblies)drift.push('script assemblies');
-      if(budget.guard&&db.window(id)?.pending===2)drift.push('pre-Play or release version check');
+      if(budget.guard&&db.window(id)?.pending===2)
+        drift.push(spec.playerBuild?'Player inputs changed before native dispatch':'pre-Play or release version check');
       if(settingsDomain!==undefined&&settingsDomain!==finalCounters?.[0]?.domains)drift.push('settings command reloaded the domain');
       if(loaded&&observed!==loaded){
         const ownRefresh=playerStart&&outcome.code===0&&!outcome.stale&&!drift.length&&assemblies&&
@@ -2452,7 +2459,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const defaultEnd=Date.now()+seconds*1000;
     let until=defaultEnd;
     const reported=new Set(),reminders=new Map();
-    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap,initialProgress,initialPrep,initialCompilation,lastWorker;
+    let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap,initialProgress,initialPrep,initialCompilation,lastWorker,initialPlayerInputs;
     // Only the display can reuse a PID observation between regular checks.
     // Reaping, ownership and recovery always consult their own live evidence.
     const seen=new Map();
@@ -2479,6 +2486,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       lastVersion=current;
       warnRisks(summary.playRisks,reported);
       warnPatchListeners(summary.patchListeners,reported);
+      const warning=summary.playerInputWarning;
+      if(!done&&warning&&!reported.has('player-inputs:'+warning.changes.length)){
+        reported.add('player-inputs:'+warning.changes.length);
+        console.error(warning.changes.length?
+          'Player inputs changed during the build. Keep the original job and wait for final verification.':
+          'Live Player input monitoring is incomplete. Final verification remains required.',JSON.stringify({playerInputWarning:warning}));
+      }
       const follow=summary.followLatest;
       if(!raw&&follow?.selectListener&&!reported.has(follow.summary)){
         reported.add(follow.summary);
@@ -2524,6 +2538,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(summary.testEnvironment)console.error('Performance context',JSON.stringify({testEnvironment:summary.testEnvironment}));
           if(summary.editorCrashes)console.error(JSON.stringify({editorCrashes:summary.editorCrashes}));
           if(summary.entryChange)console.error(JSON.stringify({entryChange:summary.entryChange}));
+          if(summary.playerInputWarning)console.error('Player input observation',JSON.stringify({playerInputWarning:summary.playerInputWarning}));
           if(summary.playerResults)console.error(JSON.stringify({playerResults:summary.playerResults}));
           if(summary.inputChanges)console.error(JSON.stringify({inputChanges:summary.inputChanges}));
           if(summary.protectedChanges)console.error(JSON.stringify({protectedChanges:summary.protectedChanges}));
@@ -2541,6 +2556,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           printTicket(db,{...summary,...result});
         }
         return row.code??0;
+      }
+      const observations=warning?.changes.length??0;
+      if(initialPlayerInputs===undefined)initialPlayerInputs=observations;
+      if(untilProgress&&observations>initialPlayerInputs){
+        printTicket(db,{...summary,waitReason:'player-input-change'},options);
+        return 3;
       }
       const repairs=summary.repairs??summary.after?.repairs;
       const repairReason=untilRepair&&repairWaitReason(repairs);

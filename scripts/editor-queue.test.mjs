@@ -398,6 +398,154 @@ test('settings native proof: '+scenario,async t=>{
   assert.equal(db.read(id).requested,null);
 });
 
+for(const scenario of ['ok','setting','assembly','wrong Editor','registered output'])
+test('Player dispatch preflight: '+scenario,async t=>{
+  const {api,db,runtime,projects}=fixture(t,true);
+  const root=projects.left,file=path.join(root,'ProjectSettings','Options.asset');
+  const generated=path.join(root,'Assets','Build','Auto.xml'),assembly=path.join(root,'Library','ScriptAssemblies','A.dll');
+  let changed=false,calls=0;
+  t.mock.method(fs,'opendirSync',dir=>{
+    const files=[file,generated].filter(name=>path.dirname(name)===dir);
+    if(dir===path.join(root,'Assets'))files.push(path.join(root,'Assets','Build'));
+    return {closeSync(){},readSync(){
+      const entry=files.shift();
+      if(entry)return {name:path.basename(entry),isDirectory:()=>entry===path.dirname(generated),isSymbolicLink:()=>false};
+    }};
+  });
+  t.mock.method(fs,'readdirSync',()=>['A.dll']);
+  mockLstat(t,(name,options)=>({isSymbolicLink:()=>false,isFile:()=>true,isDirectory:()=>false,
+    ino:2n,ctimeNs:1n,size:options?.bigint?3n:3,mtimeNs:name===generated&&changed?3n:2n}));
+  t.mock.method(fs,'openSync',name=>name);
+  t.mock.method(fs,'readSync',(fd,target)=>{
+    const altered=changed&&(scenario==='setting'&&fd===file||scenario==='assembly'&&fd===assembly);
+    return Buffer.from(altered?'new':'old').copy(target);
+  });
+  t.mock.method(fs,'fstatSync',()=>({size:3}));
+  t.mock.method(fs,'closeSync',()=>{});
+  const spec={kind:'automation',mask:1,playerBuild:true,playerOutputs:['Assets/Build/Auto.xml']};
+  const id=db.create({kind:spec.kind,mask:1,version:api.services.revision(spec),token});
+  const previous=process.env.UNITY_QUEUE_TEST_INPUTS;
+  const client=createUnityCliClient({projectPath:scenario==='wrong Editor'?projects.right:root,
+    commandMode:'oneshot',executablePath:'test',spawnProcess:assert.fail});
+  t.after(()=>{
+    client.close();
+    if(previous===undefined)delete process.env.UNITY_QUEUE_TEST_INPUTS;
+    else process.env.UNITY_QUEUE_TEST_INPUTS=previous;
+  });
+  t.mock.method(client,'command',async name=>{assert.equal(name,'vm_automation_call');calls++;return {ok:true,result:{}};});
+  t.mock.method(process,'kill',(_,signal)=>{assert.equal(signal,0);return true;});
+  runtime.inspectEditors=async()=>[{...ready,side:'left'}];
+  runtime.refreshState=async()=>[{...state,side:'left'}];
+  runtime.revision=api.services.revision;
+  runtime.assemblies=api.services.assemblies;
+  runtime.execute=async(task,ticket,proof,child,budget)=>{
+    process.env.UNITY_QUEUE_TEST_INPUTS=JSON.stringify({roots:[root],mask:1,...budget.guard});
+    changed=true;
+    try{await api.nativeJob(()=>client.automation('vm_auto_build_start'),db,id,token);}
+    catch(error){
+      assert.equal(error.code,'stale_test_inputs');
+      // Even a save reverted by the time the adapter returns must leave a
+      // durable pre-dispatch rejection, not a review of a nonexistent job.
+      changed=false;
+      return {code:1,errors:error.message};
+    }
+    return {code:0};
+  };
+  await api.work(db,id,token,spec,runtime);
+  const info=api.info(db,db.read(id)),proceed=['ok','registered output'].includes(scenario);
+  assert.equal(info.state,proceed?'succeeded':'stale',info.reason);
+  assert.equal(calls,proceed?1:0);
+  if(!proceed)assert.match(info.reason,/before native dispatch/);
+  assert.equal(db.read(id).requested,null);
+});
+
+for(const scenario of ['live change','observer unavailable','observer error','brief change','interrupted'])
+test('Player input warning: '+scenario,async t=>{
+  const {api,db,runtime,projects}=fixture(t,true);
+  const root=projects.left;
+  const files=['ProjectSettings/Options.asset','ProjectSettings/Network.asset','ProjectSettings/Services.asset',
+    'Assets/Settings/Volume.asset','Assets/Settings/Render.asset','Assets/Resources/Fonts/One.asset','Assets/Resources/Fonts/Two.asset'];
+  const tracked=new Set(files.map(name=>path.join(root,name)));
+  const events=new Map(),handles=[],stats=[];
+  let changed=false,scans=0,closed=0;
+  mockLstat(t,name=>{
+    const file=tracked.has(name);
+    if(file)stats.push(name);
+    return {isSymbolicLink:()=>false,isDirectory:()=>!file,isFile:()=>file,ino:1n,ctimeNs:2n,
+      size:file&&changed?33n:3n,mtimeNs:1n};
+  });
+  t.mock.method(fs,'watch',(folder,options,callback)=>{
+    if(scenario==='observer unavailable')throw Error('no watcher');
+    assert.equal(options.persistent,false);
+    events.set(path.basename(folder),callback);
+    const handle=new EventEmitter();
+    handle.close=()=>closed++;
+    handles.push(handle);
+    return handle;
+  });
+  const id=db.create({kind:'automation',mask:1,version:stamp(),token});
+  runtime.inspectEditors=async()=>[{...ready,side:'left'}];
+  runtime.refreshState=async()=>[{...state,side:'left'}];
+  runtime.revision=(_,shared)=>{
+    scans++;
+    if(shared?.trace){
+      shared.trace.roots=[root];
+      for(const name of tracked)shared.trace.files.set(name,{root,size:changed?33n:3n,mtime:1n,revision:'1\0'+'2\0'});
+    }
+    return changed?stamp('f'):stamp();
+  };
+  const active=Promise.withResolvers(),release=Promise.withResolvers();
+  runtime.execute=()=>api.nativeJob(async()=>{
+    active.resolve();
+    await release.promise;
+    return scenario==='interrupted'?{interrupted:true,code:null}:{code:0};
+  },db,id,token);
+  const work=api.work(db,id,token,{kind:'automation',mask:1,playerBuild:true},runtime);
+  await Promise.race([active.promise,work.then(()=>assert.fail(db.read(id).reason))]);
+  const status=()=>api.info(db,db.read(id)),out=[],errors=[];
+  t.mock.method(console,'log',line=>out.push(JSON.parse(line)));
+  t.mock.method(console,'error',(...args)=>errors.push(args.join(' ')));
+  try{
+    assert.equal(db.read(id).requested,'native');
+    assert.equal(scans,1);
+    if(scenario==='observer error')handles[0].emit('error',Error('unavailable'));
+    changed=true;
+    if(['observer error','observer unavailable'].includes(scenario)){
+      assert.equal(status().playerInputWarning.partial,true);
+      assert.deepEqual(status().playerInputWarning.changes,[]);
+    }else if(scenario!=='interrupted'){
+      const waiting=api.main(['wait',id,'5','--until-progress'],db);
+      for(const name of [...files,...files,'Assets/Build/Generated.xml','ProjectSettings/../Assets/Other.cs']){
+        const [folder,...parts]=name.split('/');
+        events.get(folder)('change',parts.join(path.sep));
+      }
+      assert.equal(await waiting,3);
+      assert.equal(out[0].waitReason,'player-input-change');
+      const warning=status().playerInputWarning;
+      assert.equal(warning.changes.length,7);
+      assert.equal(warning.side,'left');
+      assert.ok(warning.afterStartMs>=0);
+      assert.equal(warning.partial,false);
+      assert.deepEqual(warning.changes,files.map(path=>({path,change:'size'})));
+      assert.equal(stats.length,7);
+      assert.equal(scans,1);
+      assert.equal(errors.filter(line=>line.includes('playerInputWarning')).length,1);
+      assert.equal(api.info(db,{...db.read(id),owner:'other'}).playerInputWarning,undefined);
+      if(scenario==='brief change')changed=false;
+    }
+    // A diagnostic neither retires the build nor prevents a disjoint job.
+    assert.equal(db.read(id).requested,'native');
+    assert.equal(db.read(id).state,'running');
+    const peer=db.create({kind:'compile',mask:2,version:null,token,who:'other'});
+    assert.ok(db.register(peer,token)&&db.claim(peer,token));
+    assert.equal(JSON.stringify(api.info(db,db.read(peer))).includes('Fonts/One'),false);
+    assert.equal(db.read(id).requested,'native');
+  }finally{release.resolve();await work;}
+  assert.equal(closed,handles.length);
+  assert.equal(status().state,scenario==='interrupted'?'review':changed?'stale':'succeeded',status().reason);
+  if(changed&&scenario!=='interrupted')assert.equal(status().inputChanges.count,7);
+});
+
 test('Player inputs bind ordinary assets and metadata but omit only exact registered outputs',t=>{
   const root=path.resolve('player-build-fixture'),assets=path.join(root,'Assets');
   const files=['Other.asset','Other.asset.meta','Generated.xml','Generated.xml.meta','Sibling.xml'];

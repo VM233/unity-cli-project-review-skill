@@ -321,6 +321,11 @@ export class UnityCliClient {
   }
 
   async #automation(command, source, options, requested = false, reportPath) {
+    if (command === 'vm_auto_build_start' && process.env.UNITY_QUEUE_TEST_INPUTS) {
+      const {checkPlayerInputs} = await import('./queue/test-inputs.mjs');
+      try { checkPlayerInputs(process.env.UNITY_QUEUE_TEST_INPUTS, this.projectPath); }
+      catch (error) { throw new UnityCliError('stale_test_inputs', error.message); }
+    }
     if (command === 'vm_auto_editor_play_mode' && process.env.UNITY_QUEUE_TEST_INPUTS) {
       const {checkPlayRequest,isPlayRequest} = await import('./queue/test-inputs.mjs');
       const guard = testListener();
