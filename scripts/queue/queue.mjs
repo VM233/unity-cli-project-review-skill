@@ -37,10 +37,10 @@ import {editorPreflight,editorCrashes,burstSince,burstMessage,afterCompileBurst,
   testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
-import {compilerActivity,compilerActivityLabel,compilerWait,liveCompilerReason,compilationMilestone,recentReloadPressure,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
+import {compilerActivity,compilerActivityLabel,compilerWait,liveCompilerReason,compilationMilestone,playerAdmission,recentReloadPressure,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure,publicationIssue,preparationMilestone,preparationTiming} from './test-preparation.mjs';
-import {nativeView,requestNativeCancel} from './native-operation.mjs';
+import {nativeProgress,nativeTiming,nativeView,requestNativeCancel} from './native-operation.mjs';
 import {nativeFailure} from './native-review.mjs';
 import {readManifest,captureManifest,manifestIssue,inputProposal,publicationGuard,missingSourceMetadata} from './verification-inputs.mjs';
 import {listenerHandoff,listenerTimer,outsidePlay,idlePlay,patchListeners,warnPatchListeners} from './listener.mjs';
@@ -55,6 +55,34 @@ const canonical=root=>{
   return dir;
 };
 export const projectRoot=canonical;
+
+// Explicit opt-in for project-owned single-operation adapters. The same
+// parser binds the ticket and the client. Never infer ownership from a
+// command name, output location, current directory or build subtarget.
+function automationRequest(roots,argv){
+  const [tool,json,seconds='default',saved]=argv;
+  if(argv.length>4||typeof tool!=='string'||!/^vm_[a-z0-9_]{1,96}$/.test(tool)||
+     typeof json!=='string'||saved!==undefined&&(typeof saved!=='string'||!path.isAbsolute(saved)))
+    throw Error('Use automation <vm_command> <JSON> [seconds|default] [absolute receipt path].');
+  let args;
+  try{args=JSON.parse(json);}catch{throw Error('Expected JSON automation arguments.');}
+  const target=args?.expectedProjectPath;
+  if(!args||Array.isArray(args)||typeof target!=='string'||!path.isAbsolute(target)||target.includes('\0')||
+     target.split(/[\\/]/).includes('..'))
+    throw Error('Supply one absolute registered expectedProjectPath.');
+  const role=Object.keys(roots).find(key=>!path.relative(roots[key],target));
+  if(!role)throw Error('expectedProjectPath must match a registered Editor.');
+  const project=roots[role],build=tool==='vm_auto_build_start';
+  const timeout=seconds==='default'?(build?7200:50):Number(seconds);
+  if(typeof seconds!=='string'||seconds!=='default'&&!/^[1-9]\d{0,4}$/.test(seconds)||!Number.isInteger(timeout)||timeout<1||timeout>86400)
+    throw Error('Use 1..86400 seconds for a persistent job. A single CLI call is limited to 60 seconds.');
+  if(saved){
+    const relative=path.relative(path.join(project,'Logs'),saved);
+    if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative))
+      throw Error('Place private receipts under the target project Logs.');
+  }
+  return {role,project,tool,args:{...args,expectedProjectPath:project},timeout,saved,build};
+}
 
 export function createEditorQueue({projects,entry,entryArgs=[],directory,actions={},inspectHost,inspectFailedHost,prepareTest,checkStorage=()=>{}}){
   const roles=Object.keys(projects);
@@ -694,7 +722,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const key=notice.side+'#'+notice.seq+'@'+notice.observed+'-'+notice.mine;
       if(reported.has(key))continue;
       reported.add(key);
-      console.error('Editor queue: last reported C# failure. Check the affected files before retrying.',
+      console.error(notice.target==='player'?'Editor queue. Player build C# errors. Check the affected files and active claims.':
+        'Editor queue: last reported C# failure. Check the affected files before retrying.',
         JSON.stringify(notice));
     }
   }
@@ -858,6 +887,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       admission:['queued','waiting','checking'].includes(row.state)?
         (['edit','migration'].includes(row.kind)?offerWindow(db,row):automaticWindow(db,row)):undefined,
       blockingHold:blocking?.state==='held'?heldView(db,blocking.id):undefined,
+      playerAdmission:details?db.playerAdmission(row.id):undefined,
+      playerResults:details&&row.owner===owner?db.playerResults(row.id):undefined,
+      nativeProgress:nativeProgress(db,row,progress?.get(row.id)),
+      blockingNative:details&&blocking?nativeProgress(db,blocking,progress?.get(blocking.id)):undefined,
       testProgress:row.state==='running'?progress.get(row.id):undefined,
       blockingTest:blocking?.state==='running'?progress.get(blocking.id):undefined,
       testPhysicalMemory,workerObservation:observed,
@@ -871,7 +904,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       entryGuard:['queued','waiting'].includes(row.state)?db.entryGuard(row.id):undefined,
       entryReview:row.owner===owner&&row.requested==='entry-review'&&!terminal(row.state)?db.entryReview(row.id):undefined,
       entryChange:ownTest&&row.state==='stale'?db.entryChange(row.id):undefined,
-      inputChanges:ownTest&&row.state==='stale'?(entry?.inputChanges??db.beforeTestChanges(row.id)):undefined,
+      inputChanges:details&&row.owner===owner&&row.state==='stale'?(entry?.inputChanges??db.beforeTestChanges(row.id)):undefined,
       prerequisites:details&&row.owner===owner&&['stale','failed'].includes(row.state)?db.prerequisiteReport(row.id):undefined,
       protectedChanges:details&&row.owner===owner&&(link?.allowed||afterPatch)&&['stale','review'].includes(row.state)?
         db.protectedChanges(row.id):undefined,
@@ -1167,6 +1200,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(db.read(id).state!=='checking'&&!await acquire())return;
           const update=outdated();
           if(update)return await reload(update);
+          if(spec.playerBuild&&roles.length===2&&!db.window(id)){
+            const admission=playerAdmission(db,id,token,(runtime.now??clockMs)(),runtime.freeBytes?.());
+            if(!admission)return;
+            if(admission.delayMs){
+              waited=true;
+              await runtime.pause(admission.delayMs);
+              if(!db.retryAdmission(id,token))return;
+              continue;
+            }
+          }
           link=db.verification(id,true);
           const patch=spec.test?db.patchDependency(id,true):undefined;
           if(patch?.id!==spec.afterPatch||patch&&(link||!patch.confirmed||!patch.guard?.files?.length||
@@ -1322,7 +1365,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const prerequisites=blockedInputs?{stage:'admission',issues:blockedInputs.privateIssues??blockedInputs.issues}:undefined;
         // Derive linked compile stamps from this scan. With dirty products
         // there is no joint version yet. Check the exact roles independently.
-        const admission=spec.test&&!blockedInputs?{trace:inputTrace(),perRoot:link?
+        const admission=(spec.test||spec.playerBuild)&&!blockedInputs?{trace:inputTrace(),perRoot:link?
           new Map(roles.filter(role=>link.mask&masks[role]).map(role=>[roots[role],{}])):undefined}:undefined;
         if(!blockedInputs)version=runtime.revision(spec,admission);
         const observed=spec.test?entryRevision(spec):version;
@@ -1898,6 +1941,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             (runtime.revision(spec,shared)!==version||shared?.trace.entry&&shared.trace.entry!==job.version);
           const changes=versionChanged&&admissionTrace?
             beforeTestChanges(roots,spec.file,admissionTrace,shared.trace,job.version):undefined;
+          if(spec.playerBuild&&!spec.test)baseline=admissionTrace;
           admissionTrace=undefined;
           const {conflict,protectedReport}=checkProtected(job.mask,protection,'before-test');
           if(conflict||prerequisitesChanged||versionChanged){
@@ -2087,8 +2131,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           inputChanges(roots,spec.file,baseline,restoredInputs.trace):
           beforeTestChanges(roots,spec.file,admissionTrace,restoredInputs.trace,job.version);
         if(changes?.changes.some(c=>c.change==='script'))drift.push('test entry script');
+        const verdict=spec.playerBuild?' Do not adopt this build. Check playerResults and inputChanges.':' Discard measurements.';
         db.complete(id,'stale',{...outcome,pending,protectedReport,inputChanges:changes,code:1,reason:'Inputs changed while the Editor was in use ('+
-          (drift.join(', ')||'compile')+'). Discard measurements.'});
+          (drift.join(', ')||'compile')+').'+verdict});
       }else{
         const verifyCompiler=spec.kind==='compile'||spec.kind==='edit'&&edited;
         const failure=verifyCompiler&&outcome.code===0&&afterCompileBurst(db,id,roots,restored);
@@ -2341,7 +2386,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   // another native poll or a new timestamp does not settle another case.
   function testMilestone(summary){
     const current=summary.testProgress??summary.blockingTest;
-    if(!current)return null;
+    if(!current){
+      const job=summary.nativeProgress??summary.blockingNative;
+      return job?{seq:summary.nativeProgress?summary.seq:summary.blockedBySeq,
+        stage:'native-'+job.status,step:job.progressed}:null;
+    }
     const {stage,completed,total}=current;
     return {seq:summary.testProgress?summary.seq:summary.blockedBySeq,stage,completed,total};
   }
@@ -2349,7 +2398,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   async function wait(db,id,seconds,options={}){
     const {raw,throughReview,untilRequest,untilRepair,untilErrors,untilProgress}=options;
     if(!Number.isInteger(seconds)||seconds<0||seconds>86400)throw Error('Wait seconds must be in 0..86400.');
-    const until=Date.now()+seconds*1000;
+    const defaultEnd=Date.now()+seconds*1000;
+    let until=defaultEnd;
     const reported=new Set(),reminders=new Map();
     let last='',polls=0,nextTiming=0,reviewNotice,lastVersion,lastOverlap,initialProgress,initialPrep,initialCompilation,lastWorker;
     // Only the display can reuse a PID observation between regular checks.
@@ -2365,6 +2415,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const current=db.sql('PRAGMA data_version').get().data_version;
       const include=done||polls%10===1||Date.now()>=until;
       const summary=info(db,row,true,include,present);
+      // A foreground run follows its own durable job through restoration.
+      // Explicit wait N, another owner's operation and the job's deadline
+      // are never extended by this display policy.
+      const deadline=raw&&summary.nativeProgress?.deadline;
+      if(Number.isSafeInteger(deadline))until=Math.max(until,Math.min(defaultEnd+86400000,deadline+180000));
       if(!include&&current!==lastVersion){
         summary.burstNotices=burstInbox(db,row.mask);
         summary.testNotices=testInbox(db);
@@ -2418,6 +2473,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(summary.testEnvironment)console.error('Performance context',JSON.stringify({testEnvironment:summary.testEnvironment}));
           if(summary.editorCrashes)console.error(JSON.stringify({editorCrashes:summary.editorCrashes}));
           if(summary.entryChange)console.error(JSON.stringify({entryChange:summary.entryChange}));
+          if(summary.playerResults)console.error(JSON.stringify({playerResults:summary.playerResults}));
           if(summary.inputChanges)console.error(JSON.stringify({inputChanges:summary.inputChanges}));
           if(summary.protectedChanges)console.error(JSON.stringify({protectedChanges:summary.protectedChanges}));
           if(summary.preparation?.failure)console.error(JSON.stringify({preparationFailure:summary.preparation.failure}));
@@ -2466,7 +2522,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const current=testMilestone(summary);
         if(initialProgress===undefined)initialProgress=current;
         else if(current?.seq!==initialProgress?.seq||current?.stage!==initialProgress?.stage||
-                current?.completed!==initialProgress?.completed||current?.total!==initialProgress?.total){
+                current?.step!==initialProgress?.step||current?.completed!==initialProgress?.completed||current?.total!==initialProgress?.total){
           printTicket(db,{...summary,waitReason:'test-progress',previousTestProgress:initialProgress},options);
           return 3;
         }
@@ -2508,6 +2564,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       const credit=summary.admission?.progressMs;
       const activity=summary.compilation??summary.blockingCompilation;
+      const native=summary.nativeProgress??summary.blockingNative;
       const live=compilerWait(activity);
       // Print the live memory with the existing 15-second timing update.
       // A changing MiB value alone must not wake or flood a waiting CLI.
@@ -2515,6 +2572,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const progress=[row.state,stableReason(summary.reason),credit?'prior-work='+Math.round(credit/1000)+'s through #'+summary.admission.lastCompleted:'',
         summary.afterPatch?'patch=#'+summary.afterPatch.seq+' '+(summary.afterPatch.state??'missing'):'',
         summary.blockedBy,holdMessage(summary.blockingHold),
+        native&&!summary.testProgress&&!summary.blockingTest&&'operation='+native.status,
         testProgressMessage(summary.seq,summary.testProgress),testProgressMessage(summary.blockedBySeq,summary.blockingTest),
         compilerActivityLabel(summary.blockingCompilation??(live?summary.compilation:undefined)),
         ...summary.compilers.map(c=>
@@ -2525,7 +2583,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const now=clockMs();
       const worker=workerLabel(summary.workerObservation);
       const preparing=preparationTiming(summary.preparation);
-      if(progress!==last||now>=nextTiming&&(activity||worker!==lastWorker||preparing)){
+      if(progress!==last||now>=nextTiming&&(activity||worker!==lastWorker||preparing||native)){
         const times=summary.compilers.filter(c=>c.timing).map(c=>c.side+' '+compilerDurations(c.timing));
         for(const step of summary.blockingCompilation?.steps??[])if(step.postCliElapsedMs!=null)
           times.push(step.side+' after-cli='+(step.postCliElapsedMs/1000).toFixed(1)+'s status-requests='+step.probes);
@@ -2533,6 +2591,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         else if(summary.testPhysicalMemory?.low)times.push('low physical memory '+summary.testPhysicalMemory.freeMiB+'MiB');
         if(worker)times.push(worker);
         if(preparing)times.push(preparing);
+        if(native)times.push(nativeTiming(native));
         lastWorker=worker;
         const reminder=sectionReminder(summary.sectionRequests);
         if(reminder)times.push(reminder);
@@ -2601,6 +2660,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             pendingSections:row.pendingSections,admissionCheck,blockedBySeq:blocking?.seq,
             lastCheckReason:!admissionCheck&&playSource(row.reason)?row.reason:undefined,
             preparation:preparationMilestone(preparation)??undefined,withdrawTest:db.withdrawCommand(row),
+            playerAdmission:db.playerAdmission(id),
+            nativeProgress:nativeProgress(db,row,progress.get(id)),
             testProgress:progress.get(id),testPhysicalMemory:test?physical:undefined,compilation,
             openProgress:openProgress(row)??openProgress(blocking),
             reason:compilerWait(compilation)||preparationLabel(preparation)||
@@ -3377,5 +3438,6 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     catch(error){console.error(messages(error));process.exitCode=1;}
   }
   return {Queue,nativeJob,nativePending,releaseEditor,testBoundary,checkStartup,reportCase,initialEditors,startupNotices,
+    automationRequest:argv=>automationRequest(roots,argv),
     services,queueEntry,work,beginWrite,run,main,owner,info,dispatchSpec};
 }

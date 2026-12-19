@@ -2,6 +2,7 @@
 // carries a one-use operation ID and anonymous progress, never a capability.
 import {randomUUID} from 'node:crypto';
 import {startEvidence} from './test-evidence.mjs';
+import {recordPlayerResult} from './compile-notices.mjs';
 import {firstStack,exceptionLocation} from './repeated-exceptions.mjs';
 import {setTimeout as pause} from 'node:timers/promises';
 import {UnityCliError,redactCapabilities,nativeJobFailed} from '../unity-cli-client.mjs';
@@ -18,6 +19,28 @@ export function nativeView(db,id,details=false){
       view.cancel=['cancel-native',id,row.operation];
   }
   return view;
+}
+
+// Read the snapshot already collected by the original worker. Public
+// progress never reveals the operation, caller, arguments or capability.
+export function nativeProgress(db,row,test){
+  if(row?.state!=='running'||row.requested!=='native')return;
+  const snapshot=test?.native??nativeView(db,row.id);
+  if(!snapshot)return;
+  const now=Date.now();
+  return {...snapshot,elapsedMs:Math.max(0,now-snapshot.started),
+    lastReplyAgeMs:snapshot.observed==null?null:Math.max(0,now-snapshot.observed),
+    lastStepAgeMs:Math.max(0,now-snapshot.progressed),
+    remainingMs:snapshot.deadline==null?undefined:Math.max(0,snapshot.deadline-now)};
+}
+
+export function nativeTiming(p){
+  if(!p)return '';
+  const seconds=ms=>Math.floor(ms/1000)+'s';
+  return ['native='+p.status,'elapsed='+seconds(p.elapsedMs),
+    'last-reply='+(p.lastReplyAgeMs==null?'unconfirmed':seconds(p.lastReplyAgeMs)+' ago'),
+    'last-step='+seconds(p.lastStepAgeMs)+' ago',
+    p.remainingMs!=null&&'job-budget='+seconds(p.remainingMs)].filter(Boolean).join(' ');
 }
 
 export function requestNativeCancel(db,id,operation){
@@ -38,6 +61,17 @@ const cancelTool='vm_auto_jobs_cancel';
 const confirmed=s=>s==='succeeded'||nativeJobFailed(s);
 const mismatch=()=>new UnityCliError('native_job_mismatch','Check the original native job identity. No replacement or retry.');
 const timeout=()=>new UnityCliError('native_job_pending','Original job has no confirmed terminal receipt. Keep the ticket and resume only its original poll.');
+
+// A Player subtarget change may temporarily unload the Pipeline. Retry
+// only this bound read inside the original budget, never a submission.
+function buildReaderBusy(c,error){
+  const reply=error?.details?.result;
+  if(c.job_type!=='player-build'||!(error instanceof UnityCliError)||error.code!=='cli_command_failed'||
+      error.details.commandMode!=='oneshot'||reply?.success!==false||reply.data!=null||
+      reply.jobId!=null||reply.jobType!=null||reply.status!=null||
+      !Array.isArray(reply.errors)||reply.errors.length!==1)return false;
+  return ['STATUS_NOT_READY','STATUS_PIPELINE_LOAD_PENDING','STATUS_ALL_UNREACHABLE'].includes(reply.errors[0]?.code);
+}
 
 // The source verdict and the owner's asynchronous retirement are separate.
 // Keep tokens in the script only and bind the first published identity.
@@ -113,6 +147,11 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
         !db.owns(id,token,c.mask)||db.read(id).requested!=='native')throw mismatch();
     return c;
   };
+  function beforeAutomation(client){
+    const index=Object.values(roots).indexOf(client.projectPath);
+    if(index<0||!db.owns(id,token,1<<index)||db.read(id).requested!=='native')
+      throw new UnityCliError('outside_test_scope','The native operation does not own this Editor.');
+  }
   function admitted(client,command,receipt,requested,reportPath){
     if(!receipt.polling||command===cancelTool)return;
     bind(client,receipt.polling,command,requested,receipt.result);
@@ -134,6 +173,7 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
     const canCancel=test&&requested===true&&/^vm_pt_[a-z0-9_]+$/.test(command)&&present(a.job_access_token)&&
       result.jobAccessToken===a.job_access_token;
     current={...a,operation,client,mask:1<<index,side,canCancel,terminal:false,
+      player:command==='vm_auto_build_start'&&a.job_type==='player-build',
       original:Object.freeze({...a}),retried:false};
     if(result)trackCleanup(current,result);
     db.sql("INSERT INTO native_operations(id,operation,side,started,progressed,status,can_cancel) "+
@@ -157,6 +197,10 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
         throw error;
       }
       c.terminal=true;
+      if(c.player){
+        try{recordPlayerResult(db,id,c.side,roots[c.side],snapshot);}
+        catch{/* Diagnostic persistence never overrides a verified terminal read. */}
+      }
       if(state==='failed'&&submittedReport){
         try{onFailure?.(c.side,submittedReport,snapshot.error);}
         catch{/* Diagnostics cannot change an original terminal receipt. */}
@@ -232,7 +276,7 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
       let job;
       try{job=await client.poll(poll,{timeoutMs:Math.max(1,Math.min(60000,Math.floor(until-now)))});}
       catch(error){
-        if(['native_job_mismatch','native_cleanup_unconfirmed'].includes(error.code)||!(error.code==='cli_deadline'||retry?.(error)===true))throw error;
+        if(['native_job_mismatch','native_cleanup_unconfirmed'].includes(error.code)||!(error.code==='cli_deadline'||buildReaderBusy(c,error)||retry?.(error)===true))throw error;
       }
       if(job&&confirmed(job.status)){
         if(!c.terminal)throw mismatch();
@@ -268,5 +312,5 @@ export function nativeOperation(db,id,token,roots,settled,polls,onFailure){
     c.retried=true;
     return c.original;
   }
-  return {admitted,beforePoll,retryPoll,timePoll,observed,waitForJob,cancelOnInvalidIL,unresolved:()=>current&&!current.terminal};
+  return {beforeAutomation,admitted,beforePoll,retryPoll,timePoll,observed,waitForJob,cancelOnInvalidIL,unresolved:()=>current&&!current.terminal};
 }

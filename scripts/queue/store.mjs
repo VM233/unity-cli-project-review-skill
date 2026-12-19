@@ -115,6 +115,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasWithoutListener=exists('verification_without_listener');
       this.hasRepairLinks=exists('verification_repairs');
       this.hasNativeOperations=exists('native_operations');
+      this.hasPlayerAdmissions=exists('player_admissions');
+      this.hasPlayerResults=exists('player_results');
       this.hasEntryGuards=exists('entry_guards');
       this.hasPreparationPlans=exists('preparation_plans');
       this.hasPreparationBudgets=exists('preparation_budgets');
@@ -134,6 +136,14 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS admission_checks(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           mask INTEGER NOT NULL,retryAt INTEGER NOT NULL,history TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS player_results(
+          id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,
+          observed INTEGER NOT NULL,result TEXT NOT NULL,sites TEXT NOT NULL,PRIMARY KEY(id,side)
+        );
+        CREATE INDEX IF NOT EXISTS player_results_recent ON player_results(side,observed DESC);
+        CREATE TABLE IF NOT EXISTS player_admissions(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,admitted INTEGER NOT NULL,decision TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS native_operations(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,operation TEXT NOT NULL,side TEXT NOT NULL,
@@ -1338,7 +1348,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
     #activeBlockers(){
       // A blocked multi-Editor request must not reserve the unused side.
       // Inspect at most the active set, never history or result payloads.
-      const active=this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.owner,j.reason,j.pid,j.child,w.id AS sealed
+      const active=this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.owner,j.reason,j.pid,j.child,j.requested,w.id AS sealed
         ${this.hasEntryGuards?`,EXISTS(SELECT 1 FROM job_tools jt JOIN entry_guards g USING(tool)
           WHERE jt.id=j.id AND g.expires>unixepoch('subsec')*1000) AS saving`:''}
         ${this.hasTurns?',origin.seq AS inheritedSeq':''}
@@ -1842,6 +1852,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
         return row;
       }));
     }
+    playerResults(id){
+      if(!this.hasPlayerResults)return;
+      const results=this.sql('SELECT side,result FROM player_results WHERE id=? ORDER BY side').all(id);
+      if(results.length)return results.map(row=>({side:row.side,...JSON.parse(row.result)}));
+    }
+    playerAdmission(id){
+      if(!this.hasPlayerAdmissions)return;
+      const row=this.sql('SELECT decision FROM player_admissions WHERE id=?').get(id);
+      if(row)return JSON.parse(row.decision);
+    }
     pendingBytes(now=Date.now()){
       return this.sql('SELECT COALESCE(SUM(bytes),0) AS bytes FROM offline_starts WHERE second BETWEEN ? AND ?')
         .get(Math.floor(now/1000)-5,Math.floor(now/1000)).bytes;
@@ -1850,7 +1870,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // A successful CLI can leave a large domain reload in flight. Keep
       // the first offline lane, but defer expansion until verification.
       // A later paired identity read cannot reopen this reservation.
-      const busy=!!this.sql(`SELECT 1 FROM jobs j WHERE j.finished IS NULL AND EXISTS(
+      const busy=this.hasPlayerAdmissions&&!!this.sql(`SELECT 1 FROM jobs j JOIN player_admissions b USING(id)
+        WHERE j.finished IS NULL AND b.admitted=1 AND j.state IN ('checking','running','finishing') LIMIT 1`).get()||
+        !!this.sql(`SELECT 1 FROM jobs j WHERE j.finished IS NULL AND EXISTS(
         SELECT 1 FROM editor_compilers c LEFT JOIN compiler_times t USING(id,side)
         WHERE c.id=j.id AND (c.phase IN ('preparing','waiting','compiling','confirming') OR
           (j.state IN ('running','finishing') AND c.phase='succeeded' AND
@@ -2397,7 +2419,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
           .run(JSON.stringify(firstScriptWait),id);
         if(state==='stale'&&inputChanges){
           // Do not manufacture a test entry for a run rejected before armTest.
-          if(inputChanges.stage==='admission'||inputChanges.stage==='before-test')this.sql('INSERT INTO test_input_changes VALUES(?,?)')
+          if(inputChanges.stage==='admission'||inputChanges.stage==='before-test'||!this.sql('SELECT 1 FROM test_entries WHERE id=?').get(id))
+            this.sql('INSERT INTO test_input_changes VALUES(?,?)')
             .run(id,JSON.stringify(inputChanges));
           else this.sql("UPDATE test_entries SET context=json_set(context,'$.inputChanges',json(?)) WHERE id=?")
             .run(JSON.stringify(inputChanges),id);

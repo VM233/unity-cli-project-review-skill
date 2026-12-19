@@ -177,9 +177,11 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     if(play!==undefined&&(!action.test||typeof play!=='string'||!Object.hasOwn(masks,play)||(masks[play]&mask)!==masks[play]))
       throw Error('Register Play notices for a tested role within the action scope.');
     const plan=casePlan(key,contract.caseSources,roots,masks,mask,contract.caseKeys);
+    const playerBuild=mask!==3&&(contract.playerBuild===true||action.playerBuild?.(args,key)===true);
     return {kind,mask,file,args,release,watch,...(play?{playMask:masks[play]}:{}),...(plan?{casePlan:plan}:{}),...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
+      ...(playerBuild?{playerBuild:true}:{}),
       ...(action.untrackedPlayer?.(args)===true?{untrackedPlayer:true}:{}),
-      allowHost:action.allowHost?.(args)===true,releaseHost:action.releaseHost?.(args)===true};
+      allowHost:!playerBuild&&action.allowHost?.(args)===true,releaseHost:action.releaseHost?.(args)===true};
   }
 
   function revision(spec,shared){

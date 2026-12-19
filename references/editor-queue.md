@@ -793,6 +793,13 @@ C# 编译成功或 `up_to_date` 不能证明原生内核可用。队列在恢复
 
 共享客户端在 `nativeJob` 内还会核验资源回收。原生 `cleanupStatus` 仍是 `queued` 或 `running` 时，轮询返回 `status=cleanup`，保留 `nativeStatus`，继续等原任务。清理过程中不再发送取消。已启动并声明 `async-cleanup-receipt-v1` 的任务必须返回清理成功、相同的任务与清理凭据、`ResourcesReleased=true` 且没有回收错误。清理失败、未证实释放或身份变化均保留占用。没有此协议时，任务终态本身不能证明下游异步工作结束。项目工具需在完成前收齐本次创建的后台任务、读取者、独占事务及资源归还，或由取消和退出路径核对同一回收任务。不可用 Editor 空闲来代替。
 
+单次自动化适配器可把 `scope` 注册为 `args => queue.automationRequest(args).role`。脚本也用同一解析器取得 `project`、`tool`、`args`、`timeout`（秒）、`saved`、`build`。命令参数是工具名、含已登记绝对 `expectedProjectPath` 的 JSON、可选秒数或 `default`、可选的目标工程 Logs 下私有回执绝对路径。只占匹配的一端，不能用构建目标、文件名或当前目录推断归属。脚本须复核真实目录，独占创建回执。未登记的多步脚本仍按原范围执行。
+
+- 持久任务允许 1 至 86400 秒。普通默认 50 秒，`vm_auto_build_start` 默认 7200 秒。单次 CLI 调用仍至多 60 秒。只读查询 Player 构建时，遇到明确单一的 `STATUS_PIPELINE_LOAD_PENDING`、`STATUS_NOT_READY` 或 `STATUS_ALL_UNREACHABLE`，可在原期限内继续查询同一回执。已确认失败保留实际报错，未知终态仍需复核。构建不开放测试取消入口。
+- 本人票的 `playerResults` 记录经原始回执确认的 Player 终态和原生报告提供的构建前、构建中、恢复后子目标。只有 `selection.compilationRestoreRequested` 为真才有明确的恢复编译请求，不能据导入次数推断切换。对照 `inputChanges`，原生构建成功仍须通过队列的输入、加载状态和恢复检查。票为 `stale` 时不可采用输出。持票人和文件登记者可以通过 `compileNotices` 中的 `target: "player"` 识别该端最近构建的 C# 报错位置，最多 32 处。该提示和 Editor 编译独立更新，保留 24 小时，不改变登记或授予写权。
+- `list` 和 `status` 的 `nativeProgress`、等待票的 `blockingNative` 复用持票进程已写入的状态。按毫秒展示已用时间、距上次记录应答及步骤变化的时间、剩余轮询预算。没有百分比就不估算。公开视图不含目标、原始回执、任务参数或取消凭据。前台运行跟随本票已登记的长作业期限和恢复窗口，显式 `wait <id> <秒数>` 到时只结束本次观察。
+- 单端 Player 构建可在已登记的脚本范围中指定 `playerBuild:true`，或在动作上用 `playerBuild(args, toolsRelativePath)` 精确识别。排到号后从可用内存扣除近期离线启动预留。若同队列另一端已获构建准入、正在编译或重载核验，且余量低于 4 GiB，先让出 Editor，每两秒重查。对端仍忙时连续三次达到 5 GiB 即可重试，对端结束后只保留 1 GiB 余量要求。额外错峰预算 20 秒，耗尽后继续正常准入检查。其他持票者实际占用仍须等候。查看 `playerAdmission` 中的对端票号、阶段、实际余量、等待耗时和准入方式。它只反映本队列的已知工作与系统读数，无法保证后续内存峰值。构建期间离线编译保留基础工位，暂停扩容。
+
 新脚本可以在 `nativeJob` 内使用限时等待。先把带完整轮询参数的回执写到受保护的本机临时目录。以下仅示意允许取消的独立项目测试，保存函数由调用方提供。
 
 ```js

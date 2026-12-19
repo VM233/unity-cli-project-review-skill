@@ -258,6 +258,46 @@ export function waitForHeadroom(first,check,limitMs=Infinity){
   });
 }
 
+// A Player build may change subtarget and compile inside Unity without
+// launching a queue recompile process. Arbitrate separate one-role tickets
+// before either takes its final Editor snapshot. Only the short decision is
+// atomic. No external command, probe or sleep runs under the database lock.
+export function playerAdmission(db,id,token,now=Date.now(),free=availableBytes()){
+  return db.transaction(()=>{
+    const job=db.read(id);
+    if(job.state!=='checking'||!db.ownsWorker(id,token))return;
+    const peer=db.sql(`SELECT j.seq,CASE WHEN b.id IS NOT NULL THEN 'player'
+        ELSE c.phase END AS phase
+      FROM jobs j LEFT JOIN player_admissions b ON b.id=j.id AND b.admitted=1
+      LEFT JOIN editor_compilers c ON c.id=j.id LEFT JOIN compiler_times t ON t.id=c.id AND t.side=c.side
+      WHERE j.finished IS NULL AND (j.mask & ?)=0 AND j.state IN ('checking','running','finishing')
+        AND (b.id IS NOT NULL OR c.phase IN ('preparing','compiling','confirming') OR
+          (c.phase='succeeded' AND json_extract(t.timing,'$.cliStatus')='completed'
+            AND json_extract(t.timing,'$.verifiedAt') IS NULL AND json_extract(t.timing,'$.step') IS NOT NULL))
+      ORDER BY j.seq LIMIT 1`).get(job.mask);
+    const prior=db.playerAdmission(id);
+    const pending=db.pendingBytes(now);
+    const availableMiB=Math.max(0,Math.floor((free-pending)/MiB));
+    const since=prior?.mode==='waiting'?prior.since:now;
+    const elapsedMs=Math.max(0,now-since);
+    const floorMiB=peer?(prior?.mode==='waiting'?recoveredFree:minimumFree)/MiB:reserveMiB;
+    const recovered=peer&&prior?.mode==='waiting'&&availableMiB>=floorMiB?
+      (prior.recovered??0)+Number(now-prior.at>=2000):0;
+    const defer=peer?(prior?.mode==='waiting'?recovered<3:availableMiB<floorMiB):
+      prior?.mode==='waiting'&&availableMiB<floorMiB;
+    const delayMs=defer?Math.max(0,Math.min(2000,serialLimitMs-elapsedMs)):0;
+    const mode=delayMs?'waiting':defer?'bounded':!peer?'single':recovered?'recovered':'parallel';
+    const decision={mode,at:now,since,elapsedMs,limitMs:serialLimitMs,availableMiB,
+      pendingMiB:pending/MiB,floorMiB,recovered,peer:peer?.seq,phase:peer?.phase,delayMs};
+    if(delayMs&&!db.park(id,token,'Player build waiting before dispatch. '+
+      (peer?'Peer #'+peer.seq+' '+peer.phase+'. ':'')+availableMiB+' MiB after reservations. '+
+      'Target '+floorMiB+' MiB. '+elapsedMs+' / '+serialLimitMs+' ms. No Editor held.'))return;
+    db.sql('INSERT OR REPLACE INTO player_admissions(id,admitted,decision) VALUES(?,?,?)')
+      .run(id,Number(!delayMs),JSON.stringify(decision));
+    return decision;
+  });
+}
+
 // A single lane keeps an offline build progressing. Only extra lanes can
 // borrow surplus above the recovery margin. Estimate resident memory before
 // newly launched processes have faulted in their working sets.

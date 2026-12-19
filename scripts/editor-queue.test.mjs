@@ -12,7 +12,7 @@ import {graphicsSummary} from './queue/graphics-load.mjs';
 import {reserveRecovery,failedListenerMessage} from './queue/listener-recovery.mjs';
 import {compilerTiming,timingView,compilerDurations,recheckTail,editorChecks} from './queue/compiler-timing.mjs';
 import {testPreparation,preparationProgress,preparationLabel,preparationTiming} from './queue/test-preparation.mjs';
-import {MiB,minimumFree,recoveredFree,recentReloadPressure} from './queue/compile-budget.mjs';
+import {MiB,minimumFree,recoveredFree,recentReloadPressure,playerAdmission} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
 import {claimRisks,fileCommand,patchConflicts} from './queue/file-claims.mjs';
 import {warnToolPlans,guardEntry,releaseEntry} from './queue/tool-activity.mjs';
@@ -74,6 +74,107 @@ function fixture(t,paired=false,options={},files){
   }
   return {api,db,root,runtime,create,projects};
 }
+
+test('registered build scripts require Edit Mode and never inherit the default live-listener permission',t=>{
+  const actions={script:{allowHost:()=>true,caseScopes:{'Build.mjs':()=>({scope:'right',playerBuild:true})}}};
+  const {api,root}=fixture(t,true,{actions});
+  t.mock.method(fs,'realpathSync',file=>file);
+  const task=api.services.describe('script',[path.join(root,'Tools','Build.mjs')]);
+  assert.equal(task.mask,2);
+  assert.equal(task.playerBuild,true);
+  assert.equal(task.allowHost,false);
+  assert.match(api.services.obstacle(task,[{...ready,side:'right',playing:true,idleHost:true}]),/Edit Mode/);
+  const ordinary=api.services.describe('script',[path.join(root,'Tools','Other.mjs')]);
+  assert.equal(ordinary.mask,3);
+  assert.equal(ordinary.allowHost,true);
+  assert.equal(ordinary.playerBuild,undefined);
+});
+
+test('Player builds keep post-build project setting drift separate from CLI completion',async t=>{
+  const {api,db,runtime,projects}=fixture(t,true);
+  const id=db.create({kind:'automation',mask:2,version:stamp(),token});
+  let changed=false;
+  runtime.inspectEditors=async()=>[{...ready,side:'right',pid:5}];
+  runtime.refreshState=async()=>[{...state,side:'right'}];
+  const paths=['ProjectSettings/MultiplayerManager.asset','ProjectSettings/ProjectSettings.asset'];
+  runtime.revision=(_,shared)=>{
+    if(shared?.trace){
+      shared.trace.roots=[projects.right];
+      for(const file of paths)shared.trace.files.set(path.join(projects.right,file),{root:projects.right,size:changed?200:100});
+    }
+    return changed?stamp('c'):stamp();
+  };
+  runtime.execute=async()=>{changed=true;return {code:0,output:'build succeeded'};};
+  await api.work(db,id,token,{kind:'automation',mask:2,playerBuild:true},runtime);
+  const info=api.info(db,db.read(id));
+  assert.equal(info.state,'stale',info.reason);
+  assert.match(info.reason,/Do not adopt this build/);
+  assert.deepEqual(info.inputChanges.changes,paths.map(path=>({side:'right',path,change:'size'})));
+});
+
+for(const scenario of ['reloading','compiler done','peer done','headroom','already building','high memory','limit','pending launch','cancel'])
+test('single Editor Player admission: '+scenario,async t=>{
+  const {api,db,runtime}=fixture(t,true);
+  const peer=db.create({kind:'compile',mask:1,version:null,token,who:'other'});
+  assert.ok(db.register(peer,token)&&db.claim(peer,token));
+  let now=Date.now();
+  const player=scenario==='already building';
+  if(player)assert.equal(playerAdmission(db,peer,token,now,3700*MiB).mode,'single');
+  assert.ok(db.seal(peer,token)&&db.start(peer,token,stamp()));
+  if(!player)db.child(peer,null,{side:'left',phase:scenario==='reloading'||scenario==='compiler done'?'succeeded':'compiling',
+    timing:{step:'pipeline_stopped',cliStatus:'completed',...(scenario==='compiler done'?{verifiedAt:now}:{})}});
+  const id=db.create({kind:'automation',mask:2,version:stamp(),token});
+  if(scenario==='pending launch')
+    db.sql('INSERT INTO offline_starts(second,bytes) VALUES(?,?)').run(Math.floor(now/1000),800*MiB);
+  const waits=[],dispatches=[];
+  runtime.now=()=>now;
+  runtime.freeBytes=()=>MiB*(scenario==='high memory'||scenario==='headroom'&&waits.length?7000:
+    scenario==='pending launch'?4500:scenario==='peer done'&&waits.length?2400:671);
+  runtime.inspectEditors=async()=>[{...ready,side:'right',pid:5}];
+  runtime.refreshState=async()=>[{...state,side:'right'}];
+  runtime.pause=async ms=>{
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(db.read(id).state,'waiting');
+    assert.equal(db.window(id),undefined);
+    assert.equal(ms,2000);
+    assert.ok(waits.length<10);
+    const admission=api.info(db,db.read(id)).playerAdmission;
+    assert.equal(admission.mode,'waiting');
+    if(!waits.length){
+      assert.equal(admission.peer,db.read(peer).seq);
+      if(scenario==='pending launch')assert.equal(admission.availableMiB,3700);
+      // A paused peer does not reserve the waiting role. An unrelated
+      // lightweight operation must finish before this wait is released.
+      const light=db.create({kind:'probe',mask:2,version:null,token,who:'independent'});
+      assert.ok(db.register(light,token)&&db.claim(light,token)&&db.start(light,token,null));
+      db.complete(light,'succeeded',{code:0});
+      assert.equal(db.read(light).state,'succeeded');
+      assert.equal(db.read(peer).state,'running');
+      if(scenario==='cancel')db.complete(id,'cancelled',{code:1},['waiting']);
+      if(scenario==='peer done')db.complete(peer,'succeeded',{code:0});
+    }
+    waits.push(ms);
+    now+=ms;
+  };
+  runtime.execute=async spec=>{
+    dispatches.push(spec.mask);
+    assert.equal(db.offlineBudget(1,2,500,16000*MiB,now).grant,0);
+    return {code:0,output:'built'};
+  };
+  await api.work(db,id,token,{kind:'automation',mask:2,playerBuild:true},runtime);
+  const row=db.read(id);
+  assert.equal(row.state,scenario==='cancel'?'cancelled':'succeeded',row.reason);
+  assert.deepEqual(dispatches,scenario==='cancel'?[]:[2]);
+  const expected=['compiler done','high memory'].includes(scenario)?0:scenario==='headroom'?3:
+    ['cancel','peer done'].includes(scenario)?1:10;
+  assert.equal(waits.length,expected);
+  const final=api.info(db,row).playerAdmission;
+  if(expected===10)assert.equal(final.mode,'bounded');
+  if(scenario==='headroom')assert.equal(final.mode,'recovered');
+  if(scenario==='high memory')assert.equal(final.mode,'parallel');
+  if(player)db.complete(peer,'succeeded',{code:0});
+  if(player||scenario==='peer done')assert.ok(db.offlineBudget(1,2,500,16000*MiB,now).grant>0);
+});
 
 function listenerFixture(t,inspectHost=async()=>true,files,exclusive=false,actions,prepareTest){
   const f=fixture(t,true,{inspectHost,actions,prepareTest},files);
@@ -7952,7 +8053,7 @@ test('a read-only hold snapshot shows the real blocked request and never ages ou
 });
 
 function progressFixture(t,{keys,total,paired=false,boundaries=false}={}){
-  const {api,db,create}=fixture(t,paired);
+  const {api,db,create,projects}=fixture(t,paired);
   const id=create('script');
   assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,'revision'));
   assert.equal(api.info(db,db.read(id)).testProgress,undefined);
@@ -7963,7 +8064,7 @@ function progressFixture(t,{keys,total,paired=false,boundaries=false}={}){
   const boundary=(progress,proof=token)=>api.testBoundary(progress,db,id,proof);
   const view=()=>api.info(db,db.read(id)).testProgress;
   const changes=()=>db.sql('SELECT total_changes() AS n').get().n;
-  return {api,db,id,report,boundary,view,changes};
+  return {api,db,id,report,boundary,view,changes,projects};
 }
 
 test('census runner heartbeat starts through the registered paired queueEntry and does not keep Node alive',async t=>{
@@ -12037,8 +12138,8 @@ test('registered borrowed listener check is installed in the census child withou
 });
 
 function borrowedFixture(t,changes={}){
-  const {db,id,api}=progressFixture(t,{boundaries:true,paired:true});
-  const root=path.resolve('host-fixture'),peer=path.resolve('peer-fixture');
+  const {db,id,api,projects}=progressFixture(t,{boundaries:true,paired:true});
+  const {left:peer,right:root}=projects;
   const spec={test:true,mask:3,allowHost:true,file:'Capture.mjs'};
   const old={pid:5,scene:'Assets/Host.unity',stable:true,paused:false,dirty:false,playing:true,idleHost:true};
   const states=[],notes=[],checks=[];

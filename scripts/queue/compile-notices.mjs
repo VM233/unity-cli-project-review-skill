@@ -132,6 +132,50 @@ function legacyResult(db,side,since){
     "ORDER BY c.finished DESC,j.seq DESC LIMIT 1").get(side,since);
 }
 
+// Player and Editor compilation are different targets. Never erase an
+// Editor diagnostic or grant repair permission from a Player receipt.
+export function recordPlayerResult(db,id,side,root,job){
+  const build=job.result?.build,selection=build?.buildSelection;
+  const subtarget=value=>['Player','Server'].includes(value)?value:undefined;
+  const selectionReport=selection&&typeof selection==='object'?{
+    before:subtarget(selection.standaloneSubtargetBefore),during:subtarget(selection.standaloneSubtargetDuringBuild),
+    after:subtarget(selection.standaloneSubtargetAfter),restored:selection.restored===true,
+    compilationRestoreRequested:selection.editorCompilationRestoreRequested===true
+  }:undefined;
+  const result={status:job.status,selection:selectionReport,
+    errors:Number.isSafeInteger(build?.totalErrors)&&build.totalErrors>=0?build.totalErrors:undefined};
+  // Keep only validated source locations. Ignore raw stacks, external paths
+  // and the Editor console history which can predate this Player job.
+  const messages=[];
+  if(job.status==='failed'){
+    const entries=build?.nativeDiagnostics?.entries;
+    const lines=[job.error,build?.error,...(Array.isArray(entries)?entries.slice(0,256).map(e=>e?.message):[])];
+    for(const text of lines){
+      if(typeof text!=='string')continue;
+      for(const line of text.slice(0,16384).split(/\r?\n/,256)){
+        if(line.includes('.cs(')&&messages.length<256)messages.push(line.slice(0,512));
+      }
+      if(messages.length>=256)break;
+    }
+  }
+  const sites=compilerSites(root,{messages});
+  db.sql('INSERT OR REPLACE INTO player_results(id,side,observed,result,sites) VALUES(?,?,?,?,?)')
+    .run(id,side,Date.now(),JSON.stringify(result),JSON.stringify(sites));
+}
+
+function playerNotice(db,side,who,now,claims){
+  const row=db.sql('SELECT j.seq,j.owner,p.observed,p.sites FROM player_results p JOIN jobs j USING(id) '+
+    'WHERE p.side=? AND p.observed>? ORDER BY p.observed DESC,j.seq DESC LIMIT 1').get(side,now-lifetime);
+  if(!row||row.sites==='[]')return;
+  const errors=JSON.parse(row.sites).map(site=>{
+    const contacts=claims?db.sql('SELECT owner FROM file_claims WHERE side=? AND name=? AND expires>? ORDER BY owner')
+      .all(side,site.path.toLowerCase(),now).map(c=>c.owner):[];
+    return {...site,contacts,mine:contacts.includes(who)};
+  });
+  return {target:'player',side,seq:row.seq,observed:row.observed,compiledByMe:row.owner===who,
+    mine:errors.some(e=>e.mine),errors};
+}
+
 export function compilerNotices(db,roots,sides,who,now=Date.now()){
   const output=[],current=has(db,'compiler_notices'),claims=has(db,'file_claims');
   const legacy=['editor_compilers','compiler_times','compiler_diagnostics'].every(table=>has(db,table));
@@ -150,6 +194,10 @@ export function compilerNotices(db,roots,sides,who,now=Date.now()){
     });
     output.push({side,seq:row.seq,observed:row.observed,legacy:!!older,compiledByMe:row.owner===who,
       mine:errors.some(e=>e.mine),errors});
+  }
+  if(db.hasPlayerResults)for(const side of sides){
+    const notice=playerNotice(db,side,who,now,claims);
+    if(notice)output.push(notice);
   }
   return output;
 }

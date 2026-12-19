@@ -96,6 +96,8 @@ try {
 错误的 `details.commandMode` 为 `oneshot` 时无须重连。模式在提交前选择，
 已有回执只轮询原任务，禁止为探测模式试发变更。
 
+原生 `vm_job_status` 的单次命令退出码为 0 时，若直接返回的 `jobId`、`jobType` 都与查询一致，返回的令牌也无冲突，且无 CLI 错误信封，`success:false` 和 `failed`、`canceled`、`cancelled` 或 `interrupted` 表示作业本身失败。客户端把快照交回原轮询方，仍须检查终态、失败原因和资源回收。进程非零退出、身份不符、结果矛盾或 CLI 报错都不能证明该作业已经结束。
+
 实例拥有自己的进程、请求和关闭状态。JS 宿主可能按文件路径缓存模块，不能假设
 不同 query-string 代表新模块。连接退役后可显式 `client.reconnect()`，保留同一
 client 对象，让已持有它的轮询回调继续使用新连接；也可显式创建新实例并同步

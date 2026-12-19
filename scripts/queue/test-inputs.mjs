@@ -79,7 +79,7 @@ export function inputRevision(roots,spec,shared){
   // script prefix when comparing loads across different consumers.
   const metadata=shared&&spec.test&&!spec.ordinaryBoundary?createHash('sha256'):undefined;
   const hash=createHash('sha256'),sources=createHash('sha256');
-  const trace=spec.test&&shared?.trace;
+  const trace=(spec.test||spec.playerBuild)&&shared?.trace;
   if(trace)trace.roots=roots;
   const script=entryRevision(spec);
   if(script){

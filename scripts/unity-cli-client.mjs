@@ -26,6 +26,18 @@ export function nativeJobFailed(status) {
   return ['failed', 'canceled', 'cancelled', 'interrupted'].includes(status);
 }
 
+// A direct job-status read can return the job itself as the JSON root.
+// A job failure is conclusive only for this exact read, never an envelope,
+// a failed process, an automation call or an unrelated operation.
+function failedJobSnapshot(expected, result) {
+  return typeof expected?.job_id === 'string' && expected.job_id.trim().length > 0 &&
+    typeof expected.job_type === 'string' && expected.job_type.trim().length > 0 &&
+    result.jobId === expected.job_id && result.jobType === expected.job_type &&
+    (result.jobAccessToken == null || result.jobAccessToken === expected.job_access_token) &&
+    nativeJobFailed(result.status) && !Object.hasOwn(result, 'data') &&
+    (result.errors == null || Array.isArray(result.errors) && !result.errors.length);
+}
+
 export class UnityCliError extends Error {
   constructor(code, message, details = {}) {
     super(message);
@@ -181,7 +193,7 @@ export class UnityCliClient {
     return response;
   }
 
-  async #oneShot(argv, { timeoutMs = 15000 } = {}, operation) {
+  async #oneShot(argv, { timeoutMs = 15000 } = {}, operation, expectedJob) {
     if (this.#failure?.code === 'client_closed') throw this.#failure;
     this.#checkTestScope(argv);
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
@@ -232,9 +244,10 @@ export class UnityCliClient {
             '[command=' + command + ', stdoutBytes=' + bytes + ', exitCode=' + exitCode + ']',
             { exitCode, stdoutBytes: bytes, command });
         }
-        if (exitCode !== 0 || result?.success === false) {
+        if (exitCode !== 0 || result?.success === false && !failedJobSnapshot(expectedJob, result)) {
           const error = result?.errors?.[0];
           return fail('cli_command_failed', error ? error.code + ': ' + error.message :
+            exitCode === 0 && expectedJob ? 'CLI did not confirm the original job status.' :
             'Official command exited with code ' + exitCode, { exitCode, result });
         }
         if (!result || typeof result !== 'object' || (result.success === true && result.data === null))
@@ -256,7 +269,8 @@ export class UnityCliClient {
     for (const [key, value] of entries) argv.push('--' + key, String(value));
     if (this.#commandMode === 'oneshot') {
       const operation = name === 'vm_automation_call' ? entries.find(([key]) => key === 'command')?.[1] : name;
-      return this.#oneShot(argv, options, operation);
+      const expectedJob = name === 'vm_job_status' ? Object.fromEntries(entries) : undefined;
+      return this.#oneShot(argv, options, operation, expectedJob);
     }
     const response = await this.request(argv, options);
     if (!response.envelope.data || !Object.hasOwn(response.envelope.data, 'result'))
@@ -304,6 +318,7 @@ export class UnityCliClient {
         throw new UnityCliError(code, error.message);
       }
     }
+    dispatchObserver.getStore()?.operation?.beforeAutomation?.(this);
     const owner = await this.command('vm_automation_call', {
       command, ...source,
       expected_project_path: this.projectPath

@@ -2,6 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import {EventEmitter} from 'node:events';
+import {PassThrough} from 'node:stream';
 import path from 'node:path';
 import {createEditorQueue} from './editor-queue.mjs';
 import {nativeFailure} from './queue/native-review.mjs';
@@ -13,11 +15,11 @@ const identity={jobId:'original-job',jobType:'test-work'};
 const polling={command:'vm_job_status',arguments:{job_id:identity.jobId,job_type:identity.jobType,
   job_access_token:'private-value',agent_id:'cli'}};
 const receipt={ok:true,result:{...identity,jobAccessToken:'private-value'},polling};
-function fixture(t,{armed=true}={}){
+function fixture(t,{armed=true,kind='script'}={}){
   t.mock.method(fs.realpathSync,'native',p=>p);
   t.mock.method(fs,'lstatSync',()=>({isDirectory:()=>true}));
   const api=createEditorQueue({projects:{left:projectPath}}),db=new api.Queue(':memory:');
-  const id=db.create({kind:'script',mask:1,token,version:null});
+  const id=db.create({kind,mask:1,token,version:null});
   assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,'revision'));
   if(armed)db.armTest(id,token,null,{binding:api.Queue.projectBinding,casePlan:{entry:'Tools/Test.mjs',keys:['A','B'],cases:{A:[],B:[]}}});
   const client=createUnityCliClient({projectPath,executablePath:'test',commandMode:'oneshot',spawnProcess:assert.fail});
@@ -47,6 +49,158 @@ function fixture(t,{armed=true}={}){
     (await client.automation(command,{runAsJob})).polling;
   return {db,id,api,client,start,run,view,report,output,commands,reads,backend};
 }
+
+// Exercise the real one-shot decoder. Stubbing client.command here would
+// hide the distinction between a process failure and a failed Player job.
+function playerTransport(t,snapshots){
+  const calls=[];
+  const client=createUnityCliClient({projectPath,executablePath:'test',commandMode:'oneshot',
+    spawnProcess:(_exe,argv,opts)=>{
+      assert.equal(opts.cwd,projectPath);
+      calls.push(argv[argv.indexOf('--project-path')+2]);
+      const child=new EventEmitter();
+      child.stdout=new PassThrough();
+      child.stderr=new PassThrough();
+      const next=snapshots.shift();
+      assert.ok(next,'unexpected extra dispatch');
+      queueMicrotask(()=>{
+        const {result,code=0}=typeof next==='function'?next():next;
+        child.stdout.end(JSON.stringify(result));
+        child.stderr.end();
+        child.emit('close',code);
+      });
+      return child;
+    }});
+  t.after(()=>client.close());
+  return {client,calls};
+}
+const buildIdentity={jobType:'player-build',jobId:'build-one'};
+const started={result:{ok:true,result:{...buildIdentity,status:'queued'},
+  polling:{...polling,arguments:{...polling.arguments,job_type:'player-build',job_id:'build-one'}}}};
+const failed={...buildIdentity,success:false,status:'failed',error:'Player error CS1503',result:{success:false}};
+
+for(const [name,change,exit=0,code='cli_command_failed'] of [
+  ['compiler failure',{},0,'native_job_terminal'],['canceled',{status:'canceled'},0,'native_job_terminal'],
+  ['nonzero exit',{},1],['different job',{jobId:'elsewhere'}],['different type',{jobType:'other'}],
+  ['different token',{jobAccessToken:'other'}],['unidentified',{jobId:undefined}],['transport',{errors:[{code:'COMMAND_FAILED',message:'lost'}]}],
+  ['envelope',{data:null}],['inconsistent',{status:'succeeded'}],['not finished',{status:'running'}],
+  ['unconfirmed cleanup',{cleanupStatus:'failed'},0,'native_cleanup_unconfirmed']
+])test('one-shot Player job: '+name,async t=>{
+  const {run,view}=fixture(t,{armed:false,kind:'automation'});
+  const {client,calls}=playerTransport(t,[started,{code:exit,result:{...failed,...change}}]);
+  await assert.rejects(run(async settled=>{
+    const receipt=await client.automation('vm_auto_build_start');
+    return settled.waitForJob(client,receipt.polling,{timeoutMs:7200000,intervalMs:1});
+  }),error=>{
+    assert.equal(error.code,code);
+    if(code==='native_job_terminal')assert.match(error.message,/confirmed .*CS1503/);
+    assert.doesNotMatch(error.message,/private-value/);
+    return true;
+  });
+  assert.equal(view().nativePending,code!=='native_job_terminal');
+  assert.deepEqual(calls,['vm_automation_call','vm_job_status']);
+});
+
+test('a subtarget reload permits only another original Player read within the same bound',async t=>{
+  const {run,view}=fixture(t,{armed:false,kind:'automation'});
+  const busy=['STATUS_NOT_READY','STATUS_PIPELINE_LOAD_PENDING','STATUS_ALL_UNREACHABLE'].map(code=>
+    ({code:1,result:{success:false,errors:[{code,message:'main thread busy'}]}}));
+  const {client,calls}=playerTransport(t,[started,...busy,{result:failed}]);
+  await assert.rejects(run(async settled=>settled.waitForJob(client,
+    (await client.automation('vm_auto_build_start')).polling,{timeoutMs:5000,intervalMs:1})),
+    {code:'native_job_terminal',message:/CS1503/});
+  assert.equal(view().nativePending,false);
+  assert.deepEqual(calls,['vm_automation_call',...Array(4).fill('vm_job_status')]);
+});
+
+test('Player failures reach current file contacts without replacing Editor diagnostics or exposing native details',async t=>{
+  const {api,db,id,run,view}=fixture(t,{armed:false,kind:'automation'});
+  const file='Assets/Runtime/Diagnostics.cs';
+  db.sql('INSERT INTO file_claims VALUES(?,?,?,?,NULL,NULL,?)').run('left',file.toLowerCase(),file,api.owner,Date.now()+60000);
+  const entry={message:file+'(12,8): error CS1503: private text',stackTrace:'private stack'};
+  const diagnostics={entries:[entry,entry,{message:'../Private.cs(1,2): error CS1234'}]};
+  const job={...failed,result:{build:{success:false,totalErrors:22,nativeDiagnostics:diagnostics}}};
+  const {client,calls}=playerTransport(t,[started,{result:job},started,{result:{...buildIdentity,status:'succeeded',
+    result:{success:true,build:{success:true,totalErrors:0,buildSelection:{
+      standaloneSubtargetBefore:'Server',standaloneSubtargetDuringBuild:'Server',standaloneSubtargetAfter:'Server',
+      restored:true,editorCompilationRestoreRequested:false}}}}}]);
+  const launch=()=>run(async settled=>settled.waitForJob(client,
+    (await client.automation('vm_auto_build_start')).polling,{timeoutMs:5000,intervalMs:1}));
+  await assert.rejects(launch(),{code:'native_job_terminal'});
+  assert.equal(view().playerResults[0].errors,22);
+  const [notice]=view().compileNotices;
+  assert.equal(notice.target,'player');
+  assert.equal(notice.mine,true);
+  assert.deepEqual(notice.errors,[{path:file,line:12,column:8,code:'CS1503',contacts:[api.owner],mine:true}]);
+  assert.doesNotMatch(JSON.stringify(db.sql('SELECT * FROM player_results').all()),/private|Private|build-one/);
+  assert.equal(db.sql('SELECT count(*) AS count FROM compiler_notices').get().count,0);
+  await launch();
+  const changes={stage:'restore',changes:[{side:'left',path:'ProjectSettings/ProjectSettings.asset',change:'size'}]};
+  db.complete(id,'stale',{code:1,inputChanges:changes});
+  assert.equal(view().compileNotices,undefined);
+  assert.deepEqual(view().playerResults,[{side:'left',status:'succeeded',errors:0,selection:{
+    before:'Server',during:'Server',after:'Server',restored:true,compilationRestoreRequested:false}}]);
+  assert.deepEqual(view().inputChanges,changes);
+  assert.equal(api.info(db,{...db.read(id),owner:'other'}).playerResults,undefined);
+  assert.equal(api.info(db,{...db.read(id),owner:'other'}).inputChanges,undefined);
+  assert.equal(calls.length,4);
+});
+
+test('unbound or wrapped command failures never become job receipts',async t=>{
+  const {client}=playerTransport(t,[{result:failed},{result:failed}]);
+  await assert.rejects(client.command('vm_job_status'),{code:'cli_command_failed'});
+  await assert.rejects(client.command('vm_automation_call',{command:'vm_job_status',...started.result.polling.arguments}),
+    {code:'cli_command_failed'});
+});
+
+test('one-shot build longer than 600s exposes anonymous progress without another poll',async t=>{
+  const {db,api,id,view,run,output}=fixture(t,{armed:false,kind:'automation'});
+  const behind=db.create({kind:'compile',mask:1,version:null,token});
+  let now=Date.now();
+  t.mock.method(performance,'now',()=>now);
+  t.mock.method(Date,'now',()=>now);
+  const {client,calls}=playerTransport(t,[started,()=>{now+=770000;return {
+    result:{...buildIdentity,success:true,status:'running',statusMessage:'sensitive path'}};},
+    ()=>{now+=3000;return {result:{...buildIdentity,success:true,status:'succeeded'}};}]);
+  const read=client.poll.bind(client);
+  t.mock.method(client,'poll',async(p,options)=>{
+    assert.equal(options.timeoutMs,60000);
+    const result=await read(p,options);
+    if(result.status==='running'){
+      assert.equal(view().testProgress,undefined);
+      const visible=api.info(db,{...db.read(id),owner:'other'});
+      const progress=visible.nativeProgress;
+      assert.equal(progress.status,'running');
+      assert.equal(progress.elapsedMs,770000);
+      assert.equal(progress.remainingMs,7200000-770000);
+      assert.equal(progress.lastReplyAgeMs,0);
+      assert.equal(progress.lastStepAgeMs,0);
+      assert.equal(visible.nativeOperation,undefined);
+      assert.equal(view().nativeOperation.cancel,undefined);
+      assert.deepEqual(api.info(db,db.read(behind)).blockingNative,progress);
+      assert.equal(await api.main(['list'],db),0);
+      assert.deepEqual(output.at(-1).find(item=>item.id===id).nativeProgress,
+        JSON.parse(JSON.stringify(progress)));
+      assert.doesNotMatch(JSON.stringify([visible,output]),/private-value|sensitive path|build-one|cancel-native/);
+    }
+    return result;
+  });
+  const finished=await run(async settled=>settled.waitForJob(client,
+    (await client.automation('vm_auto_build_start')).polling,{timeoutMs:7200000,intervalMs:1}));
+  assert.equal(finished.status,'succeeded');
+  assert.equal(view().nativePending,false);
+  assert.equal(view().nativeProgress,undefined);
+  assert.deepEqual(calls,['vm_automation_call','vm_job_status','vm_job_status']);
+});
+
+test('a native job cannot submit work to an unowned Editor',async t=>{
+  const {run,view}=fixture(t,{armed:false,kind:'automation'});
+  const client=createUnityCliClient({projectPath:projectPath+'-other',commandMode:'oneshot',
+    executablePath:'test',spawnProcess:assert.fail});
+  t.after(()=>client.close());
+  await assert.rejects(run(()=>client.automation('vm_auto_build_start')),{code:'outside_test_scope'});
+  assert.equal(view().nativePending,false);
+});
 
 // A project tool can throw before creating its per-case report. The runner
 // settles the original poll, rethrows, then reports the failed case.
