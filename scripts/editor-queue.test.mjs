@@ -14304,7 +14304,24 @@ for(const kind of ['migration','edit'])test('queued '+kind+' offer cannot renew 
   assert.equal(db.read(prior).state,'running');
 });
 
-for(const kind of ['patch','compile','script'])test('completed work protects the original '+kind+' position across a long queue',async t=>{
+test('queued automation cannot extend admission while its editor is held without progress',async t=>{
+  const {db,api,runtime}=fixture(t,true);
+  let now=10000000;
+  t.mock.method(Date,'now',()=>now);
+  const prior=db.create({kind:'script',mask:1,token,who:'other',version:null});
+  assert.ok(db.register(prior,token)&&db.claim(prior,token)&&db.start(prior,token,null));
+  const spec={kind:'automation',mask:1};
+  const id=db.create({...spec,token,version:stamp()});
+  runtime.pause=async()=>{now+=600000;};
+  runtime.execute=()=>assert.fail('must not dispatch');
+  await api.work(db,id,token,spec,runtime);
+  assert.equal(now,11800000);
+  assert.equal(db.read(id).state,'failed');
+  assert.match(db.read(id).reason,/wait expired before dispatch/);
+  assert.equal(db.read(prior).state,'running');
+});
+
+for(const kind of ['patch','compile','script','automation'])test('completed work protects the original '+kind+' position across a long queue',async t=>{
   const {db,api,runtime,plan,edits,files,projects}=patchFixture(t);
   let now=10000000,step=0;
   t.mock.method(Date,'now',()=>now);
@@ -14319,7 +14336,8 @@ for(const kind of ['patch','compile','script'])test('completed work protects the
   start(0);
   const patch=kind==='patch',test=kind==='script';
   const spec={kind,mask:1,test,...(patch?{bytes:Buffer.from(JSON.stringify(edits.slice(0,1)))}:{})};
-  const created=now,id=db.create({...spec,version:patch?plan(edits.slice(0,1),1).version:null,token});
+  const version=patch?plan(edits.slice(0,1),1).version:kind==='automation'?stamp():null;
+  const created=now,id=db.create({...spec,version,token});
   const tail=db.create({kind:'compile',mask:1,who:'later',version:null,token});
   db.register(tail,token);
   runtime.pause=async()=>{
