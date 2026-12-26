@@ -15019,6 +15019,35 @@ test('one compile site reaches its recorded patch publisher, distinct file conta
   assert.deepEqual(compilerNotices(db,projects,['left'],api.owner,unbound.observed+86400000),[]);
 });
 
+test('skipped recompiles preserve the original site until a verified pass without refreshing its age',async t=>{
+  const {deflateRawSync}=await import('node:zlib');
+  const {db,api,projects}=patchFixture(t);
+  const current=()=>compilerNotices(db,projects,['left'],api.owner);
+  const first=startBatch(db,'compile',1,'earlier');
+  await db.child(first,null,{side:'left',phase:'failed',diagnostics:locationSample,timing:{cliExitedAt:5}});
+  db.complete(first,'failed');
+  const [original]=current();
+  assert.equal(original.seq,db.read(first).seq);
+  let now=original.observed+1000;
+  t.mock.method(Date,'now',()=>++now);
+  const skipped=()=>{
+    const id=startBatch(db,'compile',1);
+    db.child(id,null,{side:'left',phase:'failed',timing:{cliExitedAt:25},diagnostics:{messages:['Nothing compiled']},
+      locations:{summary:{reported:null,available:0,complete:false,notRecompiled:true},records:deflateRawSync('[]')}});
+    db.complete(id,'failed');
+    assert.equal(db.compilers(id)[0].diagnostics.locations.available,0);
+  };
+  skipped();
+  skipped();
+  assert.deepEqual(current(),[original]);
+  assert.deepEqual(compilerNotices(db,projects,['left'],api.owner,original.observed+86400000),[]);
+  const fixed=startBatch(db,'compile',1);
+  db.child(fixed,null,{side:'left',phase:'succeeded',timing:{verifiedAt:now}});
+  db.complete(fixed,'succeeded');
+  skipped();
+  assert.deepEqual(current(),[]);
+});
+
 test('a migration checkpoint stays private and cannot clear or publish a failure on either side',t=>{
   const {db,api,projects}=patchFixture(t);
   const notices=()=>compilerNotices(db,projects,['left','right'],api.owner);

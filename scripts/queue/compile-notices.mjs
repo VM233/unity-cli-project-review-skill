@@ -127,7 +127,10 @@ function legacyResult(db,side,since){
     "JOIN jobs j ON j.id=c.id JOIN compiler_times t ON t.id=c.id AND t.side=c.side "+
     "LEFT JOIN compiler_diagnostics d ON d.id=c.id AND d.side=c.side "+
     "WHERE c.side=? AND c.finished>? AND (j.kind<>'migration' OR j.state='succeeded') "+
-    "AND ((c.phase='failed' AND d.summary IS NOT NULL) OR "+
+    // A rejected repeat did not run the compiler. Its empty envelope must
+    // neither mask the last located error nor extend that notice's lifetime.
+    "AND ((c.phase='failed' AND d.summary IS NOT NULL AND "+
+    "coalesce(json_extract(d.summary,'$.locations.notRecompiled'),0)<>1) OR "+
     "(c.phase='succeeded' AND json_extract(t.timing,'$.verifiedAt') IS NOT NULL)) "+
     "ORDER BY c.finished DESC,j.seq DESC LIMIT 1").get(side,since);
 }
