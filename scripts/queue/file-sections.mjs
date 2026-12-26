@@ -1031,11 +1031,11 @@ async function recheckOne(db,roots,who,id,read,now,detail,close){
   // has committed, prove both objects before applying any line mapping.
   if(snapshot.base!==item.base){
     if(!item.binding)throw Error('Changed Git file without an original binding. Review and propose again.');
-    if(owner){
-      requestInspection(db,item,who,saved,now(),'recheck',detail);
-      throw Error('Git file object changed. The requester must check the remaining section before staging.');
+    try{return await recheckSeparate(db,roots,who,item,snapshot,read,now);}
+    catch(error){
+      if(owner)requestInspection(db,item,who,saved,now(),'recheck',detail);
+      throw error;
     }
-    return recheckSeparate(db,roots,who,item,snapshot,read,now);
   }
   let current;
   try{
@@ -1148,6 +1148,30 @@ function ownerObjects(original,bytes,plan){
   return {remainder:join(working),combined};
 }
 
+// A third party may already have published part of the original outside
+// edits. Accept only a strict subset of complete, byte-identical hunks at
+// their original offsets. Rebuild HEAD from the reviewed bytes, never by
+// overlaying the proposed changes on an unrecognised Git blob.
+function landedOutside(original,remainder,committed){
+  const base=rows(original),owner=rows(remainder),head=rows(committed);
+  const budget={cells:2_000_000,narrow:true};
+  const all=lineChanges(base,owner,budget),part=lineChanges(base,head,budget);
+  if(all.mode!=='ranges'||part.mode!=='ranges'||!part.ranges.length||
+      part.ranges.length>=all.ranges.length)return;
+  let cursor=0,i=0;
+  const projected=[];
+  for(const r of part.ranges){
+    while(i<all.ranges.length&&all.ranges[i].oldStart<r.oldStart)i++;
+    const full=all.ranges[i++];
+    if(!full||full.oldStart!==r.oldStart||full.oldCount!==r.oldCount||full.newCount!==r.newCount)return;
+    const start=full.oldStart-1,from=full.newStart-1;
+    projected.push(base.slice(cursor,start).join(''),owner.slice(from,from+full.newCount).join(''));
+    cursor=start+full.oldCount;
+  }
+  projected.push(base.slice(cursor).join(''));
+  if(Buffer.from(projected.join('')).equals(committed))return part.ranges.length;
+}
+
 async function separateProjection(roots,item,current,read,locked){
   const {side,path:file,mode,base,selection}=item;
   if(!current.base||!oid(current.commit)||locked&&current.commit!==locked||current.mode!==mode||
@@ -1186,17 +1210,27 @@ async function separateProjection(roots,item,current,read,locked){
   if(projectRemainder(after,replay)!==last)
     throw Error('Cannot isolate the requester on the owner-only file.');
   const first={owner:item.owners[0].owner,from:base,to:middle},second={owner:item.requester,from:middle,to:last};
-  const step=current.base===base?'owner':current.base===middle?'requester':current.base===last?'complete':null;
-  if(!step)throw Error('Current file is neither the approved base nor either projected object.');
-  if(step==='requester'){
+  let step=current.base===base?'owner':current.base===middle?'requester':current.base===last?'complete':null;
+  let partial;
+  if(!step){
+    const landed=item.owners.length===1&&current.contains&&current.base!==item.expected&&
+      landedOutside(original,remainder,current.original);
+    if(!landed)throw Error('Current file is neither the approved base nor either projected object, nor an exact subset of reviewed outside hunks.');
+    await current.contains(item.commit);
+    // The two reviewed targets are unchanged. Only the first parent advances.
+    first.from=current.base;
+    partial={original:base,landed};
+    step='owner';
+  }
+  if(step==='requester'||partial){
     // Reading history can be slow. Check the same live projection again,
     // outside SQLite. A reserved publication checks its own staged entries.
     const fresh=await (current.refresh?current.refresh(!locked):read(roots[side],file,locked));
-    if(fresh.base!==middle||fresh.mode!==mode||fresh.binding!==item.binding||
+    if(fresh.base!==current.base||partial&&fresh.commit!==current.commit||fresh.mode!==mode||fresh.binding!==item.binding||
        fresh.meta!==item.meta||sha(fresh.bytes)!==item.version)
       throw Error('Working file, metadata or Git base changed during inspection. Check the remainder again.');
   }
-  return {first,second,step,mapping:replay?.mapping??after.mapping};
+  return {first,second,step,partial,mapping:replay?.mapping??after.mapping};
 }
 
 // Retain the original approval. The alternate target is valid only with
@@ -1208,8 +1242,10 @@ async function recheckSeparate(db,roots,who,item,snapshot,read,now){
     if(digest(separateItem(db,who,id,at))!==agreement)throw Error('Section changed during inspection.');
   }
   confirm(now());
-  const {second,step,mapping}=await separateProjection(roots,item,snapshot,read);
-  if(step!=='requester')throw Error('Combined file already committed. Verify the publication before closing this request.');
+  const {first,second,step,mapping,partial}=await separateProjection(roots,item,snapshot,read);
+  if(!partial&&who!==item.requester)
+    throw Error('Git file object changed. The requester must check the remaining section before staging.');
+  if(!partial&&step!=='requester')throw Error('Combined file already committed. Verify the publication before closing this request.');
   return db.transaction(()=>{
     const at=now();
     confirm(at);
@@ -1217,6 +1253,9 @@ async function recheckSeparate(db,roots,who,item,snapshot,read,now){
     const owners=renewedOwners(db,item,at,item.approval.contacts);
     if(stringify(owners)!==stringify(item.owners))
       db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify({...item,owners}),id);
+    if(partial)return {id,side,path:file,selection,expires,step,partial,base:first.from,expected:first.to,
+      originalExpected:item.expected,next:'files separate '+id,
+      ...(who===first.owner?{publish:['--separate',id,'--reviewed-shared']}:{waitingFor:first.owner})};
     return {id,side,path:file,previous:selection,selection,expires,step,mapping,
       base:second.from,expected:second.to,originalExpected:item.expected,
       next:'files separate '+id,publish:['--separate',id,'--reviewed-shared'],
@@ -1231,7 +1270,7 @@ export async function separateSection(db,roots,who,id,lock,read=observe){
   const locked=lock?.base.find(b=>b.side===side&&b.nested===nested)?.head;
   if(lock&&!oid(locked))throw Error('Missing the reserved base for this section.');
   const current=await read(roots[side],file,locked);
-  const {first,second,step}=await separateProjection(roots,item,current,read,locked);
+  const {first,second,step,partial}=await separateProjection(roots,item,current,read,locked);
   if(digest(inspect())!==digest(item))throw Error('Section changed during inspection.');
   if(step==='requester-first'){
     if(lock||!sectionOwnersMatch(db,item,Date.now()))throw Error('Recheck the current registrations before staging.');
@@ -1241,7 +1280,7 @@ export async function separateSection(db,roots,who,id,lock,read=observe){
         'Do not use --separate. After verification and closure, recheck all remaining edits with their owners.'};
   }
   const target=step==='owner'?first:step==='requester'?second:null;
-  return {id,side,path:file,selection,mode,commit:current.commit,agreement:digest(item),first,second,step,
+  return {id,side,path:file,selection,mode,commit:current.commit,agreement:digest(item),first,second,step,...(partial?{partial}:{}),
     ...(target?.owner===who?{publish:['--separate',id,'--reviewed-shared']}:{})};
 }
 

@@ -1540,12 +1540,13 @@ test('a released owner must have committed exactly the preapproved block exterio
   await assert.rejects(ask(mover,...next.adopt.slice(1)),/Unapproved/);
 });
 
-async function separateFixture(t,anchored){
+async function separateFixture(t,anchored,partial=false){
   const block=anchored==='shifted'?shiftedBlock():undefined;
   const f=await (anchored&&!block?anchorFixture(t):fixture(t));
   const {db,source,ask}=f;
   Object.assign(source,{binding:'a'.repeat(64),commit:'1'.repeat(40)});
   if(block)Object.assign(source,{original:block.original,base:blob(block.original),bytes:block.initial});
+  const append=bytes=>partial?Buffer.concat([bytes,Buffer.from('owner one\r\nowner two\r\n')]):bytes;
   const original=source.original;
   source.history=async()=>original;
   let receipt;
@@ -1560,14 +1561,15 @@ async function separateFixture(t,anchored){
     assert.equal(receipt.expected,block.expected);
   }else if(anchored)receipt=await f.review();
   else{
+    source.bytes=append(work);
     const {id}=await ask(mover,...args);
     await ask(existing,'accept',id);
-    source.bytes=edited;
+    source.bytes=append(edited);
     receipt=await ask(mover,'review',id);
   }
   const {id}=receipt;
   const repo={side,nested:false,head:source.commit,key:'root',ref:'refs/heads/main',staged:[]};
-  const remainder=Buffer.from((block?.initial??(anchored?f.initial:work)).toString().replaceAll('\r\n','\n'));
+  const remainder=Buffer.from((block?.initial??(anchored?f.initial:append(work))).toString().replaceAll('\r\n','\n'));
   const combined=Buffer.from(source.bytes.toString().replaceAll('\r\n','\n'));
   const read=async(root,name,locked)=>{
     assert.equal(db.db.isTransaction,false);
@@ -1579,6 +1581,76 @@ async function separateFixture(t,anchored){
   const entry=to=>({path:file,kind:'M',from:source.base,to,mode:source.mode,fromMode:source.mode});
   return {...f,id,receipt,repo,remainder,combined,publish,entry};
 }
+
+test('partial independent commit keeps both publications exact after a third edit lands',async t=>{
+  const {ask,id,source,db,publish,entry,repo,remainder,combined}=await separateFixture(t,false,true);
+  const approval=()=>db.sql('SELECT body FROM file_sections WHERE id=?').get(id).body;
+  const previous=approval(),landed=Buffer.from(work.toString().replaceAll('\r\n','\n'));
+  const base=source.base;
+  const advance=(bytes,revision)=>{
+    repo.head=revision.repeat(40);
+    Object.assign(source,{base:blob(bytes),original:bytes,commit:repo.head});
+  };
+  advance(landed,'2');
+  source.contains=async commit=>{
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(commit,'1'.repeat(40));
+  };
+  const preview=await ask(existing,'separate',id);
+  assert.equal(preview.step,'owner');
+  assert.equal(preview.first.from,blob(landed));
+  assert.equal(preview.first.to,blob(remainder));
+  assert.equal(preview.second.to,blob(combined));
+  assert.equal(preview.partial.original,base);
+  assert.equal((await ask(mover,'separate',id)).publish,undefined);
+  for(const actor of [existing,mover]){
+    const {checked,conflicts}=await ask(actor,'recheck',id);
+    assert.deepEqual(conflicts,[]);
+    assert.equal(checked[0].step,'owner');
+    assert.equal(checked[0].expected,blob(remainder));
+    assert.deepEqual(checked[0].publish,actor===existing?preview.publish:undefined);
+  }
+  for(const [who,destination,revision] of [[existing,remainder,'3'],[mover,combined,'4']]){
+    const {publish:flags}=await ask(who,'separate',id);
+    const {id:lock}=await publish(who,'begin',side);
+    repo.staged=[entry(blob(who===existing?combined:landed))];
+    const mismatch=await publish(who,'check',lock,...flags);
+    assert.ok(mismatch.conflicts.some(c=>c.reason==='separate-section-mismatch'));
+    repo.staged=[entry(blob(destination))];
+    const {review}=await publish(who,'check',lock,...flags);
+    assert.ok(review);
+    repo.committed=repo.staged;repo.staged=[];repo.head=revision.repeat(40);
+    assert.equal((await publish(who,'verify',lock,review,...flags)).verified,true);
+    await publish(who,'release',lock);
+    advance(destination,revision);
+    if(who===existing)assert.equal((await ask(mover,'recheck',id)).checked[0].expected,blob(combined));
+  }
+  assert.equal((await ask(mover,'separate',id)).step,'complete');
+  assert.equal(approval(),previous);
+});
+
+test('partial independent commit rejects new bytes, fragments, wrong offsets, selected lines and stale reads',async t=>{
+  const {ask,id,source}=await separateFixture(t,false,true);
+  const landed=work.toString().replaceAll('\r\n','\n');
+  const change=text=>{source.original=Buffer.from(text);source.base=blob(source.original);};
+  source.commit='2'.repeat(40);
+  source.contains=async()=>{};
+  for(const text of [landed+'unreviewed\n',landed+'owner one\n',
+      head.toString().replace('center','new color\ncenter'),landed.replace('old path','new path'),
+      landed.replaceAll('\n','\r\n')]){
+    change(text);
+    await assert.rejects(ask(existing,'separate',id),/projected object/);
+    assert.equal((await ask(existing,'recheck',id)).checked.length,0);
+  }
+  change(landed);
+  source.contains=async()=>{throw Error('not in history');};
+  await assert.rejects(ask(existing,'separate',id),/history/);
+  source.contains=async()=>{};
+  for(const stale of [{meta:'other'},{bytes:edited},{base:blob(head)},{commit:'9'.repeat(40)}]){
+    source.refresh=async()=>({...source,...stale});
+    await assert.rejects(ask(existing,'separate',id),/changed during/);
+  }
+});
 
 async function parkedFixture(t){
   const f=await separateFixture(t,true);
