@@ -10,7 +10,7 @@ const {createEditorQueue}=await import('./editor-queue.mjs');
 const {owner,digest}=await import('./queue/store.mjs');
 const {handoff}=await import('./queue/handoff.mjs');
 const {reviews,acknowledge,fileWaits}=await import('./queue/review-progress.mjs');
-const {reserveResume}=await import('./queue/listener-recovery.mjs');
+const {reserveResume,rememberEditors}=await import('./queue/listener-recovery.mjs');
 const {stoppedWriter}=await import('./queue/review-resolution.mjs');
 const {heldView}=await import('./queue/hold-progress.mjs');
 const {sectionList}=await import('./queue/file-sections.mjs');
@@ -37,8 +37,14 @@ function fixture(t,from=owner,first=false){
     return true;
   });
   db.register(id,token);db.claim(id,token);db.seal(id,token);
-  db.beginListener(id,token,right,left);
-  db.listenerStep(id,token,'stopped');db.admitMigration(id,token,'before');
+  if(first==='plain'){
+    assert.ok(db.start(id,token,null));
+    rememberEditors(db,id,token,[left,right]);
+    db.publish(id,token,'before');
+  }else{
+    db.beginListener(id,token,right,left);
+    db.listenerStep(id,token,'stopped');db.admitMigration(id,token,'before');
+  }
   if(first)return {db,api,id,next,left,right};
   time+=500000;
   db.requestMigration(id,'checkpoint',from);
@@ -301,6 +307,62 @@ function peerPlay(t,{from=owner,reasonSide='one',step='verification_timeout',bus
   db.sql('UPDATE jobs SET pid=2147483640 WHERE id=?').run(id);
   return f;
 }
+
+// Both Editors were already in Edit. A CLI timeout before the first
+// compiler must not turn the unfinished checkout into the next job's input.
+for(const mode of ['checkpoint','final','two sides','borrowed','changed','manual','compiler',
+    'unknown','role','repeated','late play'])
+test('first migration preflight deadline keeps the original write window: '+mode,async t=>{
+  const {db,id,api,next,left,right}=fixture(t,owner,mode==='borrowed'?true:'plain');
+  const pass=mode==='final'?'final':'checkpoint';
+  db.requestMigration(id,pass,owner);
+  if(mode==='compiler')db.child(id,null,{side:'one',phase:'pending'});
+  const deadline=' Unity CLI temporarily unreachable (cli_deadline)';
+  const issue=mode==='unknown'?'one did not confirm a command':mode==='role'?'other'+deadline:
+    mode==='repeated'?'one'+deadline+', one'+deadline:
+    'one'+deadline+(mode==='two sides'?', two vm_auto_editor_state temporarily unavailable (cli_deadline)':'');
+  db.complete(id,'review',{reason:issue,code:1});
+  db.sql('UPDATE jobs SET pid=2147483640 WHERE id=?').run(id);
+  const reserve=()=>reserveResume(db,id,fresh,['--verified'],roles,()=>true);
+  const hint=reviews(db,roles,scope,owner)[0].hint;
+  if(['compiler','unknown','role','repeated'].includes(mode)){
+    assert.notEqual(hint,'resume-migration');
+    assert.throws(reserve);
+    return;
+  }
+  assert.equal(hint,'resume-migration');
+  t.mock.method(api.services,'inspectEditors',async()=>[left,right]);
+  await assert.rejects(api.main(['resolve',id,'--verified'],db),/resume-migration/);
+  assert.throws(()=>reserveResume(db,id,fresh,['--verified','--reborrow-idle'],roles,()=>true));
+  const recovery=reserve();
+  if(mode==='changed')right.pid++;
+  let held=0;
+  const runtime={
+    revision:()=>null,checkStorage(){},compile:assert.fail,listenerClient:assert.fail,
+    inspectEditors:async()=>[left,right].map(e=>({...e})),
+    refreshState:async()=>{
+      if(mode==='late play')right.playing=true;
+      return roles.map(side=>({side,manual:mode!=='manual',imports:1,compilations:1}));
+    },
+    pause:async()=>{
+      assert.equal(db.read(id).state,'held');
+      assert.equal(db.read(id).requested,null);
+      assert.equal(db.blocker(db.read(next)).id,id);
+      held++;
+      db.complete(id,'review',{reason:'test hold'},['held']);
+    }
+  };
+  await api.work(db,id,fresh,{kind:'migration',mask:3,recovery},runtime);
+  assert.equal(held,['checkpoint','final','two sides','borrowed'].includes(mode)?1:0,db.read(id).reason);
+  assert.equal(db.read(id).state,'review');
+  assert.equal(db.blocker(db.read(next)).id,id);
+  assert.equal(db.compilers(id,false).length,0);
+  if(mode==='late play'){
+    assert.equal(reviews(db,roles,scope,owner)[0].hint,'check-worker-first');
+    db.sql('UPDATE jobs SET pid=2147483640 WHERE id=?').run(id);
+    assert.equal(reviews(db,roles,scope,owner)[0].hint,'resume-migration');
+  }
+});
 
 for(const mode of ['outside','active','identity','dirty','manual','late','compiler','ok','stopped'])
 test('first checkpoint interrupted before dispatch only reborrows the same empty listener: '+mode,async t=>{

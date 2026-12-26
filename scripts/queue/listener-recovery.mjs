@@ -150,13 +150,22 @@ export function resumeCandidate(db,row,roles,allowReload=false){
   if(!hold?.reviewAt||!reload&&!['checkpoint-complete','repair-needed'].includes(hold.event)||row.reason===expired&&hold.reviewAt>Date.now()||
      db.sql("SELECT 1 FROM migration_repairs WHERE id=? AND state IN ('writing','interrupted')").get(id))return;
   const compilers=db.compilers(id,false);
-  // A first checkpoint may time out in awaitStable, before even one
-  // compiler is registered. A pending or previously dispatched row never
-  // qualifies. Keep the paused pass and the original worker identity.
-  const beforeFirst=reload&&row.requested==='checkpoint'&&hold.event==='granted'&&
-    host&&compilers.length===0&&db.sql('SELECT 1 FROM migration_pauses WHERE id=?').get(id)&&
-    (retry||row.reason===db.listenerPeer(id).side+' '+outsidePlay);
-  if(beforeFirst)return {host,beforeFirst:true,original:sides.map(side=>({...original.find(e=>e.side===side),playing:false}))};
+  // An interrupted first pass can still be waiting in awaitStable,
+  // before a single compiler was registered. A read timeout must not
+  // expose the unfinished checkout to the following edit or test.
+  if(reload&&hold.event==='granted'&&compilers.length===0&&
+      db.sql('SELECT 1 FROM migration_pauses WHERE id=?').get(id)){
+    const beforeFirst=host&&row.requested==='checkpoint'&&
+      (retry||row.reason===db.listenerPeer(id).side+' '+outsidePlay);
+    const available=new Set(sides);
+    const deadline=row.reason?.split(', ').every(wait=>{
+      const role=sides.find(side=>wait===side+' Unity CLI temporarily unreachable (cli_deadline)'||
+        wait===side+' vm_auto_editor_state temporarily unavailable (cli_deadline)');
+      return role!==undefined&&available.delete(role);
+    });
+    if(beforeFirst||deadline||retry)return {host,beforeFirst:!!beforeFirst,
+      original:sides.map(side=>({...original.find(e=>e.side===side),playing:false}))};
+  }
   if(reload){
     if(!drainedReload(db,row,sides,compilers,retry))return;
   }else if(!sides.every(side=>compilers.some(c=>c.side===side&&['succeeded','failed'].includes(c.phase)&&
