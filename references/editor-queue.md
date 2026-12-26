@@ -625,7 +625,7 @@ foreach ($report in $result.protectedChanges) {
 - 接口迁移用 `begin both --migration --idle-listener <角色> <已保存场景路径>`。
 - 双端独占资源更新用 `begin both --exclusive --idle-listener <角色> <已保存场景路径>`。例如 `node $q begin both --exclusive --idle-listener server Assets/Scenes/server.unity`。这张票复用迁移的恢复流程，显示 `kind=migration`、`exclusiveListener=true`。持有期间两端都不允许普通写票并入。未指定监听的普通独占票仍会等待 Play 结束。
 
-1. 等待和 `ready` 期间保留原监听。60 秒内用 `take <id>` 领取。借用已确认空闲的监听时，若原票的双端预约仍完整，领取后先只读手动刷新计数，随后一次复查两端原进程、已保存场景、对端 Edit 状态和本端空闲证明。停止前最后单独确认监听就绪、没有世界、没有会话。相邻两票仍需分别恢复和领取。排队不能替代接手确认，也不能为前票出具恢复凭据。若原本都在 Edit 则不切换 Play。只有返回 `held` 才能写入。
+1. 等待和 `ready` 期间保留原监听。60 秒内用 `take <id>` 领取。借用已确认空闲的监听时，若原票的双端预约仍完整，领取后先只读手动刷新计数，随后复查两端原进程、已保存场景、对端 Edit 状态和本端空闲证明。仅在预约仍完整、其余状态一致且仅进程发现暂时未响应时，按剩余准入时间和一次状态查询预算中的较小者重新读取整对，耗时见 `pairRecheckMs`。第二次仍不确定、场景变更、监听占用或状态命令失败均不放行。停止前最后单独确认监听就绪、没有世界、没有会话。相邻两票仍需分别恢复和领取。排队不能替代接手确认，也不能为前票出具恢复凭据。若原本都在 Edit 则不切换 Play。只有返回 `held` 才能写入。
    - 用 `status <id>` 查看 `listenerTiming`。从队列接受领取到首次取得写权记为 `takeToHeldMs`，等待确认时显示 `sinceTakeMs`。不包括排队时间和领取命令返回后的轮询延迟。旧票没有该记录。
    - `acquire` 依次列出读取手动刷新计数 `refreshBeforeMs`、双端复核 `pairBeforeMs`、最后的空闲复核 `verifyIdleMs`、停止请求至原生终态 `stopMs`、退出后复核 `verifyEditMs`、刷新计数 `refreshAfterMs` 和双端复核 `pairAfterMs`。总耗时还包括工作进程收到领取通知和队列检查。恢复时另看 `restore` 的启动前复核 `beforePlayMs`、原生请求 `playMs` 与最终空闲复核 `verifyIdleMs`。各段是本机调用的经过时间，含相应的重试，不等同于引擎的一条序列化采样。缺失项没有测量值，耗时不能证明已获写权或已恢复。
 2. 接口迁移按上节执行 `checkpoint`，普通独占更新直接收尾。两种票都必须用 `finish <id> compile`。最终编译失败时在原票修复重试。成功后队列只恢复本票停止的监听，确认原实例、原场景和空闲就绪后才交还。禁止另一张票提前恢复。

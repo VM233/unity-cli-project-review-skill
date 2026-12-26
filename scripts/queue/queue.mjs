@@ -42,7 +42,7 @@ import {editorPreflight,editorCrashes,deviceLogHint,burstSince,burstMessage,afte
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
 import {compilerActivity,compilerActivityLabel,compilerWait,liveCompilerReason,compilationMilestone,playerAdmission,recentReloadPressure,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
-import {clockMs,compilerDurations,editorChecks,waitForNextProbe} from './compiler-timing.mjs';
+import {clockMs,compilerDurations,editorChecks,statusTimeoutMs,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure,publicationIssue,preparationMilestone,preparationTiming} from './test-preparation.mjs';
 import {nativeProgress,nativeTiming,nativeView,requestNativeCancel} from './native-operation.mjs';
 import {nativeFailure} from './native-review.mjs';
@@ -1114,6 +1114,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return current.length===snapshot.length&&snapshot.every(s=>current.some(now=>
         now.side===s.side&&s.pid===now.pid&&s.scene===now.scene&&s.playing===now.playing));
     }
+    function inconclusiveDiscovery(snapshot,current){
+      if(!snapshot||!sealedConfirmation(snapshot)||!snapshot.some(s=>s.idleHost)||
+          current.length!==snapshot.length||!current.some(s=>s.pending))return false;
+      return snapshot.every(old=>{
+        const s=current.find(row=>row.side===old.side);
+        if(!s||s.closed||s.pid!=null&&s.pid!==old.pid)return false;
+        if(s.pending)return !s.pendingStep&&['cli_deadline','STATUS_ALL_UNREACHABLE',
+          'STATUS_PIPELINE_LOAD_PENDING'].includes(s.pendingCode);
+        return s.pid===old.pid&&s.scene===old.scene&&s.stable&&s.paused===false&&s.dirty===false&&
+          s.playing===old.playing&&(!s.playing||s.idleHost===true);
+      });
+    }
     function recordBurst(mask){
       if(!burst.length)return;
       monitor?.finish();
@@ -1711,7 +1723,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(db.read(id).state!=='checking')return;
           // Re-read both identities, saved scenes and host occupancy after
           // taking the offer and verifying manual refresh, just before stop.
-          const current=await timer.measure('acquire','pairBeforeMs',()=>runtime.inspectEditors(job.mask,undefined,{before}));
+          let current=await timer.measure('acquire','pairBeforeMs',()=>runtime.inspectEditors(job.mask,undefined,{before}));
+          // Only discovery failed. Re-read the entire bound pair once. Never
+          // mix samples or replay a host check, stop or write after a failure.
+          const remaining=Math.min(statusTimeoutMs,limit-Date.now());
+          if(remaining>0&&inconclusiveDiscovery(confirmedOffer,current)){
+            const recoveryUntil=clockMs()+remaining;
+            const beforeRetry=outdated();
+            if(beforeRetry)return await reload(beforeRetry);
+            current=await timer.measure('acquire','pairRecheckMs',()=>
+              runtime.inspectEditors(job.mask,undefined,{before,recoveryUntil}));
+            if(clockMs()>recoveryUntil)throw Error('Listener discovery recheck expired before stop.');
+          }
           const changedTool=outdated();
           if(changedTool)return await reload(changedTool);
           if(db.read(id).state!=='checking')return;

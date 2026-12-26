@@ -3055,6 +3055,46 @@ test('listener take uses one fresh pair after the read-only counters: '+(exclusi
   assert.equal(db.claim(other,token),true);
 });
 
+for(const which of ['deadline','pipeline','unreachable','persistent','peer busy','host occupied','host probe',
+  'missing','changed pid','changed scene','dirty','peer Play','unsealed','cancelled'])
+test('a taken listener offer can recover only one inconclusive discovery before stop: '+which,async t=>{
+  const {db,id,run,runtime,calls,events,other}=listenerFixture(t,async()=>true,undefined,true);
+  const read=runtime.inspectEditors;
+  let pairs=0;
+  runtime.inspectEditors=async(mask,step,options)=>{
+    const pair=await read(mask,step,options);
+    if(events.length!==1||calls.length)return pair;
+    assert.deepEqual(options.before.map(s=>s.pid),[4,5]);
+    assert.equal(db.claim(other,token),false);
+    if(++pairs===1){
+      pair[0]={side:'left',stable:false,pending:true,pendingCode:which==='pipeline'?'STATUS_PIPELINE_LOAD_PENDING':
+        which==='unreachable'?'STATUS_ALL_UNREACHABLE':'cli_deadline'};
+      if(which==='host probe')pair[0].pendingStep='inspectHost';
+      if(which==='peer busy')pair[1].paused=true;
+      if(which==='host occupied')pair[1].idleHost=false;
+      if(which==='missing')pair[0]={side:'left',closed:true};
+      if(which==='unsealed')db.unseal(id);
+      if(which==='cancelled')db.cancel(id);
+    }else{
+      assert.equal(pairs,2);
+      assert.ok(Number.isFinite(options.recoveryUntil));
+      if(which==='persistent')pair[0]={side:'left',pending:true,pendingCode:'cli_deadline'};
+      if(which==='changed pid')pair[0].pid++;
+      if(which==='changed scene')pair[1].scene='Assets/Other.unity';
+      if(which==='dirty')pair[0].dirty=true;
+      if(which==='peer Play')pair[0].playing=true;
+    }
+    return pair;
+  };
+  await run();
+  const ok=['deadline','pipeline','unreachable'].includes(which);
+  const single=['peer busy','host occupied','host probe','missing','unsealed','cancelled'].includes(which);
+  assert.equal(pairs,single?1:2);
+  assert.deepEqual(calls,ok?['stop','play']:[]);
+  assert.equal(db.read(id).state,ok?'succeeded':which==='cancelled'?'cancelled':'failed');
+  assert.equal(db.claim(other,token),true);
+});
+
 for(const exclusive of [true,false])test('listener timing separates take, stop, both rechecks and restoration: '+exclusive,async t=>{
   let now=Date.now();
   t.mock.method(Date,'now',()=>now);
