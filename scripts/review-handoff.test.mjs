@@ -1342,6 +1342,42 @@ test('waiting through a review reports a later acknowledgment without taking the
   assert.equal(db.read(id).state,'review');
 });
 
+test('an active preparation keeps its own publication wait across an earlier review without touching the reviewer',async t=>{
+  const {db,api,id,next,expire}=fixture(t,'holder');
+  const parent=db.create({kind:'script',mask:3,token,who:'builder',version:null});
+  db.sql('UPDATE jobs SET owner=? WHERE id=?').run(owner,parent);
+  assert.ok(db.register(parent,token));
+  db.sql("UPDATE jobs SET state='waiting',requested='preparing' WHERE id=?").run(parent);
+  db.sql('INSERT INTO test_preparations(id,began,mask,ticket,issues) VALUES(?,?,?,?,?)')
+    .run(parent,Date.now(),3,next,'[]');
+  db.sql("UPDATE jobs SET owner=?,kind='edit' WHERE id=?").run(owner,next);
+  expire();
+  assert.ok(db.register(next,token));
+  const previous=process.env;
+  process.env={...previous,UNITY_QUEUE_PREPARING_TEST:'1',UNITY_QUEUE_PREPARATION_ID:parent};
+  t.after(()=>{process.env=previous;});
+  const output=[],messages=[];
+  t.mock.method(console,'log',value=>output.push(JSON.parse(value)));
+  t.mock.method(console,'error',(...args)=>{
+    if(args[0].startsWith('Waiting through review.')){
+      messages.push(JSON.parse(args[1]));
+      db.cancel(next);
+    }
+  });
+  // A preparation context alone does not grant the automatic wait.
+  db.sql('UPDATE test_preparations SET ticket=NULL WHERE id=?').run(parent);
+  assert.equal(await api.main(['wait',next,'3'],db),3);
+  assert.equal(output.pop().waitReason,'blocking-review');
+  db.sql('UPDATE test_preparations SET ticket=? WHERE id=?').run(next,parent);
+  assert.equal(db.activePreparation(parent)?.ticket,next,db.read(parent).state+' '+db.read(parent).reason);
+  assert.equal(await api.main(['wait',next,'3'],db),130);
+  assert.equal(messages.length,1);
+  assert.equal(messages[0].acknowledged,null);
+  assert.equal(db.read(next).state,'cancelled');
+  assert.equal(db.read(id).state,'review');
+  assert.equal(db.activePreparation(parent).ticket,next);
+});
+
 test('group watch reports review first and keeps the peer and acknowledged wait distinct',async t=>{
   const {db,api,id,next,expire}=fixture(t);
   const log=[];

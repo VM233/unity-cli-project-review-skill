@@ -2582,7 +2582,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
 
   async function wait(db,id,seconds,options={}){
-    const {raw,throughReview,untilRequest,untilRepair,untilErrors,untilProgress}=options;
+    const {raw,untilRequest,untilRepair,untilErrors,untilProgress}=options;
+    // The automatic builder cannot resume an interactive exit 3. Keep
+    // observing only its recorded sub-ticket, never dismiss a review.
+    const parent=process.env.UNITY_QUEUE_PREPARING_TEST==='1'&&!process.env.UNITY_QUEUE_TICKET?
+      process.env.UNITY_QUEUE_PREPARATION_ID:undefined;
+    const throughReview=options.throughReview||!!parent&&db.activePreparation(parent)?.ticket===id;
     if(!Number.isInteger(seconds)||seconds<0||seconds>86400)throw Error('Wait seconds must be in 0..86400.');
     const defaultEnd=Date.now()+seconds*1000;
     let until=defaultEnd;
