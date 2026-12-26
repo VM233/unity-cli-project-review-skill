@@ -150,6 +150,13 @@ export function resumeCandidate(db,row,roles,allowReload=false){
   if(!hold?.reviewAt||!reload&&!['checkpoint-complete','repair-needed'].includes(hold.event)||row.reason===expired&&hold.reviewAt>Date.now()||
      db.sql("SELECT 1 FROM migration_repairs WHERE id=? AND state IN ('writing','interrupted')").get(id))return;
   const compilers=db.compilers(id,false);
+  // A first checkpoint may time out in awaitStable, before even one
+  // compiler is registered. A pending or previously dispatched row never
+  // qualifies. Keep the paused pass and the original worker identity.
+  const beforeFirst=reload&&row.requested==='checkpoint'&&hold.event==='granted'&&
+    host&&compilers.length===0&&db.sql('SELECT 1 FROM migration_pauses WHERE id=?').get(id)&&
+    (retry||row.reason===db.listenerPeer(id).side+' '+outsidePlay);
+  if(beforeFirst)return {host,beforeFirst:true,original:sides.map(side=>({...original.find(e=>e.side===side),playing:false}))};
   if(reload){
     if(!drainedReload(db,row,sides,compilers,retry))return;
   }else if(!sides.every(side=>compilers.some(c=>c.side===side&&['succeeded','failed'].includes(c.phase)&&
@@ -158,29 +165,32 @@ export function resumeCandidate(db,row,roles,allowReload=false){
 }
 
 export function reserveResume(db,id,token,args,roles,inspectHost){
-  if(args.length!==1||args[0]!=='--verified'||process.env.UNITY_QUEUE_TICKET||
+  const reborrow=args.length===2&&args[1]==='--reborrow-idle';
+  if(!reborrow&&args.length!==1||args[0]!=='--verified'||process.env.UNITY_QUEUE_TICKET||
      process.env.UNITY_QUEUE_PREPARING_TEST)throw Error('Use resume-migration <id> --verified from the original owner.');
   return db.transaction(()=>{
     const row=db.mine(id),candidate=resumeCandidate(db,row,roles,true);
-    if(!candidate||candidate.host&&!inspectHost||db.hasLiveProcess(row))
+    if(!candidate||reborrow&&!candidate.beforeFirst||candidate.host&&!inspectHost||db.hasLiveProcess(row))
       throw Error('Requires a paused or expired migration after verified compilation, or terminal compilers with a timed out Editor check. Verify saved Editors, no live worker and any borrowed listener stopped.');
     if(!db.sql("UPDATE jobs SET state='running',pid=?,proof=?,reason=? WHERE id=? AND owner=? AND state='review'")
       .run(process.pid,digest(token),resumeReason,id,owner).changes)throw Error('Migration changed before recovery.');
     endReviewWait(db,id);
-    return {parent:process.pid,mask:row.mask,original:candidate.original,resume:true,pass:row.requested};
+    return {parent:process.pid,mask:row.mask,original:candidate.original,resume:true,pass:row.requested,...reborrow&&{reborrow:candidate.host.side}};
   });
 }
 
 // Strictly read-only until the saved, idle Editors and manual refresh have
 // been re-established. Never replay the earlier stop or a compiler.
-export async function verifyStoppedEditors(db,id,token,runtime,original,pass=null){
+export async function verifyStoppedEditors(db,id,token,runtime,original,pass=null,borrow){
   const {mask}=db.read(id);
   const check=async()=>{
     const editors=await runtime.inspectEditors(mask,undefined,{before:original});
     for(const old of original){
       const state=editors.find(e=>e.side===old.side);
+      const idle=old.side===borrow;
       if(!state||state.closed||state.pending||state.pid!==old.pid||state.scene!==old.scene||
-         state.stable!==true||state.dirty!==false||state.paused!==false||state.playing!==false||state.idleHost)
+         state.stable!==true||state.dirty!==false||state.paused!==false||state.playing!==idle||
+         (idle?state.idleHost!==true||state.failedHost||state.hostActivity:state.idleHost))
         throw Error('Verify the original saved idle Editor on '+old.side+'.');
     }
     return editors;

@@ -1688,10 +1688,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           {side,pid,scene,playing:true}:{...spec.recovery.peer,playing:false});
         if(side)handoff=listenerHandoff({db,id,token,runtime,policy,original,mask:masks[side],nativeJob,inspectHost});
         try{
-          const acquired=resume?await verifyStoppedEditors(db,id,token,runtime,original,spec.recovery.pass):await handoff.recover(inspectFailedHost);
+          const {reborrow}=spec.recovery;
+          let acquired=resume?await verifyStoppedEditors(db,id,token,runtime,original,spec.recovery.pass,reborrow):await handoff.recover(inspectFailedHost);
+          if(reborrow){
+            if(!resume||!handoff||reborrow!==side)throw Error('Missing original idle listener.');
+            acquired=await handoff.acquire(true);
+            if(!acquired.states.every(state=>state.manual===true))throw Error('Manual refresh is required after listener stop.');
+          }
           before=acquired.editors;
           loaded=loadedRevision(acquired.states);
-          db.admitMigration(id,token,loaded,resume?'resume':true,spec.recovery.pass);
+          db.admitMigration(id,token,loaded,resume?'resume':true,reborrow?null:spec.recovery.pass);
         }catch(error){
           if(resume)throw Error('Migration resume check failed. '+messages(error));
           throw error;
@@ -2964,7 +2970,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'begin both --migration [--idle-listener <role> Assets/...unity] [--repair-root <role> Assets/<private sources>] [--wait]\n'+
         'handoff park <held migration> --verified (owner only, after settled pass)\n'+
         'handoff plan|accept <ticket> <original thread UUID> <tag|--ticket-only> [<review> --verified] (in successor, after confirmed transfer)\n'+
-        'resume-migration <review id> --verified (owner only, paused editing or a timed out read after terminal compiler replies)\n'+
+        'resume-migration <review id> --verified [--reborrow-idle] (owner only, reborrow only after an interrupted initial preflight)\n'+
         'source-only <pending edit id> <held migration id> --verified (exchange your edit for an independent source batch)\n'+
         'resolve <id> --verified --player-receipt <absolute private receipt> (exited Editor, confirmed original job only)\n'+
         'finish <id> --closed <role> (single exclusive edit after confirmed shutdown, no compile) | resolve <id> --verified --closed-edit <role> (stopped release review only)\n'+

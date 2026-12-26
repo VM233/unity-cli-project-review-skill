@@ -1795,6 +1795,22 @@ export function createStore(directory,allMask,roots={},presentJobs){
     listenerPeer(id){
       return this.sql('SELECT side,editor_pid AS pid,scene FROM listener_peers WHERE id=?').get(id);
     }
+    reborrowListener(id,token,host){
+      this.transaction(()=>{
+        const previous=this.listener(id);
+        if(previous?.stage!=='stopped'||previous.side!==host.side||previous.editorPid!==host.pid||
+           previous.scene!==host.scene||this.writer(3)||this.compilers(id,false).length||
+           !this.sql(`UPDATE jobs SET requested=NULL,reason='Reacquiring verified idle listener'
+             WHERE id=? AND proof=? AND pid=? AND owner=? AND mask=3 AND state='running' AND child IS NULL
+             AND kind='migration' AND requested='checkpoint' AND EXISTS(SELECT 1 FROM migration_pauses WHERE id=jobs.id)`)
+             .run(id,digest(token),process.pid,owner).changes)
+          throw Error('Original preflight changed during idle listener verification.');
+        // Preserve the terminal receipt separately from this new operation.
+        this.sql("UPDATE listener_receipts SET action='initial-stop' WHERE id=? AND action='stop'").run(id);
+        this.sql("UPDATE listener_handoffs SET stage='stopping' WHERE id=?").run(id);
+        this.sql('DELETE FROM migration_pauses WHERE id=?').run(id);
+      });
+    }
     beginListener(id,token,host,peer){
       return this.transaction(()=>{
         const changed=this.sql(`UPDATE jobs SET state='running',started=?,reason='Stopping verified idle listener'

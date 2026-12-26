@@ -163,14 +163,15 @@ export function listenerHandoff({db,id,token,runtime,policy,original,mask,native
   }
 
   return {
-    async acquire(){
+    async acquire(reborrow=false){
       // The peer inspection can outlive the first host read. A new world
       // or session must still veto admission before a mutation is reserved.
       const probe=runtime.listenerClient(side);
       try{
         if(await measure('acquire','verifyIdleMs',()=>inspectHost(probe,side))!==true)throw Error('Listener no longer idle. Migration not granted.');
       }finally{probe.close();}
-      if(!db.beginListener(id,token,host,original.find(s=>s.side!==side)))return;
+      if(reborrow)db.reborrowListener(id,token,host);
+      else if(!db.beginListener(id,token,host,original.find(s=>s.side!==side)))return;
       // From here on cancellation must not release a possibly dispatched job.
       await measure('acquire','stopMs',()=>invoke('stop'));
       db.listenerStep(id,token,'stopped');
@@ -186,6 +187,7 @@ export function listenerHandoff({db,id,token,runtime,policy,original,mask,native
       }catch(error){
         // No writer has acquired the migration yet. A late external Play must
         // not leave the listener offline while we wait for the client to exit.
+        if(reborrow)throw error;
         await resume();
         db.complete(id,'failed',{reason:'Migration not granted. Listener restored. '+error.message});
       }

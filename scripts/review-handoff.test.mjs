@@ -17,7 +17,7 @@ const {sectionList}=await import('./queue/file-sections.mjs');
 const roles=['one','two'],scope=n=>['','one','two','both'][n],token='old',fresh='new';
 const reason='Migration incomplete. Verify the source and repair before resolving.';
 const source='Assets/Shared/S.cs',name=source.toLowerCase();
-function fixture(t,from=owner){
+function fixture(t,from=owner,first=false){
   let time=100000;
   t.mock.method(Date,'now',()=>time);
   const projects={one:path.resolve('first'),two:path.resolve('second')};
@@ -39,6 +39,7 @@ function fixture(t,from=owner){
   db.register(id,token);db.claim(id,token);db.seal(id,token);
   db.beginListener(id,token,right,left);
   db.listenerStep(id,token,'stopped');db.admitMigration(id,token,'before');
+  if(first)return {db,api,id,next,left,right};
   time+=500000;
   db.requestMigration(id,'checkpoint',from);
   time+=1400000;
@@ -300,6 +301,50 @@ function peerPlay(t,{from=owner,reasonSide='one',step='verification_timeout',bus
   db.sql('UPDATE jobs SET pid=2147483640 WHERE id=?').run(id);
   return f;
 }
+
+for(const mode of ['outside','active','identity','dirty','manual','late','compiler','ok','stopped'])
+test('first checkpoint interrupted before dispatch only reborrows the same empty listener: '+mode,async t=>{
+  const {db,id,api,next,left,right}=fixture(t,owner,true);
+  db.requestMigration(id,'checkpoint',owner);
+  if(mode==='compiler')db.child(id,null,{side:'one',phase:'pending'});
+  db.complete(id,'review',{reason:'one in Play Mode or hosting a world (outside this queue, origin unknown)',code:1});
+  db.sql('UPDATE jobs SET pid=2147483640 WHERE id=?').run(id);
+  const reserve=()=>reserveResume(db,id,fresh,['--verified',...mode==='stopped'?[]:['--reborrow-idle']],roles,()=>true);
+  if(mode==='compiler'){assert.throws(reserve);return;}
+  const recovery=reserve(),calls=[];
+  if(mode!=='stopped')right.playing=right.idleHost=true;
+  if(mode==='outside')left.playing=true;
+  if(mode==='active')right.idleHost=false;
+  if(mode==='dirty')left.dirty=true;
+  if(mode==='identity')right.pid++;
+  const runtime={
+    revision:()=>null,checkStorage(){},compile:assert.fail,
+    inspectEditors:async mask=>[left,right].filter((_,i)=>mask&(1<<i)).map(e=>({...e})),
+    refreshState:async()=>{
+      if(mode==='late')left.playing=true;
+      return roles.map(side=>({side,manual:mode!=='manual',imports:2,compilations:1}));
+    },
+    listenerClient:()=>({
+      async automation(_,args){
+        calls.push(args.action);
+        right.playing=right.idleHost=false;
+        return {result:{isPlaying:false,changed:true}};
+      },close(){}
+    }),
+    pause:async()=>{
+      assert.equal(db.read(id).state,'held');
+      assert.equal(db.blocker(db.read(next)).id,id);
+      assert.equal(db.read(id).requested,null);
+      assert.equal(db.listener(id).stage,'stopped');
+      calls.push('repair');
+      db.complete(id,'review',{reason:'test hold'},['held']);
+    }
+  };
+  await api.work(db,id,fresh,{kind:'migration',mask:3,recovery},runtime);
+  assert.deepEqual(calls,mode==='ok'?['stop','repair']:mode==='stopped'?['repair']:[],db.read(id).reason);
+  assert.equal(db.read(id).state,'review');
+  assert.equal(db.blocker(db.read(next)).id,id);
+});
 
 test('outside Play during the joint reread leaves both verdicts and permits only an owner recheck',async t=>{
   const {db,api,id,next,left,right}=peerPlay(t);
