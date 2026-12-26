@@ -18,6 +18,10 @@ export function endReviewWait(db,blocker,now=Date.now(),remaining=0){
 }
 
 export function offerWindow(db,row,now=Date.now()){
+  // Exclusive applicants spend the same time behind earlier work as patch
+  // and test applicants. Jobs already waiting at upgrade have no credit row.
+  const clock=automaticWindow(db,row,now);
+  if(clock)return clock;
   const record=db.sql('SELECT * FROM offer_waits WHERE id=?').get(row.id);
   if(!record)return;
   const credit=Math.min(holdLimit,record.credit+(record.since===null?0:Math.max(0,now-record.since)));

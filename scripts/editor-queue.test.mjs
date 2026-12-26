@@ -14240,6 +14240,70 @@ test('after-patch CLI reserves before publication and rechecks after preparation
   }
 });
 
+for(const kind of ['migration','edit'])test('queued '+kind+' offer keeps its position across completed earlier work, but not a stalled holder',async t=>{
+  const {db,api,runtime}=fixture(t,true);
+  let now=10000000;
+  t.mock.method(Date,'now',()=>now);
+  const start=(name,mask)=>{
+    const id=db.create({kind:'script',mask,token,who:name,version:null});
+    assert.ok(db.register(id,token)&&db.claim(id,token)&&db.seal(id,token)&&db.start(id,token,null));
+    return id;
+  };
+  const first=start('first',1),peer=start('peer',2);
+  const submit=(name,role,mask)=>db.create({kind:role,mask,token,who:name,version:null});
+  const second=submit('second','compile',1);
+  assert.ok(db.register(second,token));
+  const created=now,id=db.create({kind,mask:1,token,version:null});
+  const tail=submit('later','compile',1);
+  assert.ok(db.register(tail,token));
+  const view=()=>api.info(db,db.read(id)).admission;
+  let phase=0;
+  runtime.pause=async()=>{
+    assert.equal(db.claim(tail,token),false);
+    if(phase===0){
+      now+=600000;db.complete(peer,'succeeded',{code:0});
+      assert.equal(view()?.progressMs??0,0,'unrelated work');
+      now+=500000;db.complete(first,'succeeded',{code:0});
+      assert.ok(db.claim(second,token)&&db.seal(second,token)&&db.start(second,token,null));
+    }else if(phase===1){
+      now+=800000;
+      assert.equal(view()?.deadline,created+2900000);
+      db.complete(second,'succeeded',{code:0});
+      assert.equal(view().deadline,created+3600000);
+    }else if(phase===2){
+      assert.equal(db.read(id).state,'ready');
+      assert.equal(Number(db.read(id).requested),now+60000);
+      db.take(id);
+    }else{
+      assert.equal(phase,3);
+      assert.equal(db.read(id).state,'held');
+      if(kind==='migration')db.requestMigration(id,'final');
+      else db.finishEdit(id,false);
+    }
+    phase++;
+  };
+  await api.work(db,id,token,{kind,mask:1,offer:true},runtime);
+  const result=db.read(id);
+  assert.equal(result.state,'succeeded',result.reason);
+  assert.equal(phase,4);
+  assert.equal(db.claim(tail,token),true);
+});
+
+for(const kind of ['migration','edit'])test('queued '+kind+' offer cannot renew itself by polling',async t=>{
+  const {db,api,runtime}=fixture(t,true);
+  let now=10000000;
+  t.mock.method(Date,'now',()=>now);
+  const prior=db.create({kind:'script',mask:1,token,who:'other',version:null});
+  assert.ok(db.register(prior,token)&&db.claim(prior,token)&&db.start(prior,token,null));
+  const id=db.create({kind,mask:1,token,version:null});
+  runtime.pause=async()=>{now+=600000;};
+  await api.work(db,id,token,{kind,mask:1,offer:true},runtime);
+  assert.equal(now,11800000);
+  assert.equal(db.read(id).state,'failed');
+  assert.match(db.read(id).reason,/wait expired before dispatch/);
+  assert.equal(db.read(prior).state,'running');
+});
+
 for(const kind of ['patch','compile','script'])test('completed work protects the original '+kind+' position across a long queue',async t=>{
   const {db,api,runtime,plan,edits,files,projects}=patchFixture(t);
   let now=10000000,step=0;

@@ -1186,7 +1186,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
           if(patch.state==='succeeded'&&!this.patchDependency(id).confirmed)
             throw Error('No verified publication receipt for patch #'+patch.seq+'. No test queued.');
         }
-        if(kind==='patch'||kind==='compile'||test)this.sql('INSERT INTO admission_progress VALUES(?,0,?,NULL)').run(id,now);
+        if(kind==='patch'||kind==='compile'||kind==='edit'||kind==='migration'||test)
+          this.sql('INSERT INTO admission_progress VALUES(?,0,?,NULL)').run(id,now);
         if(tool)this.sql('INSERT INTO job_tools VALUES(?,?,?)').run(id,tool,!test?'action':retryCases?'exact':'test');
         if(exclusiveListener)this.sql('INSERT INTO exclusive_migrations VALUES(?)').run(id);
         if(kind==='migration'&&mask===3&&listener)
