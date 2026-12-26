@@ -1488,7 +1488,36 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         const beforeChecks=outdated();
         if(beforeChecks)return await reload(beforeChecks);
-        if(spec.storage||spec.test||actions[spec.kind]?.storage)runtime.checkStorage();
+        if(spec.storage||spec.test||actions[spec.kind]?.storage){
+          try{runtime.checkStorage();}
+          catch(error){
+            if(error?.code!=='EDITOR_LOG_RESERVE'||!(spec.test||actions[spec.kind]?.test)||
+               spec.offer||spec.recovery||job.started!=null||job.child!=null||
+               db.window(id)?.loaded!==null||Date.now()>=limit)throw error;
+            const reason='Waiting for log reserve before dispatch. No Editor held. '+messages(error);
+            // A capture may temporarily use the next capture's reserve. No
+            // Editor command has started. Leave ordinary writers, compiles and
+            // cleanup independent even if this worker never wakes up.
+            if(!db.transaction(()=>{
+              if(!db.park(id,token,reason))return false;
+              db.unseal(id);
+              return true;
+            }))return;
+            waited=true;
+            for(let delay=checkInterval;;delay=Math.min(30000,delay*2)){
+              await runtime.pause(Math.max(1,Math.min(delay,limit-Date.now())));
+              if(db.read(id)?.state!=='waiting')return;
+              if(Date.now()>=limit)updateLimit();
+              if(Date.now()>=limit)throw Error('Queue wait expired before dispatch. '+reason);
+              try{runtime.checkStorage();break;}
+              catch(recheck){if(recheck?.code!=='EDITOR_LOG_RESERVE')throw recheck;}
+            }
+            // A fresh probe is only permission to compete for the original
+            // slot. Recheck editor identity, dependencies and storage in full.
+            if(!db.retryAdmission(id,token))return;
+            continue;
+          }
+        }
         if(spec.kind==='patch'){
           await runtime.refreshState(job.mask);
           const update=outdated();
