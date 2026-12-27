@@ -128,6 +128,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasPreparationPlans=exists('preparation_plans');
       this.hasPreparationBudgets=exists('preparation_budgets');
       this.hasTurns=exists('preparation_turns');
+      this.hasFailedInputs=exists('compiler_failed_inputs');
       if(readOnly)return;
       this.db.exec(`
         PRAGMA busy_timeout=5000;
@@ -285,6 +286,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS compiler_notices(
           side TEXT PRIMARY KEY,id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
           observed INTEGER NOT NULL,report TEXT
+        );
+        CREATE TABLE IF NOT EXISTS compiler_failed_inputs(
+          side TEXT PRIMARY KEY,id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+          editor INTEGER NOT NULL,stamp TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS section_patches(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,section TEXT NOT NULL,plan TEXT NOT NULL,
@@ -1064,7 +1069,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(conflict)throw Error('Cannot exchange into the scope of existing edit batch #'+conflict.seq+'.');
       return row;
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,requireAll,trackPreparation=false,preparingFor,prepare,offer,exclusiveListener=false,listener,replaceEdit,exchange}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,requireAll,trackPreparation=false,preparingFor,prepare,exportProduct,offer,exclusiveListener=false,listener,replaceEdit,exchange}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -1075,6 +1080,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // different test. Keep only the digest, never its private arguments.
       const signature=followFinish?digest(JSON.stringify([kind,file,args])):undefined;
       const tool=typeof file==='string'&&path.isAbsolute(file)?toolKey(file):undefined;
+      // dispatchSpec supplies exportProduct only for a registered, fixed
+      // one-role Edit action with a dependency seal and its own compilation.
+      const combined=tool&&build===mask&&mask!==3&&!test&&!offer&&!prepare&&!allowHost&&exportProduct;
       const id=exchange?.next??randomUUID();
       return this.transaction(()=>{
         if(exchange){
@@ -1135,7 +1143,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
           // including a failed finish returning to held or review.
           if(edits.length&&!active.some(j=>j.id===p.ticket)){
             const order=this.read(preparingFor).seq;
-            const firstCompile=kind==='compile'&&!p.ticket&&p.phase==='building'&&p.observed==null;
+            const firstCompile=(kind==='compile'||combined&&p.product===combined)&&
+              !p.ticket&&p.phase==='building'&&p.observed==null;
             // The offline stage may outlast a later edit. Its first
             // publisher can wait behind a sealed final pass just as the
             // first compile can. #linkPreparation enforces scope and quota.
@@ -1203,7 +1212,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         }
         if(trackPreparation&&test)this.sql('INSERT INTO test_preparations(id) VALUES(?)').run(id);
         if(preparingFor){
-          this.#linkPreparation(preparingFor,id,mask,kind,tool&&!build&&!allowHost&&kind!=='open',offer,prepare);
+          this.#linkPreparation(preparingFor,id,mask,kind,tool&&!build&&!allowHost&&kind!=='open',offer,prepare,combined);
           if(earlierTest&&this.preparationOrder(id)!==earlierTest)
             throw Error('Finish your existing edit batch before starting another job. No eligible preparation turn.');
         }
@@ -1244,7 +1253,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         return id;
       });
     }
-    #linkPreparation(parent,ticket,mask,kind,action,offer,prepare){
+    #linkPreparation(parent,ticket,mask,kind,action,offer,prepare,combined){
       const p=this.preparation(parent);
       this.sql('UPDATE test_preparations SET ticket=? WHERE id=?').run(ticket,parent);
       // Bind only a step of a product identified by the original admission
@@ -1256,16 +1265,21 @@ export function createStore(directory,allMask,roots={},presentJobs){
         issues.some(i=>i.side===side&&i.product===product)?bits|(1<<index):bits,0);
       if((mask&scope)!==mask)return;
       const building=p.phase==='building'&&p.observed==null;
-      const step=building&&kind==='compile'?'compile':
+      const step=building&&combined===product?'compile-export':
+        building&&kind==='compile'?'compile':
         action&&(prepare||building)?'action':
         p.phase==='publishing'&&kind==='edit'&&offer?'publish':null;
       if(!step)return;
       // One turn per product, step and affected role, including retries.
       // Retain the charge until the parent expires, even if a child ages out.
+      // One sealed export consumes both original allocations. The converse
+      // matters on a worker upgrade after a split builder has already run.
+      const overlap=step==='compile-export'?['compile','action']:
+        step==='compile'||step==='action'?['compile-export',step]:[step,step];
       this.sql(`INSERT INTO preparation_turns(parent,ticket,product,step,mask)
         SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM preparation_turns
-          WHERE parent=? AND product=? AND step=? AND (mask & ?)<>0)`)
-        .run(parent,ticket,product,step,mask,parent,product,step,mask);
+          WHERE parent=? AND product=? AND step IN (?,?,?) AND (mask & ?)<>0)`)
+        .run(parent,ticket,product,step,mask,parent,product,step,...overlap,mask);
     }
     preparationOrder(id){
       if(this.hasTurns)return this.sql(`SELECT origin.seq FROM jobs j ${turnJoin}
@@ -1318,6 +1332,18 @@ export function createStore(directory,allMask,roots={},presentJobs){
         this.#rejoinAdmission(id,Date.now());
         return {retry:true};
       });
+    }
+    // Advisory only. An expired, replaced or unverified error never defers
+    // a build. Neither job arguments nor another caller's diagnostics leave SQLite.
+    preparationError(id,side,product,now=Date.now()){
+      if(!this.hasFailedInputs)return;
+      const p=this.activePreparation(id);
+      if(!p||!JSON.parse(p.issues).some(i=>i.side===side&&i.product===product))return;
+      const row=this.sql(`SELECT f.stamp,f.editor,j.seq,j.kind,n.observed FROM compiler_failed_inputs f
+        JOIN compiler_notices n USING(side,id) JOIN jobs j ON j.id=f.id
+        WHERE f.side=? AND j.state='failed' AND j.code=1 AND n.report IS NOT NULL
+        AND n.observed>? AND n.observed<=?`).get(side,now-120000,now);
+      if(row)return {...row,until:row.observed+120000};
     }
     activePreparation(id,who=owner){
       return this.sql(`SELECT p.* FROM test_preparations p JOIN jobs j ON j.id=p.id
@@ -2634,7 +2660,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       }
       return {stage:row.stage,issues};
     }
-    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,firstScriptWait,testPhysicalMemory,testEnvironment,reviewOwner,reviewCheck}={},from=['running','finishing']){
+    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,failedCompile,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,firstScriptWait,testPhysicalMemory,testEnvironment,reviewOwner,reviewCheck}={},from=['running','finishing']){
       if(!terminal(state)&&state!=='review')throw Error('Invalid outcome.');
       const commit=()=>{
         const current=this.read(id);
@@ -2677,6 +2703,20 @@ export function createStore(directory,allMask,roots={},presentJobs){
            this.sql("SELECT 1 FROM queue_memory WHERE id=? AND phase='scriptExit'").get(id))this.sampleMemory(id,'released',end);
         if(current.state==='review')endReviewWait(this,id);
         if(state==='review')this.sql('INSERT OR REPLACE INTO review_events(id,entered) VALUES(?,?)').run(id,Date.now());
+        // Reuse a failure as a short backoff only after restoration and a
+        // matching final input check. Never infer one from text or a timeout.
+        if(failedCompile&&state==='failed'&&code===1&&current.state!=='review'){
+          for(const {side,pid} of failedCompile.editors){
+            const stamp=failedCompile.versions[side];
+            if(!Number.isSafeInteger(pid)||pid<=0||!/^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(stamp))continue;
+            this.sql(`INSERT OR REPLACE INTO compiler_failed_inputs(side,id,editor,stamp)
+              SELECT n.side,n.id,?,? FROM compiler_notices n JOIN editor_compilers c USING(id,side)
+              JOIN compiler_times t USING(id,side) JOIN compiler_diagnostics d USING(id,side)
+              WHERE n.side=? AND n.id=? AND n.report IS NOT NULL AND json_array_length(n.report)>0
+              AND c.phase='failed' AND c.pid IS NULL AND json_extract(t.timing,'$.verifiedAt') IS NOT NULL
+              AND coalesce(json_extract(d.summary,'$.locations.notRecompiled'),0)<>1`).run(pid,stamp,side,id);
+          }
+        }
         if(current.kind==='edit'||current.kind==='compile')this.closeInvitations(id);
         // Publish the proof atomically with success, never for a checkpoint,
         // a failed startup, a review resolution, or a partially restored pair.

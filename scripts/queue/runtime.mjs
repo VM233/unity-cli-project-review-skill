@@ -335,13 +335,13 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   // status runs there. Each request still discovers and validates the main
   // instance. Dynamic commands keep their separate one-shot envelopes.
   function statusSession({statusResult,pipelineStopped,observedReload,editorResult,recoveryUntil}={},now=clockMs){
-    // A final Player build can leave discovery waiting for work on a
-    // different Editor. Spend the existing recovery window on a single
-    // bound read, leaving the normal budget for the main-thread check.
+    // A native job or final Player build can leave discovery waiting for
+    // another Editor. Keep the normal main-thread check inside the same
+    // recovery deadline. Ordinary discovery uses its original short limit.
     function readBudget(stage){
       if(recoveryUntil==null)return stage==='status'?statusTimeoutMs:30000;
       const left=Math.floor(recoveryUntil-now());
-      if(left<1)throw Error('Player recovery window expired before '+stage+'.');
+      if(left<1)throw Error('Editor recovery window expired before '+stage+'.');
       return stage==='status'?Math.min(150000,left,Math.max(statusTimeoutMs,left-30000)):Math.min(left,30000);
     }
     let client,root,unreachableBeforeReload=false;

@@ -363,7 +363,8 @@ export async function resolveReview(db,id,args,{roles,masks,binding,services,roo
     // This can retire a verified interrupted ticket only as failed. Older
     // builds have no saved PID here. Never invent one or promote a result.
     const player=!mode&&mask!==3&&db.playerResults(id)?.length===1;
-    const states=await services.inspectEditors(mask,undefined,player?{recoveryUntil:clockMs()+180000}:undefined);
+    const native=!mode&&row.kind==='automation'&&row.requested==='native';
+    const states=await services.inspectEditors(mask,undefined,player||native?{recoveryUntil:clockMs()+180000}:undefined);
     // A live, resumable migration has an unfinished source pass. A fresh
     // idle observation alone must not expose it to the next Editor job.
     if(!mode&&row.kind==='migration'&&['checkpoint','final'].includes(row.requested)){

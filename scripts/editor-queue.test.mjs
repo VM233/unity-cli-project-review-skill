@@ -17167,6 +17167,130 @@ function preparationOrderFixture(t,older=false){
   return {...f,first,id,add,sub,seq:db.read(id).seq};
 }
 
+test('one sealed export pays for both builder steps and leaves publication independent',t=>{
+  const {db,id,sub,add,seq,root}=preparationOrderFixture(t);
+  const file=path.join(root,'Tools','Export.mjs');
+  const sealed={kind:'emit',file,build:1,exportProduct:'Renderer'};
+  const later=add({who:'other'});
+  for(const change of [{exportProduct:'Other'},{mask:2,build:2},{build:2},{allowHost:true},{file:undefined}]){
+    const extra=sub({...sealed,...change});
+    assert.equal(db.preparationOrder(extra),undefined);
+    db.cancel(extra);
+  }
+  const child=sub(sealed);
+  assert.equal(db.preparationOrder(child),seq);
+  assert.equal(db.claim(later,token),false);
+  assert.ok(db.claim(child,token)&&db.start(child,token,null));
+  db.complete(child,'succeeded',{code:0});
+  for(const extra of [{},sealed,{kind:'automation',file}]){
+    const retry=sub(extra);
+    assert.equal(db.preparationOrder(retry),undefined);
+    assert.equal(db.blocker(db.read(retry)).id,later);
+    db.cancel(retry);
+  }
+  preparationProgress(db,id,'publishing','Renderer');
+  assert.equal(db.preparationOrder(sub({kind:'edit',offer:true})),seq);
+});
+
+for(const prior of ['compile','action','finishing'])
+test('a combined product respects earlier charges and an occupied Editor: '+prior,t=>{
+  const {db,sub,add,seq,root}=preparationOrderFixture(t);
+  const file=path.join(root,'Tools','Export.mjs');
+  const sealed=()=>sub({kind:'emit',file,build:1,exportProduct:'Renderer'});
+  if(prior==='finishing'){
+    const edit=add({kind:'edit'});
+    assert.ok(db.claim(edit,token)&&db.seal(edit,token)&&db.start(edit,token,null));
+    assert.throws(sealed,/existing edit/);
+    db.finishEdit(edit,true);
+    const child=sealed();
+    assert.equal(db.preparationOrder(child),seq);
+    assert.equal(db.claim(child,token),false);
+    db.complete(edit,'succeeded',{code:0});
+    assert.ok(db.claim(child,token));
+  }else{
+    const first=sub(prior==='compile'?{}:{kind:'automation',file});
+    assert.equal(db.preparationOrder(first),seq);
+    db.cancel(first);
+    assert.equal(db.preparationOrder(sealed()),undefined);
+  }
+});
+
+for(const source of ['edit','emit'])
+test('a verified compiler failure can delay only the matching product on unchanged inputs: '+source,async t=>{
+  const actions={emit:{file:'Emit.mjs',scope:'left',verify:true,exportProduct:{name:'Renderer',matches:()=>true}},
+    wrong:{file:'Other.mjs',scope:'left',verify:true,exportProduct:{name:'Other',matches:()=>true}}};
+  const {db,api,runtime}=fixture(t,true,{actions});
+  t.mock.method(fs,'realpathSync',file=>file);
+  t.mock.method(api.Queue,'snapshot',fn=>fn(db));
+  const spec=source==='emit'?api.dispatchSpec('verify',['left','emit','--emit']):{kind:'edit',mask:1};
+  const id=db.create({...spec,version:source==='emit'?stamp():null,token});
+  runtime.inspectEditors=async()=>[{...ready,side:'left',pid:process.pid}];
+  runtime.pause=async()=>{assert.equal(source,'edit');db.finishEdit(id,true);};
+  runtime.compile=async(mask,record)=>{
+    await record(null,{side:'left',phase:'failed',timing:{verifiedAt:50,exitToResultMs:1},
+      diagnostics:{messages:['Assets/Example.cs(403,2): error CS1503: private diagnostic']}});
+    return {code:1,errors:'private compiler output'};
+  };
+  runtime.execute=assert.fail;
+  await api.work(db,id,token,spec,runtime);
+  assert.equal(db.read(id).state,'failed',db.read(id).reason);
+  const parent=preparingProduct(db);
+  let version=stamp(),reads=0;
+  t.mock.method(api.services,'revision',scope=>{
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(scope.mask,1);
+    assert.equal(scope.test,true);
+    assert.equal(!!scope.file,source==='emit');
+    reads++;
+    return version;
+  });
+  const get=()=>api.preparationCompilerIssue(parent,'emit');
+  assert.equal(api.preparationCompilerIssue(parent,'wrong'),undefined);
+  const hint=get();
+  assert.equal(hint?.seq,db.read(id).seq);
+  assert.deepEqual(Object.keys(hint).sort(),['current','seq','until']);
+  assert.equal(reads,0);
+  assert.equal(hint.current(),true);
+  version=stamp('b','c');
+  assert.equal(hint.current(),false);
+  version=stamp();
+  assert.equal(db.preparationError(parent,'left','Renderer',hint.until),undefined);
+  assert.equal(db.preparationError(parent,'right','Renderer'),undefined);
+  const next=db.create({kind:'compile',mask:1,token,who:'repair',version:null});
+  assert.ok(db.register(next,token)&&db.claim(next,token)&&db.start(next,token,null));
+  db.child(next,null,{side:'left',phase:'succeeded',timing:{verifiedAt:55}});
+  assert.equal(get(),undefined);
+  assert.equal(hint.current(),false);
+  assert.equal(reads,2);
+});
+
+test('manual native review has a bounded discovery window and still fails closed on busy Editors',async t=>{
+  const {api,db,create}=fixture(t);
+  const id=create('automation');
+  assert.ok(db.register(id,token)&&db.claim(id,token)&&db.start(id,token,null));
+  db.sql("UPDATE jobs SET requested='native' WHERE id=?").run(id);
+  db.complete(id,'review',{reason:'interrupted native job'});
+  let calls=0;
+  t.mock.method(api.services,'inspectEditors',async(mask,_,options)=>{
+    assert.equal(mask,1);
+    assert.equal(db.db.isTransaction,false);
+    assert.ok(Number.isFinite(options.recoveryUntil));
+    if(++calls===1)throw Error('cli_deadline');
+    return [{...ready,dirty:calls===2}];
+  });
+  t.mock.method(console,'log',()=>{});
+  const resolve=()=>api.main(['resolve',id,'--verified'],db);
+  await assert.rejects(resolve(),/Only resolve a stopped/);
+  assert.equal(calls,0);
+  db.sql('UPDATE jobs SET pid=NULL WHERE id=?').run(id);
+  await assert.rejects(resolve(),/cli_deadline/);
+  assert.equal(db.read(id).state,'review');
+  await assert.rejects(resolve(),/dirty|unsaved|save/i);
+  assert.equal(db.read(id).state,'review');
+  assert.equal(await resolve(),0);
+  assert.equal(db.read(id).state,'failed');
+});
+
 test('preparation order keeps export and publication ahead of a later queued edit by the same owner',t=>{
   const {db,id,add,sub,seq,root}=preparationOrderFixture(t);
   const peer=add({kind:'migration',mask:3,who:'another'});

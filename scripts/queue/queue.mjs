@@ -2376,7 +2376,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const verifyCompiler=spec.kind==='compile'||spec.kind==='edit'&&edited;
         const failure=verifyCompiler&&outcome.code===0&&afterCompileBurst(db,id,roots,restored);
         if(failure)db.complete(id,'failed',{...outcome,code:1,reason:failure});
-        else db.complete(id,outcome.code===0?'succeeded':'failed',{...outcome,compiled:edited});
+        else{
+          // Reuse the byte-level fingerprints already checked before and
+          // after this pass. No extra input walk on a successful compilation.
+          const versions=edited??(spec.exportProduct?{[actions[spec.kind].scope]:version}:undefined);
+          const failedCompile=versions&&outcome.code===1?{versions,editors:restored.filter(s=>
+            s.stable&&before.some(e=>e.side===s.side&&e.pid===s.pid))}:undefined;
+          db.complete(id,outcome.code===0?'succeeded':'failed',{...outcome,compiled:edited,failedCompile});
+        }
       }
     }catch(error){
       // A sibling can become uncertain while this Editor still has a
@@ -3772,7 +3779,24 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     try{process.exitCode=await main(argv);}
     catch(error){console.error(messages(error));process.exitCode=1;}
   }
+  // Only product builders with an active parent may yield to a confirmed
+  // compiler failure. Check bytes, identity and the current notice after
+  // releasing the product lock. This never grants access to the Editor.
+  function preparationCompilerIssue(id,action){
+    const rule=Object.hasOwn(actions,action)&&actions[action];
+    const side=rule?.scope,product=rule?.exportProduct?.name;
+    if(!id||!product||!Object.hasOwn(roots,side))return;
+    const read=()=>Queue.snapshot(db=>db.preparationError(id,side,product));
+    const prior=read();
+    if(!prior?.seq||prior.kind!=='edit'&&prior.kind!==action)return;
+    const scope={kind:'compile',test:true,mask:masks[side]};
+    if(prior.kind===action)scope.file=path.join(primary,'Tools',rule.file);
+    return {seq:prior.seq,until:prior.until,current(){
+      if(!alive(prior.editor)||read()?.seq!==prior.seq)return false;
+      return services.revision(scope)===prior.stamp&&read()?.seq===prior.seq;
+    }};
+  }
   return {Queue,nativeJob,nativePending,releaseEditor,testBoundary,checkStartup,reportCase,initialEditors,startupNotices,
     automationRequest:argv=>automationRequest(roots,argv),
-    services,queueEntry,work,beginWrite,run,main,owner,info,dispatchSpec};
+    services,preparationCompilerIssue,queueEntry,work,beginWrite,run,main,owner,info,dispatchSpec};
 }
