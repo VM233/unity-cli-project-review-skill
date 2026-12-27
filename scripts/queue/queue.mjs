@@ -2427,7 +2427,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   async function enqueue(db,kind,args,finishWith,preparingFor=process.env.UNITY_QUEUE_PREPARING_TEST?
       process.env.UNITY_QUEUE_PREPARATION_ID:undefined,previous){
     if(process.env.UNITY_QUEUE_TICKET)throw Error('Nested tickets would deadlock. Use the owned script directly.');
+    const ifNoWriters=kind==='--if-no-writers';
+    if(ifNoWriters)[kind,...args]=args;
     let spec=dispatchSpec(kind,args);
+    const bindsInputs=spec.file&&!spec.test&&spec.kind!=='open';
+    if(ifNoWriters&&(!bindsInputs||spec.exportProduct||spec.prepare||previous||preparingFor||finishWith))
+      throw Error('--if-no-writers requires a standalone action bound to current disk inputs. No submission.');
     if(previous||!preparingFor&&['edit','migration','patch'].includes(kind)){
       const plan=writePlan(db,spec,previous);
       warnWritePlan(plan);
@@ -2529,10 +2534,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(patches.length)console.error('Independent test. Your pending patch tickets '+patches.map(p=>'#'+p.seq).join(', ')+
         ' may fail without stopping this test. To require one, use submit verify <scope> --after-patch <patch id> <test>.');
     }
-    if(spec.file&&!spec.test&&spec.kind!=='open'){
-      const edit=db.editAhead(spec.mask);
-      if(edit)console.error('This operation binds to current disk inputs. Edit ticket '+edit.id+
-        ' is pending in this scope. Submit after it finishes to avoid a stale result.');
+    if(bindsInputs){
+      const writers=db.sourceWriters(spec.mask,ifNoWriters);
+      if(writers.length)console.error('Pending source writers '+writers.map(w=>'#'+w.seq+' '+w.kind).join(', ')+
+        '. Disk inputs can change before dispatch. Inspect plan inputs '+scopeName(spec.mask)+'.');
     }
     const bytes=kind==='patch'?await readPatch(process.stdin):null;
     const patch=bytes?preparePatch(roots,masks,spec.mask,bytes):null;
@@ -2552,7 +2557,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return db.create({...spec,token,version,exchange:{previous,next}});
       });
     }
-    const id=follower??db.create({...spec,token,version,trackPreparation,preparingFor,sectionPlan});
+    const id=follower??db.create({...spec,token,version,trackPreparation,preparingFor,ifNoWriters,sectionPlan});
     await launchWorker(db,id,token,payload,bytes,finishWith);
     if(follower){
       if(!previewed)pending=await preparation.preview(spec);
@@ -3001,6 +3006,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'With --follow-latest and protected sources on both Editors, add --accept-listener <migration seq|latest> before the test.\n'+
         'latest pins the last intervening listener writer at submission, including a paired exclusive update. With no intervening writer the original listener stays exact.\n'+
         'accept-listener <own queued verification id> <migration seq|latest> (same choice in place before admission, no change to order or protected files)\n'+
+        'plan inputs <scope> (read-only current source writers, no Editor or disk revision check)\n'+
+        'run|submit --if-no-writers automation <tool> <JSON> [seconds] [receipt] (skip submission while source writers are pending)\n'+
         'plan [verify <scope>] <test action> [args...] (offline, includes registered scripts, no ticket)\n'+
         'files retained [scope] [--tag <task>] (review releaseGroups) | files release-clean <scope> --tag <task> <digest> --verified (only your confirmed clean set)\n'+
         'publish status | scan|begin [scope] [--module <path>] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
@@ -3080,6 +3087,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return 0;
     }
     if(action==='plan'){
+      if(id==='inputs'){
+        if(args.length!==1||!Object.hasOwn(masks,args[0]))throw Error('Use plan inputs <scope>.');
+        const mask=masks[args[0]],read=db=>db.sourceWriters(mask);
+        const writers=(store?read(store):Queue.snapshot(read)).map(({seq,kind,mask})=>({seq,kind,editors:scopeName(mask)}));
+        print({kind:'inputs',editors:scopeName(mask),writers});
+        return 0;
+      }
       if(id==='begin'||id==='replace'){
         const previous=id==='replace'?args.shift():undefined;
         if(id==='replace'&&!previous)throw Error('Use plan replace <own id> <write request>.');

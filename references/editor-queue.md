@@ -975,6 +975,8 @@ Windows 读取 [GPU 性能计数器](https://learn.microsoft.com/en-us/windows/w
 
 按提交时版本执行的独立导出和自动化写操作只绑定所选 Editor 的输入，宜在同范围的写票结束后提交。前段摘要含入口和选定配置，后段含普通源码。任何一段改变都会拒绝采用旧请求。编译和常规测试按到号时的项目输入执行，测试入口须与原申请人最近一次明确确认的摘要一致。
 
+提交前可用 `plan inputs <范围>` 只读查看所有尚未结束的源码写票。它与后继验收使用同一份写票分类，按排队顺序列出编号、类型和重叠端，不启动 Editor、不计算项目摘要。独立自动化可用 `submit --if-no-writers automation <命令> <JSON> [秒] [回执]`（`run` 同样适用）。扫描前和插入票据的事务内各核对一次。有重叠的编辑、迁移、补丁或普通写票时直接退出，不占队位、不派工。等待已知写入结束后重新确认输入再提交。其他端的独立写入和前面的纯测试不触发拦截。此检查不锁定后续版本，也不涵盖外部改写。默认提交仍可排队，所有已提交请求保留原版本检查。
+
 每组常规容量 16 张活动票，保留最近 64 条终态。满额时，每张正在独立准备的测试票允许额外容纳一张受该票范围约束的准备任务，活动总数最多 32，仍按顺位派工。单票参数 16 KiB，最多关联 32 个运行目录。结果和错误各留最多 65,536 和 32,768 字符，长编译结果保留每端判定、统计和诊断样本。每次扫描选中项目的 Assets、Packages、ProjectSettings，每次不超过 524,288 个目录项、128,000,000 个路径字符、深度 64，入口脚本限制 2 MiB。每次测试版本检查使用 1 MiB 缓冲区分块读取普通源码与 Library/ScriptAssemblies 下最多 8192 个 DLL，两类各限 1 GiB。版本检查不遍历其他 Library 数据、Logs 或 Git 历史。离线自测用 `node --test scripts/editor-queue.test.mjs scripts/file-sections.test.mjs scripts/publication.test.mjs scripts/unity-cli-client.test.mjs scripts/worker-inputs.test.mjs scripts/shared-files.test.mjs scripts/compiler-errors.test.mjs scripts/review-handoff.test.mjs scripts/idle-memory.test.mjs`。
 
 ## 测试前置准备

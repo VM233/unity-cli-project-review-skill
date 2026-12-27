@@ -830,9 +830,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
     #activeJobs(){
       return this.sql('SELECT id,seq,owner,mask,kind,state,requested,started FROM jobs WHERE finished IS NULL ORDER BY seq').all();
     }
-    #verificationWriters(active,parent,overlap,host,build,eligible){
-      const writers=active.filter(p=>p.id!==parent.id&&(p.mask&overlap)&&['edit','migration','patch','write'].includes(p.kind))
+    #sourceWriters(active,overlap,exclude){
+      return active.filter(p=>p.id!==exclude&&(p.mask&overlap)&&['edit','migration','patch','write'].includes(p.kind))
         .map(({seq,kind,mask})=>({seq,kind,mask:mask&overlap}));
+    }
+    #verificationWriters(active,parent,overlap,host,build,eligible){
+      const writers=this.#sourceWriters(active,overlap,parent.id);
       // Publish only the matching role, never another ticket's scene.
       // A plan identifies a candidate. Only a completed handoff proves it.
       if(host&&eligible&&overlap===3&&[1,2].includes(build)){
@@ -1069,7 +1072,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(conflict)throw Error('Cannot exchange into the scope of existing edit batch #'+conflict.seq+'.');
       return row;
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,requireAll,trackPreparation=false,preparingFor,prepare,exportProduct,offer,exclusiveListener=false,listener,replaceEdit,exchange}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,requireAll,trackPreparation=false,preparingFor,prepare,exportProduct,offer,exclusiveListener=false,listener,replaceEdit,exchange,ifNoWriters}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -1085,6 +1088,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
       const combined=tool&&build===mask&&mask!==3&&!test&&!offer&&!prepare&&!allowHost&&exportProduct;
       const id=exchange?.next??randomUUID();
       return this.transaction(()=>{
+        // Writers may have arrived during the disk scan. The second check
+        // shares the insertion transaction. No worker or receipt exists yet.
+        if(ifNoWriters)this.sourceWriters(mask,true);
         if(exchange){
           if(who!==owner||!exchange.previous||!exchange.next||exchange.previous===id||replaceEdit||
              test||followFinish||finishWith||afterPatch||afterSection||sectionPlan||preparingFor||prepare||
@@ -1504,9 +1510,11 @@ export function createStore(directory,allMask,roots={},presentJobs){
       return this.sql(`SELECT id,seq,kind,state,owner FROM jobs WHERE kind='write' AND finished IS NULL
         AND (mask & ?)<>0 ORDER BY seq LIMIT 1`).get(mask);
     }
-    editAhead(mask){
-      return this.sql(`SELECT id,kind,state FROM jobs WHERE kind IN ('edit','write','migration','patch')
-        AND finished IS NULL AND (mask & ?)<>0 ORDER BY seq LIMIT 1`).get(mask);
+    sourceWriters(mask,requireClear=false){
+      const rows=this.#sourceWriters(this.#activeJobs(),mask);
+      if(requireClear&&rows.length)throw Error('Pending source writers '+rows.map(w=>'#'+w.seq+' '+w.kind).join(', ')+
+        '. No submission. Recheck plan inputs for the selected scope after they finish.');
+      return rows;
     }
     writeBlocker(mask){
       // No source writer may rely on a migration's manual-refresh check

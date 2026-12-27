@@ -267,6 +267,57 @@ test('manual review of an exited Player build accepts slow discovery only for fa
   assert.equal(db.result(id).output,'original receipt');
 });
 
+test('input preflight lists every overlapping source writer in order without revealing another role or taking a ticket',async t=>{
+  const {api,db}=fixture(t,true);
+  const push=(kind,mask)=>db.create({kind,mask,who:'private-'+kind,version:null,token});
+  const writer=push('write',1),peer=push('edit',2),patch=push('patch',3);
+  const done=push('patch',1);
+  assert.ok(db.complete(done,'cancelled',{code:130},['queued']));
+  push('compile',1);
+  const migration=push('migration',1);
+  const plans=[],before=db.sql('SELECT * FROM jobs ORDER BY seq').all();
+  t.mock.method(console,'log',s=>plans.push(JSON.parse(s)));
+  const item=(id,editors)=>({seq:db.read(id).seq,kind:db.read(id).kind,editors});
+  for(const scope of ['left','right','both'])assert.equal(await api.main(['plan','inputs',scope],db),0);
+  assert.deepEqual(plans,[
+    {kind:'inputs',editors:'left',writers:[item(writer,'left'),item(patch,'left'),item(migration,'left')]},
+    {kind:'inputs',editors:'right',writers:[item(peer,'right'),item(patch,'right')]},
+    {kind:'inputs',editors:'both',writers:[item(writer,'left'),item(peer,'right'),item(patch,'both'),item(migration,'left')]}
+  ]);
+  for(const args of [[],['left','right'],['constructor']])
+    await assert.rejects(api.main(['plan','inputs',...args],db),/plan inputs/);
+  assert.deepEqual(db.sql('SELECT * FROM jobs ORDER BY seq').all(),before);
+});
+
+for(const verb of ['submit','run'])
+  test('opt-in input preflight declines '+verb+' before a revision scan, worker or receipt',async t=>{
+    const {api,db,root}=fixture(t,true,{actions:{automation:{scope:'left',file:'Auto.mjs'}}});
+    const file=path.join(root,'Tools','Auto.mjs'),real=fs.realpathSync;
+    t.mock.method(fs,'realpathSync',(name,...args)=>name===file?file:real(name,...args));
+    db.create({kind:'patch',mask:1,token,who:'another',version:null});
+    db.create({kind:'edit',mask:1,token,who:'editor',version:null});
+    const rows=()=>db.sql('SELECT * FROM jobs ORDER BY seq').all(),before=rows();
+    const invoke=(...args)=>api.main([verb,'--if-no-writers',...args],db);
+    await assert.rejects(invoke('automation','vm_private','secret'),/^Error: Pending source writers #1 patch, #2 edit\. No submission\./);
+    for(const kind of ['compile','edit','write','migration','patch','probe'])
+      await assert.rejects(invoke(kind,'left'),/standalone action/);
+    assert.deepEqual(rows(),before);
+  });
+
+test('input preflight repeats in the insert transaction after new writes, without blocking unrelated scopes or default requests',t=>{
+  const {db}=fixture(t,true);
+  const request={kind:'automation',mask:1,token,version:stamp(),ifNoWriters:true};
+  db.create({kind:'edit',mask:2,token,version:null,who:'other'});
+  db.create({kind:'compile',mask:1,token,version:null,who:'build'});
+  assert.deepEqual(db.sourceWriters(1,true),[]);
+  const write=db.create({kind:'patch',mask:3,token,version:null,who:'patch'});
+  assert.throws(()=>db.create(request),/Pending source writers #3 patch/);
+  assert.equal(db.sql("SELECT count(*) n FROM jobs WHERE kind='automation'").get().n,0);
+  assert.ok(db.create({...request,ifNoWriters:false}));
+  assert.ok(db.complete(write,'succeeded',{code:0},['queued']));
+  assert.ok(db.create(request));
+});
+
 test('precompiled automation reports setting drift before dispatch without a spurious entry change',async t=>{
   const {api,db,runtime,projects}=fixture(t,true);
   const spec={kind:'automation',mask:2,build:2,file:import.meta.filename};
