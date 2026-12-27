@@ -13,7 +13,7 @@ import {oid} from './publication-git.mjs';
 import {anchoredEdits,appliedSelection,mixedContext} from './section-anchors.mjs';
 import {checkTaskTag} from './task-tag.mjs';
 import {releaseRequest,releaseInbox,acknowledgeRelease} from './claim-requests.mjs';
-import {sectionChecks} from './section-mapping.mjs';
+import {independentReviews,sectionChecks} from './section-mapping.mjs';
 import {hasCallerCheck,scanCallers,selectedMethods} from './section-callers.mjs';
 
 const max=2*1024*1024;
@@ -457,8 +457,8 @@ function sectionViews(db,who,now,rows){
     if(directPath(name))return [];
     const item=JSON.parse(body);
     if(!sectionOwnersMatch(db,item,now)){
-      if(item.state==='reviewed'&&item.route==='split'&&item.owners.length===1&&
-         (item.requester===who||item.owners[0].owner===who))item.recheck=['files','recheck',item.id];
+      if(item.state==='reviewed'&&item.route==='split'&&
+         (item.requester===who||item.owners.length===1&&item.owners[0].owner===who))item.recheck=['files','recheck',item.id];
       item.state='recheck-owners';
     }
     return [{...display(item,who),...acknowledgementView(db,item,who)}];
@@ -625,7 +625,9 @@ function checkBase(item,current){
 // A patch updates the ticket number on a continuing file registration.
 // The number alone cannot identify its writer or prove the resulting bytes.
 function ownerPatch(db,item,claim,confirmed){
-  if(item.owners.length!==1||!db.hasPatchReceipts||!Number.isSafeInteger(claim.seq)||
+  // Multiple contacts can keep their approvals only for a single writer
+  // whose receipt identifies the exact snapshot read twice by recheckOne.
+  if(item.owners.length!==1&&!confirmed||!db.hasPatchReceipts||!Number.isSafeInteger(claim.seq)||
      claim.seq<1||!item.accepted.includes(claim.owner)||confirmed&&confirmed.seq!==claim.seq)return false;
   const proof=db.sql(`SELECT r.guard,j.mask FROM patch_receipts r JOIN jobs j ON j.id=r.id
     WHERE j.seq=? AND j.owner=? AND j.kind='patch' AND j.state='succeeded' AND j.code=0
@@ -1047,7 +1049,8 @@ async function recheckOne(db,roots,who,id,read,now,detail,close){
   // Either participant must prove an intervening patch against a second
   // working-file and index read. Never accept a new ticket during that read.
   const live=contacts(db,side,key(file),item.requester,now());
-  const seq=live.length===1&&live[0].seq!==item.owners[0].seq?live[0].seq:null;
+  const moved=live.filter((contact,index)=>contact.seq!==item.owners[index]?.seq);
+  const seq=moved.length===1?moved[0].seq:null;
   if(owner||seq!==null){
     const fresh=await (snapshot.refresh?snapshot.refresh(true):read(roots[side],file));
     checkBase(item,fresh);
@@ -1058,7 +1061,7 @@ async function recheckOne(db,roots,who,id,read,now,detail,close){
     if(row?.body!==saved.body)throw Error('The original request changed or expired during review.');
     const owners=renewedOwners(db,item,at,approval.contacts,true,{seq,version:current.version});
     const retagged=owners.some((c,i)=>c.tag!==item.owners[i].tag);
-    const patchSeq=owners.length===1&&owners[0].seq!==item.owners[0].seq?owners[0].seq:null;
+    const patchSeq=owners.find((c,i)=>c.seq!==item.owners[i].seq)?.seq;
     const previous=item.selection;
     Object.assign(item,current,{owners});
     db.sql('UPDATE file_sections SET body=? WHERE id=?').run(stringify(item),id);
@@ -1124,9 +1127,17 @@ function separateItem(db,who,id,at=Date.now(),preview=false){
   if(!preview&&item.owners.length!==1)
     throw Error('Multiple original file owners. Only the requester may publish the approved object first. Check files separate '+id+' before staging. Do not use --separate.');
   renewedOwners(db,item,at,item.approval.contacts);
-  if(db.sql('SELECT 1 FROM file_sections WHERE side=? AND name=? AND expires>? AND id<>?')
-    .get(item.side,key(item.path),at,id))
-    throw Error('Multiple live requests on this file. Coordinate the outstanding sections first.');
+  const peers=db.sql('SELECT id,requester,body FROM file_sections WHERE side=? AND name=? AND expires>? AND id<>? ORDER BY rowid')
+    .all(item.side,key(item.path),at,id);
+  if(peers.length){
+    // Only the original projected object is meaningful with several
+    // requesters. Never issue a proof for an owner to stage the remainder.
+    if(preview&&peers.every(row=>{
+      const other=JSON.parse(row.body);
+      return row.id===other.id&&row.requester===other.requester&&independentReviews(item,other);
+    }))return {...item,requesterOnly:true,peers:digest(peers)};
+    throw Error('Multiple live requests on this file. Check the independent reviewed sections before staging.');
+  }
   return item;
 }
 
@@ -1195,7 +1206,7 @@ async function separateProjection(roots,item,current,read,locked){
   const middle=blob(remainder,base.length),last=blob(combined,base.length);
   // No one owns the combined remainder of multiple owners. Prove the
   // original requester-only target without granting an alternate order.
-  if(!locked&&item.expected!==base&&(item.owners.length>1||middle===base&&last===item.expected)){
+  if(!locked&&item.expected!==base&&(item.requesterOnly||item.owners.length>1||middle===base&&last===item.expected)){
     if(current.base!==base)throw Error('Original file changed. Recheck the remaining edits with all owners.');
     const fresh=await (current.refresh?current.refresh(true):read(roots[side],file));
     if(fresh.base!==base||fresh.mode!==mode||fresh.binding!==item.binding||fresh.meta!==item.meta||

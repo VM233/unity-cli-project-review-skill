@@ -10,6 +10,20 @@ function overlap(a,b){
   return b.mapping.some(m=>selected.has(m.baseLine));
 }
 
+// The reviewer of each projection must also be an original owner of the
+// other. Different worktree revisions can still describe disjoint ranges on
+// the same immutable base. They cannot establish publication order.
+export function independentReviews(a,b){
+  if(!a||!b||a.id===b.id||a.requester===b.requester||a.side!==b.side||a.path!==b.path||
+     !a.binding||a.binding!==b.binding||a.base!==b.base||a.mode!==b.mode||a.meta!==b.meta)return false;
+  for(const [p,peer] of [[a,b],[b,a]]){
+    if(p.route!=='split'||p.state!=='reviewed'||!oid(p.base)||!oid(p.expected)||p.base===p.expected||
+       !p.mapping?.length||!p.owners.some(o=>o.owner===peer.requester)||
+       p.accepted.length!==p.owners.length||!p.owners.every(o=>p.accepted.includes(o.owner)))return false;
+  }
+  return !overlap(a,b);
+}
+
 // An unchanged interval may contain repeated rows (e.g. a blank line).
 // Require unique endpoints in both objects and one uninterrupted match.
 // Reject reordered endpoints even if one LCS happened to choose them.

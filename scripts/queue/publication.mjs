@@ -4,6 +4,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {patchConflicts,sharedNotices,hasReviewFiles,retainedClaims,releaseSummary} from './file-claims.mjs';
 import {recordSecondCommit} from './section-patch.mjs';
 import {publicationSections,publicationBindings,sectionList,separateSection} from './file-sections.mjs';
+import {independentReviews} from './section-mapping.mjs';
 import {oid,readPublication,publicationDocuments} from './publication-git.mjs';
 
 const fingerprint=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -33,11 +34,22 @@ function inventory(repos){
 // another. Only active reviewed replacements establish this ordering.
 // No dependency here is a reason to hold an index open or reject a lock.
 export function publicationOrder(db,who,{submodule}={}){
-  const edges=sectionList(db,who).filter(s=>s.route==='split'&&s.state==='reviewed')
-    .map(({id,side,path,requester,owners})=>({id,side,path,
-      phase:submodule?(path.startsWith(submodule+'/')?'module':'parent'):undefined,
-      first:requester,then:owners.map(c=>c.owner),
-      ...(owners.length&&(requester===who||owners.some(o=>o.owner===who))?{preview:['files','separate',id]}:{})}));
+  const plans=sectionList(db,who).filter(s=>s.route==='split'&&s.state==='reviewed');
+  // publicationSections checks an exact requester-only object even when
+  // another requester owns different lines in this file. Do not model those
+  // two checks as a hold-and-wait cycle. Never match across file revisions.
+  const scope=(s,who)=>JSON.stringify([s.side,s.path,s.version,who]);
+  const participants=new Map(plans.map(s=>[scope(s,s.requester),s]));
+  const edges=plans.map(s=>{
+    const {id,side,path,requester,owners}=s,then=[],independent=[];
+    for(const {owner} of owners){
+      const peer=s.version&&participants.get(scope(s,owner));
+      (independentReviews(s,peer)?independent:then).push(owner);
+    }
+    return {id,side,path,phase:submodule?(path.startsWith(submodule+'/')?'module':'parent'):undefined,
+      first:requester,then,...(independent.length?{independent}:{}),
+      ...(owners.length&&(requester===who||owners.some(o=>o.owner===who))?{preview:['files','separate',id]}:{})};
+  });
   if(!edges.length)return {};
   const reachable=new Map(edges.map(e=>[e.first,new Set()]));
   for(const {first,then} of edges)for(const next of then)
@@ -55,7 +67,7 @@ export function publicationOrder(db,who,{submodule}={}){
   const first=edges.filter(e=>e.first===who),after=edges.filter(e=>e.then.includes(who));
   if(!cycles.length&&!first.length&&!after.length)return {};
   return {sectionOrder:{cycles,first,after,
-    advice:'Default order. Inspect files separate <section id> before staging. With multiple original owners, only the reviewed requester goes first. '+(submodule?
+    advice:'Inspect files separate <section id> before staging. Independent peers may each stage only their reviewed projection on the same base. '+(submodule?
       'Check module changes first, then coordinate the exact pin and its consumers. ':'')+
       'Release clean indexes before waiting for another owner. Recheck HEAD and outstanding sections before continuing.'}};
 }

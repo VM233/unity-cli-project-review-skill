@@ -32,7 +32,7 @@ async function fixture(t,relative=file){
   await result.files(existing,'claim');
   const repo={side,nested:false,head:'1'.repeat(40),key:'root',ref:'refs/heads/main',staged:[]};
   result.publish=(...argv)=>publicationCommand(db,roots,mover,argv,async()=>[structuredClone(repo)]);
-  result.stage=(to,path=file)=>repo.staged=[{path,kind:'M',from:blob(head),to,mode:'100644',fromMode:'100644'}];
+  result.stage=(to,path=file,from=blob(head))=>repo.staged=[{path,kind:'M',from,to,mode:'100644',fromMode:'100644'}];
   result.commit=()=>{repo.head='2'.repeat(40);repo.committed=repo.staged;repo.staged=[];};
   return result;
 }
@@ -2472,9 +2472,9 @@ async function reviewed(t){
   return {...f,id,expires,renew:async()=>{f.now+=1000;await f.files(existing,'claim');}};
 }
 
-function recordOwnerPatch(f,modify=()=>{}){
+function recordOwnerPatch(f,modify=()=>{},writer=existing){
   const {db,source}=f;
-  const patch=db.create({kind:'patch',mask:1,who:existing,token:'writer',version:'source'});
+  const patch=db.create({kind:'patch',mask:1,who:writer,token:'writer',version:'source'});
   db.register(patch,'writer');
   assert.ok(db.claim(patch,'writer'));
   assert.ok(db.start(patch,'writer',null));
@@ -2484,6 +2484,113 @@ function recordOwnerPatch(f,modify=()=>{}){
   db.complete(patch,'succeeded',{code:0,publication,published:[{side,relative:file,published:hash}]});
   return db.read(patch);
 }
+
+async function cohort(t){
+  const f=await fixture(t),other='second',participants=[existing,other,mover];
+  for(const who of [mover,other])await f.files(who,'share');
+  const original=encode(textRows),combined=textRows.slice();
+  combined[20]='second edit';
+  combined.splice(8,1,'first edit','first insertion');
+  Object.assign(f.source,{original,base:blob(original),commit:'1'.repeat(40),history:async()=>original,
+    binding:'a'.repeat(64),bytes:encode(combined)});
+  async function review(who,lines){
+    const {id}=await f.ask(who,'claim',side,'--tag','split','--lines',lines,file,'--existing');
+    for(const owner of participants)if(owner!==who)await f.ask(owner,'accept',id);
+    return f.ask(who,'review',id);
+  }
+  const first=await review(mover,'9,after:9+1'),second=await review(other,'22');
+  const snapshot=()=>f.db.sql('SELECT body FROM file_sections ORDER BY rowid').all();
+  return {...f,first,second,review,combined,other,snapshot};
+}
+
+test('same file cohort can recheck a single proven patch and preview only each approved object',async t=>{
+  const f=await cohort(t),{ask,first,second,combined,other,source,publish}=f;
+  const original=f.snapshot().map(row=>JSON.parse(row.body));
+  combined.unshift('owner prefix');
+  source.bytes=encode(combined);
+  const patch=recordOwnerPatch(f);
+  for(const p of [first,second]){
+    const stale=f.list(p.requester).find(s=>s.id===p.id);
+    assert.equal(stale.state,'recheck-owners');
+    assert.deepEqual(stale.recheck,['files','recheck',p.id]);
+    const {checked,conflicts}=await ask(p.requester,'recheck',p.id);
+    assert.deepEqual(conflicts,[]);
+    assert.equal(checked[0].patchSeq,patch.seq);
+    assert.equal(checked[0].expected,p.expected);
+  }
+  assert.deepEqual(f.snapshot().map(row=>JSON.parse(row.body).approval),original.map(s=>s.approval));
+  const third=await f.review(existing,'after:0+1');
+  const before=f.snapshot();
+  for(const p of [first,second,third]){
+    const info=await ask(p.requester,'separate',p.id);
+    assert.equal(info.step,'requester-first');
+    assert.deepEqual(info.first,{owner:p.requester,from:source.base,to:p.expected});
+    assert.deepEqual(info.publish,['--reviewed-shared']);
+    assert.equal(info.second,undefined);
+  }
+  assert.equal((await ask(other,'separate',first.id)).publish,undefined);
+  const {id:lock,sectionOrder:order}=await publish('begin',side);
+  assert.deepEqual(order.cycles,[]);
+  assert.equal(order.first.length,1);
+  assert.deepEqual(order.first[0].independent.sort(),[existing,other].sort());
+  assert.deepEqual(order.after,[]);
+  for(const picked of [blob(source.bytes),second.expected,third.expected]){
+    f.stage(picked,file,source.base);
+    assert.ok((await publish('check',lock,'--reviewed-shared')).conflicts.length);
+  }
+  f.stage(first.expected,file,source.base);
+  await assert.rejects(publish('check',lock,'--separate',first.id,'--reviewed-shared'),/Multiple original file owners/);
+  const {conflicts,review}=await publish('check',lock,'--reviewed-shared');
+  assert.deepEqual(conflicts,[]);
+  f.commit();
+  assert.equal((await publish('verify',lock,review,'--reviewed-shared')).verified,true);
+  await publish('release',lock);
+  assert.deepEqual(f.snapshot(),before);
+});
+
+for(const scenario of ['wrong final bytes','two writers','lost identity','same region','subsequent patch','different meta'])
+test('same file cohort retains original approval on '+scenario,async t=>{
+  const f=await cohort(t),{source,db,first,combined,other}=f;
+  const original=f.snapshot();
+  if(scenario==='same region')combined[8]='changed under requester';
+  combined.unshift('third edit');
+  source.bytes=encode(combined);
+  recordOwnerPatch(f,entry=>{if(scenario==='different meta')entry.meta=null;});
+  if(scenario==='wrong final bytes')source.bytes=encode([...combined,'unobserved work']);
+  if(scenario==='two writers')recordOwnerPatch(f,undefined,other);
+  if(scenario==='lost identity')db.sql("UPDATE section_registrations SET identity='changed' WHERE owner=?").run(other);
+  if(scenario==='subsequent patch')source.refresh=async()=>{recordOwnerPatch(f);return source;};
+  const {conflicts}=await f.ask(mover,'recheck',first.id);
+  assert.equal(conflicts.length,1);
+  assert.deepEqual(f.snapshot(),original);
+});
+
+for(const fault of ['overlap','pending','row identity','close during read'])
+test('same file peers cannot produce an ambiguous preview: '+fault,async t=>{
+  const {ask,db,source,first,second}=await cohort(t);
+  const row=db.sql('SELECT body FROM file_sections WHERE id=?').get(second.id);
+  const peer=JSON.parse(row.body);
+  if(fault==='overlap')Object.assign(peer,{mapping:first.mapping,anchored:first.anchored});
+  if(fault==='pending')peer.state='pending';
+  if(fault==='row identity')peer.id='mismatch';
+  if(fault==='close during read')source.refresh=async()=>{
+    db.sql('DELETE FROM file_sections WHERE id=?').run(second.id);
+    return source;
+  };
+  db.sql('UPDATE file_sections SET body=? WHERE id=?').run(JSON.stringify(peer),second.id);
+  await assert.rejects(ask(mover,'separate',first.id),/Multiple live requests|Section changed/);
+});
+
+test('same file cohort never hides different snapshots or bypasses concurrent metadata review',async t=>{
+  const f=await cohort(t),{source,first,combined,other}=f;
+  combined[30]='outside';
+  source.bytes=encode(combined);
+  assert.deepEqual((await f.ask(mover,'recheck',first.id)).conflicts,[]);
+  const {sectionOrder}=await f.publish('status');
+  assert.deepEqual(sectionOrder.cycles[0].owners,[mover,other].sort());
+  source.refresh=async()=>({...source,meta:'changed'});
+  await assert.rejects(f.ask(mover,'separate',first.id),/metadata/);
+});
 
 for(const actor of [existing,mover])for(const plain of [false,true])for(const late of [true,false])
 test('reviewed split survives a verified disjoint patch by the same owner '+[actor,plain,late],async t=>{
