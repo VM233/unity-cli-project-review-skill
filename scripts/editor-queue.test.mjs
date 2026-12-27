@@ -16430,6 +16430,51 @@ test('known product rebuild rejects only the exact request before it can consume
   assert.throws(()=>api.dispatchSpec('verify',['both','--queue-exact','--follow-latest',id,'script',file]));
 });
 
+test('a Play-only product cannot keep a combined finish held while exact verification remains protected',async t=>{
+  const child=process.getBuiltinModule('node:child_process'),{syncBuiltinESMExports}=process.getBuiltinModule('node:module');
+  const items=[{side:'left',product:'Renderer',reason:'inputs-changed'}];
+  const {db,api,root,create,runtime}=fixture(t,true,{entry:'fixture.mjs',
+    actions:{trial:{file:'trial.mjs',test:true,verify:true,play:'left'}},
+    prepareTest:{preview:true,playProduct:'Renderer',check:()=>({ready:false,issues:items}),prepare:assert.fail}});
+  const file=path.join(root,'Tools','trial.mjs');
+  for(const [name,value] of [['realpathSync',file],['statSync',{size:3}],['readFileSync',Buffer.from('abc')]]){
+    const real=fs[name];
+    t.mock.method(fs,name,(p,...args)=>p===file?value:real(p,...args));
+  }
+  const id=create('edit');
+  db.register(id,token);db.claim(id,token);db.start(id,token,null);
+  const command=['finish',id,'compile','--submit-verify','both','trial'];
+  const log=[];
+  t.mock.method(console,'log',value=>log.push(JSON.parse(value)));
+  t.mock.method(console,'error',()=>{});
+  let proof;
+  const spawner=t.mock.method(child,'spawn',(_exe,_args,options)=>{
+    proof=options.env.UNITY_QUEUE_PROOF;
+    const proc=new EventEmitter();
+    proc.unref=()=>{};
+    queueMicrotask(()=>proc.emit('spawn'));
+    return proc;
+  });
+  syncBuiltinESMExports();
+  try{
+    items.push({side:'left',product:'Plugin',reason:'inputs-changed'});
+    await assert.rejects(api.main(command.slice(),db),/cannot rebuild left\/Plugin/);
+    assert.equal(db.read(id).state,'held');
+    items.pop();
+    assert.equal(await api.main(command.slice(),db),0);
+    assert.equal(db.read(id).requested,'compile');
+    assert.equal(spawner.mock.callCount(),1);
+    const ticket=log.at(-1);
+    assert.equal(ticket.after.mode,'exact');
+    assert.equal(ticket.after.id,id);
+    db.complete(id,'succeeded',{code:0,compiled:{left:stamp(),right:stamp()}},['held','finishing']);
+    runtime.compile=runtime.execute=assert.fail;
+    await api.work(db,ticket.id,proof,api.dispatchSpec('verify',['both','trial']),runtime);
+    assert.equal(db.read(ticket.id).state,'stale',db.read(ticket.id).reason);
+    assert.match(db.read(ticket.id).reason,/left\/Renderer/);
+  }finally{spawner.mock.restore();syncBuiltinESMExports();}
+});
+
 for(const mode of ['unavailable','changed finish','explicit','no parent'])
 test('an exact preview cannot bind to a later finish or silently lose its version: '+mode,async t=>{
   const child=process.getBuiltinModule('node:child_process'),{syncBuiltinESMExports}=process.getBuiltinModule('node:module');
@@ -17775,6 +17820,129 @@ test('preparation order cannot be renewed by repeating a step or issuing extra u
   const retry=sub();
   assert.equal(db.preparationOrder(retry),undefined);
   assert.equal(db.blocker(db.read(retry)).id,other);
+});
+
+test('full set of parked Play requests leaves room for work, with a bounded publisher',t=>{
+  const {db}=fixture(t,true);
+  const parked=Array.from({length:16},()=>preparingProduct(db,{playMask:1}));
+  const base={token,version:null,mask:1};
+  assert.throws(()=>db.create({...base,kind:'script',test:true,playMask:1}),/full/);
+  for(const kind of ['write','compile','automation','script','patch','export']){
+    const id=db.create({...base,kind,test:kind==='script'});
+    if(kind==='write')db.releaseWrite(id);
+    else{
+      db.register(id,token);
+      assert.ok(db.claim(id,token)&&db.start(id,token,null),kind);
+      assert.ok(db.complete(id,'succeeded',{code:0}));
+    }
+    assert.equal(db.read(id).state,'succeeded');
+    for(const parent of parked)assert.ok(db.activePreparation(parent));
+  }
+  const jobs=Array.from({length:16},()=>db.create({...base,kind:'compile'}));
+  assert.throws(()=>db.create({...base,kind:'compile'}),/full/);
+  const sub=db.create({...base,kind:'compile',preparingFor:parked[0]});
+  assert.equal(db.blocker(db.read(sub)).id,jobs[0]);
+  assert.throws(()=>db.create({...base,kind:'compile',preparingFor:parked[1]}),/full/);
+});
+
+test('a held writer can request its final compile under parked Play pressure',t=>{
+  const {db}=fixture(t,true);
+  const parked=Array.from({length:16},()=>preparingProduct(db,{playMask:1}));
+  const base={token,version:null,mask:1};
+  const writer=db.create({...base,kind:'edit'});
+  db.register(writer,token);
+  assert.ok(db.claim(writer,token)&&db.start(writer,token,null));
+  const test=db.create({...base,kind:'script',test:true,playMask:1,build:1,followFinish:true,finishWith:writer});
+  assert.ok(test);
+  assert.equal(db.read(writer).requested,'compile');
+  assert.equal(db.verification(test).id,writer);
+  for(const parent of parked)assert.ok(db.activePreparation(parent));
+});
+
+test('Edit-only scripts cannot start Play through the CLI and cleanup is always allowed',()=>{
+  const text=JSON.stringify({editOnly:true});
+  for(const arguments_json of ['{}','{"action":"play"}','{"action":" PLAY "}'])
+    assert.throws(()=>checkPlayRequest({arguments_json},text),/Edit-only ticket/);
+  for(const action of ['stop','pause','resume'])checkPlayRequest({arguments_json:JSON.stringify({action})},text);
+});
+
+function pendingScript(db){
+  const w=db.create({kind:'write',token,version:null,mask:1});
+  db.releaseWrite(w);
+  db.sql("INSERT INTO source_receipts VALUES('left','Assets/A.cs',?,?,'patch')").run(w,'a'.repeat(64));
+}
+test('a combined verification dispatches pending scripts during offline preparation and rechecks before Play',async t=>{
+  let dirty=true,request;
+  const events=[],issue={side:'left',product:'Renderer',reason:'inputs-changed'};
+  const {db,api,runtime}=fixture(t,true,{prepareTest:{
+    playProduct:'Renderer',check:()=>dirty?{ready:false,issues:[issue]}:true,
+    async prepare(){
+      assert.equal(request.kind,'compile');
+      assert.equal(request.mask,1);
+      assert.ok(request.isolated);
+      const {id,token:proof,refreshFor:{parent}}=request;
+      assert.ok(db.activePreparation(parent));
+      const worker={...runtime,inspectEditors:async()=>[{...ready,side:'left'}],
+        refreshState:async()=>[{...state,side:'left'}],
+        execute:async(task,job,key,child)=>{
+          assert.equal(task.kind,'compile');
+          assert.ok(dirty&&db.activePreparation(parent));
+          child(null,{side:'left',phase:'preparing'});
+          child(null,{side:'left',phase:'succeeded'});
+          events.push('script');
+          return {code:0,output:'compiled'};
+        }};
+      await api.work(db,id,proof,{kind:'compile',mask:1,isolated:true},worker);
+      assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+      const view=api.info(db,db.read(parent)).preparation;
+      assert.deepEqual(view.scriptCompiles.map(c=>[c.side,c.state]),[['left','succeeded']]);
+      assert.ok(db.activePreparation(parent));
+      events.push('ready');
+      dirty=false;
+    }
+  }});
+  pendingScript(db);
+  const spec={kind:'script',mask:3,build:3,test:true,playMask:1};
+  const id=db.create({...spec,trackPreparation:true,token,version:null});
+  // Capture the real admission and run the child in this in-memory database.
+  const create=db.create.bind(db);
+  t.mock.method(db,'create',options=>{
+    if(!options.refreshFor)return create(options);
+    const child=create(options);
+    if(child){assert.equal(request,undefined);request={...options,id:child};}
+  });
+  runtime.compile=async()=>{events.push('recheck');return {code:0,output:'compiled'};};
+  runtime.execute=async()=>{events.push('play');return {code:0};};
+  await api.work(db,id,token,spec,runtime);
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  assert.deepEqual(events,['script','ready','recheck','play']);
+});
+
+for(const mode of ['cancelled','returned','covered'])test('preparation compile retires before dispatch when '+mode,t=>{
+  const {db}=fixture(t,true);
+  pendingScript(db);
+  const parent=preparingProduct(db,{playMask:1});
+  const base={kind:'compile',version:null,mask:1,token};
+  const request={...base,refreshFor:{parent,side:'left',began:db.activePreparation(parent).began}};
+  const prior=mode==='covered'&&db.create(base);
+  const id=db.create(request);
+  assert.ok(id);
+  assert.equal(db.create(request),undefined);
+  db.register(id,token);
+  if(prior){
+    db.register(prior,token);
+    assert.ok(db.claim(prior,token)&&db.start(prior,token,null));
+    db.child(prior,null,{side:'left',phase:'preparing'});
+    db.child(prior,null,{side:'left',phase:'succeeded'});
+    db.complete(prior,'succeeded',{code:0});
+  }else if(mode==='cancelled')db.cancel(parent);
+  else{
+    assert.ok(db.claim(id,token));
+    assert.ok(db.endPreparation(parent,token));
+  }
+  assert.equal(mode==='returned'?db.start(id,token,null):db.claim(id,token),false);
+  assert.equal(db.read(id).state,'cancelled');
+  assert.equal(db.read(id).started,null);
 });
 
 test('tracked preparation has a bounded publisher slot at capacity without jumping ahead of other work',t=>{

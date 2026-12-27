@@ -125,6 +125,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasPlayerInputs=exists('player_input_observations');
       this.hasEntryGuards=exists('entry_guards');
       this.hasPreparationChanges=exists('preparation_changes');
+      this.hasPreparationRefreshes=!readOnly||exists('preparation_refreshes');
       this.hasPreparationPlans=exists('preparation_plans');
       this.hasPreparationBudgets=exists('preparation_budgets');
       this.hasTurns=exists('preparation_turns');
@@ -332,6 +333,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,mask INTEGER,
           began INTEGER,ended INTEGER,issues TEXT,ticket TEXT,
           phase TEXT,product TEXT,observed INTEGER,total INTEGER,updated INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS preparation_refreshes(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          parent TEXT NOT NULL,side TEXT NOT NULL,began INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS preparation_changes(
           id TEXT PRIMARY KEY REFERENCES test_preparations(id) ON DELETE CASCADE,
@@ -1072,7 +1077,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(conflict)throw Error('Cannot exchange into the scope of existing edit batch #'+conflict.seq+'.');
       return row;
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,requireAll,trackPreparation=false,preparingFor,prepare,exportProduct,offer,exclusiveListener=false,listener,replaceEdit,exchange,ifNoWriters}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,requireAll,trackPreparation=false,preparingFor,refreshFor,prepare,exportProduct,offer,exclusiveListener=false,listener,replaceEdit,exchange,ifNoWriters}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -1164,7 +1169,25 @@ export function createStore(directory,allMask,roots={},presentJobs){
           if(active.length>=maxActive&&active.some(j=>j.id===p.ticket))
             throw Error('Preparation already has an active ticket at capacity.');
         }
-        if(active.length>=maxActive+(preparingFor?active.filter(j=>j.requested==='preparing').length:0))
+        // Parked Play tests use no Editor slot. Keep the original cap on
+        // new Play submissions. A held edit can still finish and bind its test.
+        const parked=active.length<maxActive?0:this.sql(`SELECT count(*) n FROM jobs j
+          JOIN test_play_requests p USING(id)
+          WHERE j.finished IS NULL AND j.state='waiting' AND j.requested='preparing'`).get().n;
+        // A registered publisher must still be able to join when every
+        // replacement is in use. #linkPreparation limits each product step.
+        const credit=preparingFor?Math.min(maxActive,active.filter(j=>j.requested==='preparing').length)+(parked?1:0):
+          playMask&&!finishWith?0:Math.min(parked,maxActive);
+        const capacity=maxActive+credit;
+        if(refreshFor){
+          const {parent:origin,side,began}=refreshFor;
+          if(kind!=='compile'||preparingFor||test||mask!==(1<<Object.keys(roots).indexOf(side))||
+             !Object.hasOwn(roots,side)||who!==owner)throw Error('Invalid preparation refresh.');
+          if(active.length>=capacity||edits.length||
+             this.sql(`SELECT 1 FROM preparation_refreshes r JOIN jobs j USING(id)
+               WHERE r.side=? AND j.finished IS NULL`).get(side)||!this.#needsRefresh(origin,side,began))return;
+        }
+        if(active.length>=capacity)
           throw Error('Queue is full. Inspect status before submitting again.');
         const parent=earlierTest?undefined:edits[0];
         if(parent){
@@ -1217,6 +1240,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
             this.sql('INSERT INTO test_listener_requests VALUES(?,?)').run(id,mask&~playMask);
         }
         if(trackPreparation&&test)this.sql('INSERT INTO test_preparations(id) VALUES(?)').run(id);
+        if(refreshFor)this.sql('INSERT INTO preparation_refreshes VALUES(?,?,?,?)')
+          .run(id,refreshFor.parent,refreshFor.side,refreshFor.began);
         if(preparingFor){
           this.#linkPreparation(preparingFor,id,mask,kind,tool&&!build&&!allowHost&&kind!=='open',offer,prepare,combined);
           if(earlierTest&&this.preparationOrder(id)!==earlierTest)
@@ -1354,6 +1379,21 @@ export function createStore(directory,allMask,roots={},presentJobs){
         WHERE f.side=? AND j.state='failed' AND j.code=1 AND n.report IS NOT NULL
         AND n.observed>? AND n.observed<=?`).get(side,now-120000,now);
       if(row)return {...row,until:row.observed+120000};
+    }
+    // Only an unconsumed C# write warrants an extra refresh. A compiler
+    // attempt suppresses redundant work, never authorizes a Play session.
+    #needsRefresh(parent,side,began){
+      const p=this.activePreparation(parent);
+      return p&&p.began===began&&this.sql(`SELECT 1 FROM source_receipts r JOIN jobs w ON w.id=r.id
+        WHERE r.side=? AND r.path LIKE '%.cs' AND w.state='succeeded' AND w.finished<=? AND w.finished>coalesce((
+          SELECT max(started) FROM editor_compilers WHERE side=? AND phase IN ('succeeded','failed')
+        ),0) LIMIT 1`).get(side,began,side);
+    }
+    #retireRefresh(id,token){
+      const row=this.sql('SELECT * FROM preparation_refreshes WHERE id=?').get(id);
+      if(!row||!this.ownsWorker(id,token)||this.#needsRefresh(row.parent,row.side,row.began))return false;
+      return this.complete(id,'cancelled',{code:130,reason:'Preparation ended or a compiler already covered the pending writes.'},
+        ['queued','waiting','checking']);
     }
     activePreparation(id,who=owner){
       return this.sql(`SELECT p.* FROM test_preparations p JOIN jobs j ON j.id=p.id
@@ -1720,6 +1760,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           this.sql('SELECT 1 FROM admission_progress WHERE id=?').get(id);
         if(track&&this.ownsWorker(id,token))trackReviewWait(this,row,blocking);
         if(blocking||this.#deferProbe(row,token,probe))return false;
+        if(row.kind==='compile'&&this.#retireRefresh(id,token))return false;
         const acquired=this.sql(`UPDATE jobs SET state='checking',reason='' WHERE id=? AND proof=? AND pid=?
           AND state IN ('queued','waiting')`).run(id,digest(token),process.pid).changes===1;
         // Count churn within one admission, not across the whole queue
@@ -1767,6 +1808,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       });
       if(!this.db.isTransaction)return this.transaction(()=>this.start(id,token,version,0,editOrigin));
       const at=Date.now();
+      if(this.#retireRefresh(id,token))return false;
       const grant=this.sql(`UPDATE jobs SET state=CASE WHEN kind IN ('edit','migration') THEN 'held' ELSE 'running' END,
         started=?,reason='',version=? WHERE id=? AND proof=? AND pid=? AND state='checking' RETURNING state`)
         .get(at,version,id,digest(token),process.pid);

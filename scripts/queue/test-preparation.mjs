@@ -70,6 +70,11 @@ export function preparationView(db,row,actions={},masks={}){
   }
   const view={phase:p.phase,product:p.product??undefined,began:prior?.began??p.began,ended:p.ended??undefined,
     recheck,elapsedMs:(prior?.elapsed??0)+Math.max(0,(p.ended??Date.now())-p.began),issues:JSON.parse(p.issues),ticket:ticket||undefined};
+  if(db.hasPreparationRefreshes){
+    const refreshes=db.sql(`SELECT j.seq,r.side,j.state FROM preparation_refreshes r JOIN jobs j USING(id)
+      WHERE r.parent=? AND r.began=? ORDER BY j.seq`).all(row.id,p.began);
+    if(refreshes.length)view.scriptCompiles=refreshes;
+  }
   // A shared product name alone does not prove identical inputs. Only
   // point to one live candidate. Include export and publication even
   // when the builder has no stage count to report yet.
@@ -152,6 +157,7 @@ export function preparationLabel(view){
   const limit=b&&[b.editorBusy&&'Editor compiling or reloading',b.shortfallMiB==null?'memory unknown':
     b.shortfallMiB>0&&'below '+b.requiredFreeMiB+' MiB for next worker'].filter(Boolean).join(', ');
   return [view.phase,view.product,view.phase==='input-error'&&'waiting for corrected inputs',view.recheck&&'rechecked after #'+view.recheck.seq,
+    view.scriptCompiles?.map(c=>c.side+' compile #'+c.seq+' '+c.state).join(', '),
     view.relatedBuild&&'same product #'+p.seq+' '+p.phase,
     view.possibleExport?'possible independent export (lock owner unconfirmed)':
       view.builder==='unreported'&&'no linked build progress; check independent preparation',

@@ -983,6 +983,10 @@ Windows 读取 [GPU 性能计数器](https://learn.microsoft.com/en-us/windows/w
 
 项目可给 `createEditorQueue` 登记 `prepareTest: {check, prepare}`，只作用于测试。两个函数都可异步，接收 `{spec, projects, editors}`。其中 `editors` 是本次占用的角色名数组。`check` 只能只读核对构建输入、版本和正式输出。通过或无需准备时返回布尔值 `true`。不满足时返回 `false`，也可返回 `{ready:false,issues:[{side:'client',product:'Renderer',reason:'inputs-changed'}]}`。最多 64 项，角色必须在本次占用范围内。产物和原因各用 1 至 48 个英文字母、数字、点、下划线或短横线，首字符为英文字母或数字。不要传完整路径、日志或参数。
 
+只在进入 Play 时使用的产物可登记为 `prepareTest.playProduct`。项目在 `check` 和 `prepare` 里按 `spec.playMask` 选择产物，在所有进场入口登记 `play`，包括同一文件的 `script` 调法。启用后，未登记的脚本通过共享 CLI 请求进入 Play 会在派发前被拒绝，停止和清理不受影响。
+
+等待准备的 Play 票让出普通队位。每张最多让出一个，共最多 16 个，产品发布另保留一个执行申请位置。仅缺所登记的 Play 产物时，队列按本次编译范围检查空闲端。若有写入回执确认的 C# 改动仍未编译，可单独排一次编译。每端同时最多一张这类编译票，按正常顺序执行，不合并后来的补丁。用 `preparation.scriptCompiles` 查进度。派发前原准备结束或其他编译已处理改动时，取消多余的编译。测试恢复后仍按原策略核对输入和编译。
+
 按实际目的选入口。下表中的 `<测试>` 可以是 `script Tools/Check.mjs <参数>` 或已登记的验证动作。
 
 | 目的 | 命令和时机 | 版本与准备 |
@@ -991,7 +995,7 @@ Windows 读取 [GPU 性能计数器](https://learn.microsoft.com/en-us/windows/w
 | 只接受本次编辑的准确版本 | 本人最终编译或监听恢复期间用 `submit verify <编译角色> <测试>` | 自动绑定为精确后继。只复核，不自行准备新版本 |
 | 接受后续独立改动，保护指定文件 | 仍持票时用 `finish <id> compile --submit-verify <编译角色> --follow-latest <测试>`，已在收尾时用 `submit verify <编译角色> --follow-latest <id> <测试>` | 从标准输入传[保护清单](#指定待验证的改动跟随最新稳定输入)。只有清单保护且明确重编的端可跟随，其他共同端仍要求精确匹配 |
 
-项目可启用 `prepareTest.preview=true`。精确后继入队前只读检查，已知产品 `inputs-changed` 时直接指出失效端和产品，不占队位。若合并提交被拦截，原票仍为 `held`，须改用上述跟随流程，或先单独 `finish <id> compile` 并等成功。若另有任务将提供**同版**产物，可在编译角色后加 `--queue-exact` 明确保留精确预排，到号只核对一次，不等待产品、更换版本或补做构建。无本人的对应收尾票时拒绝此选项。
+项目可启用 `prepareTest.preview=true`。精确后继入队前只读检查，已知产品 `inputs-changed` 时直接指出失效端和产品，不占队位。合并提交 `finish <id> compile --submit-verify` 时，单独的 `playProduct` 过期只提示，照常发起最终编译。精确后继到号仍缺产物时返回 `stale`。若合并提交被其他产物拦截，原票仍为 `held`，须改用上述跟随流程，或先单独 `finish <id> compile` 并等成功。若另有任务将提供**同版**产物，可在编译角色后加 `--queue-exact` 明确保留精确预排，到号只核对一次，不等待产品、更换版本或补做构建。无本人的对应收尾票时拒绝此选项。
 
 预检只用于选择路线，不能证明可以开测。异步预检迟迟不返回（2.5 秒）或读取失败时仍在准入时复查。预检期间收尾票结束或被替换时停止提交，先查原结果。跟随验证优先登记保护清单，排好后再提示当时是否符合准备条件。
 

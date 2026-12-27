@@ -247,7 +247,8 @@ export function checkPlayerInputs(text,project){
 }
 
 export function checkPlayInputs(text){
-  const {roots,file,version,assemblies,expectedEntry}=JSON.parse(text);
+  const {roots,file,version,assemblies,expectedEntry,editOnly}=JSON.parse(text);
+  if(editOnly)throw Error('Edit-only ticket. Register the Play action before requesting Play Mode.');
   if(inputRevision(roots,{file,test:true,expectedEntry})!==version)throw Error('Test inputs changed before Play.');
   if(assemblyRevision(roots)!==assemblies)throw Error('Script assemblies changed before Play.');
 }

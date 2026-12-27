@@ -295,7 +295,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       'To also require an explicit compile, use submit verify '+scopeName(spec.build)+' '+test+' after that finish.';
   }
   function rebuildWarning(spec,parent,pending,combined){
-    const item=pending.issues.find(i=>i.reason==='inputs-changed');
+    // The finish is independently useful. A Play-only issue is still
+    // reported and checked at admission under the original exact policy.
+    const item=pending.issues.find(i=>i.reason==='inputs-changed'&&
+      !(combined&&spec.playMask&&i.product===prepareTest?.playProduct));
     if(!item)return;
     const side=masks[item.side],build=scopeName(spec.build|side);
     const follow=(parent.mask&side)?(combined?'finish '+parent.id+' compile --submit-verify '+build+' --follow-latest <test>':
@@ -1684,6 +1687,17 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(Date.now()>=limit)throw Error('Editor admission expired before preparation.');
         if(!db.beginPreparation(id,token,mask,blockedInputs.issues))return;
         try{
+          // A pending Play product is not a compiler dependency. Request
+          // isolated work only for Editors that would compile at this entry.
+          // The builder and the test never wait on this extra job's result.
+          if(spec.playMask&&prepareTest?.playProduct&&blockedInputs.issues.length&&
+             blockedInputs.issues.every(i=>i.product===prepareTest.playProduct)){
+            const began=db.activePreparation(id)?.began;
+            const build=spec.build??spec.mask;
+            const requests=before.filter(s=>began&&s.playing===false&&(masks[s.side]&build));
+            await Promise.all(requests.map(({side})=>enqueue(db,'compile',[side,'--isolated'],
+              undefined,undefined,undefined,{parent:id,side,began})));
+          }
           await prepareOutside(db,id,{...spec,mask},link||plan.phase==='rechecking'?blockedInputs.issues:undefined);
         }catch(error){
           const drift=error?.code===75&&db.recheckPreparation(id,token);
@@ -2167,6 +2181,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(watchPeers)peerAssemblies=Object.fromEntries(atEntry.map(({side})=>
               [side,proofs.get(roots[side]).assemblies]));
             budget.guard={version,assemblies};
+            if(spec.test&&prepareTest?.playProduct&&!spec.playMask)budget.guard.editOnly=true;
           }
           if(recheckedExport&&!exportMatches()){
             db.complete(id,'stale',{code:1,reason:'Product dependencies changed during compilation. No export dispatched.'});
@@ -2446,7 +2461,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
 
   async function enqueue(db,kind,args,finishWith,preparingFor=process.env.UNITY_QUEUE_PREPARING_TEST?
-      process.env.UNITY_QUEUE_PREPARATION_ID:undefined,previous){
+      process.env.UNITY_QUEUE_PREPARATION_ID:undefined,previous,refreshFor){
     if(process.env.UNITY_QUEUE_TICKET)throw Error('Nested tickets would deadlock. Use the owned script directly.');
     const ifNoWriters=kind==='--if-no-writers';
     if(ifNoWriters)[kind,...args]=args;
@@ -2578,7 +2593,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return db.create({...spec,token,version,exchange:{previous,next}});
       });
     }
-    const id=follower??db.create({...spec,token,version,trackPreparation,preparingFor,ifNoWriters,sectionPlan});
+    const id=follower??db.create({...spec,token,version,trackPreparation,preparingFor,refreshFor,ifNoWriters,sectionPlan});
+    if(refreshFor&&!id)return;
     await launchWorker(db,id,token,payload,bytes,finishWith);
     if(follower){
       if(!previewed)pending=await preparation.preview(spec);
@@ -3538,7 +3554,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const spec=['recover-listener','resume-migration'].includes(payload.kind)?{kind:'migration',mask:payload.recovery.mask??3,recovery:payload.recovery}:
           dispatchSpec(payload.kind,payload.args);
         const worker=spec.recovery?undefined:workerContext(entry,entryArgs,id,token,payload);
-        if(worker)worker.policyChanged=payload.contract!==contract(spec);
+        // A Play declaration can be a permission as well as a notice.
+        // Compare the saved role even across a live project adapter reload.
+        if(worker)worker.policyChanged=payload.contract!==contract(spec)||!!(spec.test&&prepareTest?.playProduct&&
+          db.sql('SELECT mask FROM test_play_requests WHERE id=?').get(id)?.mask!==spec.playMask);
         if(spec.kind==='patch')spec.bytes=worker?.bytes?Buffer.from(worker.bytes):await readPatch(process.stdin);
         if(payload.exchange&&!worker?.nonce){
           if(!worker||worker.policyChanged||worker.changed())throw Error('Queue changed before replacement.');
