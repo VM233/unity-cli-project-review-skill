@@ -1611,6 +1611,18 @@ export function createStore(directory,allMask,roots={},presentJobs){
       return this.sql(`SELECT id,seq,kind,state,owner FROM jobs WHERE kind='write' AND finished IS NULL
         AND (mask & ?)<>0 ORDER BY seq LIMIT 1`).get(mask);
     }
+    settledWriters(job){
+      if(this.window(job.id)||this.entryGuard(job.id))return;
+      // Bind the whole interval, including a second writer that started and
+      // finished during the inventory. Timestamps alone can tie. A queued
+      // patch or parked edit cannot yet write, so neither blocks the read.
+      return this.sql(`SELECT group_concat(seq ORDER BY seq) FILTER (WHERE finished IS NOT NULL) AS receipts
+        FROM jobs WHERE (mask&?)<>0 AND kind IN ('edit','migration','patch','write')
+          AND (finished IS NULL OR (finished>=? AND started IS NOT NULL))
+        HAVING count(*) FILTER (WHERE state='succeeded' AND seq<?)>0
+          AND count(*) FILTER (WHERE finished IS NULL AND (started IS NOT NULL OR state NOT IN ('queued','waiting')))=0`)
+        .get(job.mask,job.created,job.seq)?.receipts;
+    }
     sourceWriters(mask,requireClear=false){
       const rows=this.#sourceWriters(this.#activeJobs(),mask);
       if(requireClear&&rows.length)throw Error('Pending source writers '+rows.map(w=>'#'+w.seq+' '+w.kind).join(', ')+
@@ -1828,7 +1840,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
     pauseWhile(id,state,pause,ms=500){
       return this.#pauseUntil(()=>!this.sql('SELECT 1 FROM jobs WHERE id=? AND state=?').get(id,state),pause,ms);
     }
-    pauseBehind(id,blocker,pause){
+    pauseBehind(id,blocker,pause,changedWriters){
       if(!blocker)return pause(500);
       return this.#pauseUntil(()=>{
         const row=this.sql(`SELECT w.id,w.seq,w.kind,w.mask,w.state,w.requested,b.state AS prior,p.stage,
@@ -1837,7 +1849,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           LEFT JOIN patch_batches p ON p.id=w.id
           LEFT JOIN patch_dependencies d ON d.id=w.id AND d.parent=b.id
           WHERE w.id=? AND w.finished IS NULL`).get(blocker,id);
-        if(!row||row.stage==='offered'&&this.patchInvitation(id))return true;
+        if(!row||row.stage==='offered'&&this.patchInvitation(id)||changedWriters?.())return true;
         if(row.required||row.prior&&!['queued','waiting'].includes(row.prior))return false;
         // A handoff can change the owner of every waiter. Only contenders
         // with a real opportunity should race for the write transaction.

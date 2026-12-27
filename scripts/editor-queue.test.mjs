@@ -355,6 +355,103 @@ test('a fixed automation with a settled writer can reject source drift before to
   }
 });
 
+for(const replacement of [false,true])
+test('a settled patch retires stale automation while a different Editor job remains in progress, reload='+replacement,async t=>{
+  const {api,db,runtime}=fixture(t,true);
+  const spec={kind:'automation',mask:1,file:import.meta.filename};
+  const request=kind=>{
+    const key=db.create({kind,mask:1,token,version:null,who:kind});
+    assert.ok(db.register(key,token));
+    return key;
+  };
+  const patch=request('patch'),next=request('compile');
+  assert.ok(db.claim(patch,token)&&db.start(patch,token,null));
+  const id=db.create({...spec,token,version:stamp()});
+  // Never deliver the fallback timer. The successful publication must be
+  // noticed even when another worker acquires the very next turn first.
+  t.mock.timers.enable({apis:['setTimeout']});
+  db.signalFile=path.resolve('study.sqlite');
+  const watchers=new Set();
+  t.mock.method(fs,'watch',(_,opts,notify)=>{
+    const watcher=new EventEmitter();
+    watchers.add(notify);
+    watcher.close=()=>watchers.delete(notify);
+    return watcher;
+  });
+  let scanned=0,inspected=0;
+  runtime.inspectEditors=async()=>{inspected++;throw Error('No Editor opportunity.');};
+  runtime.revision=()=>{
+    scanned++;
+    assert.equal(db.read(id).state,'queued');
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(db.read(next).state,'running');
+    return stamp('a','f');
+  };
+  const work=api.work(db,id,token,spec,runtime,{
+    changed:()=>replacement&&scanned?'updated.mjs':null,
+    reload:async nonce=>api.work(db,id,token,spec,runtime,{nonce,changed:()=>null})
+  });
+  await flush();
+  assert.ok(watchers.size);
+  assert.equal(scanned,0);
+  assert.ok(db.complete(patch,'succeeded',{code:0}));
+  assert.ok(db.claim(next,token)&&db.start(next,token,null));
+  for(const notify of watchers)notify('rename','study.sqlite-journal');
+  await flush();await flush();
+  assert.equal(db.read(id).state,'stale');
+  await work;
+  assert.equal(db.read(id).started,null);
+  assert.equal(db.read(next).state,'running');
+  assert.equal(watchers.size,0);
+  assert.deepEqual([scanned,inspected],[replacement?2:1,0]);
+  assert.equal(db.reloadInfo(id)?.generation??0,Number(replacement));
+});
+
+for(const mode of ['writing','returned during scan','temporary','cancelled','unchanged','unreadable','new receipt'])
+test('queued source checks are negative only and recheck the same settled writers: '+mode,async t=>{
+  const {api,db,runtime}=fixture(t,true);
+  const spec={kind:'automation',mask:1,file:import.meta.filename};
+  const patch=db.create({kind:'patch',mask:1,token,version:null,who:'patch'});
+  const held=db.create({kind:'probe',mask:1,token,version:null,who:'probe'});
+  const id=db.create({...spec,token,version:stamp()});
+  const writer=()=>db.create({kind:'write',mask:1,token,version:null,who:'writer'});
+  const finish=w=>db.releaseWrite(w,'writer');
+  assert.ok(db.register(patch,token)&&db.claim(patch,token)&&db.start(patch,token,null));
+  assert.ok(db.complete(patch,'succeeded',{code:0}));
+  assert.ok(db.register(held,token)&&db.claim(held,token)&&db.start(held,token,null));
+  let w,waits=0,reads=0,inspected=0;
+  if(mode==='writing')w=writer();
+  runtime.inspectEditors=async()=>{inspected++;throw Error('Busy Editor.');};
+  runtime.revision=()=>{
+    reads++;
+    if(mode==='cancelled')db.cancel(id);
+    if(reads===1&&(mode==='temporary'||mode==='returned during scan')){
+      w=writer();
+      if(mode==='returned during scan')finish(w);
+      return stamp('a','f');
+    }
+    if(mode==='unreadable')throw Error('Cannot read without a seal.');
+    return mode==='unchanged'||mode==='new receipt'&&reads===1||mode==='temporary'?stamp():stamp('a','f');
+  };
+  runtime.pause=async()=>{
+    waits++;
+    if(waits>3)throw Error('Waited for a busy Editor after an input change.');
+    if(waits===1&&mode==='writing'){assert.equal(reads,0);finish(w);}
+    if(waits===1&&mode==='temporary'){assert.equal(reads,1);finish(w);}
+    if(waits===2&&mode==='new receipt'){assert.equal(reads,1);finish(writer());}
+    if(waits===3)db.cancel(id);
+  };
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id);
+  const invalid=['writing','returned during scan','new receipt'].includes(mode);
+  assert.equal(row.state,invalid?'stale':'cancelled',row.reason);
+  assert.equal(reads,['temporary','returned during scan','new receipt'].includes(mode)?2:1,mode);
+  assert.equal(row.started,null);
+  assert.equal(inspected,0);
+  assert.equal(db.read(held).state,'running');
+  if(invalid)assert.match(row.reason,/Source files in the selected Editor scope changed/);
+});
+
 test('precompiled automation reports setting drift before dispatch without a spurious entry change',async t=>{
   const {api,db,runtime,projects}=fixture(t,true);
   const spec={kind:'automation',mask:2,build:2,file:import.meta.filename};

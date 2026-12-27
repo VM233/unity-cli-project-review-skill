@@ -1286,6 +1286,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       async function acquire(){
         for(;;){
+          const writers=changedWriters?.();
+          if(writers&&await staleSource(writers))return false;
           const pending=watchEntry&&waited&&db.read(id).requested==='entry-review';
           // A queued or parked patch has not published yet. Decline without
           // a write transaction. claim() independently checks the dependency.
@@ -1317,7 +1319,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           db.reap(undefined,blocker);
           const delay=probe.until-Date.now();
           if(delay>0)await runtime.pause(Math.min(delay,checkInterval));
-          else await db.pauseBehind(id,blocker,runtime.pause);
+          else await db.pauseBehind(id,blocker,runtime.pause,changedWriters);
           if(probe.until&&Date.now()>=probe.until&&!db.retryAdmission(id,token))return false;
         }
         updateLimit();
@@ -1344,7 +1346,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         report('status');
         return (_,step)=>{if(step==='vm_auto_editor_state')report(step);};
       }
-      function rejectChangedInputs(observed,prerequisites){
+      function rejectChangedInputs(observed,prerequisites,reviewCheck){
         const sourceOnly=!spec.test&&pendingSources(job.version,observed);
         const detail=sourceOnly?'Source files in the selected Editor scope changed':
           spec.test?'The queued test entry changed':'Versioned Editor inputs changed';
@@ -1354,13 +1356,34 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const unstarted=sourceOnly&&spec.file&&db.buildingInput(id);
         const binding=unstarted?{parent:unstarted.id}:
           sourceOnly&&spec.file&&spec.build&&!spec.prepare&&job.started===null&&job.child===null?{ticket:id,seq:job.seq}:null;
-        db.complete(id,'stale',{code:unstarted?75:1,
+        return db.complete(id,'stale',{code:unstarted?75:1,reviewCheck,
           output:binding?JSON.stringify({stage:'source-changed-before-dispatch',...binding,dispatched:false}):'',
           reason:detail+' while waiting. Review the current revision before resubmitting.',
           entryChange:spec.test&&spec.file?{path:path.relative(primary,spec.file).split(path.sep).join('/'),observed}:undefined,
-          prerequisites,protectedReport:checkProtected(job.mask,protection,'admission').protectedReport},['checking']);
+          prerequisites,protectedReport:checkProtected(job.mask,protection,'admission').protectedReport},reviewCheck?notStarted:['checking']);
       }
       let version,recheckedExport,screened;
+      // A committed write can make a fixed request obsolete long before its
+      // Editor turn. Check at most once per settled set, never under a lock.
+      // This is a negative hint only. The sealed scan still owns admission.
+      const changedWriters=spec.kind==='automation'&&!spec.build&&!spec.prepare&&!spec.playerBuild&&
+        !spec.test&&!spec.settingsWrite&&!spec.exportProduct&&!spec.afterPatch&&!spec.afterFinish&&!spec.latest?
+        ()=>{
+          const writers=db.settledWriters(job);
+          return writers&&writers!==screened?writers:undefined;
+        }:undefined;
+      async function staleSource(writers){
+        if(!db.reloadable(id,token))return true;
+        screened=writers;
+        let observed;
+        try{observed=runtime.revision(spec);}
+        catch{return false;}
+        if(!pendingSources(job.version,observed))return false;
+        const update=outdated();
+        if(update){await reload(update);return true;}
+        return rejectChangedInputs(observed,undefined,current=>current.version===job.version&&
+          db.reloadable(id,token)&&db.settledWriters(current)===writers);
+      }
       const exportMatches=()=>{
         const rule=actions[spec.kind]?.exportProduct;
         return !!rule&&spec.exportProduct===rule.name&&rule.matches(Object.freeze([...spec.args]))===true;
@@ -1435,24 +1458,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             }
             spec={...spec,build:host.build};
           }
-          // Only a negative observation is usable before sealing. Check at
-          // most once and only after an overlapping writer actually ran.
-          if(!screened&&spec.kind==='automation'&&!spec.build&&!spec.prepare&&!spec.playerBuild&&
-             !spec.test&&!spec.settingsWrite&&!spec.exportProduct&&!db.writer(job.mask)&&
-             db.sql(`SELECT 1 FROM jobs WHERE seq<? AND finished>=? AND (mask&?)<>0
-               AND state='succeeded' AND started IS NOT NULL AND kind IN ('edit','migration','patch','write')
-               LIMIT 1`).get(job.seq,job.created,job.mask)){
-            screened=true;
-            let observed;
-            try{observed=runtime.revision(spec);}
-            catch{/* An inconclusive scan cannot reject or authorize anything. */}
-            if(pendingSources(job.version,observed)&&!db.writer(job.mask)){
-              const update=outdated();
-              if(update)return await reload(update);
-              rejectChangedInputs(observed);
-              return;
-            }
-          }
+          // A writer may have finished between the last probe and claim.
+          const writers=changedWriters?.();
+          if(writers&&await staleSource(writers))return;
           const probeStart=Date.now();
           // Use the real admission budget. A slow peer may delay status
           // well beyond the regular 20 s probe even in stable Edit Mode.
