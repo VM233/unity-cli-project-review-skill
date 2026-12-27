@@ -37,7 +37,7 @@ import {caseEvidence,waitReportStage,caseWaitSource,caseWaitReport} from './case
 import {caseReview,retryScope,failedCasesReason,linkCases,caseLoad,caseProblems,caseDetails,testMemory} from './case-retry.mjs';
 import {caseResults,recordCase,recordBoundary,startupIncident,previousStartup,exceptions,recordException,testNotices,warnTests,watchTest,playRisks,requestedPlay,requestedListener,caseListener,warnRisks,loadId} from './test-notices.mjs';
 import {deviceNotice,deviceMessage,recordDeviceLoss} from './device-loss.mjs';
-import {editorPreflight,editorCrashes,deviceLogHint,burstSince,burstMessage,afterCompileBurst,noticeTestBurst,repeatedBurst,burstNotices,
+import {editorPreflight,editorCrashes,deviceLogHint,burstSince,burstMessage,afterCompileBurst,noticeTestBurst,testStamp,repeatedBurst,burstNotices,
   testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
@@ -1098,6 +1098,23 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }finally{if(!store)db.close();}
   }
 
+  // A pre-existing test in the same queue may hit an identical compiler
+  // failure. Bind only one idle Editor. Fresh requests are explicit retries.
+  function testCompileInput(job,spec,editors,build,trace){
+    if(!spec.test||!build||build!==job.mask||editors.length!==1||spec.playerBuild||
+       spec.latest||spec.afterPatch||spec.afterFinish||spec.retryCases||spec.recovery)return;
+    const {side,pid,stable,playing,paused}=editors[0];
+    if(masks[side]!==build||!stable||playing!==false||paused!==false||!Number.isSafeInteger(pid)||pid<=0)return;
+    const stamp=testStamp(trace);
+    if(stamp)return {side,pid,stamp};
+  }
+  function repeatedTestCompile(db,job,{side,pid,stamp}){
+    const prior=db.recentCompilerError(side);
+    if(prior&&prior.mask===job.mask&&prior.kind===job.kind&&prior.seq<job.seq&&job.created<prior.observed&&
+       prior.editor===pid&&prior.stamp===stamp&&alive(pid))
+      return side+' compilation failed on identical inputs in #'+prior.seq+
+        '. No new compilation or test started. Resubmit after correcting the errors.';
+  }
   async function work(db,id,token,spec,runtime={...services,checkStorage},worker){
     const joined=spec.recovery?attachRecovery(db,id,token,spec.recovery.parent,spec.recovery.resume,spec.recovery.pass):
       worker?.nonce?db.adoptReload(id,token,worker.nonce):db.register(id,token);
@@ -1299,6 +1316,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const changed=(versions,mask,content=true)=>roles.find(role=>
         (masks[role]&mask)&&versions[role]!==compileStamp(role,content));
       let before,loaded,settingsDomain,playerStart,link,protection,edited,repairInputs,reusing,offeredListener,admissionTrace,adopted=0;
+      let failedTestInputs;
       function sameAssembly(parts,side=reusing?.side,expected=reusing?.reuse.assemblies){
         if(!side)return true;
         try{
@@ -2077,12 +2095,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(spec.kind==='compile'&&!await collectPatches(before))return;
         const idleMask=before.reduce((mask,s)=>s.playing?mask&~masks[s.side]:mask,job.mask);
         const build=spec.build??(spec.test?idleMask:0);
-        const repeat=spec.test&&repeatedBurst(db,job,roots,before,build,admissionTrace);
+        const input=testCompileInput(job,spec,before,build,admissionTrace);
+        const repeat=spec.test&&repeatedBurst(db,job,roots,before,build,admissionTrace)||
+          input&&repeatedTestCompile(db,job,input);
         if(repeat){
           db.complete(id,'failed',{code:1,reason:repeat,errors:repeat});
           return;
         }
         const compilation=build?requireKnownCompile(await runtime.compile(build,child,budget)):null;
+        if(input&&compilation?.code===1)failedTestInputs={[input.side]:input.stamp};
         outcome=compilation;
         if(!compilation?.code){
           const confirmed=new Map();
@@ -2379,7 +2400,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         else{
           // Reuse the byte-level fingerprints already checked before and
           // after this pass. No extra input walk on a successful compilation.
-          const versions=edited??(spec.exportProduct?{[actions[spec.kind].scope]:version}:undefined);
+          const versions=edited??failedTestInputs??(spec.exportProduct?{[actions[spec.kind].scope]:version}:undefined);
           const failedCompile=versions&&outcome.code===1?{versions,editors:restored.filter(s=>
             s.stable&&before.some(e=>e.side===s.side&&e.pid===s.pid))}:undefined;
           db.complete(id,outcome.code===0?'succeeded':'failed',{...outcome,compiled:edited,failedCompile});

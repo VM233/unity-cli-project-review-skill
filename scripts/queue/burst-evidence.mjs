@@ -327,7 +327,7 @@ export function afterCompileBurst(db,id,roots,editors,checkpoint=false){
 
 // inputRevision already hashes project metadata independently from the
 // runner. Never substitute an earlier test result or an ordinary file stamp.
-function testStamp(trace){
+export function testStamp(trace){
   const valid=value=>typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
   if(valid(trace?.metadata)&&valid(trace.sources))return trace.metadata+'.'+trace.sources;
 }

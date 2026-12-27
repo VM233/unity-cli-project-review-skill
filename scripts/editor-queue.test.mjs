@@ -17266,6 +17266,61 @@ test('a combined product respects earlier charges and an occupied Editor: '+prio
   }
 });
 
+for(const mode of ['identical','new request','source','metadata','no trace','new PID','expired','superseded',
+  'unverified','no locations','no recompile','explicit compile','other test'])
+test('only queued tests on the same failed compiler inputs avoid redispatch: '+mode,async t=>{
+  const {api,db,create,runtime}=fixture(t);
+  let second=false,checks=0,executed=0;
+  const first=create('script');
+  const kind=mode==='explicit compile'?'compile':mode==='other test'?'census':'script';
+  const next=create(kind);
+  db.sql('UPDATE jobs SET created=created-1000 WHERE id=?').run(next);
+  runtime.inspectEditors=async()=>[{...ready,pid:second&&mode==='new PID'?process.pid+1:process.pid}];
+  runtime.revision=(spec,shared)=>{
+    const source=second&&mode==='source'?'d':'b';
+    if(shared?.trace&&!(second&&mode==='no trace')){
+      shared.trace.metadata=(second&&mode==='metadata'?'e':'a').repeat(64);
+      shared.trace.sources=source.repeat(64);
+    }
+    return stamp(second?'c':'a',source); // Different runner, same project inputs.
+  };
+  runtime.compile=async(mask,record)=>{
+    checks++;
+    if(second)return {code:0,output:'compiled'};
+    const diagnostics={messages:mode==='no locations'?[]:['Assets/Example.cs(403,2): error CS1503: private diagnostic']};
+    let locations;
+    if(mode==='no recompile'){
+      const {deflateRawSync}=await import('node:zlib');
+      locations={summary:{reported:null,available:0,complete:false,notRecompiled:true},records:deflateRawSync('[]')};
+    }
+    await record(null,{side:'project',phase:'failed',timing:{verifiedAt:mode==='unverified'?null:50,exitToResultMs:1},diagnostics,locations});
+    return {code:1,errors:'private compiler output'};
+  };
+  runtime.execute=async(spec,id,proof,child)=>{
+    if(spec.kind==='compile')return runtime.compile(spec.mask,child);
+    executed++;
+    return {code:0};
+  };
+  const run=(id,kind)=>api.work(db,id,token,kind==='compile'?{kind,mask:1}:{kind,mask:1,build:1,test:true},runtime);
+  await run(first,'script');
+  assert.equal(db.read(first).state,'failed',db.read(first).reason);
+  if(mode==='expired')db.sql('UPDATE compiler_notices SET observed=observed-120001').run();
+  if(mode==='superseded')db.sql('UPDATE compiler_notices SET report=NULL').run();
+  if(mode==='new request')db.sql('UPDATE jobs SET created=(SELECT observed FROM compiler_notices) WHERE id=?').run(next);
+  second=true;
+  await run(next,kind);
+  const result=db.read(next),duplicate=mode==='identical';
+  assert.equal(result.state,duplicate?'failed':'succeeded',result.reason);
+  assert.equal(checks,duplicate?1:2);
+  assert.equal(executed,duplicate||kind==='compile'?0:1);
+  if(duplicate){
+    assert.match(result.reason,/project compilation failed on identical inputs in #1\./);
+    assert.doesNotMatch(JSON.stringify(db.result(next)),/private|Example|Assets/);
+    assert.equal(db.recentCompilerError('project').seq,db.read(first).seq);
+    assert.deepEqual(db.testReport(next),{});
+  }
+});
+
 for(const source of ['edit','emit'])
 test('a verified compiler failure can delay only the matching product on unchanged inputs: '+source,async t=>{
   const actions={emit:{file:'Emit.mjs',scope:'left',verify:true,exportProduct:{name:'Renderer',matches:()=>true}},

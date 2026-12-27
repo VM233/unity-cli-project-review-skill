@@ -1339,13 +1339,17 @@ export function createStore(directory,allMask,roots={},presentJobs){
         return {retry:true};
       });
     }
-    // Advisory only. An expired, replaced or unverified error never defers
-    // a build. Neither job arguments nor another caller's diagnostics leave SQLite.
     preparationError(id,side,product,now=Date.now()){
       if(!this.hasFailedInputs)return;
       const p=this.activePreparation(id);
       if(!p||!JSON.parse(p.issues).some(i=>i.side===side&&i.product===product))return;
-      const row=this.sql(`SELECT f.stamp,f.editor,j.seq,j.kind,n.observed FROM compiler_failed_inputs f
+      return this.recentCompilerError(side,now);
+    }
+    // Only the current notice can identify a verified, fully restored
+    // failure. Never expose another caller's arguments or diagnostics.
+    recentCompilerError(side,now=Date.now()){
+      if(!this.hasFailedInputs)return;
+      const row=this.sql(`SELECT f.stamp,f.editor,j.seq,j.kind,j.mask,n.observed FROM compiler_failed_inputs f
         JOIN compiler_notices n USING(side,id) JOIN jobs j ON j.id=f.id
         WHERE f.side=? AND j.state='failed' AND j.code=1 AND n.report IS NOT NULL
         AND n.observed>? AND n.observed<=?`).get(side,now-120000,now);
