@@ -149,6 +149,8 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           throw Error('Use submit patch <one role> --after-section <reviewed id> --lines <working selection>.');
         return {kind,mask:masks[role],afterSection:{id,role,selection}};
       }
+      const independent=kind==='patch'&&argv.at(-1)==='--independent';
+      if(independent)argv=argv.slice(0,-1);
       const isolated=['edit','compile'].includes(kind)&&argv.includes('--isolated');
       if(isolated){
         argv=[...argv];
@@ -158,7 +160,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if(offer)argv=argv.slice(0,-1);
       const side=argv[0]??defaultScope;
       if(argv.length>1||!Object.hasOwn(masks,side))throw Error('Select '+Object.keys(masks).join(', ')+'.');
-      return {kind,mask:masks[side],...(offer?{offer}:{}),...(isolated?{isolated}:{})};
+      return {kind,mask:masks[side],...(offer?{offer}:{}),...(isolated?{isolated}:{}),...(independent?{independent}:{})};
     }
     if(!Object.hasOwn(actions,kind)&&kind!=='script')throw Error('Unknown queue action '+kind);
     const args=[...argv];

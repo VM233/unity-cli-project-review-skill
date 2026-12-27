@@ -78,6 +78,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
   const fields='seq,id,owner,kind,mask,state,reason,created,started,finished,pid,child,code,requested,version';
   const maxActive=16,history=64;
   const patchKey=({side,relative,base})=>digest(JSON.stringify([side,relative,base]));
+  const patchTargets=files=>JSON.stringify(files.map(({side,relative})=>digest(JSON.stringify([side,relative.toLowerCase()]))));
   // Recompute rank from the live link. Cancellation, replacement or a
   // returned builder removes priority without changing either ticket number.
   const turnJoin=`LEFT JOIN preparation_turns t ON t.ticket=j.id AND t.mask=j.mask
@@ -113,6 +114,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasSectionPatches=exists('section_patches');
       this.hasPatchLinks=exists('patch_dependencies');
       this.hasPatchInputs=exists('pending_patch_inputs');
+      this.hasIndependentPatches=exists('independent_patches');
       this.hasPatchReviews=exists('patch_input_reviews');
       this.hasPatchReceipts=exists('patch_receipts');
       this.hasReloadPasses=exists('worker_reload_passes');
@@ -303,6 +305,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
           id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,input TEXT NOT NULL,PRIMARY KEY(id,input)
         );
         CREATE INDEX IF NOT EXISTS by_patch_input ON pending_patch_inputs(input);
+        CREATE TABLE IF NOT EXISTS migration_windows(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,pid INTEGER NOT NULL,pass INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS independent_patches(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,targets TEXT NOT NULL,host TEXT
+        );
         CREATE TABLE IF NOT EXISTS patch_receipts(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,binding TEXT NOT NULL,guard TEXT NOT NULL
         );
@@ -769,7 +777,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
         WHERE b.parent=? AND b.stage='joined' ORDER BY j.seq`).all(id);
       const parent=this.sql(`SELECT j.id,j.seq,j.state FROM patch_batches b JOIN jobs j ON b.parent=j.id
         WHERE b.id=? AND b.stage='joined'`).get(id);
-      return patches.length?{patches}:parent?{compileTicket:parent}:{};
+      const host=this.hasIndependentPatches&&this.sql(`SELECT j.id,j.seq,j.state FROM independent_patches p
+        JOIN jobs j ON j.id=p.host WHERE p.id=?`).get(id);
+      return host?{duringMigration:host}:patches.length?{patches}:parent?{compileTicket:parent}:{};
     }
     rebindCompile(id,token,version){
       if(!this.sql(`UPDATE jobs SET version=? WHERE id=? AND pid=? AND proof=? AND state='running' AND kind='compile'
@@ -1144,7 +1154,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(conflict)throw Error('Cannot exchange into the scope of existing edit batch #'+conflict.seq+'.');
       return row;
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,patchFiles,requireAll,trackPreparation=false,preparingFor,refreshFor,prepare,exportProduct,offer,exclusiveListener=false,listener,replaceEdit,exchange,ifNoWriters}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,patchFiles,independent,requireAll,trackPreparation=false,preparingFor,refreshFor,prepare,exportProduct,offer,exclusiveListener=false,listener,replaceEdit,exchange,ifNoWriters}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -1275,6 +1285,11 @@ export function createStore(directory,allMask,roots={},presentJobs){
         // the source text nor the proposed replacements leave the pipe.
         if(kind==='patch'&&patchFiles&&!afterSection)
           for(const file of patchFiles)this.sql('INSERT INTO pending_patch_inputs VALUES(?,?)').run(id,patchKey(file));
+        if(independent){
+          if(kind!=='patch'||!patchFiles?.length||sectionPlan||afterSection||preparingFor)
+            throw Error('Only an ordinary patch can declare independent source changes.');
+          this.sql('INSERT INTO independent_patches(id,targets) VALUES(?,?)').run(id,patchTargets(patchFiles));
+        }
         if(sectionPlan||afterSection){
           if(kind!=='patch'||!sectionPlan||sectionPlan.section!==afterSection?.id||sectionPlan.owner!==who||
              sectionPlan.version!==version||sectionPlan.side!==afterSection.role||sectionPlan.selection!==afterSection.selection||
@@ -1607,8 +1622,48 @@ export function createStore(directory,allMask,roots={},presentJobs){
         reserved|=needed;
       }
     }
+    // Only a supervisor that advertises the drain protocol may lend its
+    // manual-refresh window. Never infer support from an older held ticket.
+    patchWindow(id,token,attempted){
+      const host=this.sql(`SELECT m.id,w.pass,p.targets,j.mask FROM jobs j JOIN independent_patches p ON p.id=j.id
+        JOIN jobs m ON m.seq<j.seq AND (m.mask&j.mask)=j.mask
+        JOIN migration_windows w ON w.id=m.id AND w.pid=m.pid
+        WHERE j.id=? AND j.state='queued' AND j.requested IS NULL AND j.started IS NULL AND j.child IS NULL
+          AND j.kind='patch' AND p.host IS NULL AND m.kind='migration' AND m.state='held'
+          AND NOT EXISTS(SELECT 1 FROM exclusive_migrations e WHERE e.id=m.id)`).get(id);
+      if(!host||(host.id===attempted?.id&&host.pass===attempted.pass)||!this.ownsWorker(id,token)||this.window(id))return;
+      // Only explicitly independent patches may pass each other. Keep the
+      // FIFO boundary of every earlier observer of this particular role.
+      const targets=new Set(JSON.parse(host.targets));
+      for(const earlier of this.#batchQueue(host)){
+        if(earlier.id===id)return this.writeBlocker(host.mask)?undefined:host;
+        if(earlier.kind==='write'&&earlier.state==='held')continue;
+        if(earlier.kind!=='patch')return;
+        const prior=this.sql('SELECT targets FROM independent_patches WHERE id=?').get(earlier.id);
+        if(!prior||JSON.parse(prior.targets).some(k=>targets.has(k)))return;
+      }
+    }
+    joinMigrationPatch(id,token,parent,plan){
+      return this.transaction(()=>{
+        const host=this.patchWindow(id,token);
+        if(!host||host.id!==parent.id||host.pass!==parent.pass||host.targets!==patchTargets(plan.files))return false;
+        const at=Date.now();
+        for(const {side,relative} of plan.files){
+          const name=relative.toLowerCase();
+          const claims=this.sql('SELECT owner,path FROM file_claims WHERE side=? AND name=? AND expires>?').all(side,name,at);
+          if(claims.length!==1||claims[0].owner!==owner||claims[0].path!==relative||
+             this.sql('SELECT 1 FROM file_sections WHERE side=? AND name=? AND expires>?').get(side,name,at)||
+             this.sql('SELECT 1 FROM claim_requests WHERE side=? AND name=? AND expires>?').get(side,name,at))return false;
+        }
+        if(!this.sql(`UPDATE jobs SET state='running',started=?,reason=''
+          WHERE id=? AND owner=? AND version=? AND state='queued'`).run(at,id,owner,plan.version).changes)return false;
+        this.sql('UPDATE independent_patches SET host=? WHERE id=?').run(parent.id,id);
+        return true;
+      });
+    }
     writer(mask){
-      return this.sql(`SELECT id,seq,kind,state,owner FROM jobs WHERE kind='write' AND finished IS NULL
+      const joined=this.hasIndependentPatches?" OR id IN (SELECT id FROM independent_patches WHERE host IS NOT NULL)":"";
+      return this.sql(`SELECT id,seq,kind,state,owner FROM jobs WHERE (kind='write'${joined}) AND finished IS NULL
         AND (mask & ?)<>0 ORDER BY seq LIMIT 1`).get(mask);
     }
     settledWriters(job){
@@ -1642,7 +1697,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
           EXISTS(SELECT 1 FROM exclusive_migrations e WHERE e.id=j.id))) OR (j.state='checking' AND w.id IS NOT NULL)
         OR (j.state='waiting' AND w.id IS NOT NULL AND EXISTS(SELECT 1 FROM jobs source
           WHERE source.kind='write' AND source.finished IS NULL AND (source.mask & j.mask & ?)<>0))
-        OR j.state='running') ORDER BY j.seq LIMIT 1`).get(mask,mask);
+        OR (j.state='running'${this.hasIndependentPatches?` AND NOT EXISTS(SELECT 1 FROM independent_patches ip
+          JOIN jobs m ON m.id=ip.host WHERE ip.id=j.id AND m.state='held')`:''})) ORDER BY j.seq LIMIT 1`).get(mask,mask);
     }
     window(id){
       return this.sql('SELECT loaded,pending FROM refresh_windows WHERE id=?').get(id);
@@ -1701,10 +1757,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
     unseal(id){
       this.sql('DELETE FROM refresh_windows WHERE id=? AND loaded IS NULL').run(id);
     }
-    publish(id,token,loaded){
+    publish(id,token,loaded,sharePatches=false){
       if(!this.sql(`UPDATE refresh_windows SET loaded=? WHERE id=? AND loaded IS NULL
         AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND (state='running' OR (kind='migration' AND state='held')) AND proof=? AND pid=?)`)
         .run(loaded,id,id,digest(token),process.pid).changes)throw Error('Lost test ownership before publishing Editor inputs.');
+      if(sharePatches)this.sql(`INSERT INTO migration_windows SELECT id,pid,1 FROM jobs WHERE id=?
+        AND kind='migration' AND state='held' AND pid=? AND proof=?`).run(id,process.pid,digest(token));
     }
     releaseWrite(id,who=owner){
       const row=this.mine(id,who);
@@ -1840,7 +1898,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
     pauseWhile(id,state,pause,ms=500){
       return this.#pauseUntil(()=>!this.sql('SELECT 1 FROM jobs WHERE id=? AND state=?').get(id,state),pause,ms);
     }
-    pauseBehind(id,blocker,pause,changedWriters){
+    pauseBehind(id,blocker,pause,opportunity){
       if(!blocker)return pause(500);
       return this.#pauseUntil(()=>{
         const row=this.sql(`SELECT w.id,w.seq,w.kind,w.mask,w.state,w.requested,b.state AS prior,p.stage,
@@ -1849,7 +1907,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           LEFT JOIN patch_batches p ON p.id=w.id
           LEFT JOIN patch_dependencies d ON d.id=w.id AND d.parent=b.id
           WHERE w.id=? AND w.finished IS NULL`).get(blocker,id);
-        if(!row||row.stage==='offered'&&this.patchInvitation(id)||changedWriters?.())return true;
+        if(!row||row.stage==='offered'&&this.patchInvitation(id)||opportunity?.())return true;
         if(row.required||row.prior&&!['queued','waiting'].includes(row.prior))return false;
         // A handoff can change the owner of every waiter. Only contenders
         // with a real opportunity should race for the write transaction.
@@ -2537,6 +2595,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
           .run(code,output.slice(-65536),reason.slice(0,1200),id,digest(token),process.pid).changes)
           throw Error('Lost migration ticket.');
         returnHold(this,id,requested);
+        // A read overtaken by a checkpoint cannot join the new window.
+        this.sql('UPDATE migration_windows SET pass=pass+1 WHERE id=? AND pid=?').run(id,process.pid);
         this.settleVerification(id,'final compile failed');
         this.trimHistory();
       });

@@ -1214,7 +1214,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const deferred=job.kind==='patch'&&sectionPatch(db,id);
       if(!!spec.afterSection!==!!deferred)throw Error('Patch dependency changed. No dispatch.');
       let parked=job.requested==='section';
-      async function publishSource(invitation){
+      async function publishSource(invitation,migration){
         let plan,confirm,admitted;
         try{
           plan=preparePatch(roots,masks,job.mask,spec.bytes);
@@ -1227,13 +1227,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             admitted=db.transaction(()=>{confirm();return db.start(id,token,plan.version);});
           }
         }catch(error){
+          if(migration)return false; // An in-progress writer is not a final mismatch.
           if(invitation&&db.patchInvitation(id)?.parent!==invitation.parent)return false;
           db.complete(id,'stale',{reason:messages(error)+' Patch not applied.'},[invitation?'queued':'checking']);
           return true;
         }
         if(!deferred){
           if(Date.now()>=limit)throw Error('Patch expired before publication.');
-          admitted=invitation?db.joinPatch(id,token,invitation.parent,plan.version):db.start(id,token,plan.version);
+          if(migration&&outdated())return false;
+          admitted=migration?db.joinMigrationPatch(id,token,migration,plan):
+            invitation?db.joinPatch(id,token,invitation.parent,plan.version):db.start(id,token,plan.version);
         }
         if(!admitted)return false;
         const result=publishPatch(plan);
@@ -1284,8 +1287,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         db.pauseEntry(id,token,row.version,path.relative(primary,spec.file).split(path.sep).join('/'),observed,limit);
         return false;
       }
+      let attemptedMigration;
+      const patchWindow=spec.kind==='patch'&&spec.independent&&!deferred&&!process.env.UNITY_QUEUE_PREPARING_TEST?
+        ()=>db.patchWindow(id,token,attemptedMigration):undefined;
       async function acquire(){
         for(;;){
+          const host=patchWindow?.();
+          if(host){
+            attemptedMigration=host;
+            const change=outdated();
+            if(change){await reload(change);return false;}
+            if(await publishSource(undefined,host))return false;
+          }
           const writers=changedWriters?.();
           if(writers&&await staleSource(writers))return false;
           const pending=watchEntry&&waited&&db.read(id).requested==='entry-review';
@@ -1319,7 +1332,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           db.reap(undefined,blocker);
           const delay=probe.until-Date.now();
           if(delay>0)await runtime.pause(Math.min(delay,checkInterval));
-          else await db.pauseBehind(id,blocker,runtime.pause,changedWriters);
+          else await db.pauseBehind(id,blocker,runtime.pause,changedWriters??patchWindow);
           if(probe.until&&Date.now()>=probe.until&&!db.retryAdmission(id,token))return false;
         }
         updateLimit();
@@ -1332,7 +1345,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         .map(role=>[role,compileStamp(role,content)]));
       const changed=(versions,mask,content=true)=>roles.find(role=>
         (masks[role]&mask)&&versions[role]!==compileStamp(role,content));
-      let before,loaded,settingsDomain,playerStart,link,protection,edited,repairInputs,reusing,offeredListener,admissionTrace,adopted=0;
+      let before,loaded,migrationManual,settingsDomain,playerStart,link,protection,edited,repairInputs,reusing,offeredListener,admissionTrace,adopted=0;
       let failedTestInputs,admissionParts;
       function sameAssembly(parts,side=reusing?.side,expected=reusing?.reuse.assemblies){
         if(!side)return true;
@@ -1820,7 +1833,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
       }else if(spec.kind==='migration'){
         const refresh=()=>runtime.refreshState(job.mask,before);
-        loaded=loadedRevision(await (timer?timer.measure('acquire','refreshBeforeMs',refresh):refresh()));
+        const initial=await (timer?timer.measure('acquire','refreshBeforeMs',refresh):refresh());
+        loaded=loadedRevision(initial);
+        migrationManual=!spec.listener&&!spec.exclusiveListener&&roles.filter(role=>masks[role]&job.mask).every(role=>
+          initial.some(s=>s.side===role&&s.manual===true)&&
+          before.some(s=>s.side===role&&s.stable&&!s.closed&&!s.playing&&s.paused===false));
         const update=outdated();
         if(update)return await reload(update);
         if(spec.listener){
@@ -2048,7 +2065,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         let deadline=holdDeadline(db,id),previousFinal,repairRetry;
         if(!handoff&&!spec.recovery){
           rememberEditors(db,id,token,before);
-          db.publish(id,token,loaded);
+          db.publish(id,token,loaded,migrationManual);
         }
         for(;;){
           const request=db.read(id);
@@ -3133,7 +3150,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'plan patch [scope] | plan begin <scope> --exclusive|--migration [options] --wait (local listener history only)\n'+
         '[plan] replace <own pending write id> patch <scope> | begin <scope> --exclusive|--migration [options] --wait (new FIFO position)\n'+
         'run|submit patch <role> --after-section <reviewed id> --lines <selection> (one file, original owner after the first separate commit)\n'+
-        'run|submit patch [scope] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
+        'run|submit patch [scope] [--independent] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
         'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] [--until-errors] | finish <id> [compile [--until-request] [--until-errors] [--until-repair]] | refresh [scope] | manual [scope] | list | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] [--until-progress] | withdraw-test <id> | cancel <id> | cancel-native <own running test id> <current operation id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
       return 0;

@@ -14485,6 +14485,216 @@ test('an after-section worker makes no Editor calls while parked and checks the 
   assert.equal(!!row.started,mode==='published');
 });
 
+function independentFixture(t,mode=''){
+  const f=patchFixture(t),{api,db,edits,files,projects,plan}=f;
+  const migration=db.create({kind:'migration',mask:mode==='partial'?1:3,token,version:null,who:'migrator',
+    exclusiveListener:mode==='exclusive'});
+  function start(){
+    assert.ok(db.register(migration,token)&&db.claim(migration,token)&&db.seal(migration,token));
+    assert.ok(db.start(migration,token,null));
+    db.publish(migration,token,'manual',mode!=='older supervisor');
+  }
+  function patch(name='A',mask=1,independent=true){
+    const list=edits.filter((e,i)=>mask&(1<<i)).map(e=>({...e,path:'Assets/'+name+'.cs'}));
+    for(const {side,path:relative} of list){
+      const file=path.join(projects[side],relative);
+      if(!files.has(file))files.set(file,f.original);
+      if(mode!=='unclaimed')db.sql('INSERT OR IGNORE INTO file_claims VALUES(?,?,?,?,?,?,?)')
+        .run(side,relative.toLowerCase(),relative,api.owner,'checked',null,Date.now()+60000);
+    }
+    const spec={kind:'patch',mask,independent},p=plan(list,mask);
+    const id=db.create({...spec,token,version:p.version,patchFiles:p.files});
+    return {id,p,spec:{...spec,bytes:Buffer.from(JSON.stringify(list))}};
+  }
+  return {...f,migration,start,patch};
+}
+
+test('independent publication is explicit, limited to ordinary patches and part of the worker contract',t=>{
+  const {api}=fixture(t,true);
+  assert.deepEqual(api.dispatchSpec('patch',['left','--independent']),{kind:'patch',mask:1,independent:true});
+  assert.deepEqual(api.dispatchSpec('patch',['both']),{kind:'patch',mask:3});
+  for(const kind of ['edit','migration','write','script','compile'])
+    assert.throws(()=>api.dispatchSpec(kind,['left','--independent']));
+  assert.throws(()=>api.dispatchSpec('patch',['left','--independent','--independent']));
+  assert.throws(()=>api.dispatchSpec('patch',['left','--after-section','id','--lines','1','--independent']));
+});
+
+for(const mode of ['one side','both','default','older supervisor','exclusive','partial','checkpoint','expired',
+  'missing process','unclaimed','shared','section','earlier test','earlier same path','earlier other side',
+  'cancel during scan','checkpoint during scan','changed during scan','I/O failure'])
+test('independent patch keeps its own ticket inside the migration source window: '+mode,async t=>{
+  const {api,db,patch,start,migration,runtime,files,projects,original}=independentFixture(t,mode);
+  start();
+  if(mode==='earlier test'||mode==='earlier other side')
+    db.create({kind:'script',mask:mode==='earlier test'?1:2,token,version:null,who:'other'});
+  if(mode==='earlier same path')patch();
+  const mask=mode==='both'||mode==='partial'?3:1;
+  const {id,spec}=patch('A',mask,mode!=='default');
+  const child=db.create({...followSpec,mask:3,build:mask,token,version:null,afterPatch:id});
+  if(mode==='checkpoint')db.requestMigration(migration,'checkpoint','migrator');
+  if(mode==='expired')db.sql('UPDATE edit_holds SET reviewAt=? WHERE id=?').run(Date.now()-1,migration);
+  if(mode==='missing process')db.sql('UPDATE jobs SET pid=NULL WHERE id=?').run(migration);
+  if(mode==='shared')db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)')
+    .run('left','assets/a.cs','Assets/A.cs','other',null,null,Date.now()+60000);
+  if(mode==='section')db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)')
+    .run('ask','left','assets/a.cs','other',Date.now()+60000,'{}');
+  const target=path.join(projects.left,'Assets/A.cs');
+  if(mode==='changed during scan')files.set(target,'another owner');
+  let inspected=0,waits=0,reads=0;
+  if(mode==='I/O failure')fs.renameSync.mock.mockImplementationOnce(()=>{throw Error('publication interrupted');});
+  if(mode.endsWith('during scan')&&mode!=='changed during scan')
+    fs.readFileSync.mock.mockImplementationOnce(file=>{
+      reads++;
+      assert.equal(db.db.isTransaction,false);
+      if(mode==='cancel during scan')db.cancel(id);
+      else db.requestMigration(migration,'checkpoint','migrator');
+      return Buffer.from(files.get(file));
+    });
+  runtime.inspectEditors=async()=>{inspected++;throw Error('Must not borrow a second Editor.');};
+  runtime.pause=async()=>{
+    assert.equal(++waits,1);
+    assert.equal(db.read(id).started,null);
+    db.cancel(id);
+  };
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id);
+  const success=['one side','both','earlier other side'].includes(mode);
+  const failure=mode==='I/O failure';
+  assert.equal(row.state,success?'succeeded':failure?'review':'cancelled',row.reason);
+  assert.equal(inspected,0);
+  assert.equal(reads,Number(mode==='checkpoint during scan'||mode==='cancel during scan'));
+  assert.equal(!!row.started,success||failure);
+  if(success){
+    assert.equal(api.info(db,row).duringMigration.id,migration);
+    assert.equal(db.patchDependency(child,true).confirmed,true);
+    assert.equal(db.read(child).state,'queued');
+    assert.equal(db.read(migration).state,'held');
+    assert.equal(db.writer(mask),undefined);
+    assert.ok(files.get(target).includes('class B'));
+    assert.equal(files.get(path.join(projects.right,'Assets/A.cs')).includes('class B'),mask===3);
+  }else{
+    assert.equal(files.get(target),mode==='changed during scan'?'another owner':original);
+    assert.equal(db.read(child).state,'stale');
+    if(failure){
+      db.requestMigration(migration,'final','migrator');
+      assert.equal(db.blocker(db.read(migration)).id,id);
+      assert.equal(db.writeBlocker(mask).id,migration);
+    }
+  }
+});
+
+test('a paused independent publisher leaves other files writable and serializes only the actual compiler handoff',async t=>{
+  const {db,api,patch,start,migration,files,runtime}=independentFixture(t);
+  start();
+  const first=patch('A'),second=patch('Other'),same=patch('A');
+  assert.ok(db.register(first.id,token));
+  assert.ok(db.joinMigrationPatch(first.id,token,db.patchWindow(first.id,token),first.p));
+  assert.equal(db.writer(1).id,first.id);
+  assert.equal(db.writer(2),undefined);
+  assert.equal(db.writeBlocker(1),undefined);
+  assert.ok(db.register(same.id,token));
+  assert.equal(db.joinMigrationPatch(same.id,token,{id:migration,pass:1},same.p),false);
+  await api.work(db,second.id,token,second.spec,runtime);
+  assert.equal(db.read(second.id).state,'succeeded');
+  assert.ok(files.get(second.p.files[0].file).includes('class B'));
+  assert.equal(db.read(first.id).state,'running');
+  db.requestMigration(migration,'checkpoint','migrator');
+  assert.equal(db.writer(3).id,first.id);
+  assert.equal(db.blocker(db.read(migration)).id,first.id);
+  assert.ok(db.complete(first.id,'succeeded',{code:0}));
+  assert.equal(db.writer(3),undefined);
+  assert.equal(db.blocker(db.read(migration)),undefined);
+});
+
+for(const mode of ['manual','no proof','checkpoint first'])
+test('migration worker consumes only patches committed before sealing each pass: '+mode,async t=>{
+  const {api,db,patch,migration,runtime,files,projects}=independentFixture(t);
+  const mine=db.mine.bind(db);
+  t.mock.method(db,'mine',(id,who)=>mine(id,who??(id===migration?'migrator':api.owner)));
+  const p=patch('A');
+  const target=path.join(projects.left,'Assets/A.cs');
+  const passes=[];
+  let launched,competing=false;
+  if(mode==='no proof')runtime.refreshState=async()=>[{...state,side:'left',manual:false},{...state,side:'right'}];
+  const requested=api.dispatchSpec('patch',['left','--independent']);
+  runtime.pause=async()=>{
+    assert.equal(db.read(migration).state,'held');
+    assert.ok(passes.length<2);
+    if(!passes.length){
+      if(mode==='checkpoint first'){
+        fs.readFileSync.mock.mockImplementationOnce(file=>{
+          assert.equal(db.db.isTransaction,false);
+          db.requestMigration(migration,'checkpoint','migrator');
+          return Buffer.from(files.get(file));
+        });
+      }
+      launched=api.work(db,p.id,token,{...requested,bytes:p.spec.bytes},{...runtime,
+        inspectEditors:async()=>assert.fail('Must not borrow another Editor.'),
+        pause:async()=>{
+          if(mode==='checkpoint first'&&!competing){competing=true;await resume.promise;return;}
+          assert.ok(mode==='no proof');
+          db.cancel(p.id);
+        }
+      });
+      if(mode==='checkpoint first'){
+        await flush();
+        assert.equal(db.read(migration).state,'finishing');
+        assert.equal(db.read(p.id).state,'queued');
+        return;
+      }
+      await launched;
+    }else if(mode==='checkpoint first'){
+      resume.resolve();
+      await launched;
+    }
+    db.requestMigration(migration,passes.length?'final':'checkpoint','migrator');
+  };
+  const resume=Promise.withResolvers();
+  runtime.compile=async()=>{
+    assert.equal(db.writer(3),undefined);
+    assert.equal(db.sharedMask(),0);
+    passes.push(files.get(target).includes('class B'));
+    return {code:passes.length===1?1:0,output:'compiled'};
+  };
+  await api.work(db,migration,token,{kind:'migration',mask:3},runtime);
+  assert.equal(db.read(migration).state,'succeeded',db.read(migration).reason);
+  assert.deepEqual(passes,mode==='no proof'?[false,false]:mode==='checkpoint first'?[false,true]:[true,true]);
+  assert.equal(db.read(p.id).state,mode==='no proof'?'cancelled':'succeeded',db.read(p.id).reason);
+});
+
+test('a checkpoint crossing an independent read invalidates only that pass, including a same-process return',t=>{
+  const {db,patch,start,migration}=independentFixture(t);
+  start();
+  const {id,p}=patch();
+  assert.ok(db.register(id,token));
+  const original=db.patchWindow(id,token);
+  db.requestMigration(migration,'checkpoint','migrator');
+  db.resumeMigration(migration,token,{code:1,output:'expected diagnostics',reason:'next pass'});
+  assert.equal(db.joinMigrationPatch(id,token,original,p),false);
+  assert.equal(db.read(id).started,null);
+  const fresh=db.patchWindow(id,token,original);
+  assert.equal(fresh.pass,original.pass+1);
+  assert.equal(db.joinMigrationPatch(id,'another-worker',fresh,p),false);
+  assert.equal(db.joinMigrationPatch(id,token,fresh,{...p,version:'changed'}),false);
+  assert.ok(db.joinMigrationPatch(id,token,fresh,p));
+});
+
+test('a paused independent reader never holds the checkpoint transaction or unrelated source publication',async t=>{
+  const {db,api,patch,start,migration,runtime}=independentFixture(t);
+  start();
+  const first=patch(),other=patch('Other');
+  assert.ok(db.register(first.id,token));
+  const probe=db.patchWindow(first.id,token);
+  assert.equal(db.db.isTransaction,false);
+  await api.work(db,other.id,token,other.spec,runtime);
+  assert.equal(db.read(other.id).state,'succeeded',db.read(other.id).reason);
+  assert.equal(db.read(first.id).state,'queued');
+  db.requestMigration(migration,'final','migrator');
+  assert.equal(db.writer(3),undefined);
+  assert.equal(db.joinMigrationPatch(first.id,token,probe,first.p),false);
+  assert.equal(db.read(first.id).started,null);
+});
+
 function patchPair(t,paired=false,options={}){
   const ctx=patchFixture(t,false,options),{db,api,edits,plan,runtime}=ctx;
   const changed=paired?edits:edits.slice(0,1),mask=paired?3:1;
@@ -14592,7 +14802,8 @@ test('a confirmed patch disqualifies only the same pending base and its own depe
   assert.equal(files.get(path.join(projects.right,'Assets/A.cs')),original);
 });
 
-test('submit patch reports exact pending overlap without publishing paths, arguments or file contents',async t=>{
+for(const independent of [false,true])
+test('submit patch reports exact pending overlap without publishing paths, arguments or file contents: '+independent,async t=>{
   const {api,db,edits,plan}=patchFixture(t,false,{entry:'fixture.mjs'});
   const first=plan(edits);
   db.create({kind:'patch',token,mask:3,version:first.version,patchFiles:first.files});
@@ -14612,8 +14823,12 @@ test('submit patch reports exact pending overlap without publishing paths, argum
     return proc;
   });
   syncBuiltinESMExports();
-  try{assert.equal(await api.main(['submit','patch','both'],db),0);}
+  const flags=independent?['--independent']:[];
+  try{assert.equal(await api.main(['submit','patch','both',...flags],db),0);}
   finally{fake.mock.restore();syncBuiltinESMExports();}
+  const declared=db.sql('SELECT * FROM independent_patches WHERE id=?').get(output.id);
+  assert.equal(!!declared,independent);
+  assert.doesNotMatch(JSON.stringify(declared??{}),/Assets|A\.cs|PrivateChange|class /);
   assert.deepEqual(output.earlierPatches,[{seq:1,mine:true,files:2}]);
   assert.match(messages.join(' '),/patch.*#1/i);
   const privateKeys=db.sql('SELECT * FROM pending_patch_inputs').all();
