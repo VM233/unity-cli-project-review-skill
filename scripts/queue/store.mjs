@@ -1,6 +1,6 @@
 // One store per checkout. No Editor call or child process happens inside a transaction.
 import {createHash,randomUUID} from 'node:crypto';
-import {mkdirSync,lstatSync} from 'node:fs';
+import fs,{mkdirSync,lstatSync} from 'node:fs';
 import path from 'node:path';
 import {observeUnityDispatch,UnityCliError} from '../unity-cli-client.mjs';
 import {nativeOperation} from './native-operation.mjs';
@@ -77,6 +77,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
 
   const fields='seq,id,owner,kind,mask,state,reason,created,started,finished,pid,child,code,requested,version';
   const maxActive=16,history=64;
+  const patchKey=({side,relative,base})=>digest(JSON.stringify([side,relative,base]));
   // Recompute rank from the live link. Cancellation, replacement or a
   // returned builder removes priority without changing either ticket number.
   const turnJoin=`LEFT JOIN preparation_turns t ON t.ticket=j.id AND t.mask=j.mask
@@ -101,6 +102,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
     constructor(file=databasePath(),readOnly=false){
       const {DatabaseSync}=process.getBuiltinModule('node:sqlite');
       this.db=new DatabaseSync(file,{timeout:5000,readOnly});
+      if(!readOnly&&typeof file==='string'&&path.isAbsolute(file))this.signalFile=file;
       this.queries=new Map();
       const tables=readOnly&&new Set(this.sql("SELECT name FROM sqlite_schema WHERE type='table'").all().map(t=>t.name));
       const exists=name=>!readOnly||tables.has(name);
@@ -110,6 +112,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasTestRunners=exists('test_runners');
       this.hasSectionPatches=exists('section_patches');
       this.hasPatchLinks=exists('patch_dependencies');
+      this.hasPatchInputs=exists('pending_patch_inputs');
       this.hasPatchReviews=exists('patch_input_reviews');
       this.hasPatchReceipts=exists('patch_receipts');
       this.hasReloadPasses=exists('worker_reload_passes');
@@ -296,6 +299,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,section TEXT NOT NULL,plan TEXT NOT NULL,
           reservation TEXT,commitId TEXT,released INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS pending_patch_inputs(
+          id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,input TEXT NOT NULL,PRIMARY KEY(id,input)
+        );
+        CREATE INDEX IF NOT EXISTS by_patch_input ON pending_patch_inputs(input);
         CREATE TABLE IF NOT EXISTS patch_receipts(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,binding TEXT NOT NULL,guard TEXT NOT NULL
         );
@@ -605,6 +612,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
       return (row.kind==='edit'&&row.state==='finishing'&&row.requested==='compile'||
         row.kind==='compile'&&row.state==='running')&&this.window(id)&&!this.writer(row.mask)?row:null;
     }
+    #batchQueue(host){
+      // A builder with no reservation cannot split a batch. A returning
+      // test or scoped child can regain priority at any point before join.
+      return this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.created,j.pid FROM jobs j ${turnJoin}
+        WHERE j.finished IS NULL AND (j.mask & ?)<>0 AND j.id<>?
+          AND NOT (j.state='waiting' AND j.requested IS 'preparing' AND j.started IS NULL
+            AND NOT EXISTS(SELECT 1 FROM refresh_windows w WHERE w.id=j.id)
+            AND EXISTS(SELECT 1 FROM test_preparations b WHERE b.id=j.id AND b.began IS NOT NULL AND b.ended IS NULL))
+        ORDER BY coalesce(origin.seq,j.seq),j.seq`).all(host.mask,host.id);
+    }
     invitePatches(id,token){
       return this.transaction(()=>{
         const host=this.batchHost(id);
@@ -615,8 +632,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(host.kind==='edit'&&this.sql(`SELECT 1 FROM verification_links v
           JOIN verification_policies p ON p.id=v.id JOIN jobs j ON j.id=v.id
           WHERE v.parent=? AND p.allowed<>0 AND j.finished IS NULL`).get(id))return [];
-        const active=this.sql(`SELECT seq,id,kind,state,mask,created,pid FROM jobs WHERE finished IS NULL
-          AND (mask & ?)<>0 AND id<>? ORDER BY seq`).all(host.mask,id);
+        const active=this.#batchQueue(host);
         const invited=[];
         for(const row of active){
           // Never move a patch ahead of an older waiter or across a test.
@@ -646,16 +662,21 @@ export function createStore(directory,allMask,roots={},presentJobs){
       return this.transaction(()=>{
         const host=this.batchHost(parent);
         if(!host||!this.ownsWorker(parent,token))throw Error('Lost pre-compile ownership.');
-        const first=this.sql(`SELECT id FROM jobs WHERE id<>? AND finished IS NULL AND (mask & ?)<>0
-          ORDER BY seq LIMIT 1`).get(parent,host.mask);
+        const first=this.#batchQueue(host)[0];
         return first?.id===id&&!!this.sql("UPDATE patch_batches SET stage='granted' WHERE parent=? AND id=? AND stage='ready'")
           .run(parent,id).changes;
       });
     }
     joinPatch(id,token,parent,version){
       return this.transaction(()=>{
-        const offer=this.patchInvitation(id);
-        if(offer?.parent!==parent||offer.stage!=='granted'||!this.batchHost(parent)||!alive(offer.pid))return false;
+        const offer=this.patchInvitation(id),host=this.batchHost(parent);
+        if(offer?.parent!==parent||offer.stage!=='granted'||!host||!alive(offer.pid))return false;
+        if(this.#batchQueue(host)[0]?.id!==id){
+          // A preparation regained rank after the grant. Decline this
+          // invitation once rather than retrying the same file read.
+          if(this.ownsWorker(id,token))this.sql("DELETE FROM patch_batches WHERE id=? AND parent=? AND stage='granted'").run(id,parent);
+          return false;
+        }
         const claimed=this.sql(`UPDATE jobs SET state='running',started=?,reason='' WHERE id=? AND pid=? AND proof=?
           AND kind='patch' AND state='queued' AND version=?`).run(Date.now(),id,process.pid,digest(token),version);
         if(!claimed.changes)return false;
@@ -671,8 +692,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
     // A receipt is tied to this checkout and the original worker's readback.
     // A different patch (even of the same path) cannot satisfy a dependency.
     patchPending(id){
-      return !!this.sql(`SELECT 1 FROM patch_dependencies d JOIN jobs p ON p.id=d.parent
-        WHERE d.id=? AND p.finished IS NULL`).get(id);
+      return this.sql(`SELECT p.id FROM patch_dependencies d JOIN jobs p ON p.id=d.parent
+        WHERE d.id=? AND p.finished IS NULL`).get(id)?.id;
     }
     patchDependency(id,includeGuard=false){
       if(!this.hasPatchLinks)return;
@@ -707,9 +728,34 @@ export function createStore(directory,allMask,roots={},presentJobs){
       else delete link.guard;
       return link;
     }
-    settlePatch(row,state,proof){
+    earlierPatches(row){
+      if(!this.hasPatchInputs||row.kind!=='patch'||row.owner!==owner||row.started!=null||row.finished!=null)return;
+      const earlier=this.sql(`SELECT j.seq,j.owner,count(*) AS files FROM pending_patch_inputs a
+        JOIN pending_patch_inputs b USING(input) JOIN jobs j ON j.id=b.id
+        WHERE a.id=? AND j.finished IS NULL AND j.seq<? GROUP BY j.seq ORDER BY j.seq`).all(row.id,row.seq);
+      if(earlier.length)return earlier.map(({seq,owner:who,files})=>({seq,mine:who===owner,files}));
+    }
+    #retireChangedPatches(row,files,proof){
+      // This is a negative proof only. An exact patch covers every byte
+      // of every target, including line endings. Never try to rebase it.
+      const changed=files.filter((file,i)=>{
+        const saved=proof.files?.[i];
+        return saved&&saved.side===file.side&&saved.path===file.relative&&saved.hash===file.published&&
+          file.base!==file.published&&/^[a-f0-9]{64}$/.test(file.base)&&/^[a-f0-9]{64}$/.test(file.published);
+      }).map(patchKey);
+      if(!changed.length)return;
+      const stale=this.sql(`SELECT DISTINCT j.id FROM pending_patch_inputs k JOIN jobs j USING(id)
+        WHERE k.input IN (SELECT value FROM json_each(?)) AND j.kind='patch' AND j.id<>?
+          AND j.state IN ('queued','waiting') AND j.finished IS NULL AND j.started IS NULL AND j.child IS NULL
+          AND j.requested IS NULL AND NOT EXISTS(SELECT 1 FROM section_patches s WHERE s.id=j.id)`)
+        .all(JSON.stringify(changed),row.id);
+      for(const {id} of stale)this.complete(id,'stale',{reason:'Source changed since submission. Verified patch #'+
+        row.seq+' replaced a queued input. Recheck the original text. Patch not applied.'},['queued','waiting']);
+    }
+    settlePatch(row,state,proof,published){
       if(proof){
         this.sql('INSERT INTO patch_receipts VALUES(?,?,?)').run(row.id,Queue.projectBinding,JSON.stringify(proof));
+        this.#retireChangedPatches(row,published,proof);
         return;
       }
       // Never reinterpret review or a later manual resolution as publication.
@@ -834,6 +880,27 @@ export function createStore(directory,allMask,roots={},presentJobs){
     }
     #activeJobs(){
       return this.sql('SELECT id,seq,owner,mask,kind,state,requested,started FROM jobs WHERE finished IS NULL ORDER BY seq').all();
+    }
+    // Charge each requested Editor independently. A paired ticket consumes
+    // both budgets, but cannot exhaust the last single-side service slot.
+    // The admission budget never grants dispatch or changes FIFO rank.
+    #atCapacity(active,mask,preparingFor,newPlay){
+      if(active.length<maxActive)return false;
+      const parked=new Set(this.sql(`SELECT j.id FROM jobs j JOIN test_play_requests p USING(id)
+        WHERE j.finished IS NULL AND j.state='waiting' AND j.requested='preparing'`).all().map(r=>r.id));
+      return Object.keys(roots).some((_,index)=>{
+        const role=1<<index;
+        if(!(mask&role))return false;
+        const lane=active.filter(j=>j.mask&role);
+        if(lane.length<maxActive)return false;
+        // Count only the parents on this side. One publishing step can
+        // still join when all replacement slots are already in use.
+        const off=lane.filter(j=>parked.has(j.id)).length;
+        const credit=preparingFor?Math.min(maxActive,lane.filter(j=>j.requested==='preparing').length)+(off?1:0):
+          newPlay?0:Math.min(off,maxActive);
+        if(lane.length<maxActive+credit)return false;
+        return mask!==role||lane.some(j=>j.mask===role);
+      });
     }
     #sourceWriters(active,overlap,exclude){
       return active.filter(p=>p.id!==exclude&&(p.mask&overlap)&&['edit','migration','patch','write'].includes(p.kind))
@@ -1077,7 +1144,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(conflict)throw Error('Cannot exchange into the scope of existing edit batch #'+conflict.seq+'.');
       return row;
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,requireAll,trackPreparation=false,preparingFor,refreshFor,prepare,exportProduct,offer,exclusiveListener=false,listener,replaceEdit,exchange,ifNoWriters}){
+    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,patchFiles,requireAll,trackPreparation=false,preparingFor,refreshFor,prepare,exportProduct,offer,exclusiveListener=false,listener,replaceEdit,exchange,ifNoWriters}){
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -1169,25 +1236,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
           if(active.length>=maxActive&&active.some(j=>j.id===p.ticket))
             throw Error('Preparation already has an active ticket at capacity.');
         }
-        // Parked Play tests use no Editor slot. Keep the original cap on
-        // new Play submissions. A held edit can still finish and bind its test.
-        const parked=active.length<maxActive?0:this.sql(`SELECT count(*) n FROM jobs j
-          JOIN test_play_requests p USING(id)
-          WHERE j.finished IS NULL AND j.state='waiting' AND j.requested='preparing'`).get().n;
-        // A registered publisher must still be able to join when every
-        // replacement is in use. #linkPreparation limits each product step.
-        const credit=preparingFor?Math.min(maxActive,active.filter(j=>j.requested==='preparing').length)+(parked?1:0):
-          playMask&&!finishWith?0:Math.min(parked,maxActive);
-        const capacity=maxActive+credit;
+        const full=this.#atCapacity(active,mask,preparingFor,playMask&&!finishWith);
         if(refreshFor){
           const {parent:origin,side,began}=refreshFor;
           if(kind!=='compile'||preparingFor||test||mask!==(1<<Object.keys(roots).indexOf(side))||
              !Object.hasOwn(roots,side)||who!==owner)throw Error('Invalid preparation refresh.');
-          if(active.length>=capacity||edits.length||
+          if(full||edits.length||
              this.sql(`SELECT 1 FROM preparation_refreshes r JOIN jobs j USING(id)
                WHERE r.side=? AND j.finished IS NULL`).get(side)||!this.#needsRefresh(origin,side,began))return;
         }
-        if(active.length>=capacity)
+        if(full)
           throw Error('Queue is full. Inspect status before submitting again.');
         const parent=earlierTest?undefined:edits[0];
         if(parent){
@@ -1213,6 +1271,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         this.sql(`INSERT INTO jobs(id,owner,kind,mask,proof,state,created,version)
           VALUES(?,?,?,?,?,?,?,?)`)
           .run(id,who,kind,mask,digest(token),kind==='write'?'held':'queued',now,version);
+        // Retain only a role/path/base digest per queued target. Neither
+        // the source text nor the proposed replacements leave the pipe.
+        if(kind==='patch'&&patchFiles&&!afterSection)
+          for(const file of patchFiles)this.sql('INSERT INTO pending_patch_inputs VALUES(?,?)').run(id,patchKey(file));
         if(sectionPlan||afterSection){
           if(kind!=='patch'||!sectionPlan||sectionPlan.section!==afterSection?.id||sectionPlan.owner!==who||
              sectionPlan.version!==version||sectionPlan.side!==afterSection.role||sectionPlan.selection!==afterSection.selection||
@@ -1526,28 +1588,23 @@ export function createStore(directory,allMask,roots={},presentJobs){
       const prerequisite=required(current);
       if(prerequisite)return prerequisite;
       if(row.state==='waiting'&&this.window(row.id)&&writing(row.mask))return writing(row.mask);
-      // Preserve ordinary FIFO barriers. Only a dispatchable single-role
-      // preparation child can free the peer of a later paired waiter.
+      // Project the oldest dispatchable turn on each side. An earlier
+      // single-role request can still be between polls. A pair behind it
+      // has no claim to the idle peer, even through a chain of pairs.
       const rank=p=>p.inheritedSeq??p.seq,position=rank(current??row);
       const now=Date.now();
-      let earlier=0,preparing=0;
+      let reserved=0;
       for(const p of active.slice().sort((a,b)=>rank(a)-rank(b))){
         if(rank(p)>=position)break;
-        if(p.saving||p.kind==='write'||(p.mask&preparing)||busy(p.mask)||required(p))continue;
+        if(p.saving||p.kind==='write'||(p.mask&reserved)||busy(p.mask)||required(p))continue;
         // A cohort wakes at the same deadline. Give an eligible older
         // worker one poll on the *blocked role only*, never the free peer.
-        if(p.state==='waiting'&&!p.sealed&&p.pid&&(p.blockedMask&row.mask)&&
-           row.kind!=='probe'&&row.kind!=='open'&&now>=p.retryAt&&now-p.retryAt<500)return p;
-        // Once awake the worker can queue behind an actual owner for
-        // longer than a poll. Keep its rank only on the affected side.
-        if(p.state==='queued'&&p.blockedMask&&!(p.blockedMask&row.mask)){
-          preparing|=p.blockedMask; // Later pairs waiting for it cannot reserve the peer either.
-          continue;
-        }
-        if(p.state!=='queued'&&!(p.state==='waiting'&&p.sealed&&!writing(p.mask)))continue;
-        if(p.mask&row.mask)return p;
-        if(p.inheritedSeq&&!(earlier&p.mask))preparing|=p.mask;
-        earlier|=p.mask;
+        const waking=p.state==='waiting'&&!p.sealed&&p.pid&&p.blockedMask&&
+          row.kind!=='probe'&&row.kind!=='open'&&now>=p.retryAt&&now-p.retryAt<500;
+        if(!waking&&p.state!=='queued'&&!(p.state==='waiting'&&p.sealed&&!writing(p.mask)))continue;
+        const needed=(waking||p.state==='queued')&&p.blockedMask?p.blockedMask:p.mask;
+        if(needed&row.mask)return p;
+        reserved|=needed;
       }
     }
     writer(mask){
@@ -1736,10 +1793,65 @@ export function createStore(directory,allMask,roots={},presentJobs){
         AND NOT EXISTS(SELECT 1 FROM refresh_windows WHERE id=jobs.id)`)
         .run(id,owner,digest(token),process.pid).changes===1;
     }
+    // A journal notification only prompts a read. Subscribe before checking
+    // to cover a release during registration. Always keep the normal timer.
+    #pauseUntil(changed,pause,ms){
+      const file=this.signalFile;
+      if(!file)return pause(ms);
+      const journal=path.basename(file)+'-journal';
+      return new Promise(resolve=>{
+        let watcher,pending,done=false;
+        const deadline=setTimeout(finish,ms);
+        function finish(){
+          if(done)return;
+          done=true;
+          clearTimeout(deadline);
+          if(pending)clearImmediate(pending);
+          watcher?.close();
+          resolve();
+        }
+        const read=()=>{
+          if(done)return;
+          try{if(changed())finish();}
+          catch{/* The normal loop owns errors and recovery. */}
+        };
+        try{
+          watcher=fs.watch(path.dirname(file),{persistent:false},(event,name)=>{
+            if(!done&&!pending&&event==='rename'&&name===journal)
+              pending=setImmediate(()=>{pending=undefined;if(!fs.existsSync(file+'-journal'))read();});
+          });
+          watcher.on('error',()=>{ /* Fall back to the timer. */ });
+        }catch{/* File events unavailable. */}
+        read();
+      });
+    }
+    pauseWhile(id,state,pause,ms=500){
+      return this.#pauseUntil(()=>!this.sql('SELECT 1 FROM jobs WHERE id=? AND state=?').get(id,state),pause,ms);
+    }
+    pauseBehind(id,blocker,pause){
+      if(!blocker)return pause(500);
+      return this.#pauseUntil(()=>{
+        const row=this.sql(`SELECT w.id,w.seq,w.kind,w.mask,w.state,w.requested,b.state AS prior,p.stage,
+          d.parent AS required FROM jobs w
+          LEFT JOIN jobs b ON b.id=? AND b.finished IS NULL AND (b.mask&w.mask)<>0
+          LEFT JOIN patch_batches p ON p.id=w.id
+          LEFT JOIN patch_dependencies d ON d.id=w.id AND d.parent=b.id
+          WHERE w.id=? AND w.finished IS NULL`).get(blocker,id);
+        if(!row||row.stage==='offered'&&this.patchInvitation(id))return true;
+        if(row.required||row.prior&&!['queued','waiting'].includes(row.prior))return false;
+        // A handoff can change the owner of every waiter. Only contenders
+        // with a real opportunity should race for the write transaction.
+        if(!['queued','waiting'].includes(row.state))return true;
+        const next=this.blocker(row);
+        if(!next)return true;
+        blocker=next.id;
+        return false;
+      },pause,500);
+    }
     claim(id,token,offer=false,probe){
       // A waiting worker writes only on a review transition. A read-only
       // observation can decline but cannot grant or award time.
-      const busy=this.sql(`SELECT CASE WHEN h.state='review' THEN h.id END AS review,o.blocker,
+      const busy=this.sql(`SELECT h.id,CASE WHEN h.state='review' THEN h.id END AS review,o.blocker,
           w.state='queued' AND w.requested IS NULL AND w.started IS NULL
             AND a.credit+coalesce(o.credit,0)<? AS automatic
         FROM jobs w JOIN jobs h ON (w.mask & h.mask)<>0 LEFT JOIN offer_waits o ON o.id=w.id
@@ -1747,7 +1859,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         WHERE w.id=? AND w.kind<>'write' AND w.state IN ('queued','waiting') AND h.finished IS NULL
         AND h.kind<>'write' AND h.state NOT IN ('queued','waiting') AND h.requested IS NOT 'entry-review'
         ORDER BY h.seq LIMIT 1`).get(holdLimit,id);
-      if(busy&&(busy.review===busy.blocker||!offer&&!(probe&&busy.automatic)))return false;
+      if(busy&&(busy.review===busy.blocker||!offer&&!(probe&&busy.automatic))){
+        if(probe)probe.blocker=busy.id;
+        return false;
+      }
       if(this.entryGuard(id))return false;
       // FIFO among eligible jobs. A younger job may already own the Editor
       // when an older parked ticket wakes up. Never preempt that owner.
@@ -1759,6 +1874,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           row.requested===null&&row.started===null&&blocking?.state==='review'&&
           this.sql('SELECT 1 FROM admission_progress WHERE id=?').get(id);
         if(track&&this.ownsWorker(id,token))trackReviewWait(this,row,blocking);
+        if(blocking&&probe)probe.blocker=blocking.id;
         if(blocking||this.#deferProbe(row,token,probe))return false;
         if(row.kind==='compile'&&this.#retireRefresh(id,token))return false;
         const acquired=this.sql(`UPDATE jobs SET state='checking',reason='' WHERE id=? AND proof=? AND pid=?
@@ -2744,7 +2860,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
           .run(id,prerequisites.stage,JSON.stringify(prerequisites.issues));
         if(current.kind==='patch'){
           if(state==='succeeded'&&published)recordPublication(this,current,published);
-          this.settlePatch(current,state,current.state==='running'&&state==='succeeded'&&code===0&&published&&publication);
+          this.sql('DELETE FROM pending_patch_inputs WHERE id=?').run(id);
+          this.settlePatch(current,state,current.state==='running'&&state==='succeeded'&&code===0&&published&&publication,published);
         }
         if(pending)this.sql('UPDATE refresh_windows SET pending=1 WHERE id=?').run(id);
         const end=terminal(state)?Date.now():null;
@@ -2789,11 +2906,11 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // A source-only exchange cancels and grants in one transaction.
       return this.db.isTransaction?commit():this.transaction(commit);
     }
-    reap(isAlive=alive){
-      // Never infer release from elapsed time. Death before dispatch cannot
-      // produce a side effect. After dispatch the operator must verify recovery.
+    reap(isAlive=alive,only){
+      // A blocked poll needs just its direct owner. Intake, status and
+      // unbound checks still reap the whole queue, including orphans.
       const live=this.sql(`SELECT id,kind,state,requested,pid,created,started FROM jobs
-        WHERE finished IS NULL AND state<>'review' ORDER BY seq`).all();
+        WHERE finished IS NULL AND state<>'review'${only?' AND id=?':''} ORDER BY seq`).all(...(only?[only]:[]));
       for(const row of live){
         if(row.state==='ready'&&Number(row.requested)<=Date.now()){
           this.complete(row.id,'cancelled',{reason:'Unclaimed edit offer expired.',code:130},['ready']);
@@ -2805,9 +2922,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
           continue;
         }
         if(row.pid?isAlive(row.pid):Date.now()-row.created<30000)continue;
-        const dispatched=!!row.started;
+        // The process check runs outside the write transaction. A worker
+        // may register, be replaced or start while this reader is paused.
+        const dispatched=row.started!=null;
         this.complete(row.id,dispatched?'review':'failed',
-          {reason:dispatched?'Worker lost during execution. Verify the original job and both Editors.':'Worker lost before execution.'},
+          {reviewCheck:current=>current.pid===row.pid&&current.started===row.started,
+            reason:dispatched?'Worker lost during execution. Verify the original job and both Editors.':'Worker lost before execution.'},
           [row.state]);
       }
     }

@@ -332,24 +332,27 @@ export function testStamp(trace){
   if(valid(trace?.metadata)&&valid(trace.sources))return trace.metadata+'.'+trace.sources;
 }
 
-export function noticeTestBurst(db,job,check,build,trace){
-  const version=testStamp(trace);
-  remember(db,job.id,check,version&&build?{mask:job.mask,build,version}:null);
+export function noticeTestBurst(db,job,check,inputs){
+  // The owning test verified the complete version again before this
+  // observation. Only its idle, actually compiled sides can supply evidence.
+  const compiler=inputs instanceof Map&&inputs.get(check.burst?.report.side)?.stamp;
+  remember(db,job.id,check,compiler?{compiler}:null);
 }
 
 // Re-read the original log before rejecting a duplicate. This cache can
 // only prevent dispatch. Neither a match nor a miss can authorize Play.
-export function repeatedBurst(db,job,roots,editors,build,trace){
-  const version=testStamp(trace);
-  if(!version||!build)return;
+export function repeatedBurst(db,job,roots,editors,inputs){
+  if(!(inputs instanceof Map))return;
   let first;
   for(const editor of editors){
+    const input=inputs.get(editor.side);
+    if(!input||input.pid!==editor.pid)continue;
     const prior=db.sql(`SELECT b.domain,b.guard,j.seq FROM burst_notices b JOIN jobs j ON j.id=b.id
       WHERE b.side=? AND b.observed>? AND b.guard IS NOT NULL AND j.state='failed'`)
       .get(editor.side,Date.now()-noticeLifetime);
     if(!prior)continue;
     const guard=JSON.parse(prior.guard);
-    if(guard.mask!==job.mask||guard.build!==build||guard.version!==version)continue;
+    if(guard.compiler!==input.stamp)continue;
     const {domain,burst}=editorPreflight(roots[editor.side],editor);
     if(!domain||domain!==prior.domain||burst.report.state!=='observed')continue;
     const report={...burst.report,stage:'before-compile',confirmedBy:prior.seq};

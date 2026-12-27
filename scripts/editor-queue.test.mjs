@@ -318,6 +318,43 @@ test('input preflight repeats in the insert transaction after new writes, withou
   assert.ok(db.create(request));
 });
 
+for(const mode of ['patch','edit','write','migration','unchanged','late change','peer','cancelled','precompiled','unreadable'])
+test('a fixed automation with a settled writer can reject source drift before touching Unity: '+mode,async t=>{
+  const {api,db,runtime}=fixture(t,true);
+  const spec={kind:'automation',mask:1,file:import.meta.filename};
+  if(mode==='precompiled')spec.build=1;
+  const kind=['write','edit','migration'].includes(mode)?mode:'patch';
+  const prior=db.create({kind,mask:mode==='peer'?2:1,token,version:null,who:'writer'});
+  const id=db.create({...spec,token,version:stamp()});
+  const cancelled=mode==='cancelled';
+  // Model the durable return of an earlier job. The negative check must
+  // never substitute its own scan for the normal sealed admission scan.
+  db.sql("UPDATE jobs SET state=?,started=?,finished=? WHERE id=?")
+    .run(cancelled?'cancelled':'succeeded',cancelled?null:Date.now(),Date.now(),prior);
+  let inspected=0,early=0,executed=0;
+  runtime.inspectEditors=async()=>{inspected++;return [{...ready,side:'left'}];};
+  runtime.refreshState=async()=>[{...state,side:'left'}];
+  runtime.execute=async()=>{executed++;return {code:0};};
+  runtime.revision=()=>{
+    if(!inspected){
+      assert.equal(db.db.isTransaction,false);
+      early++;
+      if(mode==='unreadable')throw Error('No early observation.');
+    }
+    return mode==='unchanged'||mode==='late change'&&!inspected?stamp():stamp('a','f');
+  };
+  await api.work(db,id,token,spec,runtime);
+  const row=db.read(id),eligible=!['peer','cancelled','precompiled'].includes(mode);
+  assert.equal(early,Number(eligible),row.reason);
+  assert.equal(inspected===0,['patch','edit','write','migration'].includes(mode),row.reason);
+  assert.equal(executed,Number(mode==='unchanged'),row.reason);
+  assert.equal(row.state,mode==='unchanged'?'succeeded':'stale',row.reason);
+  if(mode!=='unchanged'){
+    assert.equal(row.started,null);
+    assert.match(row.reason,/Source files in the selected Editor scope changed/);
+  }
+});
+
 test('precompiled automation reports setting drift before dispatch without a spurious entry change',async t=>{
   const {api,db,runtime,projects}=fixture(t,true);
   const spec={kind:'automation',mask:2,build:2,file:import.meta.filename};
@@ -2521,8 +2558,18 @@ test('a cancelled sibling, an older supervisor and an intervening writer preserv
   assert.deepEqual(db.verification(c).versions,versions);
   assert.equal(db.verification(b).versions,null);
   assert.equal(db.read(b).state,'cancelled');
-  assert.equal(db.blocker(db.read(c)).id,writer);
+  // A recorded writer is a warning, not a dependency. It needs both
+  // Editors, so it cannot take the right while the left is still due.
+  assert.equal(db.blocker(db.read(c)),undefined);
   assert.equal(db.blocker(db.read(writer)).id,a);
+  db.register(a,token);
+  assert.ok(db.claim(a,token));
+  assert.equal(db.blocker(db.read(c)),undefined);
+  // If c has not dispatched when the pair is free, FIFO applies again.
+  db.complete(a,'succeeded',{code:0},['checking']);
+  assert.equal(db.blocker(db.read(c)).id,writer);
+  db.register(c,token);
+  assert.equal(db.claim(c,token),false);
 });
 
 test('disjoint successors can dispatch independently while an exact sibling rejects a changed input',async t=>{
@@ -2790,6 +2837,313 @@ test('one external Play observation defers same-side probes, then the oldest eli
   assert.equal(executed,1);
   assert.ok(db.claim(last,token));
   assert.equal(db.admissionCheck(last,true).recent.length,1);
+});
+
+for(const held of [1,2])
+test('an unclaimed single-side head frees the peer across paired waiters until its first real opportunity: '+held,t=>{
+  const {db,api}=fixture(t,true);
+  const add=mask=>{
+    const id=db.create({kind:'compile',token,mask,version:null});
+    db.register(id,token);
+    return id;
+  };
+  const first=add(held),pair=add(3),other=add(3),right=add(3^held),last=add(3^held),same=add(held);
+  // All workers have joined. Hold the first one *before* its claim.
+  assert.equal(db.claim(pair,token),false);
+  assert.equal(db.blocker(db.read(same)).id,first);
+  assert.equal(api.info(db,db.read(last)).blockedBySeq,db.read(right).seq);
+  for(const id of [right,last]){
+    assert.ok(db.claim(id,token)&&db.start(id,token,null));
+    assert.ok(db.complete(id,'succeeded',{code:0}));
+    assert.equal(db.read(first).state,'queued');
+  }
+  assert.ok(db.claim(first,token)&&db.start(first,token,null));
+  const next=add(3^held);
+  assert.ok(db.complete(first,'succeeded',{code:0}));
+  for(const id of [other,next,same])assert.equal(db.blocker(db.read(id)).id,pair);
+  assert.ok(db.claim(pair,token));
+  assert.ok(db.complete(pair,'succeeded',{code:0},['checking']));
+  assert.equal(db.blocker(db.read(next)).id,other);
+});
+
+for(const occupied of [1,2,3])
+test('saturation never consumes the last independent peer admission: '+occupied,t=>{
+  const {db}=fixture(t,true);
+  const add=mask=>db.create({kind:'compile',token,mask,version:null});
+  const held=occupied===2?2:1,available=3^held;
+  const first=add(held);
+  db.register(first,token);
+  assert.ok(db.claim(first,token)&&db.start(first,token,null));
+  const waiting=Array.from({length:15},()=>add(occupied));
+  assert.throws(()=>add(3),/full/);
+  for(let i=0;i<2;i++){
+    const independent=add(available);
+    db.register(independent,token);
+    assert.ok(db.claim(independent,token)&&db.start(independent,token,null));
+    assert.ok(db.complete(independent,'succeeded',{code:0}));
+    assert.equal(db.read(first).state,'running');
+  }
+  assert.ok(db.complete(first,'succeeded',{code:0}));
+  db.register(waiting[0],token);
+  assert.ok(db.claim(waiting[0],token));
+});
+
+test('two independent full lanes keep their own limits and do not lend offline credits to the other side',t=>{
+  const {db}=fixture(t,true);
+  const add=mask=>db.create({kind:'compile',mask,token,version:null});
+  const left=Array.from({length:16},()=>add(1)),right=Array.from({length:16},()=>add(2));
+  for(const mask of [1,2,3])assert.throws(()=>add(mask),/full/);
+  for(const id of [left[0],right[0]]){
+    db.register(id,token);
+    assert.ok(db.claim(id,token)&&db.start(id,token,null));
+  }
+  for(const id of left.slice(1))db.cancel(id);
+  assert.throws(()=>add(2),/full/);
+  assert.ok(add(1));
+});
+
+test('a full cohort waiting for a paired Editor leaves an independent lane while one end is occupied',t=>{
+  const {db}=fixture(t,true);
+  const add=mask=>db.create({kind:'compile',token,mask,version:null});
+  const pairs=Array.from({length:16},()=>add(3));
+  const oldest=pairs[0];
+  db.register(oldest,token);
+  assert.ok(db.claim(oldest,token));
+  assert.ok(db.park(oldest,token,'left busy',{mask:1,at:Date.now(),elapsedMs:5,retryAt:Date.now()+5000}));
+  // The paired queue is full. An open for just the closed side remains admissible.
+  const open=db.create({kind:'open',token,mask:1,version:null});
+  assert.equal(db.read(open).state,'queued');
+  assert.throws(()=>add(3),/full/);
+});
+
+for(const stage of ['queued','running','review'])
+test('a blocked worker probes only its live blocker and still detects loss: '+stage,async t=>{
+  const {api,db,create,runtime}=fixture(t);
+  const prior=create('compile','front');
+  db.register(prior,token);
+  if(stage!=='queued')assert.ok(db.claim(prior,token)&&db.start(prior,token,null));
+  if(stage==='review')db.complete(prior,'review');
+  const later=Array.from({length:15},(_,i)=>create('compile',i?'user'+i:api.owner));
+  for(const id of later.slice(1))db.register(id,token);
+  let probes=0,polls=0;
+  const reap=db.reap.bind(db);
+  t.mock.method(db,'reap',(_,only)=>reap(()=>{probes++;return polls===0;},only));
+  runtime.pause=async()=>{
+    polls++;
+    assert.equal(probes,stage==='review'?0:polls,'process probes on the wait path');
+    if(stage==='review')db.cancel(later[0]);
+    else if(polls===2){
+      assert.equal(db.read(prior).state,stage==='queued'?'failed':'review');
+      if(stage==='running')db.cancel(later[0]);
+    }
+    if(polls>=3)assert.fail('missed loss');
+  };
+  await api.work(db,later[0],token,{kind:'compile',mask:1},runtime);
+  assert.equal(polls,stage==='review'?1:2,db.read(later[0]).reason);
+  assert.equal(db.read(later[0]).state,stage==='queued'?'succeeded':'cancelled');
+  assert.ok(later.slice(1).every(id=>db.read(id).state==='queued'));
+});
+
+test('a liveness observation cannot retire a replacement that joined before commit',t=>{
+  const {db,create}=fixture(t);
+  const id=create('compile');
+  db.register(id,token);
+  db.reap(()=>{
+    db.sql('UPDATE jobs SET pid=? WHERE id=?').run(process.pid+1,id);
+    return false;
+  });
+  assert.equal(db.read(id).state,'queued');
+  db.reap(()=>false);
+  assert.equal(db.read(id).state,'failed');
+});
+
+test('one released owner wakes only the next eligible worker and preserves an independent peer',async t=>{
+  const {db,runtime}=fixture(t,true);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const watching=new Set();
+  db.signalFile=path.resolve('study.sqlite');
+  t.mock.method(fs,'watch',(_,opts,notify)=>{
+    const watcher=new EventEmitter();
+    watching.add(notify);
+    watcher.close=()=>watching.delete(notify);
+    return watcher;
+  });
+  const request=mask=>{
+    const id=db.create({kind:'compile',mask,token,version:null});
+    assert.ok(db.register(id,token));
+    return id;
+  };
+  const first=request(3);
+  assert.ok(db.claim(first,token)&&db.start(first,token,null));
+  const left=Array.from({length:15},()=>request(1)),peer=request(2),awoken=[];
+  const waits=[...left,peer].map(async id=>{
+    const probe={};
+    assert.equal(db.claim(id,token,false,probe),false);
+    await db.pauseBehind(id,probe.blocker,runtime.pause);
+    awoken.push(id);
+  });
+  async function notify(){
+    for(const hint of watching)hint('rename','study.sqlite-journal');
+    await flush();await flush();
+  }
+  db.complete(first,'succeeded',{code:0});
+  await notify();
+  assert.deepEqual(awoken,[left[0],peer]);
+  assert.ok(db.claim(peer,token)&&db.start(peer,token,null));
+  db.complete(peer,'succeeded',{code:0});
+  await notify();
+  assert.equal(awoken.length,2);
+  for(const [i,id] of left.entries()){
+    assert.equal(awoken.length,i+2);
+    assert.ok(db.claim(id,token)&&db.start(id,token,null));
+    await notify();
+    assert.equal(awoken.length,i+2);
+    db.complete(id,'succeeded',{code:0});
+    await notify();
+  }
+  assert.equal(watching.size,0);
+  await Promise.all(waits);
+  assert.deepEqual(awoken.filter(id=>id!==peer),left);
+});
+
+for(const state of ['queued','held','ready','waiting'])
+test('state watchers ignore unrelated writes and observe the actual transition: '+state,async t=>{
+  const {db,create,runtime}=fixture(t);
+  const id=create('edit'),other=create('compile','other');
+  db.sql('UPDATE jobs SET state=? WHERE id=?').run(state,id);
+  t.mock.timers.enable({apis:['setTimeout']});
+  db.signalFile=path.resolve('study.sqlite');
+  let closed=0,hint;
+  t.mock.method(fs,'watch',(_,opts,notify)=>{
+    const watcher=new EventEmitter();
+    watcher.close=()=>closed++;
+    hint=()=>notify('rename','study.sqlite-journal');
+    return watcher;
+  });
+  const wait=db.pauseWhile(id,state,runtime.pause);
+  db.cancel(other,'other');
+  hint();await flush();await flush();
+  assert.equal(closed,0);
+  db.sql("UPDATE jobs SET state='checking' WHERE id=?").run(id);
+  hint();await flush();await flush();
+  assert.equal(closed,1);
+  await wait;
+});
+
+test('an invitation can wake a later patch even when its original blocker already returned',async t=>{
+  const {db,create,runtime}=fixture(t);
+  const prior=create('compile'),host=create('compile'),patch=create('patch','author');
+  for(const id of [prior,host,patch])assert.ok(db.register(id,token));
+  t.mock.timers.enable({apis:['setTimeout']});
+  db.signalFile=path.resolve('study.sqlite');
+  let closed=0,hint;
+  t.mock.method(fs,'watch',(_,opts,notify)=>{
+    const watcher=new EventEmitter();
+    watcher.close=()=>closed++;
+    hint=()=>notify('rename','study.sqlite-journal');
+    return watcher;
+  });
+  assert.ok(db.claim(prior,token)&&db.start(prior,token,null));
+  const wait=db.pauseBehind(patch,prior,runtime.pause);
+  db.complete(prior,'succeeded',{code:0});
+  assert.ok(db.claim(host,token)&&db.seal(host,token)&&db.start(host,token,null));
+  hint();await flush();await flush();
+  assert.equal(closed,0);
+  assert.deepEqual(db.invitePatches(host,token),[patch]);
+  hint();await flush();await flush();
+  assert.equal(closed,1);
+  await wait;
+});
+
+test('a mandatory patch stays asleep behind another Editor owner until the parent settles',async t=>{
+  const {db,plan,edits,runtime}=patchFixture(t);
+  const prior=db.create({kind:'compile',mask:1,token,version:null});
+  db.register(prior,token);
+  assert.ok(db.claim(prior,token)&&db.start(prior,token,null));
+  const parent=db.create({kind:'patch',mask:1,token,version:plan(edits.slice(0,1),1).version});
+  const next=db.create({...followSpec,afterPatch:parent,token,version:null});
+  assert.equal(db.blocker(db.read(next)).id,prior);
+  assert.equal(db.patchPending(next),parent);
+  db.signalFile=path.resolve('study.sqlite');
+  let hint,closed=0;
+  t.mock.timers.enable({apis:['setTimeout']});
+  t.mock.method(fs,'watch',(_,opts,notify)=>{
+    const watcher=new EventEmitter();
+    watcher.close=()=>closed++;
+    hint=()=>notify('rename','study.sqlite-journal');
+    return watcher;
+  });
+  const wait=db.pauseBehind(next,parent,runtime.pause);
+  await flush();
+  assert.equal(closed,0);
+  db.complete(prior,'succeeded',{code:0});
+  hint();await flush();await flush();
+  assert.equal(closed,0);
+  db.cancel(parent);
+  hint();await flush();await flush();
+  assert.equal(closed,1);
+  await wait;
+  assert.equal(db.read(next).state,'stale');
+});
+
+for(const mode of ['release','registration race','dropped','unavailable','error','cancelled','peer held'])
+test('a journal hint only wakes admission after the actual blocker changes: '+mode,async t=>{
+  const {db,api,create,runtime}=fixture(t);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const first=create('compile','first'),next=create('compile');
+  db.register(first,token);
+  assert.ok(db.claim(first,token)&&db.start(first,token,null));
+  const release=()=>db.complete(first,'succeeded',{code:0});
+  const closed=[],inspected=[],watchers=[];
+  db.signalFile=path.resolve('study.sqlite');
+  t.mock.method(fs,'watch',(folder,options,callback)=>{
+    assert.equal(folder,path.dirname(db.signalFile));
+    assert.equal(options.persistent,false);
+    if(mode==='unavailable')throw Error('watch unavailable');
+    const watcher=new EventEmitter();
+    watcher.close=()=>closed.push(watcher);
+    watchers.push({watcher,callback});
+    if(mode==='registration race')release();
+    return watcher;
+  });
+  const claim=t.mock.method(db,'claim');
+  const inspect=runtime.inspectEditors;
+  runtime.inspectEditors=async()=>{inspected.push(db.read(first).state);return inspect();};
+  const result=api.work(db,next,token,{kind:'compile',mask:1},runtime);
+  await flush();
+  if(mode!=='registration race'){
+    assert.equal(inspected.length,0);
+    if(mode!=='unavailable'){
+      const {watcher,callback}=watchers[0];
+      db.note(first,'still working');
+      for(let i=0;i<8;i++)callback('rename','study.sqlite-journal');
+      callback('rename','unrelated.sqlite-journal');
+      await flush();await flush();
+      assert.equal(claim.mock.callCount(),1);
+      assert.equal(closed.length,0);
+      if(mode==='error')watcher.emit('error',Error('lost watcher'));
+    }
+    if(mode==='cancelled')db.cancel(next);
+    else if(mode==='peer held'){
+      db.complete(first,'review',{reason:'dispatched'});
+      watchers[0].callback('rename','study.sqlite-journal');
+      await flush();await flush();
+      assert.equal(inspected.length,0);
+      db.cancel(next);
+    }else release();
+    if(['unavailable','dropped','error'].includes(mode)){
+      t.mock.timers.tick(499);await flush();
+      assert.equal(inspected.length,0);
+      t.mock.timers.tick(1);
+    }else watchers[0].callback('rename','study.sqlite-journal');
+  }
+  await flush();await flush();await flush();
+  const cancelled=mode==='cancelled'||mode==='peer held';
+  assert.equal(db.read(next).state,cancelled?'cancelled':'succeeded',db.read(next).reason);
+  await result;
+  assert.equal(closed.length,watchers.length);
+  assert.equal(inspected.length>0,!cancelled);
+  assert.ok(inspected.every(state=>state==='succeeded'));
 });
 
 test('external Play never reserves the free peer or keeps a paused poller ahead indefinitely',t=>{
@@ -10782,6 +11136,68 @@ test('an earlier Burst failure can reject only a verified duplicate before compi
   }
 });
 
+for(const failure of ['Burst','C#'])
+for(const mode of ['same role','paired retry','peer changed','source changed','metadata changed','unknown stamp','different compiler','different pid','fresh request','same pid new domain','explicit compile']){
+  if(mode==='same pid new domain'&&failure!=='Burst')continue;
+  test('compiler evidence follows the failing Editor across test and compile scopes: '+failure+' '+mode,async t=>{
+    const {api,db,runtime,projects}=fixture(t,true);
+    const pid=failure==='Burst'?4:process.pid;
+    const log=failure==='Burst'?editorLog(t,'EditorCli.log',burstHeader+domainLog(projects.left,burstLine)):null;
+    const first={kind:'census',mask:3,build:mode==='paired retry'?1:3,test:true};
+    const mask=['paired retry','peer changed','different compiler'].includes(mode)?3:1;
+    const second=mode==='explicit compile'?{kind:'compile',mask:1}:
+      {kind:'script',mask,build:mode==='different compiler'?2:mask,test:true};
+    const create=spec=>db.create({...spec,token,version:null});
+    const id=create(first),next=create(second),calls=[];
+    db.sql('UPDATE jobs SET created=created-1000 WHERE id=?').run(next);
+    let again=false;
+    runtime.inspectEditors=async mask=>[
+      {...ready,side:'left',pid:again&&mode==='different pid'?pid+100:pid},
+      {...ready,side:'right',pid:process.pid+1}
+    ].filter((s,i)=>mask&(1<<i));
+    runtime.refreshState=async mask=>[{...state,side:'left'},{...state,side:'right'}].filter((s,i)=>mask&(1<<i));
+    runtime.revision=(spec,shared)=>{
+      const left=stamp(again&&mode==='metadata changed'?'e':'a',again&&mode==='source changed'?'e':'b');
+      const right=stamp('f',again&&mode==='peer changed'?'a':'c');
+      const all=spec.mask===3?stamp('d',again?'e':'c'):left;
+      if(shared?.trace&&!(again&&mode==='unknown stamp')){
+        const [metadata,sources]=all.split('.');
+        Object.assign(shared.trace,{metadata,sources});
+        for(const [root,part] of shared.perRoot??[])part.version=root===projects.left?left:right;
+      }
+      return all;
+    };
+    runtime.compile=async(mask,record)=>{
+      calls.push(mask);
+      if(again||failure==='Burst')return {code:0};
+      const diagnostics={messages:['Assets/Example.cs(403,2): error CS1503: private diagnostic']};
+      await record(null,{side:'left',phase:'failed',timing:{verifiedAt:50,exitToResultMs:1},diagnostics});
+      return {code:1,errors:'private compiler output'};
+    };
+    runtime.execute=async(spec,id,proof,child)=>spec.kind==='compile'?runtime.compile(spec.mask,child):{code:0};
+    await api.work(db,id,token,first,runtime);
+    assert.equal(db.read(id).state,'failed',db.read(id).reason);
+    if(mode==='fresh request'&&failure==='C#')db.sql('UPDATE jobs SET created=(SELECT max(observed) FROM compiler_notices) WHERE id=?').run(next);
+    if(mode==='same pid new domain')log.append(domainLog(projects.left));
+    again=true;
+    await api.work(db,next,token,second,runtime);
+    const after=api.info(db,db.read(next));
+    const skip=['same role','paired retry','peer changed'].includes(mode)||mode==='fresh request'&&failure==='Burst';
+    assert.deepEqual(calls,skip?[first.build]:[first.build,second.build??1],after.reason);
+    if(skip){
+      assert.equal(after.state,'failed');
+      assert.match(after.reason,/#1\b/);
+      assert.equal(db.compilers(next).length,0);
+      assert.doesNotMatch(JSON.stringify(db.result(next)),/private|Example\.cs|Assets\//);
+      if(failure==='Burst')assert.equal(after.burst[0].confirmedBy,1);
+    }else if(after.state!=='succeeded'){
+      assert.equal(failure,'Burst',after.reason);
+      assert.equal(after.state,'failed',after.reason);
+      assert.ok(['before-test','after-compile'].includes(after.burst[0].stage));
+    }
+  });
+}
+
 test('legacy Burst notices remain diagnostic and use only current type name registrations',async t=>{
   const {db,api,create}=fixture(t),id=create('script');
   const claim=(file,until)=>db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)')
@@ -14029,6 +14445,83 @@ for(const mode of ['entry','timestamp','failed-compile'])test('after-patch keeps
   assert.deepEqual(info.inputChanges,{stage:'before-test',count:1,truncated:false,
     categories:[entry?'script':'metadata'],changes:[entry?{side:'left',path:'Tools/Suite.mjs',change:'script'}:
       {side:'right',path:'Assets/Keep.unity',change:'mtime'}]});
+});
+
+for(const mode of ['published','cancelled','review','no readback','other role','other file','other base','multi-file'])
+test('a confirmed patch disqualifies only the same pending base and its own dependents: '+mode,async t=>{
+  const {api,db,files,projects,original,edits,plan,runtime}=patchFixture(t);
+  const [left,right]=edits;
+  files.set(path.join(projects.left,'Assets/B.cs'),original);
+  const add=(items,mask,who=api.owner)=>{
+    const patch=plan(items,mask);
+    return db.create({kind:'patch',mask,token,version:patch.version,patchFiles:patch.files,who});
+  };
+  const parent=add([left],1,'publisher');
+  const old=path.join(projects.left,'Assets/A.cs');
+  if(mode==='other base')files.set(old,'// independent\n'+original);
+  const items=mode==='multi-file'?[left,right]:mode==='other role'?[right]:
+    mode==='other file'?[{...left,path:'Assets/B.cs'}]:[{...left,replace:'class Next {}\n'}];
+  const mask=mode==='multi-file'?3:mode==='other role'?2:1;
+  const next=add(items,mask);
+  files.set(old,original);
+  const verify=db.create({...followSpec,mask:3,build:mask,afterPatch:next,token,version:null});
+  const independent=db.create({kind:'compile',mask:2,token,version:null});
+  const risk=!['other role','other file','other base'].includes(mode);
+  const info=api.info(db,db.read(next));
+  assert.deepEqual(info.earlierPatches,risk?[{seq:1,mine:false,files:1}]:undefined);
+  assert.equal(api.info(db,{...db.read(next),owner:'different'}).earlierPatches,undefined);
+  assert.equal(db.read(verify).state,'queued');
+  if(mode==='cancelled')db.complete(parent,'cancelled',{code:130},['queued']);
+  else if(mode==='review'||mode==='no readback'){
+    db.register(parent,token);db.claim(parent,token);db.start(parent,token,db.read(parent).version);
+    db.complete(parent,mode==='review'?'review':'succeeded',{code:0});
+  }else{
+    t.mock.method(db,'mine',(id,who)=>db.read(id));
+    await api.work(db,parent,token,{kind:'patch',mask:1,bytes:Buffer.from(JSON.stringify([left]))},runtime);
+    assert.equal(db.read(parent).state,'succeeded',db.read(parent).reason);
+  }
+  const stale=mode==='published'||mode==='multi-file';
+  for(const id of [next,verify]){
+    const row=db.read(id);
+    assert.equal(row.state,stale?'stale':'queued',row.reason);
+    assert.equal(row.started,null);
+    if(stale)assert.doesNotMatch(row.reason,/Assets|class|private/);
+  }
+  if(stale){
+    assert.match(db.read(next).reason,/patch #1/i);
+    assert.match(db.read(verify).reason,/patch #2/i);
+  }
+  assert.equal(db.read(independent).state,'queued');
+  assert.equal(files.get(path.join(projects.right,'Assets/A.cs')),original);
+});
+
+test('submit patch reports exact pending overlap without publishing paths, arguments or file contents',async t=>{
+  const {api,db,edits,plan}=patchFixture(t,false,{entry:'fixture.mjs'});
+  const first=plan(edits);
+  db.create({kind:'patch',token,mask:3,version:first.version,patchFiles:first.files});
+  const input=Buffer.from(JSON.stringify(edits.map(e=>({...e,replace:'class PrivateChange {}\n'}))));
+  const messages=[];
+  let output;
+  t.mock.getter(process,'stdin',()=>({async *[Symbol.asyncIterator](){yield input;}}));
+  t.mock.method(console,'log',s=>{output=JSON.parse(s);});
+  t.mock.method(console,'error',(...args)=>messages.push(args.join(' ')));
+  const {Writable}=await import('node:stream');
+  const child=process.getBuiltinModule('node:child_process'),{syncBuiltinESMExports}=process.getBuiltinModule('node:module');
+  const fake=t.mock.method(child,'spawn',()=>{
+    const proc=new EventEmitter();
+    proc.unref=()=>{};
+    proc.stdin=new Writable({write(bytes,_,done){assert.deepEqual(bytes,input);done();}});
+    queueMicrotask(()=>proc.emit('spawn'));
+    return proc;
+  });
+  syncBuiltinESMExports();
+  try{assert.equal(await api.main(['submit','patch','both'],db),0);}
+  finally{fake.mock.restore();syncBuiltinESMExports();}
+  assert.deepEqual(output.earlierPatches,[{seq:1,mine:true,files:2}]);
+  assert.match(messages.join(' '),/patch.*#1/i);
+  const privateKeys=db.sql('SELECT * FROM pending_patch_inputs').all();
+  assert.equal(privateKeys.length,4);
+  assert.doesNotMatch(JSON.stringify([privateKeys,output.earlierPatches,messages]),/Assets|A\.cs|PrivateChange|class /);
 });
 
 for(const when of ['queued','published','history','paired'])test('after-patch binds the exact publication and compiles before testing: '+when,async t=>{
@@ -17354,7 +17847,7 @@ test('only queued tests on the same failed compiler inputs avoid redispatch: '+m
   if(mode==='new request')db.sql('UPDATE jobs SET created=(SELECT observed FROM compiler_notices) WHERE id=?').run(next);
   second=true;
   await run(next,kind);
-  const result=db.read(next),duplicate=mode==='identical';
+  const result=db.read(next),duplicate=mode==='identical'||mode==='other test';
   assert.equal(result.state,duplicate?'failed':'succeeded',result.reason);
   assert.equal(checks,duplicate?1:2);
   assert.equal(executed,duplicate||kind==='compile'?0:1);
@@ -18863,9 +19356,10 @@ for(const state of ['held','review'])test('protected verification cannot outlive
   assert.equal(db.read(child).started,null);
 });
 
-function compileBatch(t,kind='edit'){
+function compileBatch(t,kind='edit',preparing=false){
   const f=patchFixture(t);
   const {db,api,runtime,files,edits,plan}=f;
+  if(preparing)f.parked=preparingProduct(db,{playMask:1});
   const parent=db.create({kind,token,mask:3,version:null});
   const jobs=[],read=db.mine.bind(db),compiled=[];
   // Model distinct ticket owners with a shared in-memory queue.
@@ -18898,6 +19392,48 @@ function compileBatch(t,kind='edit'){
   const run=options=>api.work(db,parent,token,{kind,mask:3,...options},runtime);
   return {...f,queue,publish,run,parent,compiled};
 }
+
+test('a parked Play test leaves the normal patch and compile batch intact until it actually returns',async t=>{
+  const {db,queue,publish,run,compiled,parent,parked}=compileBatch(t,'compile',true);
+  const patch=queue();
+  await Promise.all([publish(patch),run()]);
+  assert.equal(db.read(parent).state,'succeeded');
+  assert.equal(db.read(patch.id).state,'succeeded');
+  assert.deepEqual(compiled.map(files=>files.map(text=>text.match(/class (.)/)[1])),[['B','B']]);
+  assert.ok(db.activePreparation(parked));
+  assert.ok(db.endPreparation(parked,token)&&db.claim(parked,token));
+});
+
+for(const stage of ['offer','grant','join','inherited','stays parked'])
+test('a returning preparation keeps its rank up to the atomic patch grant: '+stage,t=>{
+  const {db}=fixture(t,true);
+  const test=preparingProduct(db,{playMask:1});
+  assert.ok(preparationProgress(db,test,'building','Renderer'));
+  const create=(kind,options={})=>{
+    const id=db.create({kind,token,version:'v',mask:1,...options});
+    assert.ok(db.register(id,token));
+    return id;
+  };
+  const parent=create('compile'),patch=create('patch',{who:'writer'});
+  assert.ok(db.claim(parent,token)&&db.seal(parent,token)&&db.start(parent,token,'v'));
+  if(stage==='offer')assert.ok(db.endPreparation(test,token));
+  const invited=db.invitePatches(parent,token);
+  if(stage==='offer')return assert.deepEqual(invited,[]);
+  assert.deepEqual(invited,[patch]);
+  assert.ok(db.acknowledgePatch(patch,token,parent));
+  if(stage==='grant')assert.ok(db.endPreparation(test,token));
+  const granted=db.grantPatch(parent,token,patch);
+  if(stage==='grant')return assert.equal(granted,false);
+  assert.ok(granted);
+  if(stage==='join')assert.ok(db.endPreparation(test,token));
+  if(stage==='inherited'){
+    const child=create('compile',{preparingFor:test});
+    assert.equal(db.preparationOrder(child),db.read(test).seq);
+  }
+  assert.equal(db.joinPatch(patch,token,parent,'v'),stage==='stays parked');
+  if(stage!=='stays parked')assert.equal(db.patchInvitation(patch),undefined);
+  assert.equal(db.read(patch).state,stage==='stays parked'?'running':'queued');
+});
 
 for(const kind of ['compile','edit'])test('batch '+kind+' publishes only consecutive matching patches before binding the test inputs',async t=>{
   const {api,db,files,original,edits,queue,publish,run,compiled,parent,create}=compileBatch(t,kind);
