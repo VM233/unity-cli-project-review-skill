@@ -41,7 +41,7 @@ import {editorPreflight,editorCrashes,deviceLogHint,burstSince,burstMessage,afte
   testBoundary as checkBoundary} from './burst-evidence.mjs';
 import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStartups,startupNotices,
   testDiagnostics,warnStartups} from './test-context.mjs';
-import {compilerActivity,compilerActivityLabel,compilerWait,liveCompilerReason,compilationMilestone,playerAdmission,recentReloadPressure,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
+import {compilerActivity,compilerActivityLabel,compilerWait,liveCompilerReason,compilationMilestone,playerAdmission,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,statusTimeoutMs,waitForNextProbe} from './compiler-timing.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure,publicationIssue,preparationMilestone,preparationTiming} from './test-preparation.mjs';
 import {nativeProgress,nativeTiming,nativeView,requestNativeCancel} from './native-operation.mjs';
@@ -1946,7 +1946,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       function onCompiled(side,observer){
         checks??=checkEditors('Waiting after compilation. ');
-        return checks.start(side,spec.kind==='migration'?observer:{...observer,reloadDeadline:undefined});
+        checks.start(side,spec.kind==='migration'?observer:{...observer,reloadDeadline:undefined});
       }
       // Freeze each side's public comparison before its first failure
       // replaces the bulletin. Later passes must not compare with themselves.
@@ -1955,8 +1955,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(!priors.has(side))priors.set(side,priorCompilerNotice(db,id,side));
         return priors.get(side);
       }
-      const budget={pendingBytes:()=>db.pendingBytes(),reloadPressure:()=>recentReloadPressure(db,roles,now()),
-        onCompiled,editors:before,priorNotice,now};
+      const budget={onCompiled,editors:before,priorNotice,now};
       let logs=[],plan,sharedPass;
       function requireKnownCompile(result){
         if(result.uncertain){
@@ -2089,7 +2088,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         // The intermediate compiler errors belong to this migration. The
         // current checkout is not a valid input to any other refresh until
         // the final compile passes. Source-only writers may still proceed.
-        let deadline=holdDeadline(db,id),previousFinal,repairRetry;
+        let deadline=holdDeadline(db,id),repairRetry;
         if(!handoff&&!spec.recovery){
           rememberEditors(db,id,token,before);
           db.publish(id,token,loaded,migrationManual);
@@ -2121,23 +2120,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const written=capture(final);
           if(repairRetry)verifyRepairRetry(repairRetry,roots,masks,before,stable,written);
           repairInputs=final&&job.mask===3&&!spec.exclusiveListener&&!spec.recovery?written:undefined;
-          // Only an in-worker retry of one changed side can suggest a
-          // short peer check. Never infer the compiler result from a hash.
-          let retryPeer;
-          if(repairInputs&&previousFinal){
-            const same=roles.filter(side=>written[side]===previousFinal[side]);
-            if(same.length===1&&roles.every(s=>/^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(written[s]))&&
-               db.compilers(id,false).some(c=>c.side===same[0]&&c.previousTiming?.verifiedSuccess===true))
-              retryPeer=same[0];
-          }
           const requireManual=!!repairRetry;
           repairRetry=undefined;
-          const result=requireKnownCompile(await runtime.compile(job.mask,child,{...budget,retryPeer,requireManual}));
+          const result=requireKnownCompile(await runtime.compile(job.mask,child,{...budget,requireManual}));
           outcome=result;
           const verified=await awaitStable('Waiting for migration reload');
           const {changed:repaired,retries}=repairInputs?
             await finishRepairs(db,id,roots,masks,runtime,now,result.code):{changed:0};
-          previousFinal=result.code===1?repairInputs:undefined;
           repairInputs=undefined;
           if(changed(written,job.mask&~repaired,final))throw Error('Inputs changed during migration compile.');
           if(retries?.length&&db.retryMigration(id,token,retries,retainedVerification(db,id,roots,masks,written,retries))){

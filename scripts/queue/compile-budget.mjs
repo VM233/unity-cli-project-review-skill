@@ -3,10 +3,11 @@ import os from 'node:os';
 export const MiB=1024**2;
 export const minimumFree=4096*MiB;
 export const recoveredFree=minimumFree+1024*MiB;
-export const memoryReason='Less than 4 GiB available. Recheck for 5 GiB across three 2-second samples.';
-export const reloadReason='Low memory during domain reload.';
-export const serialWaitReason='Critical memory at serial handoff.';
-export const serialLimitMs=20000;
+// Read-only labels for receipts from workers already running during an update.
+const memoryReason='Less than 4 GiB available. Recheck for 5 GiB across three 2-second samples.';
+const reloadReason='Low memory during domain reload.';
+const serialWaitReason='Critical memory at serial handoff.';
+const serialLimitMs=20000;
 export const availableBytes=()=>Math.min(os.freemem(),process.availableMemory());
 
 function physicalMiB(){
@@ -80,70 +81,7 @@ export function physicalSamples(timing,now,phaseOf,worker){
 }
 
 const pressureLabel='Paired reload pressure';
-const lifetime=4*60*60*1000;
 export const reserveMiB=(recoveredFree-minimumFree)/MiB;
-
-export function memoryBudget(pressure){
-  const parallel=Math.max(minimumFree,(pressure?.floorMiB??0)*MiB);
-  const recovery=Math.max(recoveredFree,parallel);
-  const reason=pressure?pressureLabel+' #'+pressure.seq+' ('+pressure.minimumMiB+' MiB low). Parallel floor '+
-    parallel/MiB+' MiB'+(pressure.cappedFromMiB?' (capped from '+pressure.cappedFromMiB+' MiB)':'')+
-    '. Recheck for '+recovery/MiB+' MiB across three 2-second samples.':memoryReason;
-  return {parallel,recovery,reason};
-}
-
-// Use a common post-CLI low point, not the sum of two system-wide drops.
-// A slow status probe or a single low reading alone says nothing about overlap.
-function pairedLow(rows,field,now){
-  let pair;
-  try{pair=rows.map(row=>JSON.parse(row[field]));}catch{return;}
-  if(pair.some((t,i)=>!t||t.cliStatus!=='completed'||!(t.engine?.domainReloadMs>0)||
-    (field==='previous'?t.verifiedSuccess!==true:rows[i].phase!=='succeeded')||
-    ![t.cliStartedAt,t.cliExitedAt,t.verifiedAt].every(Number.isSafeInteger)||
-    t.cliStartedAt>=t.cliExitedAt||t.cliExitedAt>t.verifiedAt||t.verifiedAt>now||
-    (t.peerCheck&&!Number.isSafeInteger(t.peerCheck.verifiedAt))))return;
-  const first=pair.findIndex(t=>t.admission?.mode==='first');
-  if(first<0)return;
-  const leader=pair[first],other=pair[1-first],launch=other.admission;
-  if(!['parallel','recovered'].includes(launch?.mode)||launch.peer!==rows[first].side||
-    !Number.isSafeInteger(launch.dispatchMiB)||launch.dispatchMiB<minimumFree/MiB||
-    !Number.isSafeInteger(launch.availableMiB)||launch.availableMiB!==leader.admission.availableMiB||
-    other.cliStartedAt<leader.cliStartedAt||other.cliStartedAt>=leader.cliExitedAt)return;
-  const from=Math.max(leader.cliExitedAt,other.cliExitedAt),to=Math.min(leader.verifiedAt,other.verifiedAt);
-  const expiresAt=to+lifetime;
-  if(expiresAt<=now)return;
-  const lows=pair.map(t=>t.physicalMemory);
-  if(lows.some(m=>m?.belowMiB!==minimumFree/MiB||!Number.isSafeInteger(m.minimumMiB)||
-    m.minimumMiB<0||m.minimumMiB>=reserveMiB||!Number.isSafeInteger(m.minimumAt)||
-    m.minimumAt<from||m.minimumAt>to||!Number.isSafeInteger(m.samples)||m.samples<3||
-    !Number.isSafeInteger(m.lowSamples)||m.lowSamples>m.samples||m.lowSamples*2<m.samples)||
-    Math.abs(lows[0].minimumAt-lows[1].minimumAt)>4000)return;
-  const minimumMiB=Math.min(...lows.map(m=>m.minimumMiB));
-  const dropMiB=launch.dispatchMiB-minimumMiB;
-  const estimate=dropMiB+reserveMiB,floorMiB=Math.min(2*minimumFree/MiB,estimate);
-  return {seq:rows[0].seq,pass:field,dispatchMiB:launch.dispatchMiB,minimumMiB,dropMiB,floorMiB,
-    ...(floorMiB<estimate?{cappedFromMiB:estimate}:{}),expiresAt};
-}
-
-// One bounded read of this queue's terminal pairs. No new state or polling.
-export function recentReloadPressure(db,roles,now=Date.now()){
-  const rows=db.sql(`SELECT j.seq,c.side,c.phase,t.timing,t.previous FROM (
-      SELECT j.id,j.seq FROM jobs j JOIN compiler_times t USING(id)
-      WHERE j.mask=3 AND j.state='succeeded' AND j.finished BETWEEN ? AND ?
-      GROUP BY j.id HAVING count(*)=2 ORDER BY j.finished DESC,j.seq DESC LIMIT 8
-    ) j JOIN compiler_times t USING(id) JOIN editor_compilers c USING(id,side)
-    ORDER BY j.seq DESC,c.side`).all(now-lifetime,now);
-  let best;
-  for(let i=0;i+1<rows.length;i+=2){
-    const pair=rows.slice(i,i+2);
-    if(!pair.every(row=>roles.includes(row.side)))continue;
-    for(const field of ['timing','previous']){
-      const sample=pairedLow(pair,field,now);
-      if(sample&&(!best||sample.floorMiB>best.floorMiB))best=sample;
-    }
-  }
-  return best;
-}
 
 function pressureLevel(freeMiB){
   return freeMiB==null?'unknown':freeMiB<reserveMiB?'critical':freeMiB<minimumFree/MiB?'low':'normal';
@@ -223,8 +161,8 @@ export function compilerActivityLabel(activity){
     (activity.serialFloorMiB?' serial-floor='+activity.serialFloorMiB+'MiB limit='+activity.serialLimitMs/1000+'s':'');
 }
 
-// One physical reading per status snapshot. Neither a historical admission
-// sample nor today's free RAM certifies the scheduler's three-sample gate.
+// One diagnostic physical reading per status snapshot. A running older
+// worker can still report a memory wait until its current pass ends.
 export function compilerWait(activity){
   if(!activity?.steps.some(s=>s.waitingFor||s.postCliElapsedMs!=null))return;
   const free=activity.freePhysicalMiB;
@@ -235,27 +173,6 @@ export function compilerWait(activity){
 export function liveCompilerReason(reason,activity){
   const wait=compilerWait(activity);
   return wait?[reason,wait].filter(Boolean).join(' '):reason;
-}
-
-// Only low memory is reversible. A missed sample is not evidence of sustained
-// recovery. One timer and one completion handler per wait, never a promise
-// race on each tick retaining a chain of callbacks on the slow compiler.
-export function waitForHeadroom(first,check,limitMs=Infinity){
-  return new Promise(resolve=>{
-    let consecutive=0,last=performance.now(),ticks=0;
-    const until=last+limitMs;
-    const end=result=>{clearInterval(timer);resolve(result);};
-    const timer=setInterval(()=>{
-      const now=performance.now();
-      if(now-last>3000)consecutive=0;
-      last=now;
-      try{consecutive=check()?consecutive+1:0;}
-      catch{consecutive=0;}
-      if(consecutive===3)end(first?undefined:'reserve');
-      else if(++ticks*2000>=limitMs||now>=until)end('limit');
-    },Math.min(2000,limitMs));
-    if(first)first.then(()=>end(),()=>end());
-  });
 }
 
 // A Player build may change subtarget and compile inside Unity without

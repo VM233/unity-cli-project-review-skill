@@ -8,7 +8,7 @@ import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createUnityCliClient,UnityCliError,unansweredCommand,unansweredRead} from '../unity-cli-client.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
-import {MiB,availableBytes,minimumFree,reserveMiB,memoryBudget,waitForHeadroom,memoryReason,reloadReason,serialWaitReason,serialLimitMs} from './compile-budget.mjs';
+import {MiB,availableBytes} from './compile-budget.mjs';
 import {clockMs,compilerTiming,editorWait,waitForNextProbe,reloadWait,statusTimeoutMs} from './compiler-timing.mjs';
 import {listenerIssue,outsidePlay,idlePlay,patchAdvice} from './listener.mjs';
 import {alive} from './store.mjs';
@@ -16,13 +16,11 @@ import {casePlan} from './test-notices.mjs';
 import {observeGraphics} from './graphics-load.mjs';
 import {collectCompilerErrors,pipelineStamp} from './compiler-errors.mjs';
 
-// A launch guard, not a measurement of Unity's peak RSS. The cap is always
-// one recompile per already owned Editor and at most two per paired ticket.
-export function serialReason(roots,{serial=process.env.UNITY_QUEUE_SERIAL_COMPILE==='1',
-  cpus=os.availableParallelism(),free=availableBytes()}={}){
+// Independent Editor processes can dispatch as soon as their own baseline
+// is ready. Keep an explicit override and protect shared output directories.
+export function serialReason(roots,{serial=process.env.UNITY_QUEUE_SERIAL_COMPILE==='1'}={}){
   if(roots.length<2)return '';
   if(serial)return 'UNITY_QUEUE_SERIAL_COMPILE=1';
-  if(cpus<2)return 'Only one logical CPU is available.';
   for(const [index,root] of roots.entries()){
     const relative=path.relative(root,roots[1-index]);
     if(!path.isAbsolute(relative)&&!relative.startsWith('..'+path.sep))return 'Overlapping project directories.';
@@ -31,7 +29,7 @@ export function serialReason(roots,{serial=process.env.UNITY_QUEUE_SERIAL_COMPIL
     if(fs.lstatSync(path.join(root,dir),{throwIfNoEntry:false})?.isSymbolicLink())
       return 'Linked Unity output directory: '+dir;
   }
-  return free>=minimumFree?'':memoryReason;
+  return '';
 }
 
 export function createRuntime({roots,masks,names,primary,actions,defaultScope,inspectHost,playerOutputs=[]}){
@@ -646,7 +644,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     finally{session.close();}
   }
 
-  async function confirmStatus(root,mask,prior,trace,session,{readEditor,readRefresh,launch,sleep,expectedPid,now,onIdle}){
+  async function confirmStatus(root,mask,prior,trace,session,{readEditor,readRefresh,launch,sleep,expectedPid,now}){
     const {check}=trace;
     const deadline=now()+180000;
     let paused=false;
@@ -670,7 +668,6 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         if(!editor.pending&&expectedPid&&editor.pid!==expectedPid)return {reason:'Editor instance changed during reload confirmation.'};
         if(!unmet){
           check('vm_pt_queue_refresh_state');
-          onIdle?.(editor);
           const current=await reloadObservation(mask,prior,readRefresh,trace);
           if(current.reason)return current;
           if(!current.waiting){
@@ -782,63 +779,34 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           errors:sample(data.errors,21000),warnings:sample(data.warnings,2400)}}};
     }));
   }
-  async function compile(mask,child,{launch=promisify(execFile),resources={},pendingBytes=()=>0,reloadPressure,
-    readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,onCompiled,editors,priorNotice,retryPeer,requireManual=false,now=clockMs}={}){
-    const targets=selected(mask);
-    function freeNow(){
+  async function compile(mask,child,{launch=promisify(execFile),resources={},
+    readEditor=inspect,readRefresh=refreshState,manual=manualRequested,sleep=pause,onCompiled,editors,priorNotice,requireManual=false,now=clockMs}={}){
+    const targets=selected(mask),paired=targets.length===2;
+    const sequential=paired?serialReason(targets,resources):'';
+    // Physical headroom is a diagnostic. Neither RAM nor a previous reload
+    // establishes the commit capacity available to either Editor.
+    function freeMiB(){
       try{
-        const free=(resources.free??availableBytes())-pendingBytes();
-        return Number.isFinite(free)?Math.max(0,free):0;
-      }catch{return 0;}
+        const bytes=resources.free??availableBytes();
+        if(Number.isFinite(bytes)&&bytes>=0)return Math.floor(bytes/MiB);
+      }catch{/* A missing sample must not hold either Editor. */}
+      return null;
     }
-    const constraints=free=>serialReason(targets,{serial:resources.serial,cpus:resources.cpus,free});
-    // Publish the Editor demand before reading recent offline launches. A
-    // concurrent offline admission either sees us or leaves a short debit.
-    if(targets.length===2)child(null,{side:nameOf(targets[0]),phase:'preparing'});
-    const paired=targets.length===2,admittedAt=paired?now():null;
-    const initial=paired?freeNow():0;
-    const sequential=paired?constraints(initial):'';
-    const mib=n=>Math.floor(n/MiB);
-    // Keep independent preflights above the base floor. History can only
-    // defer a competing launch, never the first ready Editor or a verified retry.
-    const pressure=paired&&!retryPeer&&(!sequential||sequential===memoryReason)?reloadPressure?.():undefined;
-    const {parallel,recovery,reason:memoryWait}=memoryBudget(pressure);
-    const waitReason=sequential===memoryReason?memoryWait:sequential;
-    // A retry still needs both official results. Only the memory lane
-    // can end at a known compiler exit rather than a later read-only check.
-    const confirming=paired&&retryPeer&&(!sequential||sequential===memoryReason)?Promise.withResolvers():null;
-    const lane=finished=>confirming?Promise.race([finished,confirming.promise]):finished;
-    // Only the second Editor's read-only baseline may start on this signal.
-    // The original memory/settlement gate still owns the compiler launch.
-    const preflight=sequential===memoryReason&&!retryPeer&&validPid(boundPid(editors,targets[1]))?
-      Promise.withResolvers():null;
-    let launchGate;
-    let leader,firstLaunch,samples=0,minimum=initial;
-    function sampleFree(){
-      const bytes=freeNow();
-      minimum=Math.min(minimum,bytes);
-      return bytes;
-    }
-    function recovered(){
-      samples++;
-      return sampleFree()>=recovery;
-    }
-    const unknown=()=>leader&&(leader.status==='rejected'||leader.value.issue);
+    const admittedAt=paired?now():null,initial=paired?freeMiB():null;
+    let firstLaunch;
     function skip(side){
       const issue='Not dispatched. Earlier compiler outcome is unknown.';
       child(null,{side,phase:'skipped',reason:issue});
       return {side,issue};
     }
-    async function runSide(root,first,run){
+    async function runSide(root,run){
       const side=nameOf(root),target=masks[side];
       const report=(phase,pid=null,reason='')=>child(pid,{side,phase,reason});
-      if(first&&unknown())return skip(side);
       report('preparing');
       const expectedPid=boundPid(editors,root);
       const counters=mask=>readRefresh(mask,editors);
-      let prior,preflightTiming,sampled;
-      const gate=first&&launchGate;
-      async function prepareBaseline(refresh=false){
+      let prior;
+      if(requireManual||manual(target)){
         // The marker can precede the probe during first installation.
         // A missing reply or failed identity check is not a missing probe.
         let last;
@@ -854,10 +822,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
               }
               return editorWait(editor);
             }});
-          if((requireManual||gate)&&(prior?.manual!==true||prior.side!==side))
+          if(requireManual&&(prior?.manual!==true||prior.side!==side))
             throw Error('Manual refresh baseline missing or changed.');
         }catch(error){
-          const installing=!refresh&&!requireManual&&!last&&(error instanceof InactiveRefresh||
+          const installing=!requireManual&&!last&&(error instanceof InactiveRefresh||
             error.code==='automation_failed'&&error.details?.owner?.error?.code==='command_not_found'||
             error.code==='cli_command_failed'&&error.details?.result?.errors?.[0]?.code==='COMMAND_NOT_FOUND');
           if(!installing){
@@ -867,119 +835,17 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
           }
         }
       }
-      const started=gate&&now();
-      if(requireManual||manual(target)){
-        const failure=await prepareBaseline();
-        if(failure)return failure;
-        if(prior)sampled=now();
-      }
-      if(gate){
-        report('waiting',null,'Waiting for compiler admission after early preflight.');
-        const admitted=await gate;
-        if(prior)preflightTiming={overlapMs:Math.max(0,Math.min(sampled,admitted)-started),expired:false};
-      }
-      // Both baselines can run independently. The first side to actually
-      // launch gets the single lane, even if its peer is still probing.
+      // Do not queue the second launch behind the first compiler, a
+      // read-only reload probe or a memory timer. An already known loss
+      // of ownership still stops any mutation that has not yet started.
       let admission;
       if(paired){
         const peer=firstLaunch;
-        let reason=waitReason,free=peer?sampleFree():initial;
-        let overlap=false,reloadWait,serialWait,serialSince,waited=!!gate,baselineRefreshed=false;
-        if(peer&&!peer.done&&!first&&(free<parallel||initial<parallel)){
-          reason=pressure?memoryWait:'Low memory after parallel preflight.';
-          report('waiting',null,'After parallel preflight, '+mib(free)+' MiB at that check. Waiting for '+peer.side+'. '+memoryWait);
-          await waitForHeadroom(lane(peer.settled.promise),recovered);
-          waited=true;
-          free=sampleFree();
-        }
-        for(;;){
-          if(peer&&!peer.done&&(first||reason)){
-            if(!peer.confirming){
-              const limit=constraints(free);
-              if(limit&&limit!==memoryReason){
-                report('waiting',null,limit+' Waiting for '+peer.side+'.');
-                await lane(peer.settled.promise);
-                waited=true;
-                free=sampleFree();
-              }else if(free<recovery){
-                report('waiting',null,'Headroom changed during preflight. Waiting for '+peer.side+'. '+memoryWait);
-                await waitForHeadroom(lane(peer.settled.promise),recovered);
-                waited=true;
-                free=sampleFree();
-                continue;
-              }
-            }
-            if(!peer.done&&peer.confirming){
-              const limit=constraints(free);
-              overlap=side===retryPeer&&prior?.manual===true&&validPid(expectedPid)&&(!limit||limit===memoryReason);
-              if(!overlap){
-                report('waiting',null,'Waiting for '+peer.side+' confirmation. Incremental check conditions not met.');
-                await peer.settled.promise;
-                waited=true;
-                free=sampleFree();
-              }
-            }
-          }
-          if(first&&unknown()||peer?.done&&peer.issue)return skip(side);
-          // A drained compiler can still be replacing assemblies. Share
-          // only the existing pre-probe pause, never a status response.
-          const retry=side===retryPeer&&prior?.manual===true&&validPid(expectedPid);
-          if(peer?.reloading&&!retry&&free<(reloadWait?recovery:parallel)){
-            const from=now(),startMiB=reloadWait?.startMiB??mib(free);
-            report('waiting',null,reloadReason+' Waiting for '+peer.side+
-              ' to start probing or '+mib(recovery)+' MiB across three 2-second samples.');
-            await waitForHeadroom(peer.reloading,recovered);
-            free=sampleFree();
-            reloadWait={startMiB,ms:(reloadWait?.ms??0)+Math.max(0,now()-from),end:peer.reloading?'headroom':'probe'};
-            waited=true;
-            if(peer.reloading&&free<recovery)continue;
-          }
-          // A drained full compile can leave the machine below its reserve
-          // even after the first probe begins. Observe memory only, never the
-          // result of that probe. A baseline reread cannot restart the budget.
-          if(peer?.done&&peer.fullCompile&&!retry&&free<reserveMiB*MiB){
-            serialSince??=now();
-            serialWait??={startMiB:mib(free),floorMiB:reserveMiB,limitMs:serialLimitMs,samples:0,ms:0};
-            const left=serialLimitMs-Math.max(now()-serialSince,serialWait.samples*2000);
-            if(left>0&&serialWait.end!=='limit'){
-              report('waiting',null,serialWaitReason+' Waiting for '+reserveMiB+
-                ' MiB across three 2-second samples, up to '+serialLimitMs/1000+' seconds total.');
-              const from=now();
-              serialWait.end=await waitForHeadroom(null,()=>{
-                serialWait.samples++;
-                return sampleFree()>=reserveMiB*MiB;
-              },left);
-              serialWait.ms+=Math.max(0,now()-from);
-              waited=true;
-              free=sampleFree();
-              continue;
-            }
-            serialWait.end='limit';
-          }
-          // A dip during a baseline reread must meet the same guard.
-          if(!prior||!waited)break;
-          const age=now()-sampled;
-          if(age>=0&&age<=5000)break;
-          if(preflightTiming)preflightTiming.expired=true;
-          report('preparing',null,'Refreshing the early manual baseline before dispatch.');
-          const failure=await prepareBaseline(true);
-          if(failure)return failure;
-          baselineRefreshed=true;
-          waited=false;
-          sampled=now();
-          free=sampleFree();
-        }
-        admission={mode:!peer?'first':peer.done||overlap?'serial':reason?'recovered':'parallel',
-          parallelFloorMiB:mib(parallel),recoveryFloorMiB:mib(recovery),
-          ...(pressure?{reloadPressure:pressure}:{}),
-          ...(baselineRefreshed&&!preflightTiming?{baselineRefreshed}:{}),
-          ...(overlap?{duringPeerConfirmation:true}:{}),
-          ...(reloadWait?{reloadWait}:{}),
-          ...(serialWait?{serialWait}:{}),
-          ...(preflightTiming?{preflight:preflightTiming}:{}),
-          peer:peer?.side,reason:reason||undefined,availableMiB:mib(initial),minimumMiB:mib(Math.min(minimum,free)),
-          ...(peer?{dispatchMiB:mib(free),samples}:{}),sinceAdmissionMs:Math.max(0,now()-admittedAt)};
-        if(peer)peer.dispatchedPeer=true;
+        if(peer?.done&&peer.issue)return skip(side);
+        const dispatchMiB=freeMiB();
+        admission={mode:!peer?'first':sequential?'serial':'parallel',
+          ...(sequential?{reason:sequential}:{}),availableMiB:initial,dispatchMiB,
+          ...(peer?{peer:peer.side}:{}),sinceAdmissionMs:Math.max(0,now()-admittedAt)};
         firstLaunch??=run;
       }
       // A large import can still be reloading at the old three-minute mark.
@@ -1003,34 +869,14 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       // The compiler process has exited. Its Editor can still be reloading.
       // A read-only confirmation has its own tracked PID.
       let confirmedEditor,postReload;
-      if(prior&&data?.status==='completed'){
-        // The HTTP listener can start before the domain finishes restoring.
-        // At critical pressure keep the existing pre-probe reservation for
-        // one bounded stage. A dispatched peer must never depend on this.
-        const guard=paired&&run===firstLaunch&&!retryPeer&&prior.manual===true&&
-          validPid(expectedPid)&&compilationPassed(reply);
-        trace.expectDomain(guard?()=>!run.dispatchedPeer&&freeNow()<reserveMiB*MiB:undefined);
-      }
+      if(prior&&data?.status==='completed')trace.expectDomain();
       if(prior&&data?.compilationFailed===true&&compilationPassed({...reply,data:{...data,compilationFailed:false}})){
-        // A completed, exited recompile with zero errors leaves only
-        // the native flag to confirm. Never release on a transport error,
-        // an unknown command state, or a still-live compiler process.
-        const drained=run===firstLaunch&&validPid(expectedPid)&&data.status==='completed'&&
-          validPid(request.child.pid)&&request.child.exitCode===0&&!request.child.signalCode;
-        if(confirming&&drained&&side!==retryPeer){
-          run.confirming=true;
-          confirming.resolve();
-        }
         // Keep the bound observation local. Only the counters and compiler
         // status belong in the durable receipt, never scene or host details.
-        const onIdle=preflight&&drained&&prior.manual===true&&prior.side===side?editor=>{
-          if(editor.side===side&&editor.pid===expectedPid&&editor.playing===false)preflight.resolve(true);
-        }:undefined;
         ({editor:confirmedEditor,...postReload}=await confirmAfterReload(root,target,prior,trace,
-          {readEditor,readRefresh:counters,launch,sleep,expectedPid,now,onIdle}));
+          {readEditor,readRefresh:counters,launch,sleep,expectedPid,now}));
       }
       const passed=compilationPassed(reply,postReload);
-      run.fullCompile=passed&&data?.status==='completed';
       const locations=passed?undefined:collectCompilerErrors(root,reply,before,priorNotice?.(side));
       trace.verdict(passed?'succeeded':'failed',passed?'':postReload?.reason??'Unity reported a compilation failure.',
         null,compilerDiagnostics(reply),locations);
@@ -1046,7 +892,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         if(observed.reason)throw Error(side+' '+observed.reason);
         return observed;
       }:undefined;
-      const pause=onCompiled?.(side,{record:trace.inspect,domain,statusResult:trace.statusResult,recheck:trace.recheck,watchMemory:trace.watchMemory,
+      onCompiled?.(side,{record:trace.inspect,domain,statusResult:trace.statusResult,recheck:trace.recheck,watchMemory:trace.watchMemory,
         observedReload:trace.observedReload,editorResult:trace.editorResult,
         upToDate:passed&&validPid(expectedPid)&&data.status==='up_to_date'&&data.compilationFailed!==true,
         confirmedEditor:passed&&validPid(expectedPid)&&confirmedEditor?.pid===expectedPid&&
@@ -1054,16 +900,12 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         reloadDeadline:domain?trace.reloadDeadline:undefined,
         unloadRetry:domain&&prior.manual===true?trace.unloadRetry:undefined,
         pipelineStopped:passed&&!postReload&&data.status==='completed'?trace.pipelineStopped:undefined});
-      if(run===firstLaunch&&pause&&domain&&prior.manual===true&&validPid(expectedPid)){
-        run.reloading=pause;
-        pause.then(()=>{run.reloading=null;});
-      }
       return {side,reply,postReload};
     }
-    async function attempt(root,first){
-      const run={side:nameOf(root),settled:Promise.withResolvers(),issue:true};
+    async function attempt(root){
+      const run={side:nameOf(root),issue:true};
       try{
-        const result=await runSide(root,first,run);
+        const result=await runSide(root,run);
         run.issue=!!result.issue;
         return result;
       }
@@ -1076,23 +918,16 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         return {side,issue};
       }finally{
         run.done=true;
-        run.settled.resolve();
       }
     }
     let settled;
     if(sequential){
       const [first,next]=targets;
-      child(null,{side:nameOf(next),phase:'waiting',reason:'Waiting for '+nameOf(first)+'. '+waitReason+' '+mib(initial)+' MiB at admission.'});
-      const firstDone=Promise.allSettled([attempt(first)]).then(([result])=>leader=result);
-      if(sequential===memoryReason){
-        const admission=waitForHeadroom(lane(firstDone),recovered);
-        if(preflight){
-          const startRead=await Promise.race([admission,preflight.promise]);
-          if(startRead===true)launchGate=admission.then(()=>now());
-        }else await admission;
-      }else await firstDone;
-      const secondDone=Promise.allSettled([attempt(next,firstDone)]);
-      settled=[await firstDone,...await secondDone];
+      child(null,{side:nameOf(next),phase:'waiting',reason:'Waiting for '+nameOf(first)+'. '+sequential});
+      const [leader]=await Promise.allSettled([attempt(first)]);
+      const second=leader.status==='rejected'||leader.value.issue?
+        Promise.resolve().then(()=>skip(nameOf(next))):attempt(next);
+      settled=[leader,...await Promise.allSettled([second])];
     }else{
       // Start independently, including preflight. No early rejection can
       // relinquish a ticket while a sibling still owns a live CLI request.

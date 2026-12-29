@@ -142,8 +142,9 @@ export function compilerDurations({cliElapsedMs,postCliElapsedMs,statusElapsedMs
   reusedReloadCheck,peerCheck,admission,incremental,sinceCompile,physicalMemory,engine,editorReadMs,refreshReadMs,compilerStatusMs}){
   const seconds=ms=>(ms/1000).toFixed(1)+'s';
   return [cliElapsedMs!=null?'cli='+seconds(cliElapsedMs):'',
-    admission?'launch='+admission.mode+' initial='+admission.availableMiB+'MiB'+
-      (admission.peer?' dispatch='+admission.dispatchMiB+'MiB':'')+
+    admission?'launch='+admission.mode+
+      (admission.availableMiB!=null?' initial='+admission.availableMiB+'MiB':'')+
+      (admission.dispatchMiB!=null?' dispatch='+admission.dispatchMiB+'MiB':'')+
       (admission.parallelFloorMiB?' parallel-floor='+admission.parallelFloorMiB+'MiB':'')+
       (admission.reloadPressure?' pressure=#'+admission.reloadPressure.seq+' low='+admission.reloadPressure.minimumMiB+'MiB':'')+
       (admission.reloadPressure?.cappedFromMiB?' capped-from='+admission.reloadPressure.cappedFromMiB+'MiB':'')+
@@ -223,19 +224,14 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
     waiting.delete(side);
     const session=openStatus?.(observer);
     const stop=observer.watchMemory?.();
-    const initial={};
-    const task=poll(side,observer,session,initial).finally(()=>{
-      initial.pause?.resolve();
+    const task=poll(side,observer,session).finally(()=>{
       stop?.();
       session?.close();
     }).catch(error=>{failure??=error;});
     active.add(task);
     task.then(()=>active.delete(task));
-    // Only a reload already holding the first probe can reserve headroom.
-    // Never expose a pending status response as a compiler dependency.
-    return initial.pause?.promise;
   }
-  async function poll(side,observer,session,initial){
+  async function poll(side,observer,session){
     const {record,domain,confirmedEditor}=observer;
     // A peer which hasn't started its final read yet will necessarily
     // trigger a later joint check. The new-domain proof can settle this
@@ -262,7 +258,6 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
       }
       const hold=at<until&&(observer.pipelineStopped?.()||observer.unloadRetry?.(until));
       if(hold){
-        initial.pause??=Promise.withResolvers();
         if(paused!==hold){
           paused=hold;
           record?.(hold);
@@ -273,7 +268,6 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
         continue;
       }
       paused=false;
-      initial.pause?.resolve();
       record?.('status');
       const began=++order;
       function refreshPeers(afterTimeout=false){
@@ -419,8 +413,7 @@ function watchReload(root,starts,now,originalAlive,observe){
   let activeLog,announcedAt,first,until,highest=-1,paused=false,done=false,restarted=false,miss;
   const cache=new Map();
   // A listener can reopen in InitializeOnLoad, well before Unity finishes
-  // restoring objects. Normally probe on restart. A critical-memory
-  // reservation may cover that first probe, never an in-flight response.
+  // restoring objects. Probe on restart and validate the new domain.
   let retryAt,loadPendingPauses=0;
   function response(outcome,unavailable,ms){
     if(done)return;
@@ -438,11 +431,11 @@ function watchReload(root,starts,now,originalAlive,observe){
     miss=outcome;
   }
   let baseline,extension;
-  let buildUntil,reserveOnRestart,discarded=0;
+  let buildUntil,discarded=0;
   // A completed recompile with a manual counter baseline must observe a
   // new domain. Limit the pre-announcement watch from CLI exit, even if
   // the first sign of the copied assembly arrives much later.
-  function expectDomain(exit,reserve){buildUntil=exit+2*quietMs;reserveOnRestart=reserve;}
+  function expectDomain(exit){buildUntil=exit+2*quietMs;}
   function guard(next){
     const wasRestarted=restarted;
     const hold=poll();
@@ -590,14 +583,6 @@ function watchReload(root,starts,now,originalAlive,observe){
     if(active.started){
       if(!restarted){
         restarted=true;
-        if(reserveOnRestart?.()){
-          // Positive stop + restart evidence in the same bound log. Do not
-          // extend on silence or let the initial reservation reach status.
-          until=Math.min(at+quietMs,first+reloadStages.length*quietMs);
-          paused=true;
-          observe({serverAt:at,stage:'finalizing',observedAt:at,until,criticalAtRestart:true,resumedBy:undefined});
-          return 'domain_finalizing';
-        }
         paused=false;
         observe({serverAt:at,resumedBy:'server_start'});
         return false;
@@ -963,8 +948,8 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
         if(step==='confirmed_reload'){
           timing.reusedReloadCheck=true;
           send();
-          // Let the next compiler start preflight before the optional
-          // log scan. The polling task still drains it before shutdown.
+          // Publish the verified state before the optional log scan.
+          // The polling task still drains it before shutdown.
           return yieldTurn().then(()=>{timing.engine=engineTimes(root,logs);send();});
         }
         timing.engine=engineTimes(root,logs);
@@ -1072,8 +1057,8 @@ export function compilerTiming(root,side,child,now,originalAlive,admission){
   });
   return {
     recheck,watchMemory,pipelineStopped:reload.poll,reloadDeadline:reload.reloadDeadline,unloadRetry,
-    expectDomain(reserve){
-      reload.expectDomain(timing.cliExitedAt,reserve?()=>timing.firstProbeAt==null&&reserve():undefined);
+    expectDomain(){
+      reload.expectDomain(timing.cliExitedAt);
       sampleProgress=sampleReload(root,logs,originalAlive,timing,now);
     },
     observedReload:()=>timing.reloadProgress?.reloadedAt!=null,

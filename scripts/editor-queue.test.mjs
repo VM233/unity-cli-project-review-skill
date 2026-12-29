@@ -13,7 +13,7 @@ import {reviewView} from './queue/review-progress.mjs';
 import {reserveRecovery,failedListenerMessage} from './queue/listener-recovery.mjs';
 import {compilerTiming,timingView,compilerDurations,recheckTail,editorChecks} from './queue/compiler-timing.mjs';
 import {testPreparation,preparationProgress,preparationLabel,preparationTiming} from './queue/test-preparation.mjs';
-import {MiB,minimumFree,recoveredFree,recentReloadPressure,playerAdmission} from './queue/compile-budget.mjs';
+import {MiB,minimumFree,recoveredFree,playerAdmission} from './queue/compile-budget.mjs';
 import {preparePatch,readPatch} from './queue/source-patch.mjs';
 import {claimRisks,fileCommand,patchConflicts} from './queue/file-claims.mjs';
 import {warnToolPlans,guardEntry,releaseEntry} from './queue/tool-activity.mjs';
@@ -5821,7 +5821,7 @@ test('initial discovery has no previous PID and cannot guess an Editor from a li
   assert.equal(api.services.obstacle({kind:'open'},states),'');
 });
 
-test('at the serial reserve a completed compile must leave the old domain before Play, without delaying its sibling',async t=>{
+test('under low memory a completed compile must leave the old domain before Play, without delaying its sibling',async t=>{
   const {api,db,id,run,left,right,runtime,next,started}=harness(t,{kind:'script',resources:{...enough,free:1024*MiB}});
   const grant=Promise.withResolvers();
   let now=1000,reads=0,tests=0;
@@ -7787,8 +7787,8 @@ test('paired migration retry overlaps only confirmed up-to-date peer checks: '+m
   };
   const counters=[0,0];
   runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,
-    // Exercise the serial lane without a second memory hold after the full compile.
-    resources:{...enough,free:1024*MiB},manual:()=>pass===2,
+    // Force the earlier verdict to exercise a joint recheck of that Editor.
+    resources:{...enough,serial:true,free:1024*MiB},manual:()=>pass===2,
     readRefresh:async target=>[counters[target-1]++?{...state,compilations:3,domains:2}:state],
     readEditor:async()=>({...ready,side:'left'}),
     launch(_,args){
@@ -7834,25 +7834,16 @@ test('paired migration retry overlaps only confirmed up-to-date peer checks: '+m
   if(mode==='failed')assert.equal(b.phase,'failed');
 });
 
-// Keep the first CLI alive, then hold only its read-only confirmation.
-// The next official check may overlap the latter, never the former.
-for(const mode of ['unchanged','dip','after sampling','peer changed','neither changed','prior failure','checkpoint','explicit serial',
-  'one cpu','not completed','bad exit','no peer baseline','verification fails','lost reply','peer rebuild','peer fails']){
-  test('low-memory migration rechecks an unchanged peer during confirmation: '+mode,async t=>{
+// The changed and unchanged sides both run on every retry. Neither
+// command waits for the other's exit or its post-reload confirmation.
+for(const mode of ['unchanged','peer changed','neither changed','prior failure','checkpoint','explicit serial',
+  'not completed','bad exit','verification fails','lost reply','peer rebuild','peer fails']){
+  test('a migration retry dispatches both Editors under pressure: '+mode,async t=>{
     const {api,db,id,next,run,runtime,projects}=harness(t,{kind:'migration'});
     const cli=Promise.withResolvers(),confirm=Promise.withResolvers();
     const calls=[],reads=[0,0];
-    const overlap=['unchanged','dip','after sampling','verification fails','peer rebuild','peer fails'].includes(mode);
-    let round=0,checking=false,now=Date.now(),samples=0;
-    if(mode==='after sampling')t.mock.timers.enable({apis:['setInterval']});
-    const resources={...enough,serial:mode==='explicit serial',cpus:mode==='one cpu'?1:8,get free(){
-      if(round===2){
-        samples++;
-        if(mode==='dip'&&samples===1)return enough.free;
-        if(mode==='after sampling'&&samples>=2&&samples<=4)return recoveredFree;
-      }
-      return 3879*MiB;
-    }};
+    let round=0,checking=false,now=Date.now();
+    const resources={...enough,serial:mode==='explicit serial',free:310*MiB};
     runtime.now=()=>now;
     runtime.pause=async()=>{
       assert.equal(db.read(id).state,'held');
@@ -7864,7 +7855,7 @@ for(const mode of ['unchanged','dip','after sampling','peer changed','neither ch
     runtime.revision=task=>task.kind!=='compile'?null:stamp('a',round===2&&
       (task.mask===1?mode!=='neither changed':mode==='peer changed')?'c':'b');
     runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,resources,
-      manual:target=>round===2&&(target===1||mode!=='no peer baseline'),
+      manual:()=>round===2,
       readRefresh:async target=>[reads[target-1]++?{...state,domains:2,compilations:3}:state],
       readEditor:async()=>{
         checking=true;
@@ -7887,27 +7878,21 @@ for(const mode of ['unchanged','dip','after sampling','peer changed','neither ch
     const work=run();
     try{
       await flush();
-      if(mode==='after sampling'){
-        t.mock.timers.tick(6000);await flush();
-        assert.match(db.compilers(id)[1].reason,/Headroom changed/);
-      }
-      assert.deepEqual(calls,[[1,'left'],[1,'right'],[2,'left']]);
+      assert.deepEqual(calls,resources.serial?[[1,'left'],[1,'right'],[2,'left']]:
+        [[1,'left'],[1,'right'],[2,'left'],[2,'right']]);
       assert.equal(db.claim(next,token),false);
       now+=53538;
       cli.resolve(mode==='lost reply'?null:{...flagged,data:{...flagged.data,status:mode==='not completed'?'triggered':'completed'}});
       await flush();
       assert.equal(checking,mode!=='lost reply');
       assert.equal(db.claim(next,token),false);
-      assert.equal(calls.length,overlap?4:3);
-      if(overlap){
+      assert.equal(calls.length,resources.serial?3:4);
+      if(!resources.serial&&mode!=='lost reply'){
         const [first,second]=db.compilers(id);
         assert.equal(first.phase,'confirming');
         assert.equal(first.pid,null);
-        assert.equal(second.timing.admission.mode,'serial');
-        assert.equal(second.timing.admission.duringPeerConfirmation,true);
-        assert.match(compilerDurations(second.timing),/during-peer-confirmation/);
+        assert.equal(second.timing.admission.mode,'parallel');
         assert.equal(second.editorCheck,'verified');
-        assert.equal(second.timing.incremental?.previousVerified,mode==='peer rebuild'||mode==='peer fails'?undefined:true);
         assert.equal(db.read(id).state,'finishing');
       }
     }finally{
@@ -7918,9 +7903,9 @@ for(const mode of ['unchanged','dip','after sampling','peer changed','neither ch
     const row=db.read(id);
     assert.equal(row.state,mode==='lost reply'?'review':['verification fails','peer fails'].includes(mode)?'failed':'succeeded',row.reason);
     assert.equal(db.claim(next,token),mode!=='lost reply');
-    assert.equal(calls.length,mode==='lost reply'?3:4);
+    assert.equal(calls.length,4);
     const second=db.compilers(id)[1];
-    if(mode!=='lost reply')assert.equal(second.timing.admission.sinceAdmissionMs,overlap?53538:115316);
+    assert.equal(second.timing.admission.sinceAdmissionMs,resources.serial?115316:0);
     if(mode==='peer rebuild')assert.equal(reads[1],2);
   });
 }
@@ -7934,114 +7919,8 @@ test('large mixed compiler replies retain native up_to_date and completed states
   assert.deepEqual(JSON.parse(text).map(item=>item.reply.data.status),['up_to_date','completed']);
 });
 
-// Hold the first Editor at each boundary, including the read-only status
-// after the domain counter. Only the independent baseline may move ahead.
-for(const mode of ['ready','late baseline','stale','dip','recovered','stale failure','unknown status','wrong peer',
-  'no marker','serial','one cpu','exit nonzero','no completion','no bound peer']){
-  test('paired baseline during reload confirmation: '+mode,async t=>{
-    const {api,db,id,next,runtime,projects,run}=harness(t);
-    const idle=Promise.withResolvers(),domain=Promise.withResolvers(),status=Promise.withResolvers();
-    const peer=Promise.withResolvers(),right=Promise.withResolvers();
-    const calls=[],reads=[0,0],timeline=[];
-    const early=!['serial','one cpu','exit nonzero','no completion','no bound peer'].includes(mode);
-    const prefetch=early&&mode!=='no marker';
-    const expires=['dip','stale','stale failure','recovered'].includes(mode);
-    const testsBudget=mode==='dip'||mode==='recovered';
-    if(testsBudget)t.mock.timers.enable({apis:['setInterval']});
-    let now=1000,free=2344*MiB;
-    const resources={serial:mode==='serial',cpus:mode==='one cpu'?1:8,get free(){return free;}};
-    runtime.now=()=>now;
-    runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,resources,
-      editors:mode==='no bound peer'?budget.editors.slice(0,1):budget.editors,
-      manual:mask=>mask===1||mode!=='no marker',
-      readEditor:async()=>{
-        await idle.promise;
-        return {...ready,side:'left'};
-      },
-      readRefresh:async mask=>{
-        const n=++reads[mask-1];
-        if(mask===1){
-          if(n===1)return [{...state,side:'left'}];
-          await domain.promise;
-          return [{...state,side:'left',domains:2,compilations:3}];
-        }
-        if(n===1)await peer.promise;
-        if(n===2&&mode==='stale failure')throw Error('Editor changed');
-        return [{...state,side:mode==='wrong peer'?'left':'right',domains:n,compilations:n+1}];
-      },
-      launch(_,args){
-        if(args.at(-1)==='recompile_status'){
-          calls.push('confirm');
-          const task=fakeProcess(30,status.promise);
-          if(mode==='unknown status')Object.assign(task.child,{exitCode:null,signalCode:null});
-          return task;
-        }
-        const left=args.includes(projects.left);
-        calls.push(left?'left':'right');
-        timeline.push(now);
-        if(!left)return fakeProcess(31,right.promise);
-        const task=fakeProcess(20,{...flagged,data:{...flagged.data,status:mode==='no completion'?'triggered':'completed'}});
-        task.child.exitCode=mode==='exit nonzero'?1:0;
-        return task;
-      }});
-    const confirmed={status:'completed',failed:false,compilationFailed:false,errors:[]};
-    const result={...good,data:{...good.data,status:'up_to_date'}};
-    const work=run();
-    const blocked=['unknown status','wrong peer','stale failure'].includes(mode);
-    try{
-      await flush();
-      assert.deepEqual(calls,['left']);
-      assert.deepEqual(reads,[1,0]);
-      now+=67349; idle.resolve();await flush();
-      assert.deepEqual(reads,[2,Number(prefetch)]);
-      assert.deepEqual(calls,['left']);
-      if(mode!=='late baseline'){now+=1210;peer.resolve();await flush();}
-      assert.equal(db.claim(next,token),false);
-      domain.resolve();await flush();
-      assert.deepEqual(calls,['left','confirm']);
-      if(testsBudget){
-        free=recoveredFree;
-        now+=4000;t.mock.timers.tick(4000);await flush();
-        assert.deepEqual(calls,['left','confirm']);
-        now+=2000;t.mock.timers.tick(2000);
-        if(mode==='dip')free=1024*MiB;
-        await flush();
-        assert.deepEqual(calls,mode==='dip'?['left','confirm']:['left','confirm','right']);
-        assert.equal(reads[1],mode==='dip'?1:2);
-      }
-      now+=expires?6200:1320;
-      const admitted=now;
-      status.resolve(confirmed);await flush();
-      if(mode==='late baseline'){
-        assert.equal(db.compilers(id)[0].editorCheck,'verified');
-        assert.deepEqual(calls,['left','confirm']);
-        now+=7000;peer.resolve();await flush();
-      }
-      assert.equal(db.claim(next,token),false);
-      assert.deepEqual(calls,blocked?['left','confirm']:['left','confirm','right']);
-      assert.equal(reads[1],mode==='no marker'?0:expires?2:1);
-      if(!blocked){
-        const admission=db.compilers(id)[1].timing.admission;
-        assert.equal(admission.mode,mode==='recovered'?'recovered':'serial');
-        assert.equal(timeline[1],mode==='late baseline'?now:mode==='recovered'?admitted-6200:admitted);
-        if(prefetch){
-          assert.deepEqual(admission.preflight,{overlapMs:mode==='late baseline'?1320:1210,expired:expires});
-          assert.match(compilerDurations({admission}),/preflight-overlap/);
-          assert.equal(compilerDurations({admission}).includes('baseline-refreshed'),expires);
-        }else assert.equal(admission.preflight,undefined);
-      }
-    }finally{
-      idle.resolve();peer.resolve();domain.resolve();status.resolve(confirmed);right.resolve(result);
-      await work;
-    }
-    assert.equal(db.read(id).state,blocked?'review':'succeeded',db.read(id).reason);
-    assert.equal(db.claim(next,token),!blocked);
-  });
-}
-
-// In a memory-limited pair the first Editor can prove its new domain
-// before the other CLI has even started. Hold both the second compiler
-// and the eventual joint status open to distinguish the two barriers.
+// Hold both the second compiler and the eventual joint status open
+// to distinguish the two barriers under low and ordinary memory.
 for(const mode of ['ready','replacement','uncertain','both flagged','failed status','concurrent'])
 test('an early reload confirmation cannot replace the joint Editor check: '+mode,async t=>{
   const {api,db,runtime,projects,create}=fixture(t,true);
@@ -8632,24 +8511,20 @@ test('one CLI deadline never detaches its sibling, starts a test, or silently re
   assert.equal(output[1].reply.success,true);
 });
 
-test('resource pressure is reported and both known compiler verdicts are still obtained serially',async t=>{
-  const {api,db,id,next,left,right,run,projects,started}=harness(t,{resources:{...enough,free:1024}});
+test('only a deliberate override or conflicting outputs require serial dispatch',async t=>{
+  const {db,id,left,right,run,projects,started}=harness(t,{resources:{...enough,serial:true,free:0}});
   const roots=Object.values(projects);
-  assert.match(serialReason(roots,{...enough,cpus:1}),/CPU/);
+  assert.equal(serialReason(roots,{...enough,free:0,cpus:1}),'');
   assert.match(serialReason(roots,{...enough,serial:true}),/SERIAL/);
   assert.match(serialReason([roots[0],path.join(roots[0],'nested')],enough),/Overlapping/);
-  const ticket=run();await flush();
-  assert.deepEqual(started,['left']);
-  const waiting=db.compilers(id)[1];
-  assert.equal(waiting.phase,'waiting');
-  assert.match(waiting.reason,/left.*4 GiB/);
-  const activity=()=>api.info(db,db.read(next)).blockingCompilation;
-  assert.equal(activity().steps.find(s=>s.side==='right').waitingFor,'memory-or-peer');
-  left.resolve(bad);await flush();
-  assert.deepEqual(started,['left','right']);
-  assert.equal(activity().steps.some(s=>s.waitingFor),false);
-  right.resolve(good);await ticket;
-  assert.equal(activity(),undefined);
+  const ticket=run();
+  try{
+    await flush();
+    assert.deepEqual(started,['left']);
+    assert.match(db.compilers(id)[1].reason,/UNITY_QUEUE_SERIAL_COMPILE/);
+    left.resolve(bad);await flush();
+    assert.deepEqual(started,['left','right']);
+  }finally{left.resolve(bad);right.resolve(good);await ticket;}
   assert.equal(db.read(id).state,'failed');
   assert.deepEqual(db.compilers(id).map(c=>c.phase),['failed','succeeded']);
 });
@@ -8664,7 +8539,7 @@ test('one unregistered project selects its own Editor and no sibling',async t=>{
   assert.throws(()=>standalone('relative'));
 });
 
-function recordReloadPair(db,now,{previous=false,change=()=>{}}={}){
+function recordReloadPair(db,now){
   const id=db.create({kind:'compile',mask:3,token,who:'history',version:null});
   db.sql("UPDATE jobs SET state='succeeded',finished=? WHERE id=?").run(now-100,id);
   for(const side of ['left','right']){
@@ -8673,249 +8548,89 @@ function recordReloadPair(db,now,{previous=false,change=()=>{}}={}){
       verifiedAt:now-(second?500:20000),cliStatus:'completed',engine:{domainReloadMs:second?29757:39549},
       admission:{availableMiB:5325,...(second?{mode:'parallel',peer:'left',dispatchMiB:5318}:{mode:'first'})},
       physicalMemory:{samples:93,lowSamples:83,belowMiB:4096,minimumMiB:second?416:380,minimumAt:now-(second?70542:68281)}};
-    if(previous)t.verifiedSuccess=true;
-    change(t,side);
+
     db.sql("INSERT INTO editor_compilers(id,side,phase,reason) VALUES(?,?,'succeeded','')").run(id,side);
     db.sql('INSERT INTO compiler_times(id,side,timing,previous) VALUES(?,?,?,?)')
-      .run(id,side,previous?'{}':JSON.stringify(t),previous?JSON.stringify(t):null);
+      .run(id,side,JSON.stringify(t),null);
   }
-  return db.read(id).seq;
 }
 
-test('reload pressure uses verified concurrent pairs, local roles, bounded history and no future evidence',t=>{
-  const {db}=fixture(t,true),now=Date.now(),roles=['left','right'];
-  const prior=recordReloadPair(db,now-60000,{previous:true,change(t,side){
-    if(side==='right')t.admission.dispatchMiB=4960;
-    else t.physicalMemory.minimumMiB=398;
-  }});
-  const latest=recordReloadPair(db,now);
-  const before=recentReloadPressure(db,roles,now-10000);
-  assert.equal(before.seq,prior);
-  assert.equal(before.floorMiB,5586);
-  assert.equal(before.pass,'previous');
-  const current=recentReloadPressure(db,roles,now);
-  assert.deepEqual(current,{seq:latest,pass:'timing',dispatchMiB:5318,minimumMiB:380,dropMiB:4938,
-    floorMiB:5962,expiresAt:now-20000+4*3600000});
-  assert.equal(recentReloadPressure(db,['one','two'],now),undefined);
-  assert.equal(recentReloadPressure(db,roles,current.expiresAt),undefined);
-  for(let i=0;i<8;i++)recordReloadPair(db,now,{change:t=>t.physicalMemory.minimumMiB=2725});
-  assert.equal(recentReloadPressure(db,roles,now),undefined);
-});
-
-test('reload pressure reports an estimate above the cap and defers a repeated near-cap launch',async t=>{
-  const {db,id,run,started,left,right}=harness(t,{resources:{...enough,free:8119*MiB}});
-  const seq=recordReloadPair(db,Date.now(),{change(t,side){
-    t.admission.availableMiB=8098;
-    if(side==='right')t.admission.dispatchMiB=8119;
-    t.physicalMemory.minimumMiB=side==='right'?608:572;
-  }});
-  const work=run();await flush();
-  assert.deepEqual(started,['left']);
-  assert.match(db.compilers(id)[1].reason,/8192 MiB \(capped from 8571 MiB\)/);
-  const {admission}=db.compilers(id)[0].timing;
-  assert.equal(admission.reloadPressure.seq,seq);
-  assert.equal(admission.reloadPressure.dropMiB,7547);
-  assert.equal(admission.parallelFloorMiB,8192);
-  assert.equal(admission.recoveryFloorMiB,8192);
-  assert.match(compilerDurations({admission}),/low=572MiB capped-from=8571MiB/);
-  left.resolve(good);await flush();
-  assert.deepEqual(started,['left','right']);
-  right.resolve(good);await work;
-  assert.equal(db.read(id).state,'succeeded');
-});
-
-test('reload pressure ignores non-overlap, a single low, incomplete and mismatched passes',t=>{
-  const {db}=fixture(t,true),now=Date.now();
-  for(const change of [
-    t=>t.verifiedSuccess=false,t=>t.cliStatus='up_to_date',t=>delete t.engine,
-    t=>t.physicalMemory.minimumAt=now-92000,t=>t.physicalMemory.minimumAt=now-35000,
-    t=>t.physicalMemory.minimumMiB=1640,t=>t.physicalMemory.lowSamples=1,
-    t=>t.admission.peer='right',t=>t.admission.mode='serial',t=>t.peerCheck={},
-    t=>t.cliStartedAt=now-100000,t=>delete t.verifiedAt
-  ]){
-    recordReloadPair(db,now,{previous:true,change:(stamp,side)=>{if(side==='right')change(stamp);}});
-    assert.equal(recentReloadPressure(db,['left','right'],now),undefined,String(change));
-  }
-});
-
-for(const end of ['headroom','drain','uncertain','ample','base shortage'])
-test('reload pressure gates just the competing compiler through real queue admission: '+end,async t=>{
-  t.mock.timers.enable({apis:['setInterval']});
-  let reads=0,free=end==='ample'?6000:end==='base shortage'?3500:5318;
-  const resources={...enough,get free(){return (reads++===0&&free===5318?5325:free)*MiB;}};
-  const {api,db,id,next,run,started,left,right}=harness(t,{resources});
-  const seq=recordReloadPair(db,Date.now());
-  const work=run();await flush();
-  const ample=end==='ample',recovered=end==='headroom'||end==='base shortage';
-  assert.deepEqual(started,ample?['left','right']:['left']);
-  if(!ample){
-    assert.match(db.compilers(id)[1].reason,new RegExp('pressure #'+seq+'.*5962 MiB'));
-    const activity=api.info(db,db.read(next)).blockingCompilation;
-    assert.equal(activity.steps.find(s=>s.side==='right').waitingFor,'memory-or-peer');
-    assert.equal(activity.recoveryFloorMiB,5962);
-    assert.doesNotMatch(JSON.stringify(activity),/reloadPressure|minimumMiB|expiresAt/);
-    if(recovered){
-      for(const sample of [5962,5962,5961,5962,5962]){
-        free=sample;t.mock.timers.tick(2000);await flush();
-        assert.deepEqual(started,['left']);
-      }
-      t.mock.timers.tick(2000);await flush();
-      assert.deepEqual(started,['left','right']);
-      assert.equal(db.compilers(id)[1].timing.admission.samples,6);
-    }
-  }
-  if(end==='uncertain')left.reject(Object.assign(Error('no reply'),{killed:true}));
-  else left.resolve(good);
-  await flush();right.resolve(good);await work;
-  if(end==='uncertain'){
-    assert.deepEqual(started,['left']);
-    assert.equal(db.read(id).state,'review');
-  }else{
-    assert.deepEqual(started,['left','right']);
-    assert.equal(db.read(id).state,'succeeded');
-    const {admission}=db.compilers(id)[1].timing;
-    assert.equal(admission.mode,ample?'parallel':recovered?'recovered':'serial');
-    assert.equal(admission.parallelFloorMiB,5962);
-    assert.equal(admission.recoveryFloorMiB,5962);
-    assert.equal(admission.reloadPressure.seq,seq);
-    assert.match(compilerDurations({admission}),/parallel-floor=5962MiB pressure=#\d+ low=380MiB/);
-  }
-});
-
-test('reload pressure keeps independent preflight and rechecks a stale baseline and new dip before dispatch',async t=>{
-  t.mock.timers.enable({apis:['setInterval']});
-  const {api,db,projects}=fixture(t,true),probe=Promise.withResolvers(),compiler=Promise.withResolvers();
-  const calls=[],reports=[];
-  let now=Date.now(),free=5318,reads=0;
-  recordReloadPair(db,now);
-  const work=api.services.compile(3,(_pid,report)=>reports.push(report),{
-    reloadPressure:()=>recentReloadPressure(db,['left','right'],now),now:()=>now,
-    resources:{...enough,get free(){return free*MiB;}},manual:()=>true,
-    readRefresh:async mask=>{
-      if(mask===1){
-        reads++;
-        if(reads===1)await probe.promise;
-        if(reads===2)free=5318;
-      }
-      return [{...state,side:mask===1?'left':'right'}];
-    },
-    launch(_,args){
-      const left=args.includes(projects.left);
-      calls.push(left?'left':'right');
-      return fakeProcess(left?111:112,left?good:compiler.promise);
-    }
-  });
-  await flush();
-  assert.deepEqual(calls,['right']);
-  probe.resolve();await flush();
-  assert.deepEqual(calls,['right']);
-  free=6000;now+=6000;t.mock.timers.tick(6000);await flush();
-  assert.equal(reads,2);
-  assert.deepEqual(calls,['right']);
-  free=6000;now+=6000;t.mock.timers.tick(6000);await flush();
-  assert.deepEqual(calls,['right','left']);
-  assert.equal(reads,3);
-  assert.equal(reports.find(r=>r.side==='left'&&r.timing).timing.admission.baselineRefreshed,true);
-  compiler.resolve(good);
-  assert.equal((await work).code,0);
-});
-
-test('reload pressure history is not read for single, hard serial or verified peer checks',async t=>{
-  const {api}=fixture(t,true);
-  let reads=0;
-  for(const [mask,serial,retryPeer] of [[1,false],[3,true],[3,false,'right']]){
-    const result=await api.services.compile(mask,()=>{},{
-      resources:{...enough,serial},retryPeer,reloadPressure:()=>{reads++;},
-      launch:()=>fakeProcess(111,good)
-    });
-    assert.equal(result.code,0);
-  }
-  assert.equal(reads,0);
-});
-
-test('memory recovery starts the waiting compiler without waiting for the first process, ignoring transient spikes',async t=>{
-  t.mock.timers.enable({apis:['setInterval']});
-  const resources={...enough,free:minimumFree-1};
-  const {db,id,left,right,run,started}=harness(t,{resources});
-  const ticket=run();await flush();
-  assert.equal(db.compilers(id)[1].phase,'waiting');
-  for(const bytes of [recoveredFree,recoveredFree,recoveredFree-1,recoveredFree,recoveredFree]){
-    resources.free=bytes;t.mock.timers.tick(2000);await flush();
-    assert.deepEqual(started,['left']);
-  }
-  t.mock.timers.tick(2000);await flush();
-  assert.deepEqual(started,['left','right']);
-  right.resolve(good);await flush();
-  assert.deepEqual(db.compilers(id).map(c=>c.phase),['compiling','succeeded']);
-  assert.equal(db.read(id).state,'running');
-  left.resolve(good);await ticket;
-  t.mock.timers.tick(60000);
-  assert.deepEqual(started,['left','right']);
-  assert.equal(db.read(id).state,'succeeded');
-});
-
-for(const exit of ['done','uncertain','recovered'])test('falling below 4 GiB after parallel admission preserves one lane: '+exit,async t=>{
-  t.mock.timers.enable({apis:['setInterval']});
-  let reads=0,free=768*MiB;
-  const resources={...enough,get free(){return reads++===0?enough.free:free;}};
-  const {db,id,run,started,left,right}=harness(t,{resources});
+// Freeze one side until its independent peer has issued an official
+// recompile. Time does not advance, so a memory poll cannot rescue the test.
+for(const mode of ['critical','zero','after admission','past reload','reading unavailable','one cpu','compiler failure','lost transport'])
+test('paired dispatch does not depend on free RAM: '+mode,async t=>{
+  let samples=0;
+  const resources={...enough,cpus:mode==='one cpu'?1:8,get free(){
+    if(mode==='reading unavailable')throw Error('No counter');
+    if(mode==='past reload')return 5318*MiB;
+    if(mode==='after admission'&&!samples++)return enough.free;
+    return mode==='zero'?0:386*MiB;
+  }};
+  const {api,db,id,next,run,left,right,started}=harness(t,{resources});
+  if(mode==='past reload')recordReloadPair(db,Date.now());
   const work=run();
-  await flush();
-  assert.deepEqual(started,['left']);
-  assert.match(db.compilers(id)[1].reason,/768 MiB/);
-  if(exit==='recovered'){
-    free=recoveredFree;
-    t.mock.timers.tick(4000);await flush();
-    assert.deepEqual(started,['left']);
-    t.mock.timers.tick(2000);await flush();
+  try{
+    await flush();
     assert.deepEqual(started,['left','right']);
-    assert.equal(db.compilers(id)[1].timing.admission.samples,3);
+    assert.deepEqual(db.compilers(id).map(c=>c.pid),[101,102]);
+    const live=api.info(db,db.read(next)).blockingCompilation;
+    assert.ok(live.steps.every(s=>s.phase==='compiling'&&!s.waitingFor));
+    right.resolve(mode==='lost transport'?null:mode==='compiler failure'?bad:good);
+    await flush();
+    assert.equal(db.claim(next,token),false);
+    assert.equal(db.compilers(id)[0].pid,101);
+    assert.equal(db.read(id).state,'running');
+    const launch=db.compilers(id)[1].timing.admission;
+    assert.equal(launch.mode,'parallel');
+    assert.equal(launch.sinceAdmissionMs>=0,true);
+    assert.equal(launch.reason,undefined);
+    if(mode==='after admission')assert.equal(launch.dispatchMiB,386);
+    if(mode==='reading unavailable')assert.equal(launch.dispatchMiB,null);
+  }finally{
+    left.resolve(good);right.resolve(good);await work;
   }
-  if(exit==='uncertain')left.reject(Object.assign(Error('unconfirmed'),{killed:true}));
-  else left.resolve(good);
-  await flush();
-  right.resolve(good);
-  await work;
-  const second=db.compilers(id)[1];
-  if(exit==='uncertain'){
-    assert.deepEqual(started,['left']);
-    assert.equal(second.phase,'skipped');
-    assert.equal(db.read(id).state,'review');
-  }else{
-    assert.deepEqual(started,['left','right']);
-    assert.equal(db.read(id).state,'succeeded');
-    const {admission}=second.timing;
-    assert.equal(admission.availableMiB,8192);
-    assert.equal(admission.minimumMiB,768);
-    assert.equal(admission.dispatchMiB,free/MiB);
-    assert.equal(admission.mode,exit==='recovered'?'recovered':'serial');
-    assert.match(compilerDurations(second.timing),/launch=.*initial=8192MiB/);
-  }
+  const row=db.read(id);
+  assert.equal(row.state,mode==='lost transport'?'review':mode==='compiler failure'?'failed':'succeeded',row.reason);
+  assert.equal(db.claim(next,token),mode!=='lost transport');
 });
 
-test('a suspended first preflight does not delay the ready peer and cannot start a competing low-memory compile',async t=>{
+// The two baselines are independent. Hold one through the other side's
+// launch and then keep that compiler in flight while its peer starts.
+for(const slow of [1,2])for(const mode of ['low','dip','failed baseline','lost instance','manual disabled'])
+test('a delayed Editor baseline never occupies the other compiler: '+slow+' '+mode,async t=>{
   const {api,projects}=fixture(t,true),gate=Promise.withResolvers(),pending=Promise.withResolvers();
-  const resources={...enough},launched=[],receipts=[];
+  const resources={...enough,free:mode==='dip'?enough.free:323*MiB};
+  const sides=['left','right'],peer=3-slow,launched=[],reads=[],receipts=[];
+  const blocked=['failed baseline','lost instance','manual disabled'].includes(mode);
   const work=api.services.compile(3,(_pid,report)=>receipts.push(report),{
-    resources,manual:()=>true,readRefresh:async mask=>{
-      if(mask===1)await gate.promise;
-      return [{...state,side:mask===1?'left':'right'}];
+    resources,requireManual:true,readRefresh:async mask=>{
+      reads.push(mask);
+      if(mask===slow){
+        await gate.promise;
+        if(mode==='failed baseline')throw Error('unconfirmed baseline');
+      }
+      const side=sides[(mode==='lost instance'&&mask===slow?peer:mask)-1];
+      return [{...state,side,manual:mask!==slow||mode!=='manual disabled'}];
     },
     launch(_,args){
-      const first=args.includes(projects.left);
-      launched.push(first?'left':'right');
-      return fakeProcess(first?111:112,first?good:pending.promise);
+      const target=args.includes(projects.left)?1:2;
+      launched.push(target);
+      return fakeProcess(110+target,target===slow?good:pending.promise);
     }
   });
-  await flush();
-  assert.deepEqual(launched,['right']);
-  resources.free=2048*MiB;
-  gate.resolve();await flush();
-  assert.deepEqual(launched,['right']);
-  assert.match(receipts.at(-1).reason,/Waiting for right/);
-  pending.resolve(good);
-  assert.equal((await work).code,0);
-  assert.deepEqual(launched,['right','left']);
+  try{
+    await flush();
+    assert.deepEqual(reads,[1,2]);
+    assert.deepEqual(launched,[peer]);
+    resources.free=63*MiB;
+    gate.resolve();await flush();
+    assert.deepEqual(launched,blocked?[peer]:[peer,slow]);
+    assert.equal(receipts.some(r=>r.phase==='waiting'),false);
+    if(blocked)assert.ok(receipts.some(r=>r.side===sides[slow-1]&&r.phase==='skipped'));
+  }finally{gate.resolve();pending.resolve(good);await work;}
+  const result=await work;
+  assert.equal(result.code,Number(blocked));
+  assert.equal(result.uncertain,blocked);
 });
 
 test('peer timing shows only a measured suffix of one completed recheck',()=>{
@@ -8937,273 +8652,50 @@ test('peer timing shows only a measured suffix of one completed recheck',()=>{
 
 // A critical serial handoff gets a separate budget even with a verified
 // first Editor. Retrying an expired baseline cannot reset that budget.
-for(const mode of ['recover','dip after recovery','lost baseline','incremental','serial'])
-test('serial memory reserve after the first official verdict: '+mode,async t=>{
-  t.mock.timers.enable({apis:['setInterval']});
-  const {api,db,id,next,runtime,projects,run}=harness(t);
-  let now=1000,free=694,reads=0;
-  const issued=[];
-  runtime.now=()=>now;
-  runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,manual:()=>true,
-    resources:{...enough,serial:mode==='serial',get free(){return (free+512)*MiB;}},
-    pendingBytes:()=>512*MiB,
-    readRefresh:async mask=>{
-      if(mask===2&&++reads===2){
-        if(mode==='dip after recovery')free=543;
-        if(mode==='lost baseline')throw Error('Lost manual baseline.');
-      }
-      return [{...state,side:mask===1?'left':'right',domains:now,compilations:now+1}];
-    },
-    launch(_,args){
-      const left=args.includes(projects.left);
-      issued.push(left?'left':'right');
-      if(left)now++;
-      return fakeProcess(left?20:21,{...good,data:{...good.data,
-        status:left&&mode!=='incremental'?'completed':'up_to_date'}});
-    }});
-  const ticket=run();
-  const tick=async(ms,mib)=>{free=mib;now+=ms;t.mock.timers.tick(ms);await flush();};
-  await flush();
-  if(mode!=='incremental'){
-    assert.deepEqual(issued,['left']);
-    assert.equal(db.claim(next,token),false);
-    assert.equal(db.compilers(id)[0].editorCheck,'verified');
-    await tick(4000,1152);
-    await tick(2000,693);
-    await tick(4000,1300);
-    assert.deepEqual(issued,['left']);
-    await tick(2000,1024);
-    if(mode==='dip after recovery'){
-      assert.deepEqual(issued,['left']);
-      await tick(6000,550);
-      assert.deepEqual(issued,['left']);
-      await tick(2000,543);
-    }
-  }
-  await ticket;
-  if(mode==='lost baseline'){
-    assert.deepEqual(issued,['left']);
-    assert.equal(db.read(id).state,'review');
-    return;
-  }
-  assert.deepEqual(issued,['left','right']);
-  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
-  const {serialWait,dispatchMiB}=db.compilers(id)[1].timing.admission;
-  if(mode==='incremental')assert.equal(serialWait,undefined);
-  else{
-    const dip=mode==='dip after recovery';
-    assert.equal(serialWait.end,dip?'limit':'reserve');
-    assert.equal(serialWait.ms,dip?20000:12000);
-    assert.equal(serialWait.startMiB,694);
-    assert.equal(dispatchMiB,dip?543:1024);
-    assert.equal(reads,dip?3:2);
-  }
-});
-
-// Reopening the Pipeline can precede completion by tens of seconds.
-// Freeze the first official read to prove it cannot hold the launch lane.
-for(const mode of ['reset','quiet','rotate','sufficient','recovered','no restart proof','pid gone','bad counter','unchanged retry'])
-test('critical paired reload observes a bounded finalization stage before competing for memory: '+mode,async t=>{
-  t.mock.timers.enable({apis:['setInterval']});
+// Delay the right baseline past CLI exit and a proven Pipeline restart.
+// A left-side status call in flight must neither hold right nor release Play.
+for(const mode of ['new domain','bad counter','replaced','missing response'])
+test('a critical-memory reload checks its own instance while the peer launches: '+mode,async t=>{
   const {api,db,id,next,runtime,projects,run}=harness(t);
   const log=editorLog(t,'EditorCli.log','old\n');
-  const hold=Promise.withResolvers(),probe=Promise.withResolvers();
-  const calls=[],reads=[0,0],probes=[];
-  let now=1000,free=(mode==='sufficient'?1024:741)*MiB;
-  const guard=['reset','quiet','rotate','recovered','bad counter'].includes(mode);
+  const gate=Promise.withResolvers(),probe=Promise.withResolvers(),calls=[],reads=[0,0];
   const editors=[{...ready,side:'left',pid:process.pid},{...ready,side:'right',pid:5}];
-  runtime.now=()=>now;
-  runtime.pause=async ms=>{
-    assert.equal(ms,1000);
-    await hold.promise;
-    now+=ms;
-    if(now===10000){
-      if(mode==='rotate')log.rotate();
-      else if(mode!=='quiet')log.append('- Finished resetting the current domain, in 9.0 seconds\nDomain Reload Profiling: 12000ms\n');
-    }
-  };
+  let probes=0;
   runtime.inspectEditors=async(mask,step)=>{
     if(step&&mask===1){
-      probes.push(now);
+      probes++;
       await probe.promise;
-      if(mode==='pid gone')return [{side:'left',closed:true}];
+      if(mode==='missing response')throw Error('lost Editor');
+      if(mode==='replaced')return [{...editors[0],pid:98}];
     }
     return editors.filter((_,i)=>mask&(1<<i));
   };
-  t.mock.method(process,'kill',(pid,signal)=>{
-    assert.equal(signal,0);
-    if(mode==='pid gone'&&pid===412345)throw Object.assign(Error('gone'),{code:'ESRCH'});
-    return true;
-  });
-  if(mode==='pid gone')editors[0].pid=412345;
   runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,manual:()=>true,
-    resources:{...enough,get free(){return free;}},retryPeer:mode==='unchanged retry'?'right':undefined,
-    readRefresh:async mask=>{
+    resources:{...enough,free:401*MiB},readRefresh:async mask=>{
+      if(mask===2)await gate.promise;
       const n=++reads[mask-1];
       return [{...state,side:mask===1?'left':'right',domains:n,
         compilations:n+1+Number(mask===1&&mode==='bad counter'&&n>1)}];
     },
     launch(_,args){
       const left=args.includes(projects.left);
-      calls.push([left?'left':'right',now]);
-      if(left){
-        if(mode!=='no restart proof')log.append('Begin MonoManager ReloadAssembly\nPipeline Server stopped\n');
-        log.append('Start HTTP server: port:7801\nPipeline: Descriptor written to original project\n');
-      }
-      return fakeProcess(left?20:21,{...good,data:{...good.data,status:left?'completed':'up_to_date'}});
-    }});
-  const work=run();
-  try{
-    await flush();
-    assert.equal(db.claim(next,token),false);
-    if(guard){
-      assert.deepEqual(calls,[['left',1000]]);
-      assert.deepEqual(probes,[]);
-      const row=db.compilers(id)[0];
-      assert.equal(row.timing.step,'domain_finalizing');
-      assert.equal(row.timing.reloadProgress.criticalAtRestart,true);
-      assert.match(compilerDurations(row.timing),/critical-memory-at-restart/);
-      if(mode==='recovered'){
-        free=recoveredFree;
-        now+=4000;t.mock.timers.tick(4000);await flush();
-        assert.equal(calls.length,1);
-        now+=2000;t.mock.timers.tick(2000);await flush();
-        assert.deepEqual(calls[1],['right',7000]);
-        assert.deepEqual(probes,[]);
-      }
-    }
-    hold.resolve();
-    await flush();
-    const at=mode==='quiet'?21000:guard?10000:1000;
-    assert.deepEqual(probes,[at]);
-    const critical=!['sufficient','recovered','unchanged retry'].includes(mode);
-    if(critical){
-      assert.deepEqual(calls,[['left',1000]]);
-      const activity=api.info(db,db.read(next)).blockingCompilation;
-      assert.equal(activity.steps.find(s=>s.side==='right').waitingFor,'serial-reserve');
-      assert.equal(activity.serialFloorMiB,1024);
-      assert.equal(activity.serialLimitMs,20000);
-      assert.equal(activity.recoveryFloorMiB,undefined);
-      assert.match(api.info(db,db.read(next)).reason,/serial-floor=1024MiB limit=20s/);
-      now+=18000;t.mock.timers.tick(18000);await flush();
-      assert.equal(calls.length,1);
-      now+=2000;t.mock.timers.tick(2000);await flush();
-      const row=db.compilers(id)[1].timing;
-      assert.equal(row.admission.serialWait.end,'limit');
-      assert.equal(row.admission.serialWait.samples,10);
-      assert.match(compilerDurations(row),/serial-reserve=20\.0s\/limit/);
-    }
-    assert.deepEqual(calls,[['left',1000],['right',mode==='recovered'?7000:at+(critical?20000:0)]]);
-    assert.equal(db.claim(next,token),false);
-    assert.equal(db.compilers(id)[0].timing.verifiedAt,undefined);
-  }finally{hold.resolve();probe.resolve();await work;}
-  const row=db.read(id);
-  const review=['bad counter','pid gone'].includes(mode);
-  assert.equal(row.state,review?'review':'succeeded',row.reason);
-  assert.equal(db.claim(next,token),!review);
-  assert.equal(reads[0],mode==='pid gone'?1:2);
-  assert.equal(calls.length,2);
-});
-
-// A successful CLI can leave the first Editor updating assemblies. Hold
-// both the reload and then its first status reply independently.
-for(const mode of ['resume','recovery','dip','baseline lost','quiet','no signal','failed','retry peer','reload pressure'])
-test('low-memory paired reload admission: '+mode,async t=>{
-  t.mock.timers.enable({apis:['setInterval']});
-  const {api,db,id,next,runtime,projects,run}=harness(t);
-  const log=editorLog(t,'EditorCli.log','previous\n');
-  const reload=Promise.withResolvers(),status=Promise.withResolvers(),calls=[];
-  const pressure=mode==='reload pressure';
-  const reads=[0,0],held=pressure||['resume','recovery','dip','baseline lost','quiet'].includes(mode);
-  let now=pressure?Date.now():1000,free=(pressure?5318:2342)*MiB,probes=0,firstPausedAt,launchedAt;
-  if(pressure)recordReloadPair(db,now);
-  const editors=[{...ready,side:'left',pid:process.pid},{...ready,side:'right',pid:5}];
-  runtime.now=()=>now;
-  runtime.pause=async ms=>{firstPausedAt??=now;await reload.promise;now+=ms;};
-  runtime.inspectEditors=async(mask,observe)=>{
-    if(observe&&mask===1){probes++;await status.promise;}
-    return editors.filter((_,i)=>mask&(1<<i));
-  };
-  runtime.compile=(mask,child,budget)=>api.services.compile(mask,child,{...budget,manual:()=>true,
-    resources:{...enough,get free(){return free;}},retryPeer:mode==='retry peer'?'right':undefined,
-    readRefresh:async mask=>{
-      const n=++reads[mask-1];
-      if(mode==='baseline lost'&&mask===2&&n>1)throw Error('Lost baseline');
-      return [{...state,side:mask===1?'left':'right',domains:n,compilations:n+1}];
-    },
-    launch(_,args){
-      const left=args.includes(projects.left);
       calls.push(left?'left':'right');
-      if(!left)launchedAt=now;
-      if(left&&mode!=='no signal')log.append('[11/12  0s] CopyFiles Library/ScriptAssemblies/Example.dll\n'+
-        '*** Tundra build success (140.51 seconds), 2 items updated, 12 evaluated\n');
-      return fakeProcess(left?100:101,left&&mode==='failed'?bad:
-        {...good,data:{...good.data,status:left?'completed':'up_to_date'}});
+      if(left)log.append('Begin MonoManager ReloadAssembly\nPipeline Server stopped\nStart HTTP server: port:7801\nPipeline: Descriptor written to original project\n');
+      return fakeProcess(left?21:22,{...good,data:{...good.data,status:left?'completed':'up_to_date'}});
     }});
   const work=run();
   try{
     await flush();
-    assert.deepEqual(calls,held?['left']:['left','right']);
-    assert.equal(db.claim(next,token),false);
-    if(held){
-      assert.equal(probes,0);
-      const activity=api.info(db,db.read(next)).blockingCompilation;
-      assert.equal(activity.steps.find(s=>s.side==='right').waitingFor,'memory-or-reload');
-      assert.equal(activity.recoveryFloorMiB,pressure?5962:5120);
-      assert.equal(db.compilers(id)[1].pid,null);
-    }
-    if(mode==='recovery'||mode==='dip'){
-      free=recoveredFree;
-      now+=4000;t.mock.timers.tick(4000);await flush();
-      assert.deepEqual(calls,['left']);
-      now+=2000;t.mock.timers.tick(2000);
-      if(mode==='dip')free=512*MiB;
-      await flush();
-      assert.deepEqual(calls,mode==='dip'?['left']:['left','right']);
-      assert.equal(probes,0);
-    }
-    if(mode!=='quiet')log.append('Domain Reload Profiling: 25000ms\n');
-    now+=mode==='quiet'?40000:12000;
-    reload.resolve();await flush();
+    assert.deepEqual(calls,['left']);
     assert.equal(probes,1);
-    if(mode==='dip'){
-      assert.deepEqual(calls,['left']);
-      free=1024*MiB;
-      now+=6000;t.mock.timers.tick(6000);await flush();
-    }
-    assert.deepEqual(calls,mode==='baseline lost'?['left']:['left','right']);
+    assert.equal(db.compilers(id)[0].timing.reloadProgress?.resumedBy,'server_start');
+    gate.resolve();await flush();
+    assert.deepEqual(calls,['left','right']);
+    assert.equal(db.compilers(id)[1].editorCheck,'verified');
     assert.equal(db.claim(next,token),false);
-    if(mode!=='baseline lost'){
-      const admission=db.compilers(id)[1].timing.admission;
-      if(held){
-        assert.equal(reads[1],2);
-        assert.equal(admission.reloadWait.startMiB,pressure?5318:2342);
-        assert.equal(admission.reloadWait.ms,launchedAt-firstPausedAt-(mode==='dip'?6000:0));
-        if(mode==='dip')assert.deepEqual(admission.serialWait,
-          {startMiB:512,floorMiB:1024,limitMs:20000,samples:3,ms:6000,end:'reserve'});
-        if(mode==='recovery')assert.equal(admission.reloadWait.ms,6000);
-        assert.equal(admission.reloadWait.end,mode==='recovery'?'headroom':'probe');
-        assert.match(compilerDurations({admission}),/reload-wait=/);
-      }else assert.equal(admission.reloadWait,undefined);
-    }
-  }finally{now+=200000;reload.resolve();status.resolve();await work;}
-  assert.equal(db.read(id).state,mode==='baseline lost'?'review':mode==='failed'?'failed':'succeeded',db.read(id).reason);
-  assert.equal(db.claim(next,token),mode!=='baseline lost');
-});
-
-test('a resource dip between sampling and actual dispatch preserves serialization',async t=>{
-  t.mock.timers.enable({apis:['setInterval']});
-  let reads=0;
-  const resources={...enough,get free(){return [1,recoveredFree,recoveredFree,recoveredFree][reads++]??1;}};
-  const {db,id,left,right,run,started}=harness(t,{resources});
-  const ticket=run();await flush();
-  t.mock.timers.tick(6000);await flush();
-  assert.deepEqual(started,['left']);
-  assert.match(db.compilers(id)[1].reason,/preflight/);
-  left.reject(Object.assign(new Error('lost'),{killed:true}));await ticket;
-  assert.deepEqual(started,['left']);
-  assert.equal(db.read(id).state,'review');
-  right.resolve(good);
+  }finally{gate.resolve();probe.resolve();await work;}
+  assert.equal(db.read(id).state,mode==='new domain'?'succeeded':'review',db.read(id).reason);
+  assert.equal(db.claim(next,token),mode==='new domain');
 });
 
 test('live pressure and reload reasons replace a frozen reading, without updating tickets or waking timers',async t=>{
@@ -9463,8 +8955,8 @@ test('offline launches are counted only briefly, and live compiler demand limits
   assert.equal(db.admitOffline(0,4,768,minimumFree+128*MiB).grant,1);
   assert.equal(db.pendingBytes(),768*MiB);
   const ticket=run();await flush();
-  assert.deepEqual(started,['left']);
-  assert.equal(db.compilers(id)[1].phase,'waiting');
+  assert.deepEqual(started,['left','right']);
+  assert.equal(db.compilers(id)[1].phase,'compiling');
   const during=db.admitOffline(1,3,768,32*1024*MiB);
   assert.equal(during.editorBusy,true);
   assert.equal(during.reason,'editor-busy');
@@ -17040,14 +16532,13 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
       assert.equal(db.writeBlocker(3).id,id);
       assert.equal(db.read(id).state,'finishing');
       assert.equal(held,1);
-      assert.equal(budget.retryPeer,both?undefined:'right');
       assert.equal(db.compilers(id).every(c=>c.previousTiming?.recompileAfterRepair),true);
       assert.equal(api.info(db,db.read(id)).repairs,undefined);
       if(mode==='once')second=follow(db);
     }
     const reads={left:0,right:0};
-    // Only an unchanged, verified peer can bypass a critical serial hold.
-    return api.services.compile(mask,report,{...budget,resources:{...enough,free:(budget.retryPeer?512:1024)*MiB},manual:()=>false,
+    // Even a full rebuild under pressure still requires both manual baselines.
+    return api.services.compile(mask,report,{...budget,resources:{...enough,free:512*MiB},manual:()=>false,
       readRefresh:async mask=>{
         const side=mask===1?'left':'right',n=reads[side]++;
         manual.push(side);
@@ -17057,6 +16548,9 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
         const first=args.includes(projects.left);
         launches.push([attempts,first?'left':'right']);
         const error=attempts===1&&(first||both||mode==='peer failed')||attempts===2&&failAgain&&first;
+        // Both compilers must already be running. Separate their verdicts
+        // to leave the second repair open during the first side's recheck.
+        if(both&&!first&&attempts===1)return fakeProcess(24,gate.promise.then(()=>failed));
         return fakeProcess(first?23:24,error?failed:{...good,data:{...good.data,status:first||both?'completed':'up_to_date'}});
       }});
   };
@@ -17070,7 +16564,9 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
   const work=run();
   try{
     await flush();
-    assert.equal(paused,true,db.read(id).reason);
+    assert.deepEqual(launches,[[1,'left'],[1,'right']]);
+    if(both)assert.equal(db.compilers(id)[1].phase,'compiling');
+    else assert.equal(paused,true,db.read(id).reason);
     assert.equal(db.claim(other,token),false);
     if(mode==='legacy worker')db.sql('UPDATE migration_repairs SET guard=? WHERE id=?').run('{"batch":true}',id);
     if(mode==='keep old worker')db.sql('UPDATE migration_repairs SET guard=? WHERE id=?').run('{"batch":true,"recompile":true}',id);
@@ -17157,7 +16653,7 @@ test('automatic repair recompile stays on the verified migration: '+mode,async t
   }else{
     assert.equal(held,failAgain?2:1);
     assert.equal(attempts,failAgain?3:2);
-    assert.deepEqual(manual,failAgain?['left','right']:both?['left','left','right','right']:['left','left','right']);
+    assert.deepEqual(manual,failAgain?['left','right']:both?['left','right','left','right']:['left','right','left']);
     assert.equal(launches.length,attempts*2);
     if(second)assert.ok(db.verification(second).versions);
     if(failAgain)assert.match(messages[0],/Repair and retry/);
