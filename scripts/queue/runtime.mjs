@@ -50,12 +50,14 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
   function describe(kind,argv){
     if(kind==='edit'&&argv.includes('--idle-listener')){
       const [scope,...flags]=argv;
+      const isolated=flags.includes('--isolated');
+      if(isolated)flags.splice(flags.indexOf('--isolated'),1);
       if(flags[0]==='--wait')flags.push(flags.shift());
       if(flags[0]!=='--idle-listener'||flags.includes('--repair-root'))
         throw Error('Use begin both --exclusive --idle-listener <role> <saved scene> [--wait].');
       // Use the same atomic stop, compile, repair and restore transaction.
       // The durable exclusive flag also blocks ordinary writers when held.
-      return {...describe('migration',[scope,...flags]),exclusiveListener:true};
+      return {...describe('migration',[scope,...flags]),exclusiveListener:true,...(isolated?{isolated}:{})};
     }
     if(kind==='migration'&&argv.includes('--repair-root')){
       const [scope,...args]=argv;
@@ -117,6 +119,11 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
       if((!autoListener&&!Object.hasOwn(masks,scope))||!(operation==='script'||Object.hasOwn(actions,operation)&&actions[operation].verify))
         throw Error('Use verify <scope> script <Tools file> [args...], or a registered test action.');
       const task=describe(operation,args);
+      // An exact retry needs the original scope all the way through.
+      if(retryCases&&task.releaseOnDemand){
+        delete task.release;
+        delete task.releaseOnDemand;
+      }
       if(retryCases&&(!task.test||!task.casePlan||task.release))
         throw Error('--retry-cases requires a registered script reporting cases without early release.');
       if(unlessRepeat&&!task.playMask)throw Error('--unless-repeat requires a registered Play test.');
@@ -177,7 +184,9 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     const scope=contract.scope??(typeof action.scope==='function'?action.scope(args):action.scope??defaultScope);
     if(typeof scope!=='string'||!Object.hasOwn(masks,scope))throw Error('Unknown action scope');
     const mask=masks[scope];
-    const {release,watch}=contract;
+    const {release,releaseOnDemand,watch}=contract;
+    if(releaseOnDemand&&(!release||releaseOnDemand!==true||!action.test))
+      throw Error('On-demand release requires a registered test and release role.');
     if(release&&(mask!==3||!file.endsWith('.mjs')||!Object.hasOwn(roots,release)))
       throw Error('Early release needs a paired Node script and one registered Editor.');
     for(const [side,marker] of Object.entries(watch??{})){
@@ -203,7 +212,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         throw Error('A project settings write needs a synchronous command, one registered Edit Mode role and an exact ProjectSettings asset.');
       settingsWrite={tool,side:scope,file:rule.file};
     }
-    return {kind,mask,file,args,release,watch,...(settingsWrite?{settingsWrite}:{}),...(play?{playMask:masks[play]}:{}),...(plan?{casePlan:plan}:{}),...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
+    return {kind,mask,file,args,release,watch,...(releaseOnDemand?{releaseOnDemand}:{}),...(settingsWrite?{settingsWrite}:{}),...(play?{playMask:masks[play]}:{}),...(plan?{casePlan:plan}:{}),...(action.prepare?{prepare:true}:{}),test:!!action.test,storage:!!action.storage,
       ...(playerBuild?{playerBuild:true,playerOutputs}:{}),
       ...(action.untrackedPlayer?.(args)===true?{untrackedPlayer:true}:{}),
       allowHost:!playerBuild&&action.allowHost?.(args)===true,releaseHost:action.releaseHost?.(args)===true};

@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {clockMs,statusTimeoutMs} from './compiler-timing.mjs';
 import {nativeJobFailed} from '../unity-cli-client.mjs';
 import {verifyFailedListener,failedListenerMessage,outsidePlay} from './listener-recovery.mjs';
 
@@ -41,6 +42,20 @@ export function warnPatchListeners(items,reported=new Set()){
     reported.add(key);
     console.error('Possible listener on '+item.side+' ('+item.source+' #'+item.seq+'). Current state not checked. '+item.advice);
   }
+}
+
+// Only a failed status lookup is inconclusive. A host probe, a state
+// read or any contrary observation invalidates the original pair.
+export function discoveryGap(snapshot,current){
+  if(current.length!==snapshot.length||!current.some(s=>s.pending))return false;
+  return snapshot.every(old=>{
+    const s=current.find(row=>row.side===old.side);
+    if(!s||s.closed||s.pid!=null&&s.pid!==old.pid)return false;
+    if(s.pending)return !s.pendingStep&&['cli_deadline','STATUS_ALL_UNREACHABLE',
+      'STATUS_PIPELINE_LOAD_PENDING'].includes(s.pendingCode);
+    return s.pid===old.pid&&s.scene===old.scene&&s.stable&&s.paused===false&&s.dirty===false&&
+      s.playing===old.playing&&(!s.playing||s.idleHost===true);
+  });
 }
 
 export function listenerIssue({side,scene},states,before,requirePlaying=false){
@@ -179,8 +194,20 @@ export function listenerHandoff({db,id,token,runtime,policy,original,mask,native
       try{
         if((await measure('acquire','verifyEditMs',()=>readHost())).playing)throw Error('Listener did not return to Edit Mode.');
         const expected=original.map(s=>s.side===side?{...s,playing:false,idleHost:false}:s);
-        const states=await measure('acquire','refreshAfterMs',()=>runtime.refreshState(3,expected));
-        const editors=await measure('acquire','pairAfterMs',()=>runtime.inspectEditors(3,undefined,{before:expected}));
+        // A confirmed stop already owns both Editors. Keep this ticket and
+        // replace the entire read-only observation once, never the stop.
+        const counters=()=>measure('acquire','refreshAfterMs',()=>runtime.refreshState(3,expected));
+        let states=await counters();
+        let editors=await measure('acquire','pairAfterMs',()=>runtime.inspectEditors(3,undefined,{before:expected}));
+        const sealed=()=>db.window(id)?.loaded===null&&db.listener(id)?.stage==='stopped'&&
+          db.ownsWorker(id,token)&&!db.writer(3);
+        if(!reborrow&&discoveryGap(expected,editors)&&sealed()){
+          states=await counters();
+          const recoveryUntil=clockMs()+statusTimeoutMs;
+          editors=await measure('acquire','pairAfterRecheckMs',()=>
+            runtime.inspectEditors(3,undefined,{before:expected,recoveryUntil}));
+          if(clockMs()>recoveryUntil||!sealed())throw Error('Listener discovery recheck expired after stop.');
+        }
         const issue=listenerIssue(policy,editors,expected);
         if(issue)throw Error(issue);
         return {editors,states};

@@ -79,6 +79,9 @@ export function inputRevision(roots,spec,shared){
   // Collect only the project metadata. Never drop it along with the test
   // script prefix when comparing loads across different consumers.
   const metadata=shared&&spec.test&&!spec.ordinaryBoundary?createHash('sha256'):undefined;
+  // A test also hashes source contents and its own entry. Derive the
+  // ordinary compiler's exact, entry-free stamp in the same traversal.
+  const compileSources=metadata&&shared.compileStamp&&!spec.playerBuild&&!spec.settingsWrite?createHash('sha256'):null;
   const hash=createHash('sha256'),sources=createHash('sha256');
   const settings=spec.settingsWrite;
   const automation=spec.kind==='automation';
@@ -176,6 +179,7 @@ export function inputRevision(roots,spec,shared){
           destination.update(identity);
           if(part)(destination===sources?projectSources:project).update(identity);
           if(metadata&&destination===hash)metadata.update(identity);
+          if(compileSources&&destination===sources)compileSources.update(identity);
           if(trace&&(trace.files.size>=32768||(trace.chars+=file.length)>2097152))trace.truncated=true;
           const track=trace&&!trace.truncated;
           let individual;
@@ -199,6 +203,7 @@ export function inputRevision(roots,spec,shared){
     if(contacts)shared.sourceNames.set(root,contacts);
   }
   if(metadata)shared.metadata=metadata.digest('hex');
+  if(compileSources)shared.compileVersion=shared.metadata+'.'+compileSources.digest('hex');
   const sourceStamp=sources.digest('hex');
   if(settings){
     if(!targetStamp)throw Error('Missing registered project setting '+settings.file);

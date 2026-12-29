@@ -137,6 +137,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasPreparationBudgets=exists('preparation_budgets');
       this.hasTurns=exists('preparation_turns');
       this.hasFailedInputs=exists('compiler_failed_inputs');
+      this.hasCompileRequests=exists('compile_requests');
       if(readOnly)return;
       this.db.exec(`
         PRAGMA busy_timeout=5000;
@@ -338,6 +339,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS patch_batches(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           parent TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,stage TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS compile_requests(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,policy TEXT NOT NULL,
+          source TEXT REFERENCES jobs(id) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS exclusive_migrations(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE
@@ -616,7 +621,58 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.mine(id,who);
       return this.sql('SELECT output,errors FROM jobs WHERE id=? AND owner=?').get(id,who);
     }
-    // Only an already sealed, non-migration owner can offer its last
+    // Only a worker that accepted the actual plain compile contract can
+    // join. Retain the real compiler as the sole producer of diagnostics.
+    acceptSharedCompile(id,token,policy){
+      this.sql(`INSERT OR REPLACE INTO compile_requests(id,policy)
+        SELECT id,? FROM jobs WHERE id=? AND proof=? AND pid=? AND kind='compile'
+          AND state='queued' AND requested IS NULL AND started IS NULL
+          AND NOT EXISTS(SELECT 1 FROM preparation_refreshes WHERE id=jobs.id)
+          AND NOT EXISTS(SELECT 1 FROM preparation_turns WHERE ticket=jobs.id)`)
+        .run(policy,id,digest(token),process.pid);
+    }
+    compileSource(id){
+      if(this.hasCompileRequests)return this.sql(`SELECT p.id,p.seq FROM compile_requests r
+        JOIN jobs p ON p.id=r.source WHERE r.id=?`).get(id);
+    }
+    // Snapshot only current FIFO neighbours before dispatch. Re-read at
+    // publication, since a builder may have returned or a waiter cancelled.
+    compileFollowers(host,policy){
+      if(!this.sql(`SELECT 1 FROM jobs WHERE finished IS NULL AND seq>? AND mask=? AND kind='compile'
+          AND state='queued' LIMIT 1`).get(host.seq,host.mask))return;
+      const followers=[];
+      for(const row of this.#batchQueue(host)){
+        if(row.seq<=host.seq||row.mask!==host.mask||row.kind!=='compile'||row.state!=='queued'||!row.pid||
+           !this.sql(`SELECT 1 FROM compile_requests r JOIN jobs j USING(id)
+             WHERE r.id=? AND r.policy=? AND j.requested IS NULL AND j.started IS NULL
+             AND NOT EXISTS(SELECT 1 FROM worker_reloads w WHERE w.id=r.id AND nonce IS NOT NULL)`).get(row.id,policy))break;
+        followers.push(row.id);
+      }
+      if(followers.length)return {followers,policy,started:Date.now()};
+    }
+    shareCompile(id,token,batch,version,{code,output,errors,reason}){
+      if(!batch||!version||![0,1].includes(code))return;
+      if(!this.db.isTransaction)return this.transaction(()=>this.shareCompile(id,token,batch,version,{code,output,errors,reason}));
+      const host=this.read(id);
+      if(!this.ownsWorker(id,token)||host.state!=='running'||host.requested!=null||host.child||
+         this.window(id)?.pending!==0||this.writer(host.mask))return;
+      // A skipped side, uncertain reload or an absent receipt cannot settle a peer.
+      const compilers=this.sql(`SELECT c.side,c.phase FROM editor_compilers c JOIN compiler_times t USING(id,side)
+        WHERE c.id=? AND c.pid IS NULL AND c.phase IN ('succeeded','failed')
+          AND json_extract(t.timing,'$.verifiedAt') IS NOT NULL AND
+          (json_type(t.timing,'$.peerCheck') IS NULL OR json_extract(t.timing,'$.peerCheck.verifiedAt') IS NOT NULL)`).all(id);
+      if(compilers.some(c=>c.phase==='failed')!==!!code||
+         !Object.keys(roots).every((side,i)=>!(host.mask&(1<<i))||compilers.some(c=>c.side===side)))return;
+      const end=Date.now(),invited=new Set(batch.followers);
+      for(const peer of this.compileFollowers(host,batch.policy)?.followers??[]){
+        if(!invited.has(peer)||!automaticWindow(this,{id:peer},end)?.remainingMs)break;
+        this.sql('UPDATE compile_requests SET source=? WHERE id=?').run(id,peer);
+        this.sql(`UPDATE jobs SET state=?,code=?,version=?,started=?,finished=?,reason=?,output=?,errors=?
+          WHERE id=? AND state='queued'`).run(code?'failed':'succeeded',code,version,batch.started,end,
+          (reason??'').slice(0,1200),(output??'').slice(-65536),(errors??'').slice(-32768),peer);
+      }
+    }
+    // Only an already sealed owner can offer its last
     // pre-refresh window. No patch text or worker proofs cross tickets.
     pendingPatch(row){
       return !!this.sql("SELECT 1 FROM jobs WHERE seq>? AND kind='patch' AND mask=? AND state='queued' LIMIT 1")
@@ -625,7 +681,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
     batchHost(id){
       const row=this.read(id);
       return (row.kind==='edit'&&row.state==='finishing'&&row.requested==='compile'||
-        row.kind==='compile'&&row.state==='running')&&this.window(id)&&!this.writer(row.mask)?row:null;
+        row.kind==='compile'&&row.state==='running'||
+        row.kind==='migration'&&row.state==='finishing'&&row.requested==='final'&&this.exclusiveListener(id)&&
+          this.listener(id)?.stage==='stopped'&&!this.sql('SELECT 1 FROM verification_links WHERE parent=?').get(id))&&
+        this.window(id)&&!this.writer(row.mask)?row:null;
     }
     #batchQueue(host){
       // A builder with no reservation cannot split a batch. A returning
@@ -641,7 +700,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
       return this.transaction(()=>{
         const host=this.batchHost(id);
         if(!host||!this.ownsWorker(id,token)||
-           this.sql('SELECT 1 FROM editor_compilers WHERE id=?').get(id))return [];
+           this.sql('SELECT 1 FROM editor_compilers WHERE id=?').get(id)||
+           this.sql("SELECT 1 FROM patch_batches WHERE parent=? AND stage='joined'").get(id))return [];
         // A registered manifest already pinned the pre-compile revision.
         // Leave patches in FIFO so independently verified changes can follow it.
         if(host.kind==='edit'&&this.sql(`SELECT 1 FROM verification_links v
@@ -654,6 +714,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           // For an exclusive edit the patch must predate the write grant.
           if(row.seq<host.seq||row.kind!=='patch'||row.mask!==host.mask||row.state!=='queued'||!row.pid||
              host.kind==='edit'&&row.created>=host.started||
+             host.kind==='migration'&&!this.sql('SELECT 1 FROM independent_patches WHERE id=? AND host IS NULL').get(row.id)||
              this.sql('SELECT 1 FROM section_patches WHERE id=?').get(row.id))break;
           this.sql("INSERT INTO patch_batches(id,parent,stage) VALUES(?,?,'offered')").run(row.id,id);
           invited.push(row.id);
@@ -676,6 +737,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
     grantPatch(parent,token,id){
       return this.transaction(()=>{
         const host=this.batchHost(parent);
+        // An exact verification can be bound while the refresh-state read
+        // is in flight. Withdraw unclaimed invites instead of disturbing it.
+        if(!host&&this.exclusiveListener(parent)&&this.ownsWorker(parent,token)&&
+           this.sql('SELECT 1 FROM verification_links WHERE parent=?').get(parent))return false;
         if(!host||!this.ownsWorker(parent,token))throw Error('Lost pre-compile ownership.');
         const first=this.#batchQueue(host)[0];
         return first?.id===id&&!!this.sql("UPDATE patch_batches SET stage='granted' WHERE parent=? AND id=? AND stage='ready'")
@@ -686,6 +751,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       return this.transaction(()=>{
         const offer=this.patchInvitation(id),host=this.batchHost(parent);
         if(offer?.parent!==parent||offer.stage!=='granted'||!host||!alive(offer.pid))return false;
+        if(host.kind==='migration'&&!files?.length)return false;
         if(this.#batchQueue(host)[0]?.id!==id){
           // A preparation regained rank after the grant. Decline this
           // invitation once rather than retrying the same file read.
@@ -695,8 +761,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const claimed=this.sql(`UPDATE jobs SET state='running',started=?,reason='' WHERE id=? AND pid=? AND proof=?
           AND kind='patch' AND state='queued' AND version=?`).run(Date.now(),id,process.pid,digest(token),version);
         if(!claimed.changes)return false;
-        if(files?.some(f=>f.metadata)||files&&this.sql('SELECT 1 FROM independent_patches WHERE id=?').get(id))
-          this.reserveTargets(id,owner,files);
+        const claim=this.sql('SELECT targets FROM independent_patches WHERE id=?').get(id);
+        if(claim&&(!files?.length||claim.targets!==patchTargets(files)))throw Error('Independent patch targets changed.');
+        if(claim||files?.some(f=>f.metadata))this.reserveTargets(id,this.mine(id).owner,files);
         this.sql("UPDATE patch_batches SET stage='joined' WHERE id=?").run(id);
         return true;
       });
@@ -1981,7 +2048,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // observation can decline but cannot grant or award time.
       const busy=this.sql(`SELECT h.id,CASE WHEN h.state='review' THEN h.id END AS review,o.blocker,
           w.state='queued' AND w.requested IS NULL AND w.started IS NULL
-            AND a.credit+coalesce(o.credit,0)<? AS automatic
+            AND a.id IS NOT NULL AND coalesce(o.credit,0)<? AS automatic
         FROM jobs w JOIN jobs h ON (w.mask & h.mask)<>0 LEFT JOIN offer_waits o ON o.id=w.id
         LEFT JOIN admission_progress a ON a.id=w.id
         WHERE w.id=? AND w.kind<>'write' AND w.state IN ('queued','waiting') AND h.finished IS NULL
@@ -2175,6 +2242,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           throw Error('Cannot grant migration before the listener is settled.');
         if(pass&&!this.sql('DELETE FROM migration_pauses WHERE id=?').run(id).changes)
           throw Error('Missing original migration pass.');
+        if(!recovered)advanceAdmissions(this,this.read(id),'stage',Date.now());
         if(recovered)this.sql('UPDATE refresh_windows SET loaded=NULL WHERE id=?').run(id);
         this.publish(id,token,loaded,sharePatches&&!recovered&&!this.exclusiveListener(id));
         this.startEditHold(id,Date.now(),recovered==='resume'?'migration-resumed':recovered?'listener-recovered':'granted');
@@ -2193,6 +2261,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
     }
     compilerProgress(id,pid,{side,phase,reason='',timing,diagnostics,locations},sample){
       const now=Date.now(),done=['succeeded','failed','uncertain','skipped'].includes(phase);
+      const verified=['succeeded','failed'].includes(phase)&&timing?.verifiedAt!=null&&
+        (!timing.peerCheck||timing.peerCheck.verifiedAt!=null)&&pid==null;
+      // The command verdict precedes the reload. Engine timing and peer
+      // checks can publish the same verifiedAt again after that first read.
+      const fresh=verified&&!this.sql(`SELECT 1 FROM compiler_times
+        WHERE id=? AND side=? AND json_extract(timing,'$.verifiedAt') IS NOT NULL`).get(id,side);
       // NULL explicitly retires a drained process. A lost worker never makes
       // that transition, so recovery still checks every outstanding PID.
       const result=this.sql(`INSERT INTO editor_compilers(id,side,phase,pid,started,finished,reason)
@@ -2214,6 +2288,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
             THEN COALESCE(timing,previous) ELSE previous END,timing=excluded.timing`)
           .run(id,side,timing?JSON.stringify(timing):null);
       }
+      if(fresh)advanceAdmissions(this,this.read(id),'stage',now);
       return recordNotice(this,id,side,phase,timing,sample,now,roots[side]);
     }
     // History is explanatory only. A patch can be queued before the prior
@@ -2500,6 +2575,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const {plan,releasedAt}=this.testReport(id,true);
         if(!plan||releasedAt||!this.owns(id,token,3))throw Error('Lost paired test during release.');
         const {mask,version,loaded,assemblies}=plan.keep;
+        advanceAdmissions(this,this.read(id),'stage',Date.now());
         const result=this.sql(`UPDATE jobs SET mask=?,version=?,requested=NULL WHERE id=? AND proof=? AND child=?
           AND state='running' AND mask=3 AND requested='releasing'`).run(mask,version,id,digest(token),process.pid);
         if(!result.changes)throw Error('Release no longer owned by this script.');
@@ -2562,6 +2638,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         throw Error('Only an open migration batch can request compilation.');
       const at=Date.now(),hold=this.sql('SELECT reviewAt FROM edit_holds WHERE id=?').get(id);
       if(hold?.reviewAt!=null&&at>=hold.reviewAt)throw Error('Migration edit time expired. Check reviews before continuing.');
+      advanceAdmissions(this,this.read(id),'stage',at);
       this.sql('INSERT OR REPLACE INTO migration_pauses VALUES(?,?)').run(id,at);
       this.#resetMigrationPass(id);
     }
@@ -2654,6 +2731,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
             WHERE id=? AND proof=? AND pid=? AND kind='migration' AND state='finishing'`)
           .run(code,output.slice(-65536),reason.slice(0,1200),id,digest(token),process.pid).changes)
           throw Error('Lost migration ticket.');
+        advanceAdmissions(this,this.read(id),'stage',Date.now());
         returnHold(this,id,requested);
         // A read overtaken by a checkpoint cannot join the new window.
         this.sql('UPDATE migration_windows SET pass=pass+1 WHERE id=? AND pid=?').run(id,process.pid);
@@ -2662,10 +2740,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
       });
     }
     finishEdit(id,compile,who=owner){
-      this.mine(id,who);
+      if(!this.db.isTransaction)return this.transaction(()=>this.finishEdit(id,compile,who));
+      const edit=this.mine(id,who);
       if(!this.sql(`UPDATE jobs SET requested=?,state='finishing'
           WHERE id=? AND state='held' AND kind='edit' AND owner=?`).run(compile?'compile':'release',id,who).changes)
         throw Error('Only an acquired edit ticket can be finished.');
+      if(compile)advanceAdmissions(this,edit,'stage',Date.now());
     }
     withdrawCommand(row){
       if(row.owner!==owner||row.started!=null||row.child!=null||
@@ -2692,6 +2772,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       // Retain a single bounded receipt while a dependent is still visible.
       this.sql(`DELETE FROM jobs WHERE seq IN (SELECT seq FROM jobs WHERE finished IS NOT NULL
         ORDER BY finished DESC,seq DESC LIMIT -1 OFFSET ?) AND id NOT IN (SELECT parent FROM patch_dependencies)
+        AND id NOT IN (SELECT source FROM compile_requests WHERE source IS NOT NULL)
         AND id NOT IN (SELECT migration FROM listener_choices UNION SELECT v.parent FROM verification_links v
           JOIN listener_choices l USING(id))`)
         .run(history);
@@ -2962,7 +3043,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       }
       return {stage:row.stage,issues};
     }
-    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,failedCompile,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,firstScriptWait,testPhysicalMemory,testEnvironment,reviewOwner,reviewCheck}={},from=['running','finishing']){
+    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,failedCompile,sharedPass,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,firstScriptWait,testPhysicalMemory,testEnvironment,reviewOwner,reviewCheck}={},from=['running','finishing']){
       if(!terminal(state)&&state!=='review')throw Error('Invalid outcome.');
       const commit=()=>{
         const current=this.read(id);
@@ -2998,6 +3079,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(pending)this.sql('UPDATE refresh_windows SET pending=1 WHERE id=?').run(id);
         const end=terminal(state)?Date.now():null;
         advanceAdmissions(this,current,state,end);
+        if(sharedPass&&current.kind==='compile'&&(state==='succeeded'||state==='failed'))
+          this.shareCompile(id,sharedPass.token,sharedPass.batch,current.version,{code,output,errors,reason});
         this.sql(`UPDATE jobs SET state=?,reason=?,code=?,finished=?,output=?,errors=? WHERE id=?`)
           .run(state,reason.slice(0,1200),code,end,(output??'').slice(-65536),(errors??'').slice(-32768),id);
         // Named test actions also report their script exit. Never infer a
@@ -3020,7 +3103,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
               AND coalesce(json_extract(d.summary,'$.locations.notRecompiled'),0)<>1`).run(pid,stamp,side,id);
           }
         }
-        if(current.kind==='edit'||current.kind==='compile')this.closeInvitations(id);
+        if(current.kind==='edit'||current.kind==='compile'||current.kind==='migration')this.closeInvitations(id);
         // Publish the proof atomically with success, never for a checkpoint,
         // a failed startup, a review resolution, or a partially restored pair.
         if(listenerBuild&&state==='succeeded'&&code===0&&current.kind==='migration'&&current.mask===3&&

@@ -185,11 +185,21 @@ export function errorReceipt(db,id,[side,...args]){
     opts[name]=n;
   }
   const row=db.mine(id);
+  // Only the owner of an actually joined compile may read its compiler
+  // receipt. Keep the follower's own id on every paging command.
+  const source=row.kind==='compile'&&db.compileSource(id)?.id||id;
   const found=db.sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='compiler_error_sets'").get();
   const sets=found?db.sql(`SELECT e.summary,json_extract(d.summary,'$.locations.pass')=e.pass AS current
     FROM compiler_error_sets e LEFT JOIN compiler_diagnostics d ON d.id=e.id AND d.side=e.side
-    WHERE e.id=? ORDER BY e.pass DESC,e.side`).all(id)
-    .map(r=>({...JSON.parse(r.summary),current:!!r.current})):[];
+    WHERE e.id=? ORDER BY e.pass DESC,e.side`).all(source)
+    .map(r=>{
+      const item={...JSON.parse(r.summary),current:!!r.current};
+      if(source!==id){
+        item.command='errors '+id+' '+item.side+' --pass '+item.pass;
+        if(item.historyCommand)item.historyCommand='errors '+id;
+      }
+      return item;
+    }):[];
   const identity={id,seq:row.seq,state:row.state};
   if(!side)return {...identity,sets,reason:sets.length?undefined:'No recorded errors. Earlier workers kept only the current preview.'};
   const set=sets.find(s=>s.side===side&&(!opts.pass||s.pass===opts.pass));
@@ -203,7 +213,7 @@ export function errorReceipt(db,id,[side,...args]){
   }
   const {offset=0,limit=pageSize}=opts;
   if(offset>set.available)throw Error('Offset exceeds available locations.');
-  const {records}=db.sql('SELECT records FROM compiler_error_sets WHERE id=? AND side=? AND pass=?').get(id,side,set.pass);
+  const {records}=db.sql('SELECT records FROM compiler_error_sets WHERE id=? AND side=? AND pass=?').get(source,side,set.pass);
   const all=JSON.parse(inflateRawSync(records,{maxOutputLength:maxBytes}).toString());
   const items=all.slice(offset,offset+limit);
   if(set.priorNotice){

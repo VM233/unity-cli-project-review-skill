@@ -37,14 +37,14 @@ export function trackReviewWait(db,row,blocking,now=Date.now()){
   const credit=Math.min(holdLimit,(prior?.credit??0)+spent);
   const automatic=automaticWindow(db,row,now);
   const deadline=automatic?.deadline??row.created+holdLimit+credit;
-  const next=credit+(automatic?.progressMs??0)<holdLimit&&now<deadline?active:null;
+  const next=credit<holdLimit&&now<deadline?active:null;
   if(spent&&automatic)db.sql('UPDATE admission_progress SET through=max(through,?) WHERE id=?').run(now,row.id);
   if(prior||next)db.sql('INSERT OR REPLACE INTO offer_waits VALUES(?,?,?,?)').run(row.id,next,next?now:null,credit);
 }
 
 // One clock for the worker, status, and progress updates. The two
-// preparation intervals have their own lifecycle. Completed Editor work and
-// time directly blocked by review share a single bounded extension.
+// preparation intervals have their own lifecycle. A review can suspend at
+// most one admission budget. Verified work is accounted for independently.
 const clocks=`SELECT a.id,a.credit,a.through,a.via,w.created,w.requested,w.state,
     p.began,p.ended,r.began AS firstStart,r.elapsed,
     o.since,o.credit AS excluded,v.finished AS viaFinished
@@ -56,15 +56,15 @@ const clocks=`SELECT a.id,a.credit,a.through,a.via,w.created,w.requested,w.state
 
 function clockView(a,now){
   const prepared=(a.elapsed??0)+(a.began==null?0:Math.max(0,(a.ended??now)-a.began));
-  const review=Math.min(holdLimit-a.credit,(a.excluded??0)+(a.since==null?0:Math.max(0,now-a.since)));
+  const review=Math.min(holdLimit,(a.excluded??0)+(a.since==null?0:Math.max(0,now-a.since)));
   const deadline=a.created+holdLimit+a.credit+prepared+review;
   const remainingMs=Math.max(0,deadline-now);
-  const paused=a.since!=null&&a.credit+review<holdLimit;
+  const paused=a.since!=null&&review<holdLimit;
   const warning=!paused&&a.requested==null&&remainingMs<=longHold?
     (remainingMs?'admission-expiring':'admission-expired'):undefined;
   return {progressMs:a.credit,lastProgress:a.via,lastCompleted:a.viaFinished==null?null:a.via,
     preparationMs:prepared,reviewExcludedMs:review,paused,remainingMs,warning,
-    deadline,latestDeadline:a.created+2*holdLimit+prepared};
+    deadline,latestDeadline:a.created+2*holdLimit+prepared+a.credit};
 }
 
 export function automaticWindow(db,row,now=Date.now()){
@@ -84,23 +84,23 @@ export function admissionAlerts(db,now){
   return alerts;
 }
 
-// Only a settled job or a distinct, declared case can advance this clock.
+// Only a settled job, a recorded stage transition or a distinct case can advance this clock.
 // Cut off overlaps with parallel work, preparation, owner input review and
 // other tickets' reviews. A late receipt cannot revive an expired ticket.
 export function advanceAdmissions(db,prior,state,end){
-  if(!['succeeded','failed','settled-case'].includes(state)||prior.started==null||prior.started>=end||
+  if(!['succeeded','failed','settled-case','stage'].includes(state)||prior.started==null||prior.started>=end||
      ['write','probe'].includes(prior.kind)||db.sql('SELECT 1 FROM review_events WHERE id=?').get(prior.id))return;
   const rank=db.preparationOrder(prior.id)??prior.seq;
   const pending=db.sql(clocks+`
     LEFT JOIN admission_returns b ON b.id=w.id AND b.blocker=?
     WHERE (w.seq>? OR b.id IS NOT NULL) AND (w.mask & ?)<>0 AND w.started IS NULL
       AND w.state='queued' AND w.requested IS NULL AND w.finished IS NULL AND o.since IS NULL
-      AND a.through<? AND a.credit<? AND (p.began IS NULL OR p.ended IS NOT NULL)`)
-    .all(prior.id,rank,prior.mask,end,holdLimit);
+      AND a.through<? AND (p.began IS NULL OR p.ended IS NOT NULL)`)
+    .all(prior.id,rank,prior.mask,end);
   for(const a of pending){
     const view=clockView(a,end);
     const from=Math.max(prior.started,a.through,a.ended??0,(a.firstStart??0)+(a.elapsed??0));
-    const delta=Math.min(end-from,holdLimit-view.reviewExcludedMs-a.credit);
+    const delta=end-from;
     if(delta>0&&view.remainingMs>0)db.sql('UPDATE admission_progress SET credit=credit+?,through=?,via=? WHERE id=?')
       .run(delta,end,prior.seq,a.id);
   }
