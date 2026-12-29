@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import {isUtf8} from 'node:buffer';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {importKind,ordinarySource} from './import-files.mjs';
 
 export async function readManifest(stream,target='--follow-latest'){
   if(stream.isTTY)throw Error('Pipe a JSON array of paths into '+target+'.');
@@ -17,10 +18,10 @@ export async function readManifest(stream,target='--follow-latest'){
   catch{throw Error('Expected a UTF-8 JSON array of paths.');}
 }
 
-function checkPath(relative,hashOnly=false){
+function checkPath(relative,hashOnly=false,publication=false){
   const invalid='Expected an Assets-relative source, or a supported hashOnly asset or metadata file.';
   const extension=hashOnly?/\.(asset|mat|shader|hlsl|cginc|compute|shadergraph|shadersubgraph|shadervariants|meta)$/i:
-    /\.(cs|shader|hlsl|cginc|compute|asmdef|asmref|rsp)$/i;
+    /\.(asmdef|asmref|rsp)$/i;
   if(typeof relative!=='string'||relative.length>512||!relative.isWellFormed()||!relative.startsWith('Assets/')||
      /\.meta\.meta$/i.test(relative)||
      relative.split('/').some(p=>!p||/^[. ]|[. ~]$|[\\:*?"<>|\x00-\x1f]/.test(p)||
@@ -29,7 +30,11 @@ function checkPath(relative,hashOnly=false){
   if(!hashOnly&&/\.meta$/i.test(relative))
     throw Error('A standalone .meta entry needs "hashOnly":true with "absent":true for a deleted file or "sha256" for a present file. '+
       'An ordinary source entry already tracks the current state of its .meta.');
-  if(!extension.test(relative))throw Error(invalid);
+  if(extension.test(relative)||!hashOnly&&ordinarySource(relative))return;
+  // Only a checked publication may supply an import as a primary input.
+  // A user-provided supplementary hash never grants a new Editor scope.
+  const kind=importKind(relative);
+  if(!(kind&&(hashOnly||publication&&kind!=='art')))throw Error(invalid);
 }
 
 const inventoryBytes=256*1024;
@@ -147,7 +152,7 @@ export function protectedWorktree(roots){
     if(current!==undefined)return current===expected;
   }
   return ({side,path,hash,meta,hashOnly=false})=>{
-    try{checkPath(path,hashOnly);}catch{return 'unverified';}
+    try{checkPath(path,hashOnly,true);}catch{return 'unverified';}
     const file=compare(side,path,hash);
     const metadata=hashOnly||compare(side,path+'.meta',meta);
     if(file===false||metadata===false)return 'changed';
@@ -213,11 +218,13 @@ export function publicationGuard(roots,masks,scope,published){
   const files=[],budget={bytes:0};
   let mask=0;
   try{
-    for(const {side,relative,published:hash,base} of published){
-      checkPath(relative);
+    for(const {side,relative,published:hash,base,metadata} of published){
+      checkPath(relative,false,true);
       if(!Object.hasOwn(roots,side)||!/^[a-f0-9]{64}$/.test(hash))return;
       mask|=masks[side];
-      files.push({side,path:relative,hash,meta:digest(readInput(roots[side],relative+'.meta',budget)),
+      const meta=digest(readInput(roots[side],relative+'.meta',budget));
+      if(importKind(relative)&&(!metadata||meta!==metadata))return;
+      files.push({side,path:relative,hash,meta,
         ...(/\.cs$/i.test(relative)&&/^[a-f0-9]{64}$/.test(base)?{before:base}:{})});
     }
   }catch{return;}
@@ -232,7 +239,7 @@ export function manifestIssue(roots,masks,scope,guard,changes=[],updates){
   for(const [index,{side,path:relative,hash,meta,rows,hashOnly=false}] of guard.files.entries()){
     if(Object.hasOwn(roots,side)&&!(scope&masks[side]))continue;
     let valid=Object.hasOwn(roots,side);
-    try{checkPath(relative,hashOnly);}catch{valid=false;}
+    try{checkPath(relative,hashOnly,true);}catch{valid=false;}
     for(const metadata of hashOnly?[false]:[false,true]){
       const expected=metadata?meta:hash;
       let change='unverified',bytes;

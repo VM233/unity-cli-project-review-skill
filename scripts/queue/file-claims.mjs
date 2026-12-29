@@ -301,6 +301,11 @@ export function patchConflicts(db,who,files,now=Date.now()){
   return files.flatMap(({side,relative})=>current(db,side,relative,now).filter(c=>c.owner!==who));
 }
 
+function checkReservation(db,side,relative){
+  const active=db.activeTarget(side,key(relative));
+  if(active)throw Error('File in use by #'+active.seq+'. Finish that batch before changing ownership of '+relative);
+}
+
 function register(db,who,action,sides,files,tag,now,shared,samples,observed){
   return db.transaction(()=>{
     db.sql('DELETE FROM file_claims WHERE expires<=?').run(now);
@@ -313,6 +318,7 @@ function register(db,who,action,sides,files,tag,now,shared,samples,observed){
         if(others.length){conflicts.push(...others);continue;}
       }
       for(const side of sides){
+        if(action!=='claim'||!current(db,side,relative,now).some(c=>c.owner===who))checkReservation(db,side,relative);
         if(action==='release'){
           if(!db.sql('DELETE FROM file_claims WHERE side=? AND name=? AND owner=?')
             .run(side,key(relative),who).changes)continue;
@@ -447,6 +453,7 @@ async function releaseClean(db,roots,who,sides,args,run){
     if(!group)changed();
     const released=group.entries.map(i=>{
       const {side,path}=review.clean[i];
+      checkReservation(db,side,path);
       if(db.sql('DELETE FROM file_claims WHERE owner=? AND side=? AND name=? AND tag=?')
         .run(who,side,key(path),tag).changes!==1)changed();
       return {side,path};

@@ -17,7 +17,7 @@ import {resolveReview,requestClosedEdit,finishClosedEdit} from './review-resolut
 import {reviewSummary,reviewView,runningDeviceLoss,reviews,watchMine,watchFiles,watchesFiles,acknowledge,pendingSections,fileWaits,finishFailure,sectionReminder} from './review-progress.mjs';
 import {preload,workerContext} from './worker-inputs.mjs';
 import {sectionPatch,sectionPatchView,planSectionPatch,pollSectionPatch,checkSectionPatch} from './section-patch.mjs';
-import {preparePatch,publishPatch,readPatch} from './source-patch.mjs';
+import {directInputs,preparePatch,publishPatch,readPatch} from './source-patch.mjs';
 import {claimRisks,directEdit,directPath,fileCommand,fileNotice,patchConflicts,pathsFor,retainedClaims} from './file-claims.mjs';
 import {waitForFiles} from './file-wait.mjs';
 import {inspectFileOwners} from './file-owners.mjs';
@@ -562,9 +562,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
   function queuedWrite([action,scope,flag,...flags]){
     if(!Object.hasOwn(masks,scope))throw Error('Choose a write scope from '+Object.keys(masks).join(', ')+'.');
-    if(action==='patch'&&flag===undefined)return {kind:'patch',args:[scope]};
+    if(action==='patch'&&!flags.length&&(flag===undefined||flag==='--independent'))
+      return {kind:'patch',args:flag?[scope,flag]:[scope]};
     if(action!=='begin'||!['--exclusive','--migration'].includes(flag))
-      throw Error('Select patch <scope> or begin <scope> --exclusive|--migration [options] --wait.');
+      throw Error('Select patch <scope> [--independent] or begin <scope> --exclusive|--migration [options] --wait.');
     const kind=flag==='--exclusive'?'edit':'migration',args=[scope,...flags];
     const spec=describe(kind,args);
     if(!spec.offer)throw Error('Use --wait for a new write offer. Never replace a ticket with an immediate grant.');
@@ -589,7 +590,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return {...item,action,advice:why+'Current state not checked. '+advice,
         ...(action==='wait-for-edit'?{ifAuthorized:previous?['replace',previous,...command]:command}:{})};
     });
-    return {kind:spec.kind,mode:requested,editors:scopeName(spec.mask),listenerHints:hints,
+    return {kind:spec.kind,mode:requested,editors:scopeName(spec.mask),listenerHints:hints,independent:spec.independent,
       ...(old?{previous:{id:old.id,seq:old.seq,kind:old.kind,editors:scopeName(old.mask),state:old.state},
         expands:!!(spec.mask&~old.mask),position:'tail',discardPreviousPatch:old.kind==='patch'}:{})};
   }
@@ -1218,7 +1219,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         let plan,confirm,admitted;
         try{
           plan=preparePatch(roots,masks,job.mask,spec.bytes);
-          if(plan.version!==job.version)throw Error('Source changed since submission.');
+          if(plan.version!==job.version)throw Error('Source changed since submission. Check the file and its metadata.');
+          if(!deferred&&!migration&&(spec.independent||plan.files.some(f=>f.metadata))){
+            const issue=db.targetIssue(job.owner,plan.files);
+            if(issue)throw Error(issue);
+          }
           if(deferred){
             if(invitation)throw Error('Dependent patches require independent admission.');
             confirm=await checkSectionPatch(db,roots,id,job.owner,spec,plan,runtime.readSection);
@@ -1236,7 +1241,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(Date.now()>=limit)throw Error('Patch expired before publication.');
           if(migration&&outdated())return false;
           admitted=migration?db.joinMigrationPatch(id,token,migration,plan):
-            invitation?db.joinPatch(id,token,invitation.parent,plan.version):db.start(id,token,plan.version);
+            invitation?db.joinPatch(id,token,invitation.parent,plan.version,plan.files):db.startPatch(id,token,plan,spec.independent);
         }
         if(!admitted)return false;
         const result=publishPatch(plan);
@@ -1541,7 +1546,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
               }
               reusing={...host,reuse:choice};
             }
-            if(spec.kind==='probe')break;
+            // A declared independent patch needs only the stable Edit and
+            // manual-refresh checks, then the exact files. Do not seal the
+            // whole scope or wait for an unrelated ordinary writer to finish.
+            if(spec.kind==='probe'||spec.kind==='patch'&&spec.independent&&!db.window(id))break;
             if(!db.window(id)){
               const sealed=db.sealAfterInspection(id,token);
               if(!sealed)return;
@@ -1835,9 +1843,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const refresh=()=>runtime.refreshState(job.mask,before);
         const initial=await (timer?timer.measure('acquire','refreshBeforeMs',refresh):refresh());
         loaded=loadedRevision(initial);
-        migrationManual=!spec.listener&&!spec.exclusiveListener&&roles.filter(role=>masks[role]&job.mask).every(role=>
-          initial.some(s=>s.side===role&&s.manual===true)&&
-          before.some(s=>s.side===role&&s.stable&&!s.closed&&!s.playing&&s.paused===false));
+        const canShare=(editors,states)=>!spec.exclusiveListener&&roles.filter(role=>masks[role]&job.mask).every(role=>
+          states.some(s=>s.side===role&&s.manual===true)&&
+          editors.some(s=>s.side===role&&s.stable&&!s.closed&&!s.playing&&s.paused===false));
+        migrationManual=canShare(before,initial);
         const update=outdated();
         if(update)return await reload(update);
         if(spec.listener){
@@ -1871,9 +1880,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(!acquired)return;
             before=acquired.editors;
             loaded=loadedRevision(acquired.states);
-            db.admitMigration(id,token,loaded);
+            // Stopping the listener may import or reload. Only the fresh,
+            // saved Edit pair can open a non-exclusive writing window.
+            db.admitMigration(id,token,loaded,false,null,canShare(before,acquired.states));
             timer.save();
-          }
+          }else migrationManual=canShare(current,initial);
           spec={...spec,listener:undefined};
         }
       }
@@ -2638,6 +2649,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     const bytes=kind==='patch'?await readPatch(process.stdin):null;
     const patch=bytes?preparePatch(roots,masks,spec.mask,bytes):null;
     if(patch){
+      if(!spec.afterSection&&patch.files.some(f=>f.metadata)){
+        const issue=db.targetIssue(owner,patch.files);
+        if(issue)throw Error(issue);
+      }
       const conflicts=patchConflicts(db,owner,patch.files);
       if(conflicts.length)console.error('Other file declarations. Check files before committing.',
         JSON.stringify(conflicts.slice(0,8)),conflicts.length,'total');
@@ -2709,7 +2724,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(reason)throw Error(reason+'. Wait for stable Edit Mode or use submit patch.');
     return refreshState(mask);
   }
-  async function beginWrite(db,mask,confirm=confirmWriter){
+  async function beginWrite(db,mask,confirm=confirmWriter,files){
     if(process.env.UNITY_QUEUE_TICKET)throw Error('A test cannot start its own parallel edit.');
     // A detached command may outlive its chat. No waiter can acquire a write
     // lease later, after the requesting turn has already been interrupted.
@@ -2719,15 +2734,16 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       return {state:'blocked',blockedBy:row?.id,blockingState:row?.state,blockingHold,blockingReview:reviewBlocker(db,row),
         compileNotices:notices(db,mask),burstNotices:burstInbox(db,mask),testNotices:testInbox(db),
         reason:(blockingHold?'Editor reserved by #'+blockingHold.seq+'. ':'Direct writes require a free source window. ')+
-          'Use submit patch to queue independent source edits.'};
+          'Use submit patch to queue independent text edits.'};
     }
     const blocker=db.writeBlocker(mask);
     if(blocker)return blocked(blocker);
     const needed=mask&~db.sharedMask();
     if(needed)await confirm(needed);
-    const id=db.create({kind:'write',mask,token:randomBytes(32).toString('hex'),version:null});
+    const writeFiles=files&&directInputs(roots,masks,mask,files);
+    const id=db.create({kind:'write',mask,token:randomBytes(32).toString('hex'),version:null,writeFiles});
     if(!id)return blocked(db.writeBlocker(mask));
-    return info(db,db.read(id));
+    return {...info(db,db.read(id)),...(writeFiles?{scopedFiles:writeFiles.length}:{})};
   }
 
   // Compare only the anonymous progress already read by wait. A runner pulse,
@@ -3140,17 +3156,18 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'handoff park <held migration> --verified (owner only, after settled pass)\n'+
         'handoff plan|accept <ticket> <original thread UUID> <tag|--ticket-only> [<review> --verified] (in successor, after confirmed transfer)\n'+
         'resume-migration <review id> --verified [--reborrow-idle] (owner only, reborrow only after an interrupted initial preflight)\n'+
-        'source-only <pending edit id> <held migration id> --verified (exchange your edit for an independent source batch)\n'+
+        'source-only <pending edit id> <held migration id> --verified [--files <Assets/file...>] (exchange your edit for independent inputs)\n'+
         'resolve <id> --verified --player-receipt <absolute private receipt> (exited Editor, confirmed original job only)\n'+
         'finish <id> --closed <role> (single exclusive edit after confirmed shutdown, no compile) | resolve <id> --verified --closed-edit <role> (stopped release review only)\n'+
         'resolve <id> --verified [--closed [role] | --reopened <role> | --stable-peer <role> | --idle-peer <role> | --restored-edit <role>] (partial recovery only for your exited test, no replay)\n'+
         'recover-listener <review id> [--peer <original PID> Assets/...unity] --verified (owner only, failed idle startup)\n'+
         'finish <migration id> compile --until-repair | repair-root <id> <candidate> <role> Assets/<private directory> (only for needs-root on this pass)\n'+
         'repair <migration id> <open pass> [--recompile [--keep-verify <queued test id>]] (private C# JSON on stdin, keep one protected test only on a single-side repair)\n'+
-        'plan patch [scope] | plan begin <scope> --exclusive|--migration [options] --wait (local listener history only)\n'+
-        '[plan] replace <own pending write id> patch <scope> | begin <scope> --exclusive|--migration [options] --wait (new FIFO position)\n'+
+        'plan patch [scope] [--independent] | plan begin <scope> --exclusive|--migration [options] --wait (local listener history only)\n'+
+        '[plan] replace <own pending write id> patch <scope> [--independent] | begin <scope> --exclusive|--migration [options] --wait (new FIFO position)\n'+
         'run|submit patch <role> --after-section <reviewed id> --lines <selection> (one file, original owner after the first separate commit)\n'+
-        'run|submit patch [scope] [--independent] (UTF-8 JSON array on stdin, fields side/path/find/replace)\n'+
+        'run|submit patch [scope] [--independent] (UTF-8 JSON side/path/find/replace, existing sources and import-only text assets with sole file claims)\n'+
+        'begin [scope] --files <Assets/file...> (parallel edits of claimed existing inputs, including Unity YAML, UI, data and art, no .meta or Editor operations)\n'+
         'begin both --exclusive --idle-listener <role> <saved scene> [--wait] (paired migration ticket, finish <id> compile)\n'+
         'begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]] | take <id> | checkpoint <id> [--until-request] [--until-errors] | finish <id> [compile [--until-request] [--until-errors] [--until-repair]] | refresh [scope] | manual [scope] | list | status [id|--recent] | wait <id> [seconds] [--through-review] [--until-request] [--until-errors] [--until-repair] [--until-progress] | withdraw-test <id> | cancel <id> | cancel-native <own running test id> <current operation id> | recover-write <id> <owner> <interrupted-at seconds> --verified');
       return 0;
@@ -3207,7 +3224,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(spec.kind==='patch'){
         const query=db=>patchHints(db,spec.mask);
         const listeners=store?query(store):Queue.snapshot(query);
-        print({kind:'patch',editors:scopeName(spec.mask),afterSection:spec.afterSection,requiresEditMode:true,patchListeners:listeners??[]});
+        print({kind:'patch',editors:scopeName(spec.mask),independent:spec.independent,afterSection:spec.afterSection,requiresEditMode:true,patchListeners:listeners??[]});
         return 0;
       }
       if(!spec.test)throw Error('Use plan [verify <scope>] script <Tools file> [args...] or a registered test.');
@@ -3674,12 +3691,14 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return 0;
       }
       if(action==='source-only'){
-        if(args.length!==2||!args[0]||args[1]!=='--verified'||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
-          throw Error('Use source-only <pending edit id> <held migration id> --verified outside an Editor job.');
+        if(!args[0]||args[1]!=='--verified'||args.length!==2&&args[2]!=='--files'||
+           process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST)
+          throw Error('Use source-only <pending edit id> <held migration id> --verified [--files <paths...>] outside an Editor job.');
         const mask=db.mine(id).mask;
-        const batch=db.create({kind:'write',token:randomBytes(32).toString('hex'),mask,version:null,
+        const writeFiles=args.length>2?directInputs(roots,masks,mask,args.slice(3)):undefined;
+        const batch=db.create({kind:'write',token:randomBytes(32).toString('hex'),mask,version:null,writeFiles,
           replaceEdit:{id,migration:args[0]}});
-        print({...info(db,db.read(batch)),replacedEdit:id});
+        print({...info(db,db.read(batch)),replacedEdit:id,scopedFiles:writeFiles?.length});
         return 0;
       }
       if(action==='resolve'){
@@ -3710,7 +3729,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         case 'refresh':
           return await wait(db,await enqueue(db,'compile',id?[id,...args]:[]),waitSeconds,{raw:true});
         case 'begin':{
-          if(['--exclusive','--migration'].includes(id)){args.unshift(id);id=defaultScope;}
+          if(['--exclusive','--migration','--files'].includes(id)){args.unshift(id);id=defaultScope;}
+          if(!args.length||args[0]==='--files'){
+            const mask=describe('write',id?[id]:[]).mask;
+            const batch=await beginWrite(db,mask,confirmWriter,args.length?args.slice(1):undefined);
+            printTicket(db,batch);
+            return batch.state==='held'?0:3;
+          }
           if(args[0]==='--exclusive'&&args.includes('--idle-listener'))describe('edit',[id,...args.slice(1)]);
           else if(args[0]==='--migration')describe('migration',[id,...args.slice(1)]);
           else if(args.length){
@@ -3718,11 +3743,6 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(!['--exclusive','--migration'].includes(args[0])||new Set(flags).size!==flags.length||
                flags.some(f=>f!=='--wait'&&!(f==='--isolated'&&args[0]==='--exclusive')))
               throw Error('Use begin [scope] [--exclusive [--wait] [--isolated] | --migration [--wait]].');
-          }
-          if(!args.length){
-            const batch=await beginWrite(db,describe('write',id?[id]:[]).mask);
-            printTicket(db,batch);
-            return batch.state==='held'?0:3;
           }
           const ticket=await enqueue(db,args[0]==='--migration'?'migration':'edit',[id,...args.slice(1)]);
           return await wait(db,ticket,waitSeconds);

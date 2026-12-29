@@ -2,6 +2,7 @@
 // Input stamps intentionally exclude generated output and dynamic fonts.
 import fs from 'node:fs';
 import {testBoundary} from './burst-evidence.mjs';
+import {importKind,ordinarySource} from './import-files.mjs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 
@@ -131,11 +132,15 @@ export function inputRevision(roots,spec,shared){
           // replacement and its metadata. Never omit the containing folder.
           if(spec.omitSources?.has(file))continue;
           if(strict&&(entry.name==='.git'||generated&&generated.has(file)))continue;
-          if(!spec.ordinaryBoundary&&!strict&&!/\.(cs|asmdef|asmref|rsp|dll|hlsl|cginc|shader|compute|bytes|unity|prefab|uxml|uss|json)$/i.test(file)&&
-              !file.startsWith(path.join(root,'ProjectSettings')+path.sep))continue;
+          // An import is a data dependency, never permission to adopt
+          // arbitrary source changes. Track identity without reading large
+          // art files. Patch receipts also bind exact content and sidecars.
+          const source=ordinarySource(file),inAssets=file.startsWith(assets);
+          const imported=inAssets&&!source&&importKind(file.slice(assets.length));
+          if(!spec.ordinaryBoundary&&!strict&&!source&&!imported&&!/\.(asmdef|asmref|rsp|dll|bytes|unity|prefab|uxml|uss|json)$/i.test(file)&&
+              !file.startsWith(settingsRoot))continue;
           const stat=fs.lstatSync(file,{bigint:true});
-          const source=/\.(cs|shader|hlsl|cginc|compute)$/i.test(file);
-          const destination=source&&(!spec.ordinaryBoundary||file.startsWith(path.join(root,'Assets')+path.sep))?sources:hash;
+          const destination=source&&(!spec.ordinaryBoundary||inAssets)?sources:hash;
           // An exclusive edit can publish plugins, assets or import settings.
           // Include the entire layout and non-source metadata in its boundary.
           if(spec.ordinaryBoundary){
@@ -149,7 +154,7 @@ export function inputRevision(roots,spec,shared){
             else contacts.set(name,contacts.has(name)?null:'Assets/'+file.slice(assets.length).split(path.sep).join('/'));
           }
           if(strict&&!stat.isFile())throw Error('Unknown '+(settings?'Editor':'Player')+' input '+file);
-          const revision=strict?stat.ino+'\0'+stat.ctimeNs+'\0':'';
+          const revision=strict||imported?stat.ino+'\0'+stat.ctimeNs+'\0':'';
           const identity=file+'\0'+revision+stat.size+'\0'+stat.mtimeNs+'\n';
           if(file===target){
             if(targetStamp||roots.length!==1||stat.nlink!==1n||stat.size>1048576n)

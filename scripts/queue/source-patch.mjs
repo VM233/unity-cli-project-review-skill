@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
+import {ordinarySource,importKind,importMetadata,serializedIdentity} from './import-files.mjs';
 
 const maxRequest=1024*1024,maxFile=4*maxRequest,maxBatch=16*maxRequest;
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -20,22 +21,40 @@ export async function readPatch(input){
   return bytes;
 }
 
-function readSource(root,relative,budget){
-  const parts=relative.split('/');
-  if(parts[0]!=='Assets'||parts.length>64||parts.some(p=>!p||/^[. ]|[. ~]$|[\\:*?"<>|\x00-\x1f]/.test(p))||
-    !/\.(cs|shader|hlsl|cginc|compute)$/i.test(relative))throw Error('Expected an existing source under Assets/.');
+function readSource(root,relative,budget,direct=false){
+  const parts=relative.split('/'),kind=ordinarySource(relative)?'source':importKind(relative);
+  if(!kind||kind==='art'&&!direct||parts[0]!=='Assets'||parts.length>64||relative.length>512||!relative.isWellFormed()||
+    parts.some(p=>!p||/^[. ]|[. ~]$|[\\:*?"<>|\x00-\x1f]/.test(p)||/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(p)))
+    throw Error('Expected an existing source or import-only text asset under Assets/. Use begin --files for art inputs.');
   let file=root,stat;
   for(const part of parts){
     file=path.join(file,part);
     stat=fs.lstatSync(file);
     if(stat.isSymbolicLink())throw Error('Linked source path.');
   }
-  if(!stat.isFile()||stat.nlink!==1||stat.size>maxFile||fs.realpathSync.native(file)!==file)
-    throw Error('Expected a canonical single-link source of at most 4 MiB.');
+  if(!stat.isFile()||stat.nlink!==1||fs.realpathSync.native(file)!==file)
+    throw Error('Expected a canonical single-link source.');
+  const metadata=kind==='source'?undefined:importMetadata(file,budget);
+  if(kind==='art')return {metadata};
+  if(stat.size>maxFile)throw Error('Expected a source of at most 4 MiB.');
   if(budget&&(budget.remaining-=stat.size)<0)throw Error('Source read budget exceeded.');
   const bytes=fs.readFileSync(file),text=bytes.toString();
   if(text.includes('\0')||!Buffer.from(text).equals(bytes))throw Error('Expected UTF-8 source.');
-  return {file,text,mode:stat.mode,base:hash(bytes),size:bytes.length};
+  return {file,text,mode:stat.mode,base:hash(bytes),size:bytes.length,
+    ...(metadata?{metadata,identity:serializedIdentity(relative,text)}:{})};
+}
+
+// Scope a direct batch without staging a copy or retaining file contents.
+export function directInputs(roots,masks,mask,paths){
+  const roles=Object.keys(roots).filter(side=>masks[side]&mask);
+  if(!paths.length||paths.length*roles.length>128||paths.some(p=>typeof p!=='string')||
+     new Set(paths.map(p=>p.toLowerCase())).size!==paths.length)
+    throw Error('Specify 1 to 128 distinct files across the selected Editors.');
+  const budget={remaining:maxBatch,metadata:maxBatch};
+  return roles.flatMap(side=>paths.map(relative=>{
+    readSource(roots[side],relative,budget,true);
+    return {side,relative};
+  }));
 }
 
 export function sourceDigest(root,relative,budget){
@@ -89,28 +108,31 @@ export function preparePatch(roots,masks,mask,bytes,authorize){
   catch{throw Error('Invalid source patch JSON.');}
   if(!Array.isArray(edits)||!edits.length||edits.length>128)throw Error('Expected 1 to 128 source replacements.');
   const files=new Map(),version=createHash('sha256').update(bytes);
-  let used=0,total=0;
+  const budget={remaining:maxBatch,metadata:maxBatch};
+  let used=0;
   for(const edit of edits){
     const {path:relative,find,replace,side=Object.keys(roots).find(s=>masks[s]===mask)}=edit??{};
     if(typeof side!=='string'||!Object.hasOwn(roots,side)||!(masks[side]&mask)||typeof relative!=='string'||typeof find!=='string'||
        typeof replace!=='string'||!find||!find.isWellFormed()||find===replace||replace.includes('\0')||!replace.isWellFormed())
       throw Error('Expected side, path, unique find and replace in the selected scope.');
     used|=masks[side];
-    const key=side+'\0'+relative;
+    const key=side+'\0'+relative.toLowerCase();
     let item=files.get(key);
     if(!item){
       authorize?.(roots[side],relative);
-      item={...readSource(roots[side],relative),relative,side,root:roots[side]};
-      if((total+=item.size)>maxBatch)throw Error('Source patch inputs exceed 16 MiB.');
+      item={...readSource(roots[side],relative,budget),relative,side,root:roots[side]};
       files.set(key,item);
       version.update(item.base);
-    }
+      if(item.metadata)version.update(item.metadata);
+    }else if(item.relative!==relative)throw Error('Use one canonical spelling for '+relative);
     item.text=replaceContext(item.text,find,replace,relative);
     if(Buffer.byteLength(item.text)>maxFile)throw Error('Patched source exceeds 4 MiB.');
   }
   if(used!==mask)throw Error('Select only the Editors affected by this patch.');
   for(const item of files.values()){
     if(!item.text.trim()||hash(item.text)===item.base)throw Error('Empty or unchanged source '+item.relative);
+    if(item.identity&&serializedIdentity(item.relative,item.text)!==item.identity)
+      throw Error('Cannot change Unity object or script identity in '+item.relative);
   }
   return {version:version.digest('hex'),files:[...files.values()]};
 }
@@ -123,11 +145,12 @@ export function publishPatch(plan){
     // publishes a complete file. An interrupted multi-file batch stays in review.
     const stage=path.join(path.dirname(file),'.editor-queue-'+randomUUID()+'~');
     fs.writeFileSync(stage,text,{flag:'wx',mode,flush:true});
-    if(readSource(root,relative).base!==base)throw Error('Source changed before publication. Inspect '+stage);
+    const prior=readSource(root,relative);
+    if(prior.base!==base||prior.metadata!==item.metadata)throw Error('Source or metadata changed before publication. Inspect '+stage);
     fs.renameSync(stage,file);
-    const published=readSource(root,relative).base;
-    if(published!==hash(text))throw Error('Source readback failed for '+file);
-    item.published=published;
+    const published=readSource(root,relative);
+    if(published.base!==hash(text)||published.metadata!==item.metadata)throw Error('Source readback failed for '+file);
+    item.published=published.base;
     written.push(file);
   }
   return {code:0,output:JSON.stringify({written,needsCompile:true})};

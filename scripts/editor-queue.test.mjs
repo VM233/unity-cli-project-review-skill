@@ -14433,6 +14433,240 @@ function patchFixture(t,listener=false,options={}){
   return {...ctx,files,staged,original,edits,plan};
 }
 
+function dataFixture(t){
+  const f=patchFixture(t),{projects,files,api,db,plan}=f;
+  const raw='%YAML 1.1\r\n%TAG !u! tag:unity3d.com,2011:\r\n--- !u!114 &11400000\r\nMonoBehaviour:\r\n  count: 5\r\n';
+  const meta='fileFormatVersion: 2\nguid: '+'a'.repeat(32)+'\nNativeFormatImporter:\n';
+  const add=(relative='Assets/Tools.asset',side='left',body=raw)=>{
+    const file=path.join(projects[side],relative);
+    files.set(file,body);
+    files.set(file+'.meta',meta);
+    db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)')
+      .run(side,relative.toLowerCase(),relative,api.owner,'tools',null,Date.now()+60000);
+    return {relative,side,file,edit:{side,path:relative,find:'count: 5',replace:'count: 96'}};
+  };
+  const enqueue=(targets,independent=true)=>{
+    const entries=targets.map(item=>item.edit),mask=targets.reduce((a,v)=>a|(v.side==='left'?1:2),0);
+    const spec={kind:'patch',mask,independent,bytes:Buffer.from(JSON.stringify(entries))};
+    const p=plan(entries,mask),id=db.create({...spec,token,version:p.version,patchFiles:p.files});
+    return {p,id,spec};
+  };
+  return {...f,raw,meta,add,enqueue};
+}
+
+test('scoped writes admit independent paired data, UI, materials and art while another writer stays held',async t=>{
+  const {db,api,add,runtime,projects}=dataFixture(t);
+  const writer=db.create({kind:'write',who:'programmer',mask:3,token,version:null});
+  const paths=['Assets/Tools.asset','Assets/V.uxml','Assets/Style.uss','Assets/Color.mat','Assets/Model.fbx'];
+  for(const side of ['left','right']){
+    add(paths[0],side);add(paths[1],side,'<UXML/>');add(paths[2],side,'body {}');
+    add(paths[3],side,'%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000\nMaterial:\n');
+    add(paths[4],side,Buffer.from([0,255]));
+  }
+  const edit=await api.beginWrite(db,3,runtime.refreshState,paths);
+  assert.equal(edit.state,'held');
+  assert.equal(edit.scopedFiles,10);
+  assert.equal(db.read(writer).state,'held');
+  assert.ok(db.activeTarget('right',paths[0]));
+  await assert.rejects(fileCommand(db,projects,api.owner,['release','left',paths[0]]),/in use/);
+  db.releaseWrite(edit.id);
+  assert.equal(db.activeTarget('right',paths[0]),undefined);
+  assert.equal(db.read(writer).state,'held');
+});
+
+for(const reason of ['different owner','metadata','shared','section','inactive manual','unclaimed peer'])
+test('scoped writes refuse '+reason+' without a partial paired grant',async t=>{
+  const {api,db,add,runtime}=dataFixture(t);
+  const a=add();add(a.relative,'right');
+  let input=a.relative;
+  const confirm=async mask=>{
+    assert.equal(mask,3);
+    if(reason==='different owner')db.sql("UPDATE file_claims SET owner='other' WHERE side='left'").run();
+    if(reason==='shared')db.sql("INSERT INTO file_claims SELECT side,name,path,'other',NULL,NULL,expires FROM file_claims WHERE side='right'").run();
+    if(reason==='section')db.sql('INSERT INTO file_sections VALUES(?,?,?,?,?,?)')
+      .run('request','left',a.relative.toLowerCase(),'peer',Date.now()+60000,'{}');
+    if(reason==='inactive manual')throw Error('manual refresh disabled');
+    if(reason==='unclaimed peer')db.sql("DELETE FROM file_claims WHERE side='right'").run();
+    return runtime.refreshState();
+  };
+  if(reason==='metadata')input+='.meta';
+  await assert.rejects(api.beginWrite(db,3,confirm,[input]),/sole ownership|existing source|manual refresh/);
+  assert.equal(db.writer(3),undefined);
+  assert.equal(db.sql('SELECT count(*) AS n FROM scoped_writes').get().n,0);
+});
+
+for(const mode of ['ordinary','paired','body replaced','metadata replaced','ownership changed','Play','manual off','sealed compile'])
+test('independent data patch and protected receipt with a paused source writer: '+mode,async t=>{
+  const {api,db,files,raw,add,enqueue,runtime,projects}=dataFixture(t);
+  const a=add(),both=mode==='paired';
+  const peer=both&&add(a.relative,'right');
+  const writer=db.create({kind:'write',who:'programmer',mask:1,token,version:null});
+  if(mode==='sealed compile'){
+    const c=db.create({kind:'compile',mask:1,token,version:null,who:'compiler'});
+    assert.ok(db.register(c,token)&&db.claim(c,token)&&db.seal(c,token)&&db.park(c,token,'drain'));
+  }
+  const {id,spec}=enqueue(both?[a,peer]:[a]);
+  const child=db.create({...followSpec,mask:3,build:spec.mask,token,version:null,afterPatch:id});
+  if(mode==='body replaced')files.set(a.file,raw+'  other: 1\n');
+  if(mode==='metadata replaced')files.set(a.file+'.meta',files.get(a.file+'.meta')+'  revision: 2\n');
+  if(mode==='ownership changed')db.sql("UPDATE file_claims SET owner='other'").run();
+  if(mode==='Play')runtime.inspectEditors=async()=>[{...ready,side:'left',playing:true}];
+  if(mode==='manual off')runtime.refreshState=async()=>{throw Error('manual refresh inactive');};
+  runtime.pause=async()=>{
+    assert.ok(['Play','sealed compile'].includes(mode),'unexpected wait for '+mode);
+    db.cancel(id);
+  };
+  await api.work(db,id,token,spec,runtime);
+  const success=mode==='ordinary'||both;
+  assert.equal(db.read(writer).state,'held');
+  assert.equal(db.read(id).state==='succeeded',success,db.read(id).reason);
+  assert.equal(files.get(a.file).includes('count: 96'),success);
+  assert.equal(db.activeTarget('left',a.relative),undefined);
+  if(!success){
+    assert.equal(db.read(id).started,null);
+    assert.equal(db.read(child).state,'stale');
+    return;
+  }
+  if(peer)assert.equal(files.get(peer.file),raw.replace('5','96'));
+  const receipt=db.patchDependency(child,true);
+  assert.ok(receipt.confirmed);
+  assert.equal(receipt.guard.files.length,both?2:1);
+  const check=()=>manifestIssue(projects,{left:1,right:2},spec.mask,receipt.guard);
+  assert.equal(check(),'');
+  files.set(a.file+'.meta',files.get(a.file+'.meta')+'changed');
+  assert.match(check(),/Tools\.asset/);
+});
+
+test('scoped independent publication does not block a different patch or direct write while stalled',async t=>{
+  const {api,db,add,enqueue,runtime}=dataFixture(t);
+  const a=add(),b=add('Assets/Style.uss','left','count: 5'),c=add('Assets/C.json','left','{}');
+  const first=enqueue([a]),other=enqueue([b]);
+  assert.ok(db.register(first.id,token)&&db.claim(first.id,token));
+  assert.ok(db.startPatch(first.id,token,first.p,true));
+  assert.ok(!db.writeBlocker(1));
+  const edit=await api.beginWrite(db,1,runtime.refreshState,[c.relative]);
+  assert.equal(edit.state,'held');
+  db.releaseWrite(edit.id);
+  await assert.rejects(api.beginWrite(db,1,runtime.refreshState,[a.relative]),/in use/);
+  const same=enqueue([a]);
+  assert.equal(db.blocker(db.read(same.id)).id,first.id);
+  await api.work(db,other.id,token,other.spec,runtime);
+  assert.equal(db.read(other.id).state,'succeeded',db.read(other.id).reason);
+  const compile=db.create({kind:'compile',mask:1,token,version:null,who:'compiler'});
+  assert.equal(db.blocker(db.read(compile)).id,first.id);
+  assert.equal(db.read(first.id).state,'running');
+  db.complete(first.id,'review',{reason:'interrupted'});
+  assert.equal(db.writeBlocker(1).id,first.id);
+  assert.ok(db.activeTarget('left',a.relative));
+});
+
+for(const mode of ['direct','exchange','conflict','patch','request pending'])
+test('claimed data can use the migration window through the queue entry: '+mode,async t=>{
+  const {api,db,add,enqueue,runtime,files}=dataFixture(t);
+  const a=add();
+  const host=db.create({kind:'migration',mask:3,token,who:'migrator',version:null});
+  assert.ok(db.register(host,token)&&db.claim(host,token)&&db.seal(host,token)&&db.start(host,token,null));
+  db.publish(host,token,'manual',true);
+  const output=[];
+  t.mock.method(console,'log',s=>output.push(JSON.parse(s)));
+  if(mode==='patch'){
+    const {spec,id}=enqueue([a]);
+    runtime.inspectEditors=async()=>assert.fail('Already confirmed by the host');
+    await api.work(db,id,token,spec,runtime);
+    assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+    assert.equal(api.info(db,db.read(id)).duringMigration.id,host);
+    assert.ok(files.get(a.file).includes('count: 96'));
+    return;
+  }
+  let args=['begin','left'];
+  if(mode==='request pending')db.sql('INSERT INTO claim_requests VALUES(?,?,?,?,?,?,?,?,?,?)')
+    .run('request','left',a.relative.toLowerCase(),api.owner,'waiting','next',Date.now(),Date.now()+60000,null,null);
+  if(mode==='exchange'||mode==='conflict'){
+    const edit=db.create({kind:'edit',mask:1,token,version:null});
+    assert.ok(db.register(edit,token));
+    assert.equal(await api.main(['plan','replace',edit,'patch','left','--independent'],db),0);
+    assert.ok(output.pop().independent);
+    args=['source-only',edit,host,'--verified'];
+    if(mode==='conflict'){
+      db.sql("UPDATE file_claims SET owner='peer'").run();
+      await assert.rejects(api.main([...args,'--files',a.relative],db),/sole ownership/);
+      assert.equal(db.read(edit).state,'queued');
+      assert.equal(db.writer(1),undefined);
+      return;
+    }
+  }
+  assert.equal(await api.main([...args,'--files',a.relative],db),0);
+  const batch=output.pop();
+  assert.equal(batch.state,'held');
+  assert.equal(batch.scopedFiles,1);
+  assert.equal(db.read(host).state,'held');
+  db.requestMigration(host,'final','migrator');
+  assert.equal(db.blocker(db.read(host)).id,batch.id);
+  db.releaseWrite(batch.id);
+  assert.equal(db.blocker(db.read(host)),undefined);
+});
+
+for(const mode of ['borrowed','already stopped','exclusive','missing manual'])
+test('only the verified non-exclusive Edit pair can share after listener admission: '+mode,async t=>{
+  const {db,runtime,run,id,right,calls}=listenerFixture(t,undefined,undefined,mode==='exclusive');
+  if(mode==='already stopped')right.playing=right.idleHost=false;
+  const refresh=runtime.refreshState;
+  runtime.refreshState=async mask=>{
+    const states=await refresh(mask);
+    if(mode==='missing manual'&&calls[0]==='stop'&&!right.playing)states[1].manual=false;
+    return states;
+  };
+  const pause=runtime.pause;
+  let checked=false;
+  runtime.pause=async()=>{
+    if(db.read(id).state==='held'){
+      assert.equal(right.playing,false);
+      const window=db.sql('SELECT pass FROM migration_windows WHERE id=?').get(id);
+      assert.equal(!!window,mode==='borrowed'||mode==='already stopped');
+      checked=true;
+    }
+    await pause();
+  };
+  await run();
+  assert.ok(checked,db.read(id).reason);
+  assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+});
+
+test('import-only patches reject metadata edits, engine inputs, fonts, corrupt data and identity changes',async t=>{
+  const {plan,add,raw,files,meta}=dataFixture(t);
+  for(const name of ['A.prefab','A.unity','A.asmdef','A.asset.meta','A.dll','A.fbx','Fonts/A.asset',
+    'StreamingAssets/A.json','Plugins/A.txt','Editor Default Resources/A.uxml']){
+    const entry=add('Assets/'+name);
+    assert.throws(()=>plan([entry.edit],1));
+  }
+  const a=add();
+  assert.throws(()=>plan([{...a.edit,find:'&11400000',replace:'&123'}],1),/identity/);
+  for(const body of [raw+'  m_GlyphTable: []\n',raw+'  m_AtlasTextures:\n',raw+'\0',Buffer.from([255])]){
+    files.set(a.file,body);
+    assert.throws(()=>plan([a.edit],1));
+  }
+  files.set(a.file,raw);
+  files.delete(a.file+'.meta');
+  assert.throws(()=>plan([a.edit],1),/\.meta/);
+  files.set(a.file+'.meta',meta.replace(/a{32}/,'0'.repeat(32)));
+  assert.throws(()=>plan([a.edit],1),/GUID/);
+});
+
+test('data input identity participates in test revision while generated font assets stay outside it',t=>{
+  const root=path.resolve('data-inputs');
+  let changed='';
+  mockLstat(t,file=>({isSymbolicLink:()=>false,isFile:()=>true,size:3n,ino:4n,
+    ctimeNs:path.basename(file)===changed?13n:12n,mtimeNs:12n}));
+  t.mock.method(fs,'opendirSync',dir=>{
+    const names=path.basename(dir)==='Assets'?['A.asset','B.mat','C.uss','Fonts']:path.basename(dir)==='Fonts'?['D.asset']:[];
+    return {closeSync(){},readSync(){const name=names.shift();return name&&{name,isSymbolicLink:()=>false,isDirectory:()=>name==='Fonts'};}};
+  });
+  const capture=()=>inputRevision([root],{test:true});
+  const baseline=capture();
+  for(changed of ['A.asset','B.mat','C.uss'])assert.notEqual(capture(),baseline);
+  changed='D.asset';assert.equal(capture(),baseline);
+});
+
 for(const mode of ['published','drift','cancelled'])
 test('an after-section worker makes no Editor calls while parked and checks the combined source before writing: '+mode,async t=>{
   const {api,db,projects,runtime,plan,files}=patchFixture(t);
