@@ -262,14 +262,14 @@ node $q --project $p status $job.id
 
 ## 多仓发布与暂存冲突
 
-共用工作区的对话在首次暂存前通过同一入口申请短期 Git 发布权。所有命令都只读 Git。登记记录使用队列数据库的独立表，不占用 Editor、写票或编译名额。只有实际遵守此流程的对话相互排斥。外部 Git 和用户手动操作仍可能改变暂存区或分支。常规提交、推送授权及完整差异、体积、字体与临时文件审查继续适用。
+共用工作区默认按明确路径发布。无关的暂存增删和分段留在原索引，不要求其他人先提交或清空。Git 发布权只协调同一分支的短期提交和复核，不占用 Editor。只有显式的 `publish commit` 会创建本地提交。它仍须具备提交授权，不会推送。
 
-1. 在锁外准备好改动、测试和按行提交计划。对需登记的 Unity 输入，先用 `files check` 查成员归属。获取远端状态，核对各仓分支、未推送提交和目标版本。不要持有发布权排队等 Editor。确需修改子模块检出的可导入内容时仍按写入规则办理，先协调好可用时段。
-2. `publish status` 查看发布者。`publish scan <scope> [--module <相对路径>]` 仅读本地 Git，查看各端父仓和子模块的 `head`、父仓已提交的 `pin`、暂存明细 `staged` 及检出偏离 `drift`。即使另一端的共享提交已经推送，也不能据此认定消费端已完成。无关任务保持原有指针，禁止顺手把子模块目录一起暂存。
-3. `publish begin` 参数同 `scan`。单项目用 `project`，单端独立提交可用对应角色。两端独立索引可以并行，跨端或共享子模块发布一次申请 `both`。同一个共享模块在双端的路径应当相同，传 `--module` 后同时核对两份检出。已有暂存项、合并中、范围冲突或读取失败都不能开始。只有成功返回 `id` 才获得发布权。冲突返回 3，命令不会后台候补。先查持有人及原有差异，等交还后重新核对基线。禁止清掉他人的暂存内容。
-4. 在授权范围内按清单暂存，逐段核对 `git diff --cached`，运行 `publish check <id>`。输出 `repos[].staged` 包含完整路径、模式和新旧 Git 对象。出现其他对话的有效文件登记时先按实际区段复核，确已分清才在参数末尾加 `--reviewed-shared`。没有登记也不能认定整份文件都可暂存。检查通过才会返回本阶段的 `review`。若审查期间暂存区可能变化，在提交前重查并对比该摘要。
-5. 执行授权的提交后、推送前，用同一组阶段参数运行 `publish verify <id> <review>`。每个发布仓以申请时的分支和 HEAD 为基线，本阶段只接受一个直接后继提交或本来无需改动的原提交。要求索引已清空，路径、模式和对象与复核时一致。错版、漏项或增加额外提交均需重新核查。处理[共享文件回执](#共享文件的提交回执)中的未提交行和依赖。通过只证明本地提交内容匹配，仍须单独核对真实调用、编译、远端关系和推送结果。推送须精确使用已验证的提交，按项目规则读回远端引用。
-6. 发布完成或暂停并核清现场后，原持有人执行 `publish release <id>`。先确认 `released`，再按[发布后核对剩余登记](#发布后核对剩余登记)处理 `sectionRequests` 和 `claimReview.clean`。发布权的归还与 Git 推送结果分别核对。需要长时间返工时先明确未完提交、暂存项和当前指针的归属，避免让无关操作等测试。
+1. 在锁外准备改动和验证，按 `files check` 核对 Unity 输入归属。先 fetch，确认各仓分支、未推送提交和目标版本。检查完整清单、体积、字体和临时产物。等 Editor 时不要持有发布权。
+2. 用 `publish status` 查当前发布者。给 `publish scan <范围> [--module <相对路径>] --paths -` 和同参数的 `publish begin` 传相同的 JSON 对象。键是角色，值是相对该端根目录的精确文件路径数组。包括删除的旧路径、改名两端、将更新的 gitlink 和负责提交的那份子模块内的文件。不能写目录通配符。单项目用 `project`，联动用 `both`。检查 `repos[].head`、`pin`、`drift`、`paths` 和 `preserved`。只有成功取得 `id` 才能暂存。
+3. `preexisting-path` 仅指本次路径或其父子路径与已有暂存相交。区分大小写或 Unicode 拼写不能消除冲突。仅协调重叠的部分，独立工作可缩小清单先发。遇到旧调用的 `preexisting-index`，直接带 `--paths -` 重新检查和申请，不能要求别人腾空暂存区。没有列路径的旧调用只接受干净索引。遇到真实发布者、合并、索引锁或读取失败须核清现场，禁止清理他人的暂存或锁文件。
+4. 只暂存清单内当前阶段负责的路径或已审分段，核对完整的 `git diff --cached` 和体积。运行 `publish check <id>`，逐项检查 `repos[].staged` 的路径、模式和对象。原暂存列在 `preserved`，不得纳入本次提交。其他对话仍登记的文件先核清区段再加 `--reviewed-shared`。多段文档按下节复核。核对成功后保留本阶段的 `review`。
+5. 列过路径必须用 `publish commit <id> <review> --message <角色> <提交说明> ...`，再附本次 check 的原参数。每个实际提交的角色各写一条说明。禁止整库提交，也不要用 `git commit --only` 读取工作文件。工具用 Git 的独立索引从已审基线、模式和对象构建提交，运行仓库钩子，核实直接后继和保留项。不会替换原索引或重写工作文件。多仓中途失败时，先检查各仓 HEAD 和暂存，可用同一审核和参数继续，已提交且内容精确匹配的仓库会跳过。
+6. 推送前执行 `publish verify <id> <review>`，沿用阶段参数，核对直接后继、模式、对象和保留项，再按[共享文件回执](#共享文件的提交回执)检查剩余行和依赖。推送精确使用已验证提交，复核远端。核清后 `publish release <id>`，检查 `released` 并按[发布后核对剩余登记](#发布后核对剩余登记)处理 `sectionRequests` 和 `claimReview.clean`。外部 Git 或手动改动仍可能改变分支和索引，出现差异时保留现场，按实际对象重新审查。
 
 ### 文档分段核对
 
@@ -282,25 +282,30 @@ node $q --project $p status $job.id
 
 ### 分段发布顺序
 
-`publish status`、`scan`、`begin`、`check` 和 `verify` 会在有相关分段时返回 `sectionOrder`。在锁外先用 `publish scan both --module <模块路径>` 区分 `module` 和 `parent`。省略模块路径时不猜仓库归属。只分析仍有效且已复核的分段请求，已提交的分段要及时核对并关闭。
+`publish status`、`scan`、`begin`、`check` 和 `verify` 会在有相关分段时返回 `sectionOrder`。在锁外先用 `publish scan both --module <模块路径> --paths -` 区分 `module` 和 `parent`。省略模块路径时不猜仓库归属。只分析仍有效且已复核的分段请求，已提交的分段要及时核对并关闭。
 
 - `first` 和 `after` 给出默认的先后顺序。双方的独立提交也可用 `preview` 提供的命令检查[原登记者先提交](#原登记者先提交)的条件。每项的 `first` 是分段发起人，`then` 是须等此分段的原登记者。同一文件、同一基准、同一工作区摘要下，互相接受且各自有独立已审对象的参与者列在 `independent`，各自可先送审本人的对象。首笔提交后其余各方仍须在新基准上复核。循环依赖列在 `cycles`，含涉及人员、具体请求以及本人是否在环内。单向依赖不会被并入环。
-- 出现互等时，先按文件和依赖划分可独立提交的分段。涉及共享模块时先核对模块内的分段，完成一阶段并核清空索引后归还发布权，再由下一方取得发布权、复核新 HEAD 并继续。父仓采用前重新核对模块完整提交及其消费者。禁止持有发布权等另一人提交。提示不改变授权或检查条件，也不证明某个提交可以脱离消费者独立发布。
+- 出现互等时，先按文件和依赖划分可独立提交的分段。涉及共享模块时先核对模块内的分段，完成一阶段并确认索引只剩原有无关暂存后归还发布权，再由下一方取得发布权、复核新 HEAD 并继续。父仓采用前重新核对模块完整提交及其消费者。禁止持有发布权等另一人提交。提示不改变授权或检查条件，也不证明某个提交可以脱离消费者独立发布。
 
 ### 共享模块和两个父仓
 
-下例只演示协调命令。模块路径、消费者及角色按实际工程指定，`$target` 是已核实的共享提交完整 ID。每一步出现非零退出码都先核查，保留现场。
+下例包含授权后的提交步骤。模块路径、消费者及角色按实际工程指定，`$target` 是已核实的共享提交完整 ID。每一步出现非零退出码都先核查，保留现场。
 
 ```powershell
-node $q --project $p publish scan both --module Assets/Common
+$paths = @{
+    client = @('Assets/Common', 'Assets/Common/Runtime/World.cs')
+    server = @('Assets/Common', 'Assets/Scripts/Host.cs')
+} | ConvertTo-Json -Compress
+$paths | node $q --project $p publish scan both --module Assets/Common --paths -
 if ($LASTEXITCODE) { throw '核对各仓现有暂存与操作' }
-$batch = node $q --project $p publish begin both --module Assets/Common | ConvertFrom-Json
+$batch = $paths | node $q --project $p publish begin both --module Assets/Common --paths - | ConvertFrom-Json
 if ($LASTEXITCODE -or !$batch.id) { throw '没有取得本组发布权' }
 
 # 如需发布共享仓，先仅在实际负责提交的检出中暂存并审查
 $core = node $q --project $p publish check $batch.id --core client | ConvertFrom-Json
 if ($LASTEXITCODE -or !$core.review) { throw '复核共享仓' }
-# 执行已授权的共享仓提交
+node $q --project $p publish commit $batch.id $core.review --message client '更新世界规则' --core client
+if ($LASTEXITCODE) { throw '核对共享仓提交结果' }
 node $q --project $p publish verify $batch.id $core.review --core client
 if ($LASTEXITCODE) { throw '共享仓提交不匹配' }
 
@@ -308,7 +313,8 @@ if ($LASTEXITCODE) { throw '共享仓提交不匹配' }
 $intent = @('--pin',$target,'--consumer','server','Assets/Scripts/Host.cs','--no-consumer','client')
 $parents = node $q --project $p publish check $batch.id @intent | ConvertFrom-Json
 if ($LASTEXITCODE -or !$parents.review) { throw '核对目标指针及消费端差异' }
-# 执行已授权的父仓提交
+node $q --project $p publish commit $batch.id $parents.review --message client '同步世界规则' --message server '应用世界规则' @intent
+if ($LASTEXITCODE) { throw '核对各端提交结果' }
 node $q --project $p publish verify $batch.id $parents.review @intent
 if ($LASTEXITCODE) { throw '父仓提交不匹配' }
 # 获授权推送时先确认共享提交在远端可达，再发布父仓并核对远端
@@ -316,8 +322,8 @@ node $q --project $p publish release $batch.id
 ```
 
 - 共享提交已存在时跳过 `--core` 阶段。只在父仓暂存区按已核实的完整 ID 指定 gitlink，避免从可能已变化的检出目录推断目标。`--pin` 要求两份检出及两个父仓本阶段将采用的指针全部一致。每个变更指针的端都要用 `--consumer <角色> <路径>` 逐个声明本批内容有变动、提交后仍存在的消费者。改名用新路径。已删除路径报 `consumer-deleted`，只从声明中去掉该路径，删除本身仍须纳入差异审查和提交核对。漏交或内容未变报 `consumer-not-in-same-change`。若该端只有退役项，或确认没有需要一起交付的消费者变更，使用 `--no-consumer <角色>`。工具核对变更内容，不推断语义依赖。普通发布拒绝任何未登记的 gitlink 变动。
-- 一轮支持一个既有共享模块。每个 Git 工作树须位于登记根目录，使用普通索引，单次只读 Git 命令限 10 秒、1 MiB 输出，每份变动清单最多 4096 项。多仓推送本身不能原子完成。部分成功时保留各端实际提交与远端读数，继续处理遗漏端，不能把一端成功当成整组完成。
-- 中断后先查 `publish status`。原持有人可以沿用原 ID。没有按时长自动抢占。仅在核实原回合已中断、没有 Git 操作在途且已获交接权限后，使用 `publish recover <id> <原 owner> --verified`。若已取得发布权的索引仍有暂存项，命令只返回冲突清单和 `handoff`。逐仓核清内容和权限后，原命令追加 `--accept-index <handoff>` 才会按原基线转交并返回新 ID，旧 ID 同时失效。暂存内容再变则拒绝交接。无暂存或旧申请尚未完成时仅解除原登记，再从头申请。交接前的审核摘要不能跨 ID 复用，已有提交需单独核对。
+- 一轮支持一个既有共享模块。每个 Git 工作树须位于登记根目录，从普通索引审查，不能外部指定 `GIT_INDEX_FILE`，单次只读 Git 命令限 10 秒、1 MiB 输出，每份变动清单最多 4096 项。多仓推送本身不能原子完成。部分成功时保留各端实际提交与远端读数，继续处理遗漏端，不能把一端成功当成整组完成。
+- 中断后先查 `publish status`。原持有人可以沿用原 ID。没有按时长自动抢占。仅在核实原回合已中断、没有 Git 操作在途且已获交接权限后，使用 `publish recover <id> <原 owner> --verified`。按路径发布时，交接只处理本批尚未提交的暂存项。已核实未变的 `preserved` 不参与交接。有本批暂存时，命令只返回冲突清单和 `handoff`。逐仓核清内容和权限后，原命令追加 `--accept-index <handoff>` 才会按原基线转交并返回新 ID，旧 ID 同时失效。暂存内容再变则拒绝交接。没有本批暂存或旧申请尚未完成时仅解除原登记，再从头申请。交接前的审核摘要不能跨 ID 复用，已有提交需单独核对。
 
 ## 手动刷新与源码写入
 

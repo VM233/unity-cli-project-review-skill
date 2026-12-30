@@ -3143,7 +3143,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'run|submit --if-no-writers automation <tool> <JSON> [seconds] [receipt] (skip submission while source writers are pending)\n'+
         'plan [verify <scope>] <test action> [args...] (offline, includes registered scripts, no ticket)\n'+
         'files retained [scope] [--tag <task>] (review releaseGroups) | files release-clean <scope> --tag <task> <digest> --verified (only your confirmed clean set)\n'+
-        'publish status | scan|begin [scope] [--module <path>] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
+        'publish status | scan|begin [scope] [--module <path>] [--paths <role-to-paths JSON | ->] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
+        '  Pass --paths - on scan and begin to preserve unrelated staged work. Pipe {"project":["Assets/Path.cs"]} with the actual roles.\n'+
+        '  publish commit <id> <review> --message <role> <message> ... <same check options> only commits the declared and reviewed blobs, with hooks. Verify before push.\n'+
         '  check/verify options: [--core <role> | --pin <commit> [--consumer <role> <path> | --no-consumer <role>]...] [--separate <section id>]... [--reviewed-shared]\n'+
         '  For multiple staged edits to one document, inspect documentReview. Append --doc-review <digest> to check only after reviewing all hunks.\n'+
         '  Declare changed consumers that remain after the commit. Omit deleted paths and use the new path for a rename.\n'+
@@ -3491,6 +3493,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(action==='publish'&&id==='scan'){
       const result=await scanPublication(roots,args,undefined,plan=>store?
         publicationOrder(store,owner,plan):fileViews.snapshot(db=>publicationOrder(db,owner,plan)));
+      if(result.advice)console.error(result.advice);
       printCoordination(store??fileViews,result);
       return result.conflicts.length?3:0;
     }
@@ -3555,6 +3558,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
       if(action==='publish'){
         const result=await publicationCommand(db,roots,owner,id?[id,...args]:[]);
+        if(result.advice)console.error(result.advice);
         const docs=result.conflicts?.find(c=>c.reason==='review-document-hunks'||c.reason==='document-review-changed');
         if(docs)console.error(docs.reason,docs.advice);
         if(result.retry?.[0]==='publish'){

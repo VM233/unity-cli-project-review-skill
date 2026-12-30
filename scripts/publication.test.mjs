@@ -680,3 +680,220 @@ test('raw Git records preserve path bytes and modes and reject truncated and unm
   for(const bad of [header+name,'incomplete\0',header.replace(' M',' U')+name+'\0'])
     assert.throws(()=>parseChanges(bad));
 });
+
+const declared=roles=>['--paths',JSON.stringify(roles)];
+const removed=path=>({...change(path,sha(12),'0'.repeat(40),'000000'),fromMode:'100644',kind:'D'});
+
+test('a scoped review publishes partial blobs without absorbing staged preview deletions or other documents',async t=>{
+  const {mine,a}=fixture(t),prior=[removed('Pending/裂隙.blend'),change('Docs/Other.md')];
+  a.staged=structuredClone(prior);
+  const target=change('Assets/Stone.cs');
+  const result=await mine('begin','first',...declared({first:[target.path]}));
+  assert.ok(result.id);
+  assert.deepEqual(result.repos[0].preserved,prior);
+  assert.deepEqual(result.repos[0].staged,[]);
+  a.staged.splice(1,0,target);
+  const check=await mine('check',result.id);
+  assert.ok(check.review);
+  assert.match(check.advice,/publish commit/);
+  assert.deepEqual(check.repos[0].staged,[target]);
+  assert.equal(check.documentReview,undefined);
+  a.committed=[target];a.head=sha(98);a.staged=structuredClone(prior);
+  const verified=await mine('verify',result.id,check.review);
+  assert.ok(verified.verified);
+  assert.equal(verified.advice,undefined);
+  a.committed.push(prior[0]);
+  const leak=await mine('verify',result.id,check.review);
+  assert.ok(leak.conflicts.some(c=>c.reason==='outside-declared-paths'));
+  assert.equal(leak.verified,undefined);
+  assert.deepEqual(a.staged,prior);
+});
+
+test('an occupied path including case or file/directory ambiguity fails before acquiring either checkout',async t=>{
+  const {mine,ac}=fixture(t);
+  ac.staged=[removed('Runtime/Stone.cs')];
+  for(const p of ['Runtime/Stone.cs','runtime/stone.cs','Runtime','Runtime/Stone.cs/More']){
+    const result=await mine('begin',...pick,...declared({first:['Assets/Common/'+p]}));
+    assert.equal(result.id,undefined);
+    assert.equal(result.conflicts[0].reason,'preexisting-path');
+    assert.match(result.advice,/overlapping/);
+    assert.deepEqual((await mine('status')).active,[]);
+  }
+  assert.deepEqual(ac.staged,[removed('Runtime/Stone.cs')]);
+});
+
+test('scoped publication keeps the same foreign index through both phases and verifies the actual pins',async t=>{
+  const {mine,a,b,ac,bc,stage,commit}=fixture(t);
+  const old=removed('ArtSource/待接入/裂隙.blend'),other=change('Runtime/Else.cs');
+  a.staged=[old];bc.staged=[other];ac.head=bc.head=before;
+  const {id}=await mine('begin',...pick,...declared({
+    first:['Assets/Common','Assets/Common/Runtime/Stone.cs'],second:['Assets/Common',consumer]}));
+  assert.ok(id);
+  ac.staged=[change('Runtime/Stone.cs')];
+  const core=await mine('check',id,'--core','first');
+  assert.ok(core.review);
+  commit(ac);ac.head=next;
+  assert.ok((await mine('verify',id,core.review,'--core','first')).verified);
+  bc.head=ac.head;
+  stage();a.staged.unshift(old);
+  const parents=await mine('check',id,...plan);
+  assert.ok(parents.review);
+  a.staged.shift();commit(a,b);a.staged=[old];
+  assert.ok((await mine('verify',id,parents.review,...plan)).verified);
+  bc.staged=[];
+  assert.ok((await mine('verify',id,parents.review,...plan)).conflicts.some(c=>c.reason==='preserved-index-changed'));
+});
+
+test('missing targets, stray staging, replacement objects and modes block a projected commit',async t=>{
+  const {mine,a}=fixture(t),kept=change('Unrelated'),ours=change('Code.cs');
+  a.staged=[kept];
+  const {id}=await mine('begin','first',...declared({first:[ours.path]}));
+  const bad=async (staged,reason)=>{
+    a.staged=staged;
+    const result=await mine('check',id);
+    assert.ok(result.conflicts.some(c=>c.reason===reason));
+    assert.equal(result.review,undefined);
+  };
+  await bad([kept],'declared-path-missing');
+  await bad([kept,ours,change('Other')],'unlisted-staged-path');
+  for(const patch of [{mode:'100755'},{to:sha(33)},{from:sha(6)},{fromMode:'100755'},{kind:'T'}])
+    await bad([{...kept,...patch},ours],'preserved-index-changed');
+  await bad([ours],'preserved-index-changed');
+  a.staged=[kept,ours];
+  const {review}=await mine('check',id);
+  assert.ok(review);
+  a.staged=[kept,{...ours,to:sha(23)}];
+  const mismatch=await mine('commit',id,review,'--message','first','change');
+  assert.equal(mismatch.conflicts[0].reason,'review-mismatch');
+  assert.equal(mismatch.advice,undefined);
+  assert.equal(mismatch.commits,undefined);
+  assert.deepEqual(a.staged[0],kept);
+});
+
+test('unscoped, malformed or unreviewed commands cannot create a commit',async t=>{
+  const {mine,other,a}=fixture(t);
+  for(const bad of [{},{other:['a']},{first:['../a']},{first:['Assets/A','assets/a']},
+    {first:['a/.git/index']},{first:['/tmp/file']},{first:'a'},{first:['Assets/a*']}]){
+    await assert.rejects(mine('begin','first',...declared(bad)));
+  }
+  const old=await mine('begin','first');
+  await assert.rejects(mine('commit',old.id,'a'.repeat(64),'--message','first','unsafe'),/--paths/);
+  await mine('release',old.id);
+  const {id}=await mine('begin','first',...declared({first:['A']}));
+  a.staged=[change('A')];
+  const {review}=await mine('check',id);
+  await assert.rejects(other('commit',id,review,'--message','first','bad'),/another conversation/);
+  await assert.rejects(mine('commit',id,review),/message/);
+  await assert.rejects(mine('commit',id,review,'--message','second','wrong side'),/message/);
+  await assert.rejects(mine('commit',id,'missing'),/digest/);
+  assert.deepEqual(a.staged,[change('A')]);
+});
+
+test('six staged untracking records survive sequential independent publishers and a scoped handoff',async t=>{
+  const {mine,other,a,read}=fixture(t);
+  const before=Array.from({length:6},(_,i)=>removed('ArtSource/待接入/入口 '+i+'.blend'));
+  a.staged=structuredClone(before);
+  const old=await mine('begin','first');
+  assert.match(old.advice,/--paths/);
+  assert.equal(old.id,undefined);
+  const first=change('Assets/Stone.cs');
+  const args=['first',...declared({first:[first.path]})];
+  assert.deepEqual((await scanPublication(roots,args,read)).repos[0].preserved,before);
+  const {id}=await mine('begin',...args);
+  assert.ok(id);
+  a.staged.push(first);
+  const take=(...args)=>other('recover',id,'one','--verified',...args);
+  const preview=await take();
+  assert.deepEqual(preview.repos[0].staged,[first]);
+  assert.deepEqual(preview.repos[0].preserved,before);
+  const next=await take('--accept-index',preview.handoff);
+  const {review}=await other('check',next.id);
+  assert.ok(review);
+  a.committed=[first];a.head=sha(88);a.staged.pop();
+  assert.ok((await other('verify',next.id,review)).verified);
+  assert.equal((await other('release',next.id)).released,next.id);
+  const second=await mine('begin','first',...declared({first:['Docs/Other.md']}));
+  assert.ok(second.id);
+  assert.deepEqual(second.repos[0].preserved,before);
+  assert.deepEqual(a.staged,before);
+});
+
+test('recovering an interrupted scoped preflight leaves existing staging alone',async t=>{
+  const {mine,other,a}=fixture(t);
+  a.staged=[removed('Other')];
+  const {id}=await mine('begin','first',...declared({first:['Code']}));
+  const receipt=await other('recover',id,'one','--verified');
+  assert.equal(receipt.released,id);
+  assert.deepEqual(a.staged,[removed('Other')]);
+});
+
+// Keep a real parser and command builder, but do not give a test runner
+// write access to a developer's repository or execute its local hooks.
+test('filtered commits give hooks only the reviewed objects and resume after the second hook refuses',async t=>{
+  const {mine,a,b}=fixture(t);
+  const {default:child}=await import('node:child_process');
+  const {syncBuiltinESMExports}=await import('node:module');
+  const held=removed('Pending/old.blend'),second=change('Assets/另一个 文件.cs');
+  const first=[removed('Assets/Rock.cs'),{...change('Assets/Andesite.cs','0'.repeat(40)),fromMode:'000000',kind:'A'}];
+  a.staged=[held];
+  const {id}=await mine('begin','both',...declared({first:first.map(e=>e.path),second:[second.path]}));
+  a.staged.unshift(...first);b.staged=[second];
+  const {review}=await mine('check',id);
+  assert.ok(review);
+  const commands=[],indexes=new Set(),remaining=new Map(),prior=new Map([[a,[held]],[b,[]]]);
+  let veto=true;
+  function raw(entries){
+    return entries.map(e=>':'+e.fromMode+' '+e.mode+' '+e.from+' '+e.to+' '+e.kind+'\0'+e.path+'\0').join('');
+  }
+  t.mock.method(fs,'mkdtempDisposableSync',()=>{
+    const dir=path.resolve('virtual-'+indexes.size);
+    indexes.add(dir);
+    return {path:dir,remove:()=>remaining.set(dir,true)};
+  });
+  const original=child.spawnSync;
+  t.mock.method(child,'spawnSync',(exe,argv,{cwd,env,input})=>{
+    assert.equal(exe,'git');
+    const row=cwd===roots.first?a:b;
+    const selected=row===a?first:[second];
+    const index=env.GIT_INDEX_FILE;
+    if(index)assert.ok(indexes.has(path.dirname(index)));
+    const ok=stdout=>({status:0,stdout,stderr:''});
+    const start=argv.findIndex(v=>['read-tree','update-index','diff-index','rev-parse','commit','rev-list','diff-tree'].includes(v));
+    const [cmd,...args]=argv.slice(start);
+    switch(cmd){
+      case 'read-tree':
+        assert.ok(index);assert.deepEqual(args,[row.head]);return ok('');
+      case 'update-index':
+        assert.ok(index);assert.deepEqual(args,['-z','--index-info']);
+        assert.equal(input,selected.map(e=>e.mode+' '+e.to+'\t'+e.path+'\0').join(''));
+        assert.ok(!input.includes(held.path));
+        return ok('');
+      case 'diff-index': return ok(raw(index?selected:row.staged));
+      case 'rev-parse': return ok(row.head+'\n'+row.ref+'\n');
+      case 'commit':
+        assert.ok(index);
+        assert.ok(!argv.includes('--literal-pathspecs'),'hooks must be able to find files by wildcard');
+        assert.deepEqual(args,['-m',row.side+' reviewed']);
+        commands.push(row.side);
+        if(row===b&&veto)return {status:1,stderr:'pre-commit rejected'};
+        row.parent=row.head;row.head=sha(row===a?15:16);row.committed=selected;row.staged=prior.get(row);
+        return ok('');
+      case 'rev-list': return ok(row.head+' '+row.parent+'\n');
+      case 'diff-tree': return ok(raw(row.committed));
+      default: assert.fail(cmd);
+    }
+  });
+  syncBuiltinESMExports();
+  t.after(()=>{child.spawnSync=original;syncBuiltinESMExports();});
+  const publish=()=>mine('commit',id,review,'--message','first','first reviewed','--message','second','second reviewed');
+  await assert.rejects(publish(),/pre-commit rejected/);
+  assert.deepEqual(a.staged,[held]);
+  assert.deepEqual(b.staged,[second]);
+  veto=false;
+  const result=await publish();
+  assert.deepEqual(result.commits.map(x=>x.prior),[true,false]);
+  assert.deepEqual(commands,['first','second','second']);
+  assert.equal(remaining.size,3);
+  assert.ok((await mine('verify',id,review)).verified);
+  assert.deepEqual(a.staged,[held]);
+});

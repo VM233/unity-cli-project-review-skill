@@ -1,33 +1,46 @@
-// Cooperative reservation for a registered set of worktrees. It neither
-// submits an Editor job nor runs a mutating Git command.
+// Cooperative reservation for registered worktrees. Only an explicitly
+// requested, rechecked "commit" mutates Git. No Editor job or network call.
 import {createHash,randomUUID} from 'node:crypto';
 import {patchConflicts,sharedNotices,hasReviewFiles,retainedClaims,releaseSummary} from './file-claims.mjs';
 import {recordSecondCommit} from './section-patch.mjs';
 import {publicationSections,publicationBindings,sectionList,separateSection} from './file-sections.mjs';
 import {independentReviews} from './section-mapping.mjs';
 import {oid,readPublication,publicationDocuments} from './publication-git.mjs';
+import {exactPath,readPaths,scopeIndexes} from './publication-paths.mjs';
+import {commitReviewed} from './publication-commit.mjs';
 
 const fingerprint=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const links=row=>row.mode==='160000'||row.fromMode==='160000';
-const exactPath=name=>typeof name==='string'&&name.length<=512&&name.isWellFormed()&&
-  name.split('/').every(part=>part&&!/^[ ]|[. ]$|[\\:*?"<>|\x00-\x1f]|^\.git$/i.test(part));
 
 function selection(roots,args){
+  const paths=args.at(-2)==='--paths'?args.at(-1):undefined;
+  if(paths!==undefined)args=args.slice(0,-2);
   const all=Object.keys(roots),[scope=all.length===2?'both':all[0],flag,submodule]=args;
   const sides=scope==='both'&&all.length===2?all:all.filter(s=>s===scope);
   if(!sides.length||args.length>1&&(args.length!==3||flag!=='--module'||!exactPath(submodule)||sides.length!==all.length))
-    throw Error('Use publish scan|begin [scope] [--module <tracked path on the entire group>].');
-  return {scope,sides,mask:sides.reduce((bits,side)=>bits|1<<all.indexOf(side),0),submodule};
+    throw Error('Use publish scan|begin [scope] [--module <tracked path on the entire group>] [--paths -].');
+  const plan={scope,sides,mask:sides.reduce((bits,side)=>bits|1<<all.indexOf(side),0),submodule};
+  if(paths!==undefined)plan.groups=readPaths(paths,plan);
+  return plan;
 }
 
-function inventory(repos){
-  const drift=[];
+function inventory(repos,plan){
+  const drift=[],conflicts=[];
   for(const repo of repos.filter(r=>r.pin)){
     const checkout=repos.find(r=>r.side===repo.side&&r.nested).head;
     if(checkout!==repo.pin)drift.push({side:repo.side,pin:repo.pin,checkout});
   }
-  const conflicts=repos.filter(r=>r.staged.length).map(({side,nested})=>({side,nested,reason:'preexisting-index'}));
-  return {repos,drift,conflicts};
+  if(plan?.groups){
+    const scoped=scopeIndexes(repos,plan.groups,conflicts,{begin:true});
+    return {repos:scoped,drift,conflicts,projected:true,
+      advice:conflicts.length?'Leave the overlapping staged paths alone. Retry with only independently publishable paths.':
+        'After begin grants a reservation, stage only the declared paths. Use publish commit with the check digest.'};
+  }
+  for(const {side,nested,staged} of repos)if(staged.length)conflicts.push({side,nested,reason:'preexisting-index'});
+  // An old caller may run an unqualified git commit. It must explicitly
+  // opt in before a reservation can be handed out on a nonempty index.
+  return {repos,drift,conflicts,...(plan&&conflicts.length?{advice:
+    'Keep the staged entries. Pass --paths - with a JSON role-to-paths map to scan/begin and use publish commit. No need to wait for unrelated files.'}:{})};
 }
 
 // A participant may be the first publisher on one path and the last on
@@ -69,12 +82,12 @@ export function publicationOrder(db,who,{submodule}={}){
   return {sectionOrder:{cycles,first,after,
     advice:'Inspect files separate <section id> before staging. Independent peers may each stage only their reviewed projection on the same base. '+(submodule?
       'Check module changes first, then coordinate the exact pin and its consumers. ':'')+
-      'Release clean indexes before waiting for another owner. Recheck HEAD and outstanding sections before continuing.'}};
+      'Release the reservation before waiting for another owner. Preserve other staged files and recheck HEAD and outstanding sections.'}};
 }
 
 export async function scanPublication(roots,args,read=readPublication,order){
   const plan=selection(roots,args);
-  return {...inventory(await read(roots,plan)),...order?.(plan)};
+  return {...inventory(await read(roots,plan),plan),...order?.(plan)};
 }
 
 function intent({sides,submodule},argv){
@@ -107,8 +120,8 @@ function intent({sides,submodule},argv){
   return {pin:value,consumers,noConsumer,...flags};
 }
 
-function assess(db,who,lock,repos,plan,expected,bindings,separate,documents,doc){
-  const conflicts=[],changes=[],files=[];
+function assess(db,who,lock,repos,plan,expected,bindings,separate,documents,doc,initial=[]){
+  const conflicts=[...initial],changes=[],files=[];
   for(const row of repos){
     const {side,nested,head,staged,ref,key,pin}=row;
     const original=lock.base.find(r=>r.side===side&&r.nested===nested);
@@ -128,6 +141,12 @@ function assess(db,who,lock,repos,plan,expected,bindings,separate,documents,doc)
     if(!selected){
       if(diff.length||head!==original.head)reject('outside-publication-phase');
       continue;
+    }
+    if(original.paths){
+      const actual=new Set(diff.map(e=>e.path));
+      for(const path of original.paths)if(!actual.has(path))reject('declared-path-missing',path);
+      const allowed=new Set(original.paths);
+      for(const e of diff)if(!allowed.has(e.path))reject('outside-declared-paths',e.path);
     }
     if(ref==='HEAD')reject('detached-publication');
     if(diff.length)changes.push({side,nested,base:original.head,ref,diff});
@@ -166,9 +185,12 @@ function assess(db,who,lock,repos,plan,expected,bindings,separate,documents,doc)
   if(!plan.shared&&(otherOwners.length||sections.some(s=>s.route==='split')))
     conflicts.push({reason:'review-shared-hunks'});
   const anchors=sections.filter(s=>s.anchored&&s.mine).map(s=>[s.id,s.commit,s.lines,s.expected]);
-  const review=fingerprint({id:lock.id,plan,changes,...(anchors.length?{anchors}:{}),separate});
+  const projected=lock.base[0]?.paths!==undefined;
+  const review=fingerprint({id:lock.id,plan,changes,...(anchors.length?{anchors}:{}),separate,
+    ...(projected?{scope:lock.base}:{})});
   if(expected&&review!==expected)conflicts.push({reason:'review-mismatch'});
   return {id:lock.id,repos,otherOwners,conflicts,...(sections.length?{sections}:{}),...(separate?{separate}:{}),
+    ...(projected?{projected:true}:{}),
     ...(!conflicts.length?{review,verified:!!expected}:{})};
 }
 
@@ -200,8 +222,9 @@ async function suggestSeparate(db,roots,who,lock,args,expected,bindings,result,r
   }
   // Historical reads can outlive an index or a registration. Compare the
   // same reserved Git snapshot again and repeat all publication checks.
-  const repos=await read(roots,{...lock,adopt:plan.pin,checkObjects:true},!!expected);
-  if(fingerprint(repos)!==fingerprint(result.repos))return;
+  const conflicts=[];
+  const repos=scopeIndexes(await read(roots,{...lock,adopt:plan.pin,checkObjects:true},!!expected),lock.base,conflicts);
+  if(conflicts.length||fingerprint(repos)!==fingerprint(result.repos))return;
   const trial=assess(db,who,lock,repos,plan,expected,bindings,[...known,...proofs]);
   if(trial.conflicts.length)return;
   for(const [i,{conflict}] of candidates.entries()){
@@ -245,9 +268,9 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
     // removes only this ungranted reservation, never a new holder's.
     let granted=false;
     try{
-      const result={...inventory(await read(roots,plan)),...report,...publicationOrder(db,who,plan)};
+      const result={...inventory(await read(roots,plan),plan),...report,...publicationOrder(db,who,plan)};
       if(result.conflicts.length)return result;
-      const base=result.repos.map(({side,nested,key,ref,head,pin})=>({side,nested,key,ref,head,pin}));
+      const base=result.repos.map(({side,nested,key,ref,head,pin,paths,preserved})=>({side,nested,key,ref,head,pin,paths,preserved}));
       if(!db.sql('UPDATE git_publications SET base=? WHERE id=? AND owner=? AND base IS NULL')
         .run(JSON.stringify(base),id,who).changes)throw Error('Reservation changed during inspection.');
       granted=true;
@@ -255,7 +278,7 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
     }finally{if(!granted)remove(id,who);}
   }
   const id=args.shift();
-  if(!id||!['release','recover','check','verify'].includes(action))throw Error('Use publish status, scan, begin, check, verify, release or recover.');
+  if(!id||!['release','recover','check','commit','verify'].includes(action))throw Error('Use publish status, scan, begin, check, commit, verify, release or recover.');
   const row=db.sql('SELECT * FROM git_publications WHERE id=?').get(id);
   if(!row)throw Error('Unknown or released Git reservation.');
   if(action==='recover'){
@@ -269,6 +292,13 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
     if(action==='release'&&args.length)throw Error('Use publish release <id>.');
     if(action==='recover'){
       const result=inventory(await read(roots,lock));
+      if(lock.base?.[0]?.paths){
+        const failures=[];
+        const projected=scopeIndexes(result.repos,lock.base,failures);
+        if(failures.length)return {...result,conflicts:failures};
+        result.repos=projected;
+        result.conflicts=result.conflicts.filter(c=>projected.some(r=>r.side===c.side&&r.nested===c.nested&&r.staged.length));
+      }
       // A lost preflight has never granted ownership of a pre-existing
       // index. A real holder may have staged only part of its batch.
       if(lock.base&&result.repos.some(r=>!lock.base.some(b=>b.key===r.key&&b.side===r.side&&b.nested===r.nested)))
@@ -299,8 +329,19 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
     return receipt;
   }
   if(!lock.base)throw Error('Publication inspection is still pending.');
-  const expected=action==='verify'?args.shift():undefined;
-  if(action==='verify'&&!/^[a-f0-9]{64}$/.test(expected??''))throw Error('Verify against the original review digest.');
+  const committing=action==='commit',messages=new Map();
+  const digest=action==='verify'||committing?args.shift():undefined;
+  if((committing||action==='verify')&&!/^[a-f0-9]{64}$/.test(digest??''))throw Error('Verify against the original review digest.');
+  const expected=committing?undefined:digest;
+  if(committing){
+    if(!lock.base[0]?.paths)throw Error('Projected commits require --paths at begin.');
+    while(args[0]==='--message'){
+      const [,side,message]=args.splice(0,3);
+      if(!lock.sides.includes(side)||messages.has(side)||!message?.trim()||message.includes('\0'))
+        throw Error('Use --message <role> <nonempty message> once per changed role.');
+      messages.set(side,message);
+    }
+  }
   // A publisher reviews disjoint document edits at check time only. The
   // existing verify digest already covers all paths, modes and both blobs.
   const doc=args.at(-2)==='--doc-review'?args.splice(-2)[1]:undefined;
@@ -308,15 +349,29 @@ export async function publicationCommand(db,roots,who,[action='status',...args],
   const plan=intent(lock,args);
   // During adoption, nested checkouts are read-only inputs. Their exact
   // target is verified independently of how many upstream commits arrived.
-  const [repos,report]=await Promise.all([read(roots,{...lock,adopt:plan.pin,checkObjects:true},!!expected),
+  const [observed,report]=await Promise.all([read(roots,{...lock,adopt:plan.pin,checkObjects:true},!!expected||committing),
     sharedNotices(db,roots,who,{sides:lock.sides,observe})]);
+  const initial=[];
+  const repos=scopeIndexes(observed,lock.base,initial,{resume:committing,adopt:plan.pin});
   const documents=!expected||doc?await publicationDocuments(roots,id,repos,!!expected,readDocDiff):undefined;
   const bindings=await publicationBindings(db,who,roots,lock,repos,!!expected);
   const separate=plan.separate&&[];
   for(const section of plan.separate??[])
     separate.push(await separateSection(db,roots,who,section,lock,readSection));
   if(!db.sql('SELECT 1 FROM git_publications WHERE id=? AND owner=?').get(id,who))throw Error('Lost Git reservation.');
-  const result=assess(db,who,lock,repos,plan,expected,bindings,separate,documents,doc);
+  const result=assess(db,who,lock,repos,plan,expected,bindings,separate,documents,doc,initial);
+  if(result.projected&&action==='check'&&!result.conflicts.length)
+    result.advice='Use publish commit with this review and one --message per changed role. Preserve other staged files.';
+  if(committing&&!result.conflicts.length){
+    if(result.review!==digest){
+      delete result.review;
+      result.conflicts.push({reason:'review-mismatch'});
+    }else{
+      const owns=()=>!!db.sql('SELECT 1 FROM git_publications WHERE id=? AND owner=?').get(id,who);
+      result.commits=commitReviewed(roots,lock,repos,messages,owns);
+      result.advice='Run publish verify with the original review before pushing.';
+    }
+  }
   if(result.conflicts.length&&result.sections){
     try{await suggestSeparate(db,roots,who,lock,args,expected,bindings,result,read,readSection);}
     catch{/* Missing proof must leave the original refusal intact. */}
