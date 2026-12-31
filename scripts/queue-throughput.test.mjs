@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createStore} from './queue/store.mjs';
+import {createStore,owner} from './queue/store.mjs';
 import {turnBlocker} from './queue/fair-turns.mjs';
 
 const token='private';
@@ -148,4 +148,109 @@ test('a rotated compiler serves only equivalent ready neighbours: '+mode,t=>{
   assert.equal(db.read(earlier).state,mode==='earlier'?'succeeded':'queued');
   if(mode==='earlier')assert.equal(db.compileSource(earlier).id,host);
   finish(host);
+});
+
+// Both publishers were queued before either could write. A short first
+// publication must not cost the second owner its turn just because the
+// first worker committed before the second could wake.
+function publicationPair(t,mode){
+  const {db,add,start,finish}=lane(t);
+  const firstMask=mode==='narrow guard'?1:3;
+  const otherMask=['narrow guard','paired'].includes(mode)?3:mode==='server'?2:1;
+  const files=(mask,name)=>['client','server'].flatMap((side,i)=>mask&1<<i?
+    [{side,relative:'Assets/'+name+'.cs',base:'0'.repeat(64),published:'1'.repeat(64)}]:[]);
+  const plan=(mask,name,independent)=>({kind:'patch',version:name,independent,patchFiles:files(mask,name)});
+  const first=plan(firstMask,'A',mode!=='normal parent');
+  const earlier=add('A',firstMask,first);
+  const reader=add('A',3,{kind:'script',test:true,build:3,afterPatch:earlier});
+  const repeat=mode==='two readers'?add('A',3,{kind:'script',test:true,build:3,afterPatch:earlier}):null;
+  const fence=mode==='compiler'?add('C',1,{kind:'compile'}):
+    mode==='exact'?add('C',1,{kind:'automation',observer:true}):null;
+  const second=plan(otherMask,mode==='overlap'?'a':'B',mode!=='normal peer');
+  let peer,after;
+  function enqueue(){
+    const who=mode==='self'?'A':'B';
+    peer=add(who,otherMask,second);
+    after=add(who,otherMask,{kind:'script',test:true,build:otherMask,afterPatch:peer});
+    assert.equal(db.blocker(db.read(after)).id,mode==='late peer'?earlier:peer);
+  }
+  if(mode!=='late peer')enqueue();
+  function publish(id,source){
+    for(const {side,relative} of source.patchFiles)
+      db.sql('INSERT INTO file_claims(side,name,path,owner,tag,expires) VALUES(?,?,?,?,?,?)')
+        .run(side,relative.toLowerCase(),relative,owner,'test',Date.now()+60000);
+    assert.equal(db.claim(id,token),true);
+    if(!source.independent||mode==='sealed parent')assert.equal(db.sealAfterInspection(id,token),true);
+    assert.equal(db.startPatch(id,token,{version:source.version,files:source.patchFiles},source.independent),true);
+    if(id===earlier&&mode==='late peer'){
+      enqueue();
+      // An equal timestamp cannot establish that the peer was present.
+      db.sql('UPDATE jobs SET created=? WHERE id=?').run(db.read(earlier).started,peer);
+    }
+    // With the first publisher held, an independent peer already
+    // has access. Finishing before it polls must not invert the result.
+    if(id===earlier&&['client','server','paired','two readers'].includes(mode))assert.equal(db.blocker(db.read(peer)),undefined);
+    if(id===earlier&&mode==='paused parent'){
+      publish(peer,second);
+      assert.equal(db.read(earlier).state,'running');
+      assert.equal(db.read(peer).state,'succeeded');
+      assert.equal(db.claim(after,token),false);
+    }
+    const publication={files:source.patchFiles.map(f=>({side:f.side,path:f.relative,hash:f.published}))};
+    assert.equal(db.complete(id,'succeeded',{code:0,published:source.patchFiles,publication}),true);
+  }
+  publish(earlier,first);
+  assert.equal(db.patchDependency(reader).confirmed,true);
+  return {db,peer,reader,repeat,after,fence,start,finish,publishPeer:()=>publish(peer,second)};
+}
+
+test('a disjoint publisher can finish with the first publisher still paused',t=>{
+  const {db,reader,after,start,finish}=publicationPair(t,'paused parent');
+  assert.equal(db.patchDependency(after).confirmed,true);
+  start(after);finish(after);
+  start(reader);finish(reader);
+});
+
+for(const mode of ['client','server','paired','two readers'])
+test('an earned disjoint publication precedes the patch-bound verification on '+mode,t=>{
+  const {db,peer,reader,repeat,after,start,finish,publishPeer}=publicationPair(t,mode);
+  const view=db.admissionView();
+  assert.equal(view.blocker(db.read(reader))?.id,peer);
+  assert.equal(view.blocker(db.read(peer)),undefined);
+  assert.equal(db.claim(reader,token),false);
+  publishPeer();
+  assert.equal(db.patchDependency(reader).confirmed,true);
+  assert.equal(db.patchDependency(after).confirmed,true);
+  assert.equal(db.blocker(db.read(after)).id,reader);
+  start(reader);finish(reader);
+  if(repeat)assert.equal(db.blocker(db.read(repeat)).id,after);
+  start(after);finish(after);
+  if(repeat){start(repeat);finish(repeat);}
+});
+
+for(const mode of ['normal parent','normal peer','overlap','self','exact','compiler','narrow guard',
+  'sealed parent','no window','missing proof','worker not ready','late peer','no earlier turn','blocked peer','worker reload','lost turn','write cancelled'])
+test('a patch-bound turn respects the remaining barrier: '+mode,t=>{
+  const {db,peer,reader,fence}=publicationPair(t,mode);
+  if(mode==='worker reload')db.sql("INSERT INTO worker_reloads VALUES(?,1,'upgrade',?,'waiting')").run(peer,Date.now());
+  if(mode==='lost turn'||mode==='write cancelled'){
+    const old=db.admissionView();
+    assert.equal(old.blocker(db.read(reader)).id,peer);
+    if(mode==='write cancelled'){
+      db.cancel(peer,'B');
+      assert.equal(db.blocker(db.read(reader)),undefined);
+      assert.equal(db.claim(reader,token),true);
+      return;
+    }
+    db.sql("UPDATE patch_receipts SET binding='other project'").run();
+  }
+  if(mode==='no window')db.sql('DELETE FROM parallel_windows').run();
+  if(mode==='missing proof')db.sql('DELETE FROM patch_receipts').run();
+  if(mode==='worker not ready')db.sql('UPDATE jobs SET pid=NULL WHERE id=?').run(peer);
+  if(mode==='no earlier turn')db.sql('UPDATE queue_turns SET slot=(SELECT slot FROM queue_turns WHERE id=?) WHERE id=?').run(reader,peer);
+  if(mode==='blocked peer')db.sql('INSERT INTO admission_checks VALUES(?,1,0,?)').run(peer,'[]');
+  assert.equal(db.blocker(db.read(peer))?.id,mode==='exact'?fence:reader);
+  if(mode!=='worker not ready')assert.equal(db.claim(peer,token),false);
+  if(['worker not ready','worker reload','blocked peer','late peer','no earlier turn'].includes(mode))
+    assert.equal(db.claim(reader,token),true);
 });

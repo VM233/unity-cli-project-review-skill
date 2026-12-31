@@ -40,14 +40,28 @@ export function returnTurn(db,row,mask=row.mask){
       AND started IS NULL AND state IN ('queued','waiting'))`).run(row.owner,mask);
 }
 
+// An independent publisher could already run while the first one
+// was writing. Preserve that opportunity after a short write only if
+// it earned the next turn and every affected guard is still disjoint.
+function parallelTurn(job,readers){
+  if(!job.readyPublisher)return false;
+  const targets=JSON.parse(job.targets);
+  return targets.length>0&&readers.every(({job:reader,need})=>{
+    if(!(job.mask&need))return true;
+    const scope=reader.publication;
+    return scope&&job.owner!==reader.owner&&job.slot<reader.slot&&job.seq<=scope.throughSeq&&
+      !(job.mask&~scope.mask)&&!targets.some(key=>scope.targets.has(key));
+  });
+}
+
 // Project both winners from one ordered snapshot. Only ready heads
 // participate. A losing pair cannot reserve its unused peer, even through
 // another pair. A later reader cannot jump a ready writer. A new writer
-// may pass an unpinned test (latest at admission), never a pinned reader.
+// may pass an unpinned test, never a reader of the version being written.
 export function turnBlocker(ready,current){
   let occupied=0;
   for(let lane=0;lane<2;lane++){
-    let first=0,fixed=0,compile=0,fence=0,hard=0,winner;
+    let first=0,fixed=0,compile=0,fence=0,hard=0,winner,readers;
     const owners=new Map(),tests=new Map(),delayed=[];
     for(const item of ready){
       const {job,need}=item;
@@ -63,7 +77,9 @@ export function turnBlocker(ready,current){
       // one return transaction. The offer still follows its own tests.
       const rotate=job.atomic&&job.policy==='latest'&&!barrier&&!(need&(hard|fixed|compile))&&
         delayed.every(w=>!(need&w.need)||w.owner!==job.owner&&job.slot<w.slot);
-      const blocked=own|(rotate?0:fence)|(barrier?first:write?fixed|compile:job.policy==='compile'?fixed:0);
+      const parallel=write&&!barrier&&(need&fixed)&&!(need&(own|fence|compile))&&parallelTurn(job,readers);
+      const protectedMask=write?compile|(parallel?0:fixed):job.policy==='compile'?fixed:0;
+      const blocked=own|(rotate?0:fence)|(barrier?first:protectedMask);
       if(!(blocked&need)&&(!winner||job.slot<winner.job.slot))winner=item;
       owners.set(job.owner,own|need);
       first|=need;
@@ -81,7 +97,10 @@ export function turnBlocker(ready,current){
         else hard|=need;
         fence|=need;
       }
-      if(job.policy==='fixed')fixed|=need;
+      if(job.policy==='fixed'){
+        fixed|=need;
+        (readers??=[]).push(item);
+      }
       if(job.policy==='compile')compile|=need;
     }
     if(!winner||winner.job.id===current.id)return;

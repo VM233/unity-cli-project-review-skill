@@ -122,6 +122,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasPatchInputs=exists('pending_patch_inputs');
       this.hasIndependentPatches=exists('independent_patches');
       this.hasScopedWrites=exists('scoped_writes');
+      this.hasParallelWindows=exists('parallel_windows');
       this.hasPatchReviews=exists('patch_input_reviews');
       this.hasPatchReceipts=exists('patch_receipts');
       this.hasReloadPasses=exists('worker_reload_passes');
@@ -330,6 +331,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
         );
         CREATE TABLE IF NOT EXISTS independent_patches(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,targets TEXT NOT NULL,host TEXT
+        );
+        CREATE TABLE IF NOT EXISTS parallel_windows(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,throughSeq INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS scoped_writes(
           id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,target TEXT NOT NULL,parallel INTEGER NOT NULL,
@@ -1816,6 +1820,23 @@ export function createStore(directory,allMask,roots={},presentJobs){
         ${this.hasPatchLinks?'LEFT JOIN patch_dependencies d ON d.id=j.id':''}
         ${this.hasListenerChoices?'LEFT JOIN listener_choices l ON l.id=j.id':''}
         WHERE j.finished IS NULL AND j.requested IS NOT 'entry-review' AND j.requested IS NOT 'input-review' ORDER BY j.seq`).all();
+      // Only a verified --after-patch pins its publisher's files alone.
+      // A whole-version reader keeps its normal barrier. Resolve evidence
+      // only for contested turns, never from source files or test output.
+      if(this.hasParallelWindows&&this.hasPatchReceipts&&active.some(t=>t.required&&t.state==='queued')){
+        const writers=active.filter(w=>w.targets&&w.state==='queued'&&w.pid&&!w.requested);
+        for(const w of writers)w.readyPublisher=
+          !this.sql('SELECT 1 FROM worker_reloads WHERE id=? AND nonce IS NOT NULL').get(w.id);
+        for(const test of active){
+          if(!test.required||test.policy!=='fixed'||test.state!=='queued'||test.requested||
+             !writers.some(w=>w.readyPublisher&&w.seq>test.seq&&w.slot<test.slot&&(w.mask&test.mask)))continue;
+          const link=this.patchDependency(test.id);
+          if(!link?.confirmed)continue;
+          const source=this.sql(`SELECT p.throughSeq,i.targets FROM parallel_windows p
+            JOIN independent_patches i USING(id) WHERE p.id=? AND i.host IS NULL`).get(link.id);
+          if(source)test.publication={mask:link.mask,throughSeq:source.throughSeq,targets:new Set(JSON.parse(source.targets))};
+        }
+      }
       return active;
     }
     #pendingBlocker(row,active=this.#activeBlockers()){
@@ -1894,7 +1915,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const claim=this.sql('SELECT targets FROM independent_patches WHERE id=?').get(id);
         if(independent&&(!claim||claim.targets!==patchTargets(plan.files)))throw Error('Independent patch targets changed.');
         if(!this.start(id,token,plan.version))return false;
-        if(independent||plan.files.some(f=>f.metadata))this.reserveTargets(id,owner,plan.files,!!independent&&!this.window(id));
+        const parallel=!!independent&&!this.window(id);
+        if(independent||plan.files.some(f=>f.metadata))this.reserveTargets(id,owner,plan.files,parallel);
+        // Snapshot the last queued patch within this grant. Clock ties,
+        // later arrivals and workers without a proven window confer no turn.
+        if(parallel)this.sql(`INSERT INTO parallel_windows SELECT ?,max(seq) FROM jobs
+          WHERE finished IS NULL AND state='queued' AND kind='patch' HAVING max(seq) IS NOT NULL`).run(id);
         return true;
       });
     }
