@@ -79,6 +79,10 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     }
     if(kind==='verify'){
       const [scope,...tail]=argv;
+      const waitForEdit=tail[0]==='--wait-for-edit';
+      if(waitForEdit)tail.shift();
+      const fresh=tail[0]==='--fresh';
+      if(fresh)tail.shift();
       let latest,afterFinish,afterPatch,unlessRepeat,retryCases;
       if(tail[0]==='--retry-cases'){
         retryCases=tail[1];
@@ -103,10 +107,12 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         else if(flag==='--after')afterFinish=parent;
         else latest=parent;
       }
-      const requireAll=!!latest&&tail[0]==='--require-all';
+      const allowPending=!!latest&&tail[0]==='--allow-pending-writers';
+      if(allowPending)tail.shift();
+      const requireAll=!allowPending&&!!latest&&tail[0]==='--require-all';
       if(requireAll)tail.shift();
       let acceptListener;
-      if(latest&&!requireAll&&tail[0]==='--accept-listener'){
+      if(latest&&!requireAll&&!allowPending&&tail[0]==='--accept-listener'){
         const value=tail[1];
         if(value!=='latest'&&!/^[1-9]\d{0,14}$/.test(value??''))throw Error('Use --accept-listener <earlier migration sequence|latest>.');
         acceptListener=value==='latest'?value:Number(value);
@@ -126,6 +132,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         throw Error('--retry-cases requires a registered script reporting cases without early release.');
       if(unlessRepeat&&!task.playMask)throw Error('--unless-repeat requires a registered Play test.');
       if(latest&&!task.test)throw Error('--follow-latest is only available for registered tests.');
+      if((waitForEdit||fresh)&&!task.test)throw Error('--wait-for-edit and --fresh require a registered test.');
       if(queueExact&&!task.test)throw Error('--queue-exact requires a registered test.');
       if(afterPatch&&(!task.test||autoListener||retryCases))
         throw Error('--after-patch requires a registered test and an explicit compile scope covering the patch.');
@@ -144,6 +151,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         throw Error('A product export requires one fixed Edit Mode role, a dependency check and compilation of that role.');
       return {...task,...(product?{exportProduct:product.name}:{}),build:autoListener?3:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{}),
         ...(acceptListener?{acceptListener}:{}),...(autoListener?{autoListener:true}:{}),...(unlessRepeat?{unlessRepeat}:{}),...(retryCases?{retryCases}:{}),
+        ...(waitForEdit?{waitForEdit:true}:{}),...(fresh?{fresh:true}:{}),...(allowPending?{allowPending:true}:{}),
         ...(afterPatch?{afterPatch}:{}),...(afterFinish?{afterFinish}:{}),...(queueExact?{queueExact}:{}),...(requireAll?{requireAll}:{})};
     }
     if(['compile','edit','migration','probe','write','patch'].includes(kind)){
@@ -948,12 +956,27 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
     const command=ps?'pwsh.exe':process.execPath;
     const argv=ps?['-NoLogo','-NoProfile','-NonInteractive','-File',spec.file,...spec.args]:[spec.file,...spec.args];
     const processEnv={...process.env,UNITY_QUEUE_TICKET:id,UNITY_QUEUE_PROOF:token};
+    delete processEnv.UNITY_QUEUE_RESULT;
+    const channel=!ps&&spec.test&&spec.kind==='script'&&budget?.resultChannel;
+    if(channel)processEnv.UNITY_QUEUE_RESULT=channel;
     if(spec.prepare)processEnv.UNITY_QUEUE_PREPARING_TEST='1';
     if(budget?.guard)processEnv.UNITY_QUEUE_TEST_INPUTS=JSON.stringify({
       roots:selected(spec.mask),mask:spec.mask,file:spec.file,...budget.guard
     });
     return new Promise((resolve,reject)=>{
-      const task=spawn(command,argv,{cwd:primary,windowsHide:true,stdio:['ignore','pipe','pipe'],env:processEnv});
+      const stdio=['ignore','pipe','pipe'];
+      if(channel)stdio.push('ipc');
+      const task=spawn(command,argv,{cwd:primary,windowsHide:true,stdio,env:processEnv});
+      // The registered Node child may hand off one bounded file manifest.
+      // No payload or return command is ever parsed from ordinary stdout.
+      if(channel)task.on('message',packet=>{
+        const valid=!budget.resultPacket&&packet?.channel===channel&&typeof packet.data==='string'&&
+          Buffer.byteLength(packet.data)<=256*1024;
+        budget.resultPacket=valid?{data:packet.data}:{invalid:true};
+        if(task.connected)task.send({channel,accepted:valid},error=>{
+          if(error)budget.resultPacket={invalid:true};
+        });
+      });
       task.once('error',reject);
       let output='',errors='',truncated=false;
       task.stdout.setEncoding('utf8').on('data',data=>{

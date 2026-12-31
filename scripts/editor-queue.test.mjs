@@ -1321,7 +1321,8 @@ const follow=(db,spec=followSpec,who)=>db.create({...spec,who,token,version:null
 
 for(const [scope,latest] of [['auto'],['both'],['left'],['left',true],['left','edit']])
 test('finish CLI keeps the paired manifest and declared verification policy: '+scope+(latest==='edit'?' latest without loan':latest?' latest':''),async t=>{
-  const flags=latest?['--accept-listener','latest']:[];
+  const flags=latest?['--accept-listener','latest']:scope==='left'?['--allow-pending-writers']:[];
+  const consent=scope==='both'?['--wait-for-edit']:[];
   const {db,api,id,other,root,right,run,runtime,projects}=listenerFixture(t,undefined,undefined,false,{
     script:{allowHost:()=>true},census:{file:'combined.mjs',test:true,verify:true,allowHost:()=>true}
   });
@@ -1355,7 +1356,14 @@ test('finish CLI keeps the paired manifest and declared verification policy: '+s
       const task=api.services.describe('edit',['both','--idle-listener','right',right.scene]);
       db.create({...task,who:'other-pair',token,version:null});
     }
-    await api.main(['finish',id,'compile','--submit-verify',scope,'--follow-latest',...flags,'script',relative],db);
+    if(consent.length||scope==='left'&&!latest){
+      await assert.rejects(api.main(['finish',id,'compile','--submit-verify',scope,'--follow-latest','script',relative],db),
+        consent.length?/idle Play.*--wait-for-edit.*still held/:/Exact right.*#3.*still held/);
+      assert.equal(db.read(id).state,'held');
+      assert.equal(db.read(id).requested,null);
+      assert.equal(launches.length,0);
+    }
+    await api.main(['finish',id,'compile','--submit-verify',scope,...consent,'--follow-latest',...flags,'script',relative],db);
     if(scope==='auto'){
       await assert.rejects(api.main(['submit','verify','auto','--follow-latest',id,'census','impact-stress'],db),error=>{
         assert.match(error.message,new RegExp('submit verify left --follow-latest '+id));
@@ -1444,7 +1452,7 @@ test('finish CLI keeps the paired manifest and declared verification policy: '+s
     assert.equal(after.id,id);
     assert.equal(after.protectedFiles,2);
     assert.equal(after.latestEditors,scope==='both'?'both':'left');
-    assert.deepEqual(launch.request.args,[scope,'--follow-latest',id,...flags,'script',relative]);
+    assert.deepEqual(launch.request.args,[scope,...consent,'--follow-latest',id,...flags,'script',relative]);
     if(scope==='both'){
       assert.match(warnings.join(' '),/restores right in Play Mode/);
       assert.equal(after.listenerDependency,undefined);
@@ -11775,7 +11783,7 @@ test('case stack respects phase, side, unregistered cases, retained roles and le
   assert.equal(inbox('fixture')[0].stackMissing,'not-captured');
 });
 
-function mockFailedReport(t,db,file,body,mode){
+function mockFailedReport(t,db,file,body,mode,onRead){
   const fd=79797;
   let reads=0,closed=0,original;
   const mock=(obj,fn,needle,replacement)=>{
@@ -11791,6 +11799,7 @@ function mockFailedReport(t,db,file,body,mode){
   mock(fs,'readSync',fd,buffer=>{
     assert.equal(db.db.isTransaction,false);
     reads++;
+    onRead?.();
     return body.copy(buffer)-(mode==='short'?1:0);
   });
   function publish(){
@@ -20796,4 +20805,606 @@ test('only a confirmed reload with a clean completed status can clear an old nat
     assert.equal(compilationPassed(reply,{...check,...invalid}),false);
   assert.equal(compilationPassed({...reply,data:{...data,errors:['CS1061']}},check),false);
   assert.equal(compilationPassed({...reply,success:false,data:null},check),false);
+});
+
+test('C1 P1 C2 P2 C3 publishes both independent files then issues one verified compile for all three callers',async t=>{
+  const {db,api,projects,files,original,plan,edits,runtime}=patchFixture(t);
+  const mask=1,compiler={kind:'compile',mask},producers=[],owners=new Map();
+  const host=db.create({...compiler,token,version:null});
+  const mine=db.mine.bind(db),gate=Promise.withResolvers();
+  t.mock.method(db,'mine',(id,who)=>mine(id,who??owners.get(id)??api.owner));
+  const ids=[],workers=[];
+  const one=async()=>flush(),record=(who,spec,input={})=>{
+    const id=db.create({...spec,token,who,version:null,...input});
+    owners.set(id,who);ids.push(id);
+    workers.push(api.work(db,id,token,spec,{...runtime,pause:spec.kind==='compile'?()=>gate.promise:one,
+      execute:()=>assert.fail('follower redispatched')}));
+  };
+  for(const suffix of ['First','Second']){
+    const relative='Assets/'+suffix+'.cs',file=path.join(projects.left,relative);
+    files.set(file,original);producers.push(file);
+    const items=[{...edits[0],path:relative}],p=plan(items,mask);
+    db.sql('INSERT INTO file_claims VALUES(?,?,?,?,?,?,?)')
+      .run('left',relative.toLowerCase(),relative,suffix,'checked',null,Date.now()+60000);
+    record(suffix,{kind:'patch',mask,independent:true,bytes:Buffer.from(JSON.stringify(items))},
+      {version:p.version,patchFiles:p.files});
+    record('peer-'+suffix,compiler);
+  }
+  let passes=0;
+  runtime.revision=()=>stamp('e',producers.every(file=>files.get(file).includes('class B'))?'c':'b');
+  runtime.pause=one;
+  runtime.inspectEditors=async()=>[{...ready,side:'left'}];
+  runtime.refreshState=async()=>{await flush();await flush();return [{...state,side:'left'}];};
+  runtime.execute=async(_s,_id,_token,child)=>{
+    passes++;
+    for(const file of producers)assert.match(files.get(file),/class B/);
+    child(null,{side:'left',phase:'succeeded',timing:{cliStatus:'completed',verifiedAt:Date.now()}});
+    return {code:0,output:'one verified pass'};
+  };
+  try{
+    await api.work(db,host,token,compiler,runtime);
+    const result=db.read(host);
+    assert.equal(result.state,'succeeded',result.reason);
+    assert.equal(passes,1);
+    assert.equal(result.version,stamp('e','c'));
+    for(const id of ids){
+      const row=db.read(id);
+      assert.equal(row.state,'succeeded',row.reason);
+      const info=api.info(db,row);
+      if(row.kind==='compile'){
+        assert.equal(info.sharedCompile.id,host);
+        assert.equal(row.version,result.version);
+      }else assert.equal(info.compileTicket.id,host);
+    }
+  }finally{
+    for(const id of ids)if(db.read(id).state==='queued')db.cancel(id,owners.get(id));
+    gate.resolve();
+    await Promise.all(workers);
+  }
+});
+
+test('a full report reserve or an earlier writer stops submission before worker launch, scan or allocation',async t=>{
+  const calls=[];
+  const {api,db,root}=fixture(t,true,{actions:{automation:{scope:'left',file:'Auto.mjs',
+    preflight:()=>({profile:'capture',observer:true})}},
+    checkStorage(profile){calls.push(profile);assert.equal(db.db.isTransaction,false);
+      throw Object.assign(Error('Storage reserve exhausted.'),{code:'EDITOR_LOG_RESERVE'});}});
+  const file=path.join(root,'Tools','Auto.mjs'),real=fs.realpathSync;
+  t.mock.method(fs,'realpathSync',(name,...args)=>name===file?file:real(name,...args));
+  const request=['automation','vm_private','{}'];
+  const reports=[];
+  t.mock.method(console,'log',json=>reports.push(JSON.parse(json)));
+  await api.main(['plan',...request],db);
+  assert.deepEqual(reports[0].conflicts,['storage']);
+  await assert.rejects(api.main(['submit',...request],db),e=>e.code==='EDITOR_LOG_RESERVE'&&/No submission/.test(e.message));
+  assert.equal(db.list().length,0);
+  db.create({kind:'patch',mask:1,who:'writer',token,version:null});
+  await assert.rejects(api.main(['submit',...request],db),/Pending source writers #1/);
+  assert.deepEqual(calls,['capture','capture']);
+  await assert.rejects(api.main(['submit','--allow-pending-writers',...request],db),/Storage reserve/);
+  assert.equal(db.list().length,1);
+});
+
+test('an idle listener seen before submission is checked live without owning or changing an Editor',async t=>{
+  const {api,db,root}=fixture(t,true,{inspectHost:()=>true,
+    actions:{trial:{scope:'both',file:'combined.mjs',test:true,verify:true,allowHost:()=>true}}});
+  const file=path.join(root,'Tools','combined.mjs');
+  const real=fs.realpathSync;
+  t.mock.method(fs,'realpathSync',(p,...args)=>p===file?file:real(p,...args));
+  const prior=db.create({kind:'open',mask:2,token,version:null});
+  db.register(prior,token);db.claim(prior,token);db.start(prior,token,null);
+  const state={side:'right',playing:true,idleHost:true,stable:true,dirty:false,paused:false,pid:23,scene:'Scene'};
+  assert.equal(db.rememberListener(prior,token,state),undefined);
+  db.complete(prior,'succeeded',{code:0});
+  const reports=[];
+  t.mock.method(console,'log',json=>reports.push(JSON.parse(json)));
+  const inspect=t.mock.method(api.services,'inspectEditors',async mask=>{
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(mask,2);
+    assert.equal(db.list(true).length,0);
+    return [state];
+  });
+  await api.main(['plan','verify','both','trial'],db);
+  assert.equal(reports[0].preflight.listenerHints[0].observedBy,1);
+  assert.equal(inspect.mock.callCount(),0);
+  await assert.rejects(api.main(['submit','verify','both','trial'],db),/idle Play.*verify left.*--wait-for-edit.*No submission/);
+  assert.equal(inspect.mock.callCount(),1);
+  assert.equal(db.list(true).length,0);
+});
+
+function reuseFixture(t,policy={}){
+  const {api,db,runtime,root}=fixture(t,true,{actions:{script:{
+    caseScopes:{'Read.mjs':([run,key])=>({scope:'left',caseKeys:[key]})},
+    reuseCase:({args:[run,key]})=>({run,key,inputs:['test',key]}),...policy}}});
+  const file=path.join(root,'Tools','Read.mjs'),source=Buffer.from('test'),read=fs.readFileSync,stat=fs.statSync;
+  t.mock.method(fs,'realpathSync',p=>p);
+  t.mock.method(fs,'statSync',(p,...args)=>p===file?{size:source.length,isFile:()=>true}:stat(p,...args));
+  t.mock.method(fs,'readFileSync',(p,...args)=>p===file?source:read(p,...args));
+  let entry=api.services.entryRevision({file});
+  const replaceEntry=()=>{source.write('next');entry=api.services.entryRevision({file});};
+  const counts={compiled:0,executed:0},memo={version:stamp(),modules:'a'.repeat(64),dll:'c'.repeat(64),
+    pid:3,domains:2,imports:1,meta:'e'.repeat(64),scene:'Assets/Main.unity'};
+  runtime.inspectEditors=async()=>[{...ready,side:'left',pid:memo.pid,scene:memo.scene,dirty:false}];
+  runtime.refreshState=async()=>[{...state,side:'left',imports:memo.imports,domains:memo.domains}];
+  runtime.revision=(_,shared)=>{
+    if(shared){shared.metadata=memo.meta;if(shared.trace)shared.trace.entry=entry;}
+    return memo.version;
+  };
+  runtime.assemblies=()=>memo.dll;
+  runtime.compile=async()=>{
+    counts.compiled++;
+    if(memo.reload)memo.domains++;
+    return {code:0,output:'compiled'};
+  };
+  let number=0;
+  function create({key='leaf',spec={},id='run-'+String(++number).padStart(32,'0')}={}){
+    const task={...api.dispatchSpec('verify',['left','script',file,id,key]),...spec};
+    const ticket=db.create({...task,token,version:entry});
+    const run=async({badSummary=false,fail=false,pause,foreground=false,changed=()=>null,screened}={})=>{
+      const worker={identity:memo.modules,preflight:true,changed,freshOutput:foreground,screened};
+      const execute=async()=>{
+        counts.executed++;
+        api.reportCase(key,!fail,{},db,ticket,token);
+        return {code:fail?1:0,output:JSON.stringify({id,passed:!fail,planned:[key],
+          reports:[{key:badSummary?'other':key,passed:!fail}],retry:fail?[key]:[]})};
+      };
+      await api.work(db,ticket,token,task,{...runtime,execute,...(pause?{pause}:{})},worker);
+      return api.info(db,db.read(ticket));
+    };
+    return {ticket,run,id};
+  }
+  return {api,db,memo,counts,create,replaceEntry,runtime};
+}
+
+test('a real compiler increments domains: later valid cases avoid both reload and dispatch',async t=>{
+  const {create,counts,memo,db}=reuseFixture(t);
+  memo.reload=true;
+  const first=await create().run();
+  const other=startBatch(db,'probe',1,'other');
+  db.complete(other,'succeeded',{code:0});
+  const next=await create().run();
+  assert.equal(next.reusedTest?.sourceSeq,first.seq);
+  assert.deepEqual(counts,{compiled:1,executed:1});
+  assert.equal(memo.domains,3);
+  memo.domains++;
+  const changed=await create().run();
+  assert.equal(changed.reusedTest,undefined);
+  assert.deepEqual(counts,{compiled:2,executed:2});
+  const force=await create({spec:{fresh:true}}).run();
+  assert.equal(force.reusedTest,undefined);
+  assert.equal((await create().run()).reusedTest?.sourceSeq,force.seq);
+  assert.deepEqual(counts,{compiled:3,executed:3});
+});
+
+test('repeat on the verified load links to the original case, never a reference or invented script receipt',async t=>{
+  const {create,counts,db}=reuseFixture(t);
+  const first=await create().run();
+  assert.equal(first.state,'succeeded',first.reason);
+  assert.equal(first.restoration.confirmed,true);
+  for(let n=0;n<2;n++){
+    const next=create(),row=await next.run();
+    assert.equal(row.state,'succeeded',row.reason);
+    assert.deepEqual(row.reusedTest,{key:'leaf',run:next.id,sourceSeq:first.seq,confirmedAt:db.read(first.id).finished,method:'same-load',executed:false});
+    assert.equal(row.caseResults,undefined);
+    assert.equal(row.scriptExitCode,undefined);
+    assert.equal(db.testEntry(next.ticket),undefined);
+  }
+  assert.equal(counts.executed,1);
+  for(const opts of [{spec:{fresh:true}},{}])assert.equal((await create(opts).run({foreground:!opts.spec})).reusedTest,undefined);
+  assert.equal(counts.executed,3);
+  const newer=await create({spec:{fresh:true}}).run({fail:true});
+  assert.equal(newer.state,'failed');
+  assert.equal((await create().run()).reusedTest,undefined);
+  assert.equal(counts.executed,5);
+});
+
+for(const field of ['pid','scene','version','imports','domains','meta','modules','dll','key','play','malformed','failure','missing-entry','no-restore'])
+test('a stale, incomplete or ineligible case must execute: '+field,async t=>{
+  const {create,memo,counts,db}=reuseFixture(t);
+  const first=await create().run({badSummary:field==='malformed',fail:field==='failure'});
+  assert.equal(first.state,field==='failure'?'failed':'succeeded',first.reason);
+  const values={pid:6,scene:'Assets/Other.unity',version:stamp('f','b'),imports:5,domains:3,meta:'9'.repeat(64),
+    modules:'8'.repeat(64),dll:'f'.repeat(64)};
+  if(field in values)memo[field]=values[field];
+  if(field==='missing-entry')db.sql('DELETE FROM test_entries WHERE id=?').run(first.id);
+  if(field==='no-restore')db.sql("UPDATE test_entries SET context=json_set(context,'$.restoration.confirmed',0) WHERE id=?").run(first.id);
+  const next=create({key:field==='key'?'different':'leaf',spec:field==='play'?{playMask:1}:{}});
+  const row=await next.run();
+  assert.equal(row.state,'succeeded',row.reason);
+  assert.equal(row.reusedTest,undefined);
+  assert.equal(counts.executed,2);
+});
+
+test('explicit entry approval replaces the pending identity and a later repeat uses only the new script',async t=>{
+  const {db,api,counts,create,replaceEntry}=reuseFixture(t);
+  t.mock.method(console,'log',()=>{});
+  const old=await create().run();
+  const host=startBatch(db,'compile',1,'other'),next=create();
+  replaceEntry();
+  const identity=id=>db.sql('SELECT inputs FROM test_reuse WHERE id=?').get(id)?.inputs;
+  let approved=false;
+  const after=await next.run({pause:async()=>{
+    if(approved)throw Error('Still waiting after review.');
+    const review=db.entryReview(next.ticket);
+    assert.ok(review?.confirm);
+    assert.equal(identity(next.ticket),identity(old.id));
+    await api.main(review.confirm,db);
+    assert.equal(identity(next.ticket),undefined);
+    approved=true;
+    db.complete(host,'succeeded',{code:0});
+  }});
+  assert.ok(approved);
+  assert.equal(after.state,'succeeded',after.reason);
+  assert.ok(identity(next.ticket));
+  assert.notEqual(identity(next.ticket),identity(old.id));
+  assert.equal((await create().run()).reusedTest.sourceSeq,after.seq);
+  assert.equal(counts.executed,2);
+});
+
+for(const boundary of ['none','fresh','writer','failure','different','revised','expired','new worker','other conversation'])
+test('same-pass case publication before the waiting worker resumes: '+boundary,async t=>{
+  const {api,create,counts,db}=reuseFixture(t);
+  const first=create();
+  if(boundary==='writer')db.create({kind:'patch',mask:1,who:'another',token,version:null});
+  const next=create({key:boundary==='different'?'other':'leaf',spec:{fresh:boundary==='fresh'}});
+  const gate=Promise.withResolvers();
+  const worker=next.run({pause:()=>gate.promise});
+  try{
+    if(boundary==='revised')db.sql('UPDATE jobs SET version=? WHERE id=?').run('e'.repeat(64),next.ticket);
+    if(boundary==='expired')db.sql('UPDATE jobs SET created=created-4000000 WHERE id=?').run(next.ticket);
+    if(boundary==='new worker'){
+      assert.ok(db.reserveReload(next.ticket,token,'updated').nonce);
+      assert.equal(db.sql('SELECT 1 FROM test_reuse WHERE id=?').get(next.ticket),undefined);
+    }
+    if(boundary==='other conversation')db.sql("UPDATE jobs SET owner='another' WHERE id=?").run(next.ticket);
+    const source=await first.run({fail:boundary==='failure'});
+    const receipt=api.info(db,db.read(next.ticket));
+    if(boundary==='other conversation'){
+      assert.equal(receipt.state,'succeeded',source.reason);
+      assert.equal(receipt.reusedTest,undefined);
+      assert.equal(db.sql('SELECT source FROM test_reuse WHERE id=?').get(next.ticket).source,source.seq);
+      db.sql('UPDATE jobs SET owner=? WHERE id=?').run(api.owner,next.ticket);
+    }else if(boundary==='none'){
+      assert.equal(receipt.state,'succeeded',source.reason);
+      assert.equal(receipt.reusedTest.sourceSeq,source.seq);
+      assert.equal(receipt.reusedTest.method,'same-pass');
+      assert.equal(db.read(next.ticket).started,null);
+    }else assert.equal(receipt.state,'queued');
+    assert.deepEqual(counts,{compiled:1,executed:1});
+  }finally{
+    if(['queued','waiting'].includes(db.read(next.ticket).state))db.cancel(next.ticket);
+    gate.resolve();await worker;
+  }
+});
+
+test('a slow report reader sees a terminal failure, and the following owner can already finish',async t=>{
+  const {db,api,runtime,root,create}=fixture(t);
+  const spec=waitSpec,[run]=spec.args;
+  const id=db.create({...spec,token,version:null}),next=create('compile','other');
+  db.register(next,token);
+  const file=path.join(root,'Logs','Verification',run,'tag-two','report.json');
+  const body=Buffer.from(JSON.stringify({stage:'late-report',forcedWait:waitLine,passed:false}));
+  const observed=[];
+  const report=mockFailedReport(t,db,file,body,'matched',()=>{
+    observed.push(db.read(id).state,db.testEntry(id).firstScriptWait.source,db.claim(next,token));
+    if(observed.at(-1)){
+      db.start(next,token,null);db.complete(next,'succeeded',{code:0});
+      observed.push(db.read(next).state);
+    }
+  });
+  runtime.execute=async(_,ticket,proof,child,budget)=>{
+    report.publish();budget.onScriptError('two '+waitLine+'\n');
+    return {code:1,output:'Start two\n',errors:'two '+waitLine};
+  };
+  await api.work(db,id,token,spec,runtime);
+  assert.deepEqual(observed,['failed','stderr',true,'succeeded']);
+  assert.equal(api.info(db,db.read(id)).scriptWait.stage,'late-report');
+});
+
+for(const mode of ['ready','cancel','reserve','disk'])test('slow storage before admission releases both Editors: '+mode,async t=>{
+  const {db,api,runtime}=fixture(t,true,{actions:{script:{checksStorageAtUse:()=>true,storageProfile:()=>'small'}}});
+  const spec={kind:'script',test:true,mask:3},id=db.create({...spec,token,version:null});
+  const peers=[1,2].map(mask=>db.create({kind:'compile',mask,token,version:null,who:'peer-'+mask}));
+  const began=Promise.withResolvers(),resume=Promise.withResolvers();
+  let scans=0,edits=0,tests=0,pauses=0;
+  const inspect=runtime.inspectEditors;
+  runtime.inspectEditors=async m=>{edits++;return inspect(m);};
+  runtime.checkStorage=async profile=>{
+    assert.equal(profile,'small');
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(db.read(id).state,'waiting');
+    assert.equal(db.window(id),undefined);
+    if(++scans===1){
+      began.resolve();
+      await resume.promise;
+      if(mode==='reserve')throw Object.assign(Error('unavailable'),{code:'EDITOR_LOG_RESERVE'});
+      if(mode==='disk')throw Error('insufficient disk');
+    }
+  };
+  runtime.execute=async()=>{tests++;return {code:0};};
+  runtime.pause=async()=>{assert.equal(++pauses,1);assert.match(db.read(id).reason,/log reserve/);};
+  const worker=api.work(db,id,token,spec,runtime);
+  await Promise.race([began.promise,worker.then(()=>assert.fail(db.read(id).reason))]);
+  try{
+    assert.equal(edits,0);
+    assert.equal(db.read(id).started,null);
+    for(const peer of peers)assert.ok(db.register(peer,token)&&db.claim(peer,token)&&db.start(peer,token,null));
+    for(const peer of peers)assert.ok(db.complete(peer,'succeeded',{code:0}));
+    if(mode==='cancel')db.cancel(id);
+  }finally{resume.resolve();await worker;}
+  assert.equal(db.read(id).state,mode==='disk'?'failed':mode==='cancel'?'cancelled':'succeeded',db.read(id).reason);
+  assert.equal(tests,['ready','reserve'].includes(mode)?1:0);
+  assert.equal(scans,mode==='reserve'?2:1);
+  assert.equal(pauses,mode==='reserve'?1:0);
+});
+
+for(const mode of ['slow','failed','test failed','no packet','invalid','lost','publisher alive','unrestored','stale'])
+test('offline result consumer releases both Editors but keeps the original run: '+mode,async t=>{
+  const entered=Promise.withResolvers(),resume=Promise.withResolvers();
+  const actions={script:{afterEditor:()=>({channel:'test-v1',async run(data,started){
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(data,'manifest');
+    if(mode==='publisher alive')started(123456);
+    entered.resolve(true);
+    await resume.promise;
+    if(mode==='failed')throw Error('private output issue');
+  }})}};
+  const {api,db,runtime}=fixture(t,true,{actions});
+  const spec={kind:'script',test:true,mask:3,build:3,args:['run-'+'a'.repeat(32)]};
+  const id=db.create({...spec,version:null,token});
+  runtime.execute=async(s,ticket,proof,child,budget)=>{
+    assert.equal(budget.resultChannel,'test-v1');
+    if(mode!=='no packet')budget.resultPacket=mode==='invalid'?{invalid:true}:{data:'manifest'};
+    if(mode==='unrestored')runtime.inspectEditors=async()=>{throw Error('Cannot confirm exit.');};
+    if(mode==='stale')runtime.revision=()=>stamp('f','e');
+    return {code:mode==='test failed'?1:0,output:'original'};
+  };
+  const work=api.work(db,id,token,spec,runtime);
+  const started=await Promise.race([entered.promise,work.then(()=>false)]);
+  try{
+    if(['unrestored','stale','no packet','invalid'].includes(mode)){
+      assert.equal(started,false);
+      assert.equal(db.read(id).state,({unrestored:'review',stale:'stale','no packet':'succeeded',invalid:'failed'})[mode],db.read(id).reason);
+      return;
+    }
+    assert.equal(started,true,db.read(id).reason);
+    const pending=api.info(db,db.read(id));
+    assert.equal(pending.state,'processing');
+    assert.equal(pending.resultProcessing.state,'processing');
+    assert.equal(pending.resultProcessing.releasedEditors,'both');
+    assert.equal(pending.editors,'none');
+    assert.equal(pending.finishedAt,null);
+    assert.equal(pending.code,null);
+    assert.ok(pending.restoration.confirmed);
+    assert.ok(db.list(true).some(row=>row.id===id));
+    assert.throws(()=>db.checkCleanup(spec.args[0]),/still referenced/);
+    if(mode==='publisher alive'){
+      db.reap(pid=>pid===123456,id);
+      assert.equal(db.read(id).state,'processing');
+    }
+    // Keep the publisher suspended through both independent completions.
+    const left=startBatch(db,'compile',1,'b'),right=startBatch(db,'compile',2,'c');
+    for(const other of [left,right])assert.ok(db.complete(other,'succeeded',{code:0}));
+    if(mode==='lost'||mode==='publisher alive'){
+      db.reap(()=>false,id);
+      assert.equal(db.read(id).state,'failed');
+    }
+  }finally{resume.resolve();await work;}
+  const terminal=api.info(db,db.read(id));
+  assert.equal(terminal.state,mode==='slow'?'succeeded':'failed');
+  assert.equal(terminal.editors,'both');
+  assert.doesNotThrow(()=>db.checkCleanup(spec.args[0]));
+  assert.equal(terminal.resultProcessing.state,['slow','test failed'].includes(mode)?'succeeded':'failed');
+  assert.equal(db.result(id).output,'original');
+  assert.equal(terminal.scriptExitCode,mode==='test failed'?1:0);
+  assert.ok(terminal.finishedAt>=terminal.resultProcessing.releasedAt);
+  assert.equal(db.read(id).child,null);
+  if(mode==='failed'){
+    assert.match(db.result(id).errors,/private output issue/);
+    assert.doesNotMatch(terminal.reason,/private output issue/);
+  }
+});
+
+for(const pauseAt of ['ack','before join','during write','stalled write'])
+test('a disjoint publisher can finish without waiting for an earlier '+pauseAt,async t=>{
+  const {db,api,files,add,enqueue,runtime,raw}=dataFixture(t);
+  const host=db.create({kind:'compile',mask:1,token,version:null});
+  const one=add('Assets/First.asset'),two=add('Assets/Second.asset');
+  const first=enqueue([one]),second=enqueue([two]);
+  assert.ok(db.register(first.id,token));
+  let now=0,passes=0,joined=false,beforeReturn;
+  const started=['during write','stalled write'].includes(pauseAt);
+  runtime.now=()=>now;
+  runtime.inspectEditors=async()=>[{...ready,side:'left'}];
+  runtime.refreshState=async()=>{
+    if(pauseAt!=='ack'&&db.patchInvitation(first.id)?.stage==='offered')
+      assert.ok(db.acknowledgePatch(first.id,token,host));
+    await flush();await flush();
+    return [{...state,side:'left'}];
+  };
+  runtime.pause=async ms=>{
+    if(started&&!joined&&db.patchInvitation(first.id)?.stage==='granted'){
+      joined=db.joinPatch(first.id,token,host,first.p.version,first.p.files);
+      assert.ok(joined);
+    }
+    await flush();
+    now+=ms;
+    if(joined&&db.read(first.id).state==='running'){
+      if(db.read(second.id).state==='succeeded'&&pauseAt==='during write'){
+        beforeReturn=files.get(two.file);
+        assert.equal(passes,0);
+        db.complete(first.id,'succeeded',{code:0});
+      }else if(now>500)now=61000;
+    }
+  };
+  runtime.execute=async()=>{passes++;return {code:0,output:'compiled'};};
+  const gate=Promise.withResolvers();
+  const worker=api.work(db,second.id,token,second.spec,{...runtime,pause:async()=>{
+    if(db.read(host).finished&&!db.read(second.id).finished)await gate.promise;
+    else await flush();
+  }});
+  try{
+    await api.work(db,host,token,{kind:'compile',mask:1},runtime);
+    assert.equal(db.read(second.id).state,'succeeded',db.read(second.id).reason);
+    assert.equal(files.get(two.file),raw.replace('count: 5','count: 96'));
+    if(pauseAt==='during write')assert.equal(beforeReturn,files.get(two.file));
+    assert.equal(db.read(first.id).state,started?(pauseAt==='during write'?'succeeded':'running'):'queued');
+    assert.equal(db.patchInvitation(first.id),undefined);
+    assert.equal(db.read(host).state,pauseAt==='stalled write'?'failed':'succeeded');
+    assert.equal(passes,pauseAt==='stalled write'?0:1);
+    if(!started)assert.ok(now<500);
+  }finally{
+    if(db.read(second.id).state==='queued')db.cancel(second.id);
+    gate.resolve();await worker;
+  }
+});
+
+test('a storage-ready queue head uses the first handoff even when the younger worker polls first',async t=>{
+  const {api,db,runtime}=fixture(t,true,{actions:{script:{checksStorageAtUse:()=>true}}});
+  const held=startBatch(db,'compile',1,'busy');
+  const spec={kind:'script',mask:1,test:true};
+  const first=db.create({...spec,token,version:null}),later=db.create({...spec,token,version:null,who:'later'});
+  assert.ok(db.register(later,token));
+  const order=[];
+  runtime.checkStorage=()=>{
+    assert.equal(db.db.isTransaction,false);
+    order.push(db.read(held).state);
+    assert.equal(db.window(first),undefined);
+  };
+  runtime.inspectEditors=async()=>[{...ready,side:'left'}];
+  runtime.refreshState=async()=>[{...state,side:'left'}];
+  runtime.pause=async()=>{
+    assert.equal(db.read(held).state,'running');
+    assert.ok(db.complete(held,'succeeded',{code:0}));
+    order.push('released');
+    assert.equal(db.claim(later,token),false);
+  };
+  await api.work(db,first,token,spec,runtime);
+  assert.equal(db.read(first).state,'succeeded',db.read(first).reason);
+  assert.deepEqual(order,['running','released']);
+  assert.ok(db.claim(later,token));
+});
+
+for(const condition of ['same','profile','entry','not registered','no receipt'])
+test('reuse only a matching submission storage screen with a live consumer check: '+condition,async t=>{
+  const {db,create,runtime}=reuseFixture(t,{storageProfile:()=>'small',checksStorageAtUse:()=>condition!=='not registered'});
+  const first=create();
+  const screened=condition==='no receipt'?undefined:{entry:condition==='entry'?'f'.repeat(64):db.read(first.ticket).version,
+    profile:condition==='profile'?'capture':'small'};
+  let checks=0;
+  runtime.checkStorage=profile=>{assert.equal(profile,'small');checks++;};
+  const result=await first.run({screened});
+  assert.equal(result.state,'succeeded',result.reason);
+  assert.equal(checks,condition==='same'?0:1);
+});
+
+for(const stage of ['during execution','before repeat'])
+test('a runner-only dependency change vetoes the pending reuse key '+stage,async t=>{
+  let input=0;
+  const {db,create,runtime,counts}=reuseFixture(t,{reuseCase:({args:[run,key]},{completed}={})=>{
+    if(stage==='during execution'&&completed)input=1;
+    return {run,key,inputs:[key,input]};
+  }});
+  const first=await create().run();
+  assert.equal(first.state,'succeeded',first.reason);
+  if(stage==='during execution'){
+    assert.equal(db.sql('SELECT proved FROM test_reuse WHERE id=?').get(first.id).proved,null);
+    input=0;
+  }else{
+    const inspect=runtime.inspectEditors;
+    runtime.inspectEditors=async(...args)=>{input=1;return inspect(...args);};
+  }
+  const repeat=await create().run();
+  assert.equal(repeat.state,'succeeded',repeat.reason);
+  assert.equal(repeat.reusedTest,undefined);
+  assert.deepEqual(counts,{compiled:2,executed:2});
+});
+
+for(const boundary of ['none','different case','missing rotation'])
+test('same-pass accepts an earlier eligible conversation after a real rotation: '+boundary,async t=>{
+  const {db,create,counts}=reuseFixture(t);
+  const active=startBatch(db,'compile',1,'prior');
+  const prior=create(),next=create();
+  const gate=Promise.withResolvers();
+  const worker=prior.run({pause:()=>gate.promise});
+  const owner=db.read(prior.ticket).owner;
+  try{
+    db.sql("UPDATE jobs SET owner='prior' WHERE id=?").run(prior.ticket);
+    db.complete(active,'succeeded',{code:0});
+    const start=db.start.bind(db);
+    t.mock.method(db,'start',(...args)=>{
+      const granted=start(...args);
+      if(granted&&args[0]===next.ticket){
+        if(boundary==='missing rotation')db.sql('DELETE FROM admission_returns WHERE id=? AND blocker=?').run(prior.ticket,next.ticket);
+        if(boundary==='different case')db.sql("UPDATE test_reuse SET inputs='different' WHERE id=?").run(prior.ticket);
+      }
+      return granted;
+    });
+    const first=await next.run();
+    assert.equal(first.state,'succeeded',first.reason);
+    assert.equal(db.read(prior.ticket).state,boundary==='none'?'succeeded':'queued');
+    assert.equal(db.read(prior.ticket).started,null);
+    if(boundary==='none'){
+      const ref=db.sql('SELECT source,method FROM test_reuse WHERE id=?').get(prior.ticket);
+      assert.equal(ref.source,first.seq);
+      assert.equal(ref.method,'same-pass');
+    }
+    assert.deepEqual(counts,{compiled:1,executed:1});
+  }finally{
+    db.sql('UPDATE jobs SET owner=? WHERE id=?').run(owner,prior.ticket);
+    if(db.read(prior.ticket).state==='queued')db.cancel(prior.ticket);
+    gate.resolve();await worker;
+  }
+});
+
+test('a registered listener is checked on the first submission without prior observations',async t=>{
+  const {api,db,root}=fixture(t,true,{preflightListeners:['right'],inspectHost:()=>true,
+    actions:{trial:{scope:'both',file:'combined.mjs',test:true,verify:true,allowHost:()=>true}}});
+  const file=path.join(root,'Tools','combined.mjs'),real=fs.realpathSync;
+  t.mock.method(fs,'realpathSync',(p,...args)=>p===file?file:real(p,...args));
+  const reports=[];
+  t.mock.method(console,'log',json=>reports.push(JSON.parse(json)));
+  const inspect=t.mock.method(api.services,'inspectEditors',async mask=>{
+    assert.equal(db.db.isTransaction,false);
+    assert.equal(mask,2);
+    assert.equal(db.list(true).length,0);
+    return [{side:'right',playing:true,idleHost:true,stable:true,dirty:false,paused:false,pid:23}];
+  });
+  await api.main(['plan','verify','both','trial'],db);
+  assert.equal(inspect.mock.callCount(),0);
+  assert.deepEqual(reports[0].preflight.listenerHints.map(h=>h.side),['right']);
+  assert.equal(reports[0].preflight.listenerHints[0].observedBy,undefined);
+  await assert.rejects(api.main(['submit','verify','both','trial'],db),/idle Play.*verify left.*--wait-for-edit.*No submission/);
+  assert.equal(inspect.mock.callCount(),1);
+  assert.equal(db.list(true).length,0);
+});
+
+for(const mode of ['now edit','unknown','waiting','compatible','unregistered','already busy','busy peer','owner changed','active','failed','dirty','pending','reconfirmed'])
+test('submission listener check honours current evidence on the exact requested role: '+mode,async t=>{
+  const {db}=fixture(t,true);
+  const {checkListeners}=await import('./queue/submission.mjs');
+  const recent=['now edit','unknown','reconfirmed'].includes(mode);
+  if(recent||mode==='already busy'||mode==='busy peer'){
+    const mask=mode==='busy peer'?1:2;
+    const holder=db.create({kind:'compile',mask,token,version:null});
+    db.register(holder,token);db.claim(holder,token);
+    if(recent)db.park(holder,token,'idle',{mask,at:Date.now(),retryAt:Date.now()+10000,idleSide:'right'});
+    else db.start(holder,token,null);
+  }
+  const calls=[];
+  const ask=()=>checkListeners(db,{test:true,mask:3,build:mode==='compatible'?1:3,allowHost:true,waitForEdit:mode==='waiting'},
+    ['left','right'],async mask=>{
+      calls.push(mask);
+      if(mode==='unknown')throw Error('uncertain read');
+      if(mode==='owner changed'){
+        const holder=db.create({kind:'compile',mask,token,version:null});
+        db.register(holder,token);db.claim(holder,token);db.start(holder,token,null);
+      }
+      return [{side:'right',pid:23,stable:true,playing:mode!=='now edit',idleHost:mode!=='now edit',
+        hostActivity:mode==='active'?'active':undefined,failedHost:mode==='failed',pending:mode==='pending',
+        paused:false,dirty:mode==='dirty'}];
+    },mode==='unregistered'?[]:['right']);
+  if(['busy peer','reconfirmed'].includes(mode))await assert.rejects(ask(),/idle Play.*No submission/);
+  else await ask();
+  assert.deepEqual(calls,['waiting','compatible','unregistered','already busy'].includes(mode)?[]:[2]);
 });

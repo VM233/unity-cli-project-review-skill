@@ -56,7 +56,10 @@ export function inputTracker(){
       await sleep(Math.min(250,Math.ceil(remaining)));
     }
   }
-  return {record,changed,settle};
+  // Reuse the byte inventory already captured by the worker's ESM hook.
+  // Order of independent imports must not affect the identity.
+  const identity=()=>hash(JSON.stringify([process.version,[...loaded].sort(([a],[b])=>a<b?-1:a>b?1:0)]));
+  return {record,changed,settle,identity};
 }
 
 let inputs,hook;
@@ -79,7 +82,7 @@ export function workerContext(entry,entryArgs,id,token,payload){
   return {
     nonce:restart?.nonce,
     bytes:restart?.bytes,confirmation:restart?.confirmation,
-    changed:inputs.changed,settle:inputs.settle,
+    changed:inputs.changed,settle:inputs.settle,identity:inputs.identity(),
     reload(nonce,bytes,confirmation){
       if(!relay)return restartWorker({entry,entryArgs,id,token,payload,nonce,bytes,confirmation});
       // The root retains the original command, token, and patch. Never

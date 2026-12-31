@@ -1,0 +1,73 @@
+// Round robin is non-preemptive: finishing a real turn moves that owner's
+// remaining work behind current peers on the released Editor. No clock,
+// outstanding polls, result payloads or conversation data enter the order.
+export function turnPolicy({kind,test,isolated,playerBuild,preparingFor,refreshFor,afterPatch,
+    retryCases,offer,settingsWrite,prepare,afterSection,releaseHost},linked,observer){
+  if(isolated||playerBuild||settingsWrite||preparingFor||refreshFor||prepare||afterSection||releaseHost)return 'fence';
+  if(kind==='compile')return 'compile';
+  if(test)return linked||afterPatch||retryCases?'fixed':'latest';
+  if(observer&&kind==='automation')return 'fixed';
+  if(kind==='patch'||offer&&['edit','migration'].includes(kind))return 'writer';
+  return 'fence';
+}
+
+export function registerTurn(db,id,policy){
+  db.sql(`INSERT INTO queue_turns(id,policy,slot)
+    VALUES(?,?,(SELECT coalesce(max(slot),0)+1 FROM queue_turns))`).run(id,policy);
+}
+
+// Only a real grant can earn waiting credit. Record later-sequence winners
+// after the last seal check, never as a reason to displace a current holder.
+export function startedTurn(db,id,at){
+  db.sql(`INSERT OR IGNORE INTO admission_returns(id,blocker,since)
+    SELECT w.id,h.id,? FROM jobs h JOIN jobs w ON w.seq<h.seq AND (w.mask & h.mask)<>0
+    JOIN queue_turns v ON v.id=h.id JOIN queue_turns u ON u.id=w.id
+    WHERE h.id=? AND v.slot<u.slot AND w.state='queued' AND w.requested IS NULL
+      AND w.started IS NULL AND w.finished IS NULL AND w.owner<>h.owner`).run(at,id);
+}
+
+export function returnTurn(db,row,mask=row.mask){
+  if(row.started==null||row.kind==='write'||row.kind==='probe')return;
+  // An inherited preparation step belongs to its parent. Resolving an
+  // interrupted owner is not a new service at the time of review.
+  if(row.state==='review'||db.sql('SELECT 1 FROM preparation_turns WHERE ticket=?').get(row.id))return;
+  // A nested publisher and its compile are one service opportunity. A
+  // shared compiler has no independent acquisition to return either.
+  if(row.kind==='patch'&&db.sql(`SELECT 1 FROM patch_batches WHERE id=? AND stage='joined'
+      UNION ALL SELECT 1 FROM independent_patches WHERE id=? AND host IS NOT NULL`).get(row.id,row.id))return;
+  db.sql(`UPDATE queue_turns SET slot=(SELECT max(slot)+1 FROM queue_turns)
+    WHERE id IN (SELECT id FROM jobs WHERE finished IS NULL AND owner=? AND (mask&?)<>0
+      AND started IS NULL AND state IN ('queued','waiting'))`).run(row.owner,mask);
+}
+
+// Project both winners from one ordered snapshot. Only ready heads
+// participate. A losing pair cannot reserve its unused peer, even through
+// another pair. A later reader cannot jump a pending write. A new writer
+// may pass an unpinned test (latest at admission), never a pinned reader.
+export function turnBlocker(ready,current){
+  let occupied=0;
+  for(let lane=0;lane<2;lane++){
+    let first=0,fixed=0,compile=0,fence=0,winner;
+    const owners=new Map();
+    for(const item of ready){
+      const {job,need}=item;
+      if(job.mask&occupied)continue;
+      const own=owners.get(job.owner)??0;
+      const barrier=!job.slot||job.inheritedSeq||job.sealed||job.blockedMask||
+        job.state!=='queued'||job.policy==='fence';
+      const write=job.policy==='writer';
+      // Keep the compiler's pre-refresh patch window and exact readers'
+      // reload boundary. Readers on the same inputs can still rotate.
+      const blocked=own|fence|(barrier?first:write?fixed|compile:job.policy==='compile'?fixed:0);
+      if(!(blocked&need)&&(!winner||job.slot<winner.job.slot))winner=item;
+      owners.set(job.owner,own|need);
+      first|=need;
+      if(barrier||write)fence|=need;
+      if(job.policy==='fixed')fixed|=need;
+      if(job.policy==='compile')compile|=need;
+    }
+    if(!winner||winner.job.id===current.id)return;
+    if(winner.need&current.mask)return winner.job;
+    occupied|=winner.need;
+  }
+}

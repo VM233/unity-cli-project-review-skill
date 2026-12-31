@@ -12,6 +12,10 @@ import {recordPublication,sectionOwnersMatch} from './file-claims.mjs';
 import {toolKey} from './tool-activity.mjs';
 import {compilerSites,recordNotice} from './compile-notices.mjs';
 import {recordCompilerErrors} from './compiler-errors.mjs';
+import {matchingWaiters,publishCase} from './case-reuse.mjs';
+import {beginResults,finishResults} from './result-processing.mjs';
+import {finishConflicts} from './submission.mjs';
+import {turnPolicy,registerTurn,startedTurn,returnTurn,turnBlocker} from './fair-turns.mjs';
 import {startHold,returnHold,holdLimit,offerWindow,automaticWindow,trackReviewWait,endReviewWait,advanceAdmissions} from './hold-progress.mjs';
 
 export const digest=text=>createHash('sha256').update(text).digest('hex');
@@ -121,6 +125,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasPatchReceipts=exists('patch_receipts');
       this.hasReloadPasses=exists('worker_reload_passes');
       this.hasListenerTimes=exists('listener_times');
+      this.hasListenerOrigins=exists('listener_origins');
       this.hasListenerChoices=exists('listener_choices');
       this.hasListenerRequests=exists('verification_listener_requests');
       this.hasWithoutListener=exists('verification_without_listener');
@@ -136,6 +141,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasPreparationPlans=exists('preparation_plans');
       this.hasPreparationBudgets=exists('preparation_budgets');
       this.hasTurns=exists('preparation_turns');
+      this.hasQueueTurns=exists('queue_turns');
+      this.hasTestReuse=exists('test_reuse');
+      this.hasResultProcessing=exists('result_processing');
       this.hasFailedInputs=exists('compiler_failed_inputs');
       this.hasCompileRequests=exists('compile_requests');
       if(readOnly)return;
@@ -150,6 +158,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
           requested TEXT,version TEXT,output TEXT,errors TEXT
         );
         CREATE INDEX IF NOT EXISTS active_jobs ON jobs(seq) WHERE finished IS NULL;
+        CREATE TABLE IF NOT EXISTS queue_turns(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,policy TEXT NOT NULL,slot INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS turn_slots ON queue_turns(slot);
         CREATE TABLE IF NOT EXISTS export_checks(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           product TEXT NOT NULL,submitted TEXT NOT NULL,admitted TEXT NOT NULL
@@ -521,6 +533,16 @@ export function createStore(directory,allMask,roots={},presentJobs){
         CREATE TABLE IF NOT EXISTS burst_evidence(
           id TEXT REFERENCES jobs(id) ON DELETE CASCADE,side TEXT NOT NULL,summary TEXT NOT NULL,PRIMARY KEY(id,side)
         );
+        CREATE TABLE IF NOT EXISTS result_processing(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          mask INTEGER NOT NULL,verdict TEXT NOT NULL,code INTEGER NOT NULL,reason TEXT NOT NULL,
+          released INTEGER NOT NULL,finished INTEGER,failed INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS test_reuse(
+          id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,name TEXT NOT NULL,run TEXT NOT NULL,
+          inputs TEXT NOT NULL,accept INTEGER NOT NULL,ordinal INTEGER,load TEXT,proved INTEGER,source INTEGER,method TEXT
+        );
+        CREATE INDEX IF NOT EXISTS reuse_inputs ON test_reuse(inputs,ordinal);
         CREATE TABLE IF NOT EXISTS test_entries(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,context TEXT NOT NULL
         );
@@ -635,19 +657,25 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(this.hasCompileRequests)return this.sql(`SELECT p.id,p.seq FROM compile_requests r
         JOIN jobs p ON p.id=r.source WHERE r.id=?`).get(id);
     }
-    // Snapshot only current FIFO neighbours before dispatch. Re-read at
+    #compilePeer(host,row,policy){
+      return (row.seq>host.seq||row.rotated)&&row.mask===host.mask&&row.kind==='compile'&&row.state==='queued'&&row.pid&&
+        !!this.sql(`SELECT 1 FROM compile_requests r JOIN jobs j USING(id)
+          WHERE r.id=? AND r.policy=? AND j.requested IS NULL AND j.started IS NULL
+          AND NOT EXISTS(SELECT 1 FROM worker_reloads w WHERE w.id=r.id AND nonce IS NOT NULL)`).get(row.id,policy);
+    }
+    // Snapshot only current eligible neighbours before dispatch. Re-read at
     // publication, since a builder may have returned or a waiter cancelled.
     compileFollowers(host,policy){
-      if(!this.sql(`SELECT 1 FROM jobs WHERE finished IS NULL AND seq>? AND mask=? AND kind='compile'
-          AND state='queued' LIMIT 1`).get(host.seq,host.mask))return;
-      const followers=[];
-      for(const row of this.#batchQueue(host)){
-        if(row.seq<=host.seq||row.mask!==host.mask||row.kind!=='compile'||row.state!=='queued'||!row.pid||
-           !this.sql(`SELECT 1 FROM compile_requests r JOIN jobs j USING(id)
-             WHERE r.id=? AND r.policy=? AND j.requested IS NULL AND j.started IS NULL
-             AND NOT EXISTS(SELECT 1 FROM worker_reloads w WHERE w.id=r.id AND nonce IS NOT NULL)`).get(row.id,policy))break;
-        followers.push(row.id);
-      }
+      if(!this.sql(`SELECT 1 FROM jobs WHERE finished IS NULL AND id<>? AND mask=? AND kind='compile'
+          AND state='queued' LIMIT 1`).get(host.id,host.mask))return;
+      const followers=this.#sharingPrefix(host,rows=>{
+        const ids=[];
+        for(const row of rows){
+          if(!this.#compilePeer(host,row,policy))break;
+          ids.push(row.id);
+        }
+        return ids;
+      });
       if(followers.length)return {followers,policy,started:Date.now()};
     }
     shareCompile(id,token,batch,version,{code,output,errors,reason}){
@@ -689,12 +717,65 @@ export function createStore(directory,allMask,roots={},presentJobs){
     #batchQueue(host){
       // A builder with no reservation cannot split a batch. A returning
       // test or scoped child can regain priority at any point before join.
-      return this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.created,j.pid FROM jobs j ${turnJoin}
+      return this.sql(`SELECT j.seq,j.id,j.kind,j.state,j.mask,j.created,j.pid,origin.seq AS inherited FROM jobs j ${turnJoin}
         WHERE j.finished IS NULL AND (j.mask & ?)<>0 AND j.id<>?
           AND NOT (j.state='waiting' AND j.requested IS 'preparing' AND j.started IS NULL
             AND NOT EXISTS(SELECT 1 FROM refresh_windows w WHERE w.id=j.id)
             AND EXISTS(SELECT 1 FROM test_preparations b WHERE b.id=j.id AND b.began IS NOT NULL AND b.ended IS NULL))
         ORDER BY coalesce(origin.seq,j.seq),j.seq`).all(host.mask,host.id);
+    }
+    // A later ticket can win a real turn. Only extend the batch backwards
+    // if the entire overtaken prefix is eligible on both reads. Never let a
+    // later member skip another request from its own conversation, and never
+    // expose this permission to publication of patches.
+    #sharingPrefix(host,select){
+      const rows=this.#batchQueue(host);
+      let earlier=0;
+      for(const row of rows){
+        if((row.inherited??row.seq)>=host.seq)break;
+        if(row.inherited||!this.sql(`SELECT 1 FROM admission_returns a
+          JOIN jobs h ON h.id=a.blocker JOIN jobs w ON w.id=a.id
+          JOIN queue_turns t ON t.id=h.id JOIN queue_turns u ON u.id=w.id
+          WHERE a.id=? AND a.blocker=? AND a.since=h.started AND h.owner<>w.owner AND t.slot<u.slot`)
+          .get(row.id,host.id))return [];
+        row.rotated=true;
+        earlier++;
+      }
+      const matches=select(rows);
+      return matches.length>=earlier?matches:[];
+    }
+    caseFollowers(host,proof){
+      return this.#sharingPrefix(host,rows=>matchingWaiters(this,host,proof,rows));
+    }
+    // A plain compiler is already a consumer of this exact pass. In
+    // C1 P1 C2 P2 C3, let disjoint P1 and P2 publish before *one* refresh.
+    // Re-evaluate the prefix inside invite, grant and the writer's join.
+    *#patchPrefix(host,parallel=false){
+      const policy=host.kind==='compile'&&this.sql('SELECT policy FROM compile_requests WHERE id=?').get(host.id)?.policy;
+      let crossed=false,disjoint=true;
+      const targets=new Set();
+      for(const row of this.#batchQueue(host)){
+        if(policy&&disjoint&&this.#compilePeer(host,row,policy)){
+          crossed=true;
+          continue;
+        }
+        const joined=parallel&&row.state==='running'&&
+          this.sql("SELECT 1 FROM patch_batches WHERE parent=? AND id=? AND stage='joined'").get(host.id,row.id);
+        if(row.seq<host.seq||row.kind!=='patch'||row.mask!==host.mask||row.state!=='queued'&&!joined||!row.pid||
+           host.kind==='edit'&&row.created>=host.started||
+           this.sql('SELECT 1 FROM section_patches WHERE id=?').get(row.id))return;
+        const claim=this.sql('SELECT targets FROM independent_patches WHERE id=? AND host IS NULL').get(row.id);
+        if(!claim&&(parallel||host.kind==='migration'))return;
+        if(policy||parallel){
+          if(!claim)disjoint=false;
+          else for(const key of JSON.parse(claim.targets)){
+            if(targets.has(key))disjoint=false;
+            targets.add(key);
+          }
+          if((parallel||crossed)&&!disjoint)return;
+        }
+        yield row;
+      }
     }
     invitePatches(id,token){
       return this.transaction(()=>{
@@ -707,15 +788,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(host.kind==='edit'&&this.sql(`SELECT 1 FROM verification_links v
           JOIN verification_policies p ON p.id=v.id JOIN jobs j ON j.id=v.id
           WHERE v.parent=? AND p.allowed<>0 AND j.finished IS NULL`).get(id))return [];
-        const active=this.#batchQueue(host);
         const invited=[];
-        for(const row of active){
-          // Never move a patch ahead of an older waiter or across a test.
-          // For an exclusive edit the patch must predate the write grant.
-          if(row.seq<host.seq||row.kind!=='patch'||row.mask!==host.mask||row.state!=='queued'||!row.pid||
-             host.kind==='edit'&&row.created>=host.started||
-             host.kind==='migration'&&!this.sql('SELECT 1 FROM independent_patches WHERE id=? AND host IS NULL').get(row.id)||
-             this.sql('SELECT 1 FROM section_patches WHERE id=?').get(row.id))break;
+        for(const row of this.#patchPrefix(host)){
           this.sql("INSERT INTO patch_batches(id,parent,stage) VALUES(?,?,'offered')").run(row.id,id);
           invited.push(row.id);
         }
@@ -734,6 +808,25 @@ export function createStore(directory,allMask,roots={},presentJobs){
         AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND pid=? AND proof=? AND state='queued' AND kind='patch')`)
         .run(id,parent,id,process.pid,digest(token)).changes;
     }
+    // Grant only a contiguous, target-disjoint prefix in one transaction.
+    // An unresponsive invitee stays queued and has no right to publish.
+    grantIndependent(parent,token){
+      return this.transaction(()=>{
+        const host=this.batchHost(parent);
+        if(!host||!this.ownsWorker(parent,token))return;
+        const members=[],granted=[];
+        for(const row of this.#patchPrefix(host,true)){
+          const invite=this.patchInvitation(row.id);
+          if(invite?.parent!==parent||!['ready','offered'].includes(invite.stage))break;
+          members.push(row.id);
+          if(invite.stage==='ready')granted.push(row.id);
+        }
+        if(members.length<2)return;
+        for(const id of granted)
+          this.sql("UPDATE patch_batches SET stage='granted' WHERE id=? AND parent=? AND stage='ready'").run(id,parent);
+        return {members,granted};
+      });
+    }
     grantPatch(parent,token,id){
       return this.transaction(()=>{
         const host=this.batchHost(parent);
@@ -742,7 +835,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(!host&&this.exclusiveListener(parent)&&this.ownsWorker(parent,token)&&
            this.sql('SELECT 1 FROM verification_links WHERE parent=?').get(parent))return false;
         if(!host||!this.ownsWorker(parent,token))throw Error('Lost pre-compile ownership.');
-        const first=this.#batchQueue(host)[0];
+        const first=this.#patchPrefix(host).next().value;
         return first?.id===id&&!!this.sql("UPDATE patch_batches SET stage='granted' WHERE parent=? AND id=? AND stage='ready'")
           .run(parent,id).changes;
       });
@@ -752,7 +845,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const offer=this.patchInvitation(id),host=this.batchHost(parent);
         if(offer?.parent!==parent||offer.stage!=='granted'||!host||!alive(offer.pid))return false;
         if(host.kind==='migration'&&!files?.length)return false;
-        if(this.#batchQueue(host)[0]?.id!==id){
+        if(this.#patchPrefix(host).next().value?.id!==id&&
+           !Array.from(this.#patchPrefix(host,true)).some(row=>row.id===id)){
           // A preparation regained rank after the grant. Decline this
           // invitation once rather than retrying the same file read.
           if(this.ownsWorker(id,token))this.sql("DELETE FROM patch_batches WHERE id=? AND parent=? AND stage='granted'").run(id,parent);
@@ -970,7 +1064,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
     // Charge each requested Editor independently. A paired ticket consumes
     // both budgets, but cannot exhaust the last single-side service slot.
     // The admission budget never grants dispatch or changes FIFO rank.
-    #atCapacity(active,mask,preparingFor,newPlay){
+    #atCapacity(active,mask,preparingFor,newPlay,who){
       if(active.length<maxActive)return false;
       const parked=new Set(this.sql(`SELECT j.id FROM jobs j JOIN test_play_requests p USING(id)
         WHERE j.finished IS NULL AND j.state='waiting' AND j.requested='preparing'`).all().map(r=>r.id));
@@ -985,6 +1079,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const credit=preparingFor?Math.min(maxActive,lane.filter(j=>j.requested==='preparing').length)+(off?1:0):
           newPlay?0:Math.min(off,maxActive);
         if(lane.length<maxActive+credit)return false;
+        // A saturated single conversation cannot prevent a second owner
+        // from joining the rotation. Never increase the budget recursively.
+        if(lane.length===maxActive+credit&&lane[0].owner!==who&&lane.every(j=>j.owner===lane[0].owner))return false;
         return mask!==role||lane.some(j=>j.mask===role);
       });
     }
@@ -1230,7 +1327,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(conflict)throw Error('Cannot exchange into the scope of existing edit batch #'+conflict.seq+'.');
       return row;
     }
-    create({kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,patchFiles,writeFiles,independent,requireAll,trackPreparation=false,preparingFor,refreshFor,prepare,exportProduct,offer,exclusiveListener=false,listener,replaceEdit,exchange,ifNoWriters}){
+    create(request){
+      const {kind,mask,version,token,who=owner,file,args=[],followFinish=false,test,retryCases,playMask,build,allowHost,autoListener,acceptListener,latest,guard,finishWith,expectedFinish,afterPatch,sectionPlan,afterSection,patchFiles,writeFiles,independent,requireAll,trackPreparation=false,preparingFor,refreshFor,prepare,exportProduct,offer,exclusiveListener=false,listener,replaceEdit,exchange,ifNoWriters}=request;
       if(exclusiveListener&&(kind!=='migration'||mask!==3))throw Error('Expected a paired exclusive listener handoff.');
       if(!Number.isInteger(mask)||mask<=0||(mask&allMask)!==mask)throw Error('Unknown Editor scope.');
       if(requireAll&&(!latest||!guard||guard.mask!==mask||build!==mask))
@@ -1322,7 +1420,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           if(active.length>=maxActive&&active.some(j=>j.id===p.ticket))
             throw Error('Preparation already has an active ticket at capacity.');
         }
-        const full=this.#atCapacity(active,mask,preparingFor,playMask&&!finishWith);
+        const full=this.#atCapacity(active,mask,preparingFor,playMask&&!finishWith,who);
         if(refreshFor){
           const {parent:origin,side,began}=refreshFor;
           if(kind!=='compile'||preparingFor||test||mask!==(1<<Object.keys(roots).indexOf(side))||
@@ -1357,6 +1455,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         this.sql(`INSERT INTO jobs(id,owner,kind,mask,proof,state,created,version)
           VALUES(?,?,?,?,?,?,?,?)`)
           .run(id,who,kind,mask,digest(token),kind==='write'?'held':'queued',now,version);
+        if(kind!=='write')registerTurn(this,id,turnPolicy(request,!!parent,request.observer));
         if(kind==='write'&&writeFiles)this.reserveTargets(id,who,writeFiles);
         // Retain only a role/path/base digest per queued target. Neither
         // the source text nor the proposed replacements leave the pipe.
@@ -1417,6 +1516,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
           // the real queue position. A writer can still cancel or change nothing.
           const writers=this.#verificationWriters(active,parent,overlap,host,build,
             allowHost&&guard?.mask===build&&protectsPair(guard));
+          if(request.preflight){
+            const conflicts=finishConflicts(request,{seq:parent.seq,mask:overlap,allowed:guard?.mask??0,writers,
+              listener:host&&{side:host.side,build,allowHost}},Object.keys(roots));
+            if(conflicts.length)throw Error(conflicts.map(c=>c.reason).join(' ')+
+              (finishWith?' Finish not sent. Original edit still held.':'')+' No test queued.');
+          }
           if(writers.length||guard)this.sql('INSERT INTO verification_policies(id,writers,guard,allowed,files) VALUES(?,?,?,?,?)')
             .run(id,JSON.stringify(writers),guard?JSON.stringify(guard):null,guard?.mask??0,guard?.files.length??0);
           const via=finishWith?'finish':'verify';
@@ -1608,6 +1713,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
              this.window(id)?.loaded!==null||this.writer(row.mask)||this.listener(id))return {limit:true};
         }
         const nonce=randomUUID();
+        // A new worker must register its own loaded inputs. In particular,
+        // it may no longer be eligible for the previous case policy.
+        if(this.hasTestReuse)this.sql('DELETE FROM test_reuse WHERE id=? AND ordinal IS NULL').run(id);
         this.sql('INSERT OR REPLACE INTO worker_reloads(id,generation,source,at,nonce) VALUES(?,?,?,?,?)')
           .run(id,(current?.generation??0)+1,source.slice(0,128),Date.now(),digest(nonce));
         return {nonce};
@@ -1657,10 +1765,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
         ${this.hasEntryGuards?`,EXISTS(SELECT 1 FROM job_tools jt JOIN entry_guards g USING(tool)
           WHERE jt.id=j.id AND g.expires>unixepoch('subsec')*1000) AS saving`:''}
         ${this.hasTurns?',origin.seq AS inheritedSeq':''}
+        ${this.hasQueueTurns?',rr.slot,rr.policy':''}
         ${this.hasChecks?',a.mask AS blockedMask,a.retryAt':''}
         ${this.hasPatchLinks?',d.parent AS required':''}${this.hasListenerChoices?',l.migration AS selected':''}
         FROM jobs j LEFT JOIN refresh_windows w ON w.id=j.id
         ${this.hasTurns?turnJoin:''}
+        ${this.hasQueueTurns?'LEFT JOIN queue_turns rr ON rr.id=j.id':''}
         ${this.hasChecks?'LEFT JOIN admission_checks a ON a.id=j.id AND j.requested IS NULL AND j.started IS NULL':''}
         ${this.hasPatchLinks?'LEFT JOIN patch_dependencies d ON d.id=j.id':''}
         ${this.hasListenerChoices?'LEFT JOIN listener_choices l ON l.id=j.id':''}
@@ -1696,24 +1806,19 @@ export function createStore(directory,allMask,roots={},presentJobs){
       const prerequisite=required(current);
       if(prerequisite)return prerequisite;
       if(row.state==='waiting'&&this.window(row.id)&&writing(row.mask))return writing(row.mask);
-      // Project the oldest dispatchable turn on each side. An earlier
-      // single-role request can still be between polls. A pair behind it
-      // has no claim to the idle peer, even through a chain of pairs.
-      const rank=p=>p.inheritedSeq??p.seq,position=rank(current??row);
-      const now=Date.now();
-      let reserved=0;
+      const rank=p=>p.inheritedSeq??p.seq;
+      const now=Date.now(),ready=[];
       for(const p of active.slice().sort((a,b)=>rank(a)-rank(b))){
-        if(rank(p)>=position)break;
-        if(p.saving||p.kind==='write'||(p.mask&reserved)||busy(p.mask)||required(p))continue;
+        if(p.saving||p.kind==='write'||busy(p.mask)||required(p))continue;
         // A cohort wakes at the same deadline. Give an eligible older
         // worker one poll on the *blocked role only*, never the free peer.
         const waking=p.state==='waiting'&&!p.sealed&&p.pid&&p.blockedMask&&
           row.kind!=='probe'&&row.kind!=='open'&&now>=p.retryAt&&now-p.retryAt<500;
-        if(!waking&&p.state!=='queued'&&!(p.state==='waiting'&&p.sealed&&!writing(p.mask)))continue;
-        const needed=(waking||p.state==='queued')&&p.blockedMask?p.blockedMask:p.mask;
-        if(needed&row.mask)return p;
-        reserved|=needed;
+        if(p.id!==row.id&&!waking&&p.state!=='queued'&&!(p.state==='waiting'&&p.sealed&&!writing(p.mask)))continue;
+        const need=(waking||p.state==='queued')&&p.blockedMask?p.blockedMask:p.mask;
+        ready.push({job:p,need});
       }
+      return turnBlocker(ready,current??row);
     }
     // Keep only target digests. An unfinished review keeps its reservation,
     // including after a claim expires. The terminal job releases it atomically.
@@ -1980,6 +2085,18 @@ export function createStore(directory,allMask,roots={},presentJobs){
       }
       return false;
     }
+    parkStorage(id,token){
+      // This work has no Editor input. Start it now, even while a previous
+      // owner is running, so it need not give away a later service turn.
+      return this.transaction(()=>{
+        const parked=this.sql(`UPDATE jobs SET state='waiting',reason='Checking storage outside the Editor queue.'
+          WHERE id=? AND owner=? AND proof=? AND pid=? AND state IN ('queued','checking') AND requested IS NULL
+            AND started IS NULL AND child IS NULL AND NOT EXISTS(SELECT 1 FROM refresh_windows WHERE id=jobs.id)`)
+          .run(id,owner,digest(token),process.pid).changes;
+        if(parked)this.sql('UPDATE admission_checks SET mask=0 WHERE id=? AND mask<>0').run(id);
+        return !!parked;
+      });
+    }
     retryAdmission(id,token){
       // Only the worker returning from a transient check may recover its
       // original FIFO position. A sleeping worker reserves neither Editor.
@@ -2061,7 +2178,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         return false;
       }
       if(this.entryGuard(id))return false;
-      // FIFO among eligible jobs. A younger job may already own the Editor
+      // Rotate eligible heads only. A younger job may already own the Editor
       // when an older parked ticket wakes up. Never preempt that owner.
       return this.transaction(()=>{
         const row=this.read(id);
@@ -2125,7 +2242,12 @@ export function createStore(directory,allMask,roots={},presentJobs){
       const grant=this.sql(`UPDATE jobs SET state=CASE WHEN kind IN ('edit','migration') THEN 'held' ELSE 'running' END,
         started=?,reason='',version=? WHERE id=? AND proof=? AND pid=? AND state='checking' RETURNING state`)
         .get(at,version,id,digest(token),process.pid);
-      if(grant)this.sampleMemory(id,'admitted',at);
+      if(grant){
+        startedTurn(this,id,at);
+        // Real dispatch order can differ from submission sequence.
+        this.sql(`UPDATE test_reuse SET ordinal=1+(SELECT coalesce(max(ordinal),0) FROM test_reuse) WHERE id=?`).run(id);
+        this.sampleMemory(id,'admitted',at);
+      }
       if(grant?.state==='held'){
         this.startEditHold(id,at);
         // A later offline release needs the exact project and process from
@@ -2211,6 +2333,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           AND requested IS NULL AND EXISTS(SELECT 1 FROM refresh_windows WHERE id=jobs.id)`)
           .run(Date.now(),id,digest(token),process.pid).changes;
         if(!changed)return false;
+        startedTurn(this,id,Date.now());
         this.sampleMemory(id,'admitted');
         this.sql('INSERT INTO listener_handoffs VALUES(?,?,?,?,?)').run(id,host.side,host.pid,host.scene,'stopping');
         if(peer)this.sql('INSERT INTO listener_peers VALUES(?,?,?,?)').run(id,peer.side,peer.pid,peer.scene);
@@ -2579,6 +2702,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         const result=this.sql(`UPDATE jobs SET mask=?,version=?,requested=NULL WHERE id=? AND proof=? AND child=?
           AND state='running' AND mask=3 AND requested='releasing'`).run(mask,version,id,digest(token),process.pid);
         if(!result.changes)throw Error('Release no longer owned by this script.');
+        returnTurn(this,this.read(id),3^mask);
         this.sql('UPDATE test_reports SET released=?,evidence=? WHERE id=?').run(Date.now(),JSON.stringify(evidence),id);
         this.sql('UPDATE refresh_windows SET loaded=? WHERE id=?').run(loaded+'@'+assemblies,id);
       });
@@ -3016,6 +3140,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(!current?.confirm||row.pid!==pid||current.path!==review.path||current.changedAt!==review.changedAt||
            row.version!==review.queuedSha256||current.observedSha256!==review.observedSha256||this.window(id))
           throw Error('Entry review changed or expired. Inspect status again.');
+        if(this.hasTestReuse)this.sql('DELETE FROM test_reuse WHERE id=? AND ordinal IS NULL').run(id);
         this.#queueEntry(id,current.observedSha256);
       });
     }
@@ -3043,7 +3168,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       }
       return {stage:row.stage,issues};
     }
-    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,failedCompile,sharedPass,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,firstScriptWait,testPhysicalMemory,testEnvironment,reviewOwner,reviewCheck}={},from=['running','finishing']){
+    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,failedCompile,sharedPass,casePass,processing,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,firstScriptWait,testPhysicalMemory,testEnvironment,reviewOwner,reviewCheck}={},from=['running','finishing']){
       if(!terminal(state)&&state!=='review')throw Error('Invalid outcome.');
       const commit=()=>{
         const current=this.read(id);
@@ -3079,6 +3204,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(pending)this.sql('UPDATE refresh_windows SET pending=1 WHERE id=?').run(id);
         const end=terminal(state)?Date.now():null;
         advanceAdmissions(this,current,state,end);
+        if(end)returnTurn(this,current);
         if(sharedPass&&current.kind==='compile'&&(state==='succeeded'||state==='failed'))
           this.shareCompile(id,sharedPass.token,sharedPass.batch,current.version,{code,output,errors,reason});
         this.sql(`UPDATE jobs SET state=?,reason=?,code=?,finished=?,output=?,errors=? WHERE id=?`)
@@ -3115,6 +3241,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
             WHERE h.id=? AND h.side=? AND h.stage='restored'`).run(Queue.projectBinding,compiled[side],assemblies,id,side);
         }
         if(current.kind==='migration'||current.kind==='edit')this.settleVerification(id,state,code===0&&compiled);
+        if(processing)beginResults(this,current,state,end);
+        else if(casePass&&state==='succeeded'&&code===0&&current.kind==='script')
+          publishCase(this,current,casePass,end,this.caseFollowers(current,casePass));
         this.trimHistory();
         return true;
       };
@@ -3124,7 +3253,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
     reap(isAlive=alive,only){
       // A blocked poll needs just its direct owner. Intake, status and
       // unbound checks still reap the whole queue, including orphans.
-      const live=this.sql(`SELECT id,kind,state,requested,pid,created,started FROM jobs
+      const live=this.sql(`SELECT id,kind,state,requested,pid,child,created,started FROM jobs
         WHERE finished IS NULL AND state<>'review'${only?' AND id=?':''} ORDER BY seq`).all(...(only?[only]:[]));
       for(const row of live){
         if(row.state==='ready'&&Number(row.requested)<=Date.now()){
@@ -3137,6 +3266,10 @@ export function createStore(directory,allMask,roots={},presentJobs){
           continue;
         }
         if(row.pid?isAlive(row.pid):Date.now()-row.created<30000)continue;
+        if(row.state==='processing'){
+          if(!row.child||!isAlive(row.child))finishResults(this,row.id,row.pid,'Result worker lost after Editor release.');
+          continue;
+        }
         // The process check runs outside the write transaction. A worker
         // may register, be replaced or start while this reader is paused.
         const dispatched=row.started!=null;

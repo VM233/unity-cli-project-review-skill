@@ -9,6 +9,9 @@ import os from 'node:os';
 import path from 'node:path';
 import {createStore,owner,terminal,digest,alive,listenerWriter} from './store.mjs';
 import {createRuntime} from './runtime.mjs';
+import {registerCase,caseProof,priorCase,matchCase,reusedCase,validSummary} from './case-reuse.mjs';
+import {resultProgress,processResults,finishResults} from './result-processing.mjs';
+import {finishConflicts,checkListeners,listenerHints,idleConflict,submissionWork,storageCheck} from './submission.mjs';
 import {bindTestListener} from '../unity-cli-client.mjs';
 import {borrowedListener} from './borrowed-listener.mjs';
 import {idleMemory} from './idle-memory.mjs';
@@ -88,7 +91,8 @@ function automationRequest(roots,argv){
   return {role,project,tool,args:{...args,expectedProjectPath:project},timeout,saved,build};
 }
 
-export function createEditorQueue({projects,entry,entryArgs=[],directory,actions={},playerOutputs,inspectHost,inspectFailedHost,prepareTest,checkStorage=()=>{}}){
+export function createEditorQueue({projects,entry,entryArgs=[],directory,actions={},playerOutputs,inspectHost,inspectFailedHost,
+    preflightListeners=[],prepareTest,checkStorage=()=>{}}){
   const roles=Object.keys(projects);
   if(!roles.length||roles.length>2)throw Error('Select one Editor or a paired group.');
   const roots=Object.fromEntries(roles.map(role=>[role,canonical(projects[role])]));
@@ -970,7 +974,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     const exclusiveListener=row.kind==='migration'&&db.exclusiveListener(row.id)||undefined;
     return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===owner,kind:row.kind,
-      editors:scopeName(row.mask),state:row.state,code:row.code,followLatest,
+      editors:row.state==='processing'?'none':scopeName(row.mask),state:row.state,code:row.code,followLatest,
+      resultProcessing:row.kind==='script'?resultProgress(db,row.id,scopeName):undefined,
       // A filtered poll must see requests from both checkouts even when
       // another of our jobs appears earlier in the list.
       sectionRequests:details||ownRun(row)?requests:undefined,
@@ -1017,6 +1022,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       playRisks:ownTest&&includeNotices?risksFor(db,row,entry):undefined,
       patchListeners:row.kind==='patch'&&row.owner===owner&&!row.started&&!row.finished?
         patchHints(db,row.mask):undefined,
+      reusedTest:ownTest&&row.state==='succeeded'&&!entry?reusedCase(db,row.id):undefined,
       caseResults:entry?.casePlan?caseDetails(db,row):undefined,
       caseRetry:entry?.retry,caseReview:entry?.casePlan&&['failed','stale','review'].includes(row.state)?['cases',row.id]:undefined,
       repeatedExceptions:repeated?.length?repeated:undefined,
@@ -1209,6 +1215,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return;
       }
       if(spec.mask!==job.mask||spec.kind!==job.kind)throw Error('Queue request identity changed.');
+      const identifyCase=()=>registerCase(db,job,spec,worker,actions[spec.kind]?.reuseCase,binding);
+      let candidate=identifyCase();
+      let casePass,caseCounters,waitDetail;
       let limit=(spec.offer?offerWindow(db,job)?.deadline:undefined)??(spec.recovery?Date.now():job.created)+holdLimit;
       function preparationTime(){
         const p=db.preparation(id);
@@ -1298,7 +1307,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
              (row.state==='waiting'||db.verification(id)?.versions===null))return false;
         }else if(observed!==null&&observed===row.version){
           // Only the owner's explicit review can change the queued hash.
-          if(row.state==='checking')job.version=row.version;
+          if(row.version!==job.version){
+            job.version=row.version;
+            candidate=identifyCase();
+          }
           return true;
         }
         updateLimit();
@@ -1308,6 +1320,48 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       let attemptedMigration;
       const patchWindow=spec.kind==='patch'&&spec.independent&&!deferred&&!process.env.UNITY_QUEUE_PREPARING_TEST?
         ()=>db.patchWindow(id,token,attemptedMigration):undefined;
+      const storage=!!(spec.storage||spec.test||actions[spec.kind]?.storage);
+      const screenOutside=spec.test&&!spec.recovery&&!spec.offer&&actions[spec.kind]?.checksStorageAtUse?.(spec)===true;
+      // The submission process has already scanned this exact budget.
+      // Never repeat the scan on worker startup. The consumer still checks
+      // live disk space before writing, even after an extended wait.
+      let spaceReady=!!(screenOutside&&worker?.screened&&worker.screened.entry===job.version&&
+        worker.screened.profile===(actions[spec.kind]?.storageProfile?.(spec)??null));
+      async function screenStorage(outside){
+        const profile=actions[spec.kind]?.storageProfile?.(spec);
+        const check=profile===undefined?()=>runtime.checkStorage():()=>runtime.checkStorage(profile);
+        try{
+          await check();
+          return 'ready';
+        }catch(error){
+          if(error?.code!=='EDITOR_LOG_RESERVE'||!(spec.test||actions[spec.kind]?.test)||
+             spec.offer||spec.recovery||job.started!=null||job.child!=null||
+             (!outside&&db.window(id)?.loaded!==null)||Date.now()>=limit)throw error;
+          const reason='Waiting for log reserve before dispatch. No Editor held. '+messages(error);
+          if(!db.transaction(()=>{
+            if(outside)return db.ownsWorker(id,token)&&!!db.sql(
+              "UPDATE jobs SET reason=? WHERE id=? AND state='waiting' AND requested IS NULL").run(reason,id).changes;
+            if(!db.park(id,token,reason))return false;
+            db.unseal(id);
+            return true;
+          }))return;
+          waited=true;
+          for(let delay=checkInterval;;delay=Math.min(30000,delay*2)){
+            await runtime.pause(Math.max(1,Math.min(delay,limit-Date.now())));
+            if(db.read(id)?.state!=='waiting')return;
+            if(Date.now()>=limit)updateLimit();
+            if(Date.now()>=limit)throw Error('Queue wait expired before dispatch. '+reason);
+            try{await check();return 'retry';}
+            catch(recheck){if(recheck?.code!=='EDITOR_LOG_RESERVE')throw recheck;}
+          }
+        }
+      }
+      if(screenOutside&&!spaceReady&&db.parkStorage(id,token)){
+        // A registered consumer will check the real write budget again.
+        // This screen alone can never authorize dispatch.
+        if(!await screenStorage(true)||!db.retryAdmission(id,token))return;
+        spaceReady=true;
+      }
       async function acquire(){
         for(;;){
           const host=patchWindow?.();
@@ -1364,7 +1418,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const changed=(versions,mask,content=true)=>roles.find(role=>
         (masks[role]&mask)&&versions[role]!==compileStamp(role,content));
       let before,loaded,migrationManual,settingsDomain,playerStart,link,protection,edited,repairInputs,reusing,offeredListener,admissionTrace,adopted=0;
-      let failedTestInputs,admissionParts;
+      let failedTestInputs,admissionParts,admissionMetadata;
       function sameAssembly(parts,side=reusing?.side,expected=reusing?.reuse.assemblies){
         if(!side)return true;
         try{
@@ -1586,6 +1640,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           db.unseal(id);
           const check=rejectedCheck(before,reason,probeStart,probe);
           if(closedBy)Object.assign(check,{mask:masks[closedSide],closedBy,closedSide});
+          // The listener may have started after the preflight. A proven
+          // idle conflict cannot be fixed by repeatedly claiming both roles.
+          if(check.idleSide&&worker?.preflight&&spec.test&&!spec.waitForEdit&&!spec.autoListener){
+            db.complete(id,'stale',{reason:idleConflict(spec,check.idleSide,roles).reason+' Test not started.'},['checking']);
+            return;
+          }
           if(!db.park(id,token,reason,check))return;
           waited=true;
           await runtime.pause(checkInterval);
@@ -1597,32 +1657,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         }
         const beforeChecks=outdated();
         if(beforeChecks)return await reload(beforeChecks);
-        if(spec.storage||spec.test||actions[spec.kind]?.storage){
-          try{runtime.checkStorage();}
-          catch(error){
-            if(error?.code!=='EDITOR_LOG_RESERVE'||!(spec.test||actions[spec.kind]?.test)||
-               spec.offer||spec.recovery||job.started!=null||job.child!=null||
-               db.window(id)?.loaded!==null||Date.now()>=limit)throw error;
-            const reason='Waiting for log reserve before dispatch. No Editor held. '+messages(error);
-            // A capture may temporarily use the next capture's reserve. No
-            // Editor command has started. Leave ordinary writers, compiles and
-            // cleanup independent even if this worker never wakes up.
-            if(!db.transaction(()=>{
-              if(!db.park(id,token,reason))return false;
-              db.unseal(id);
-              return true;
-            }))return;
-            waited=true;
-            for(let delay=checkInterval;;delay=Math.min(30000,delay*2)){
-              await runtime.pause(Math.max(1,Math.min(delay,limit-Date.now())));
-              if(db.read(id)?.state!=='waiting')return;
-              if(Date.now()>=limit)updateLimit();
-              if(Date.now()>=limit)throw Error('Queue wait expired before dispatch. '+reason);
-              try{runtime.checkStorage();break;}
-              catch(recheck){if(recheck?.code!=='EDITOR_LOG_RESERVE')throw recheck;}
-            }
-            // A fresh probe is only permission to compete for the original
-            // slot. Recheck editor identity, dependencies and storage in full.
+        if(storage&&!spaceReady){
+          const status=await screenStorage(false);
+          if(!status)return;
+          if(status==='retry'){
             if(!db.retryAdmission(id,token))return;
             continue;
           }
@@ -1741,6 +1779,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(!blockedInputs){
           admissionTrace=admission?.trace;
           admissionParts=admission?.perRoot;
+          admissionMetadata=admission?.metadata;
           break;
         }
         const mask=preparation.scope(spec,link,blockedInputs.issues);
@@ -1956,7 +1995,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return priors.get(side);
       }
       const budget={onCompiled,editors:before,priorNotice,now};
-      let logs=[],plan,sharedPass;
+      let logs=[],plan,sharedPass,resultTask;
       function requireKnownCompile(result){
         if(result.uncertain){
           outcome={...result,output:redact(result.output)};
@@ -2037,38 +2076,41 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
           if(!manual?.length||!roles.filter(role=>masks[role]&job.mask).every(role=>
               states.some(s=>s.side===role)&&manual.some(m=>m.side===role&&m.manual===true)))return true;
+          const remaining=new Set(invited);
           for(const patch of invited){
-            if(terminal(db.read(patch).state))continue;
-            if(!db.grantPatch(id,token,patch))break;
+            if(!remaining.delete(patch)||terminal(db.read(patch).state))continue;
+            const group=remaining.size&&db.grantIndependent(id,token);
+            if(!group&&!db.grantPatch(id,token,patch))break;
+            const members=group?group.members:[patch],granted=group?group.granted:[patch];
+            for(const member of members)remaining.delete(member);
+            // All independent workers get the same join opportunity. Never
+            // serialize a ready publisher behind another worker's file read.
             const until=now()+250;
-            let row=db.read(patch);
-            while(row.state==='queued'&&now()<until&&db.patchInvitation(patch)?.parent===id){
+            while(now()<until&&granted.some(key=>db.patchInvitation(key)?.stage==='granted'))
               await runtime.pause(20);
-              row=db.read(patch);
-            }
-            if(row.state==='queued'){
-              db.closeInvitations(id);
-              row=db.read(patch); // join and revocation cannot both win
-              if(row.state==='queued')break;
-            }
+            const stop=members.some(key=>db.read(key).state==='queued');
+            if(stop)db.closeInvitations(id); // serialized against every join
+            const participating=granted.filter(key=>db.read(key).state!=='queued');
+            const read=()=>participating.map(key=>db.read(key));
             const drainBy=now()+60000;
-            let probes=0;
-            if(row.state==='running')db.note(id,'Waiting for publication by patch #'+row.seq+'.');
-            while(row.state==='running'&&now()<drainBy){
-              if(++probes%25===0)db.reap(undefined,patch);
+            let rows=read(),active=rows.filter(row=>row.state==='running'),probes=0;
+            if(active.length)db.note(id,'Waiting for publication by patch '+active.map(r=>'#'+r.seq).join(', ')+'.');
+            while(active.length&&now()<drainBy){
+              if(++probes%25===0)for(const row of active)db.reap(undefined,row.id);
               await runtime.pause(20);
-              row=db.read(patch);
+              rows=read();
+              active=rows.filter(row=>row.state==='running');
             }
-            if(!terminal(row.state)||row.started&&row.state!=='succeeded'){
-              // The patch still owns this scope. Nothing has been sent to
-              // the compiler, so only its publisher may need recovery.
-              // A stopped listener must stay owned through review if a
-              // publisher could still be writing. Never start Play over it.
-              if(handoff)throw Error('Listener still stopped. Inspect patch #'+row.seq+' ('+row.state+').');
-              db.complete(id,'failed',{reason:'Compilation not dispatched. Inspect patch #'+row.seq+' ('+row.state+').'});
+            const bad=rows.find(row=>!terminal(row.state)||row.started&&row.state!=='succeeded');
+            if(bad){
+              // Nothing has reached the compiler. A stopped listener must
+              // stay owned until every publisher is known to have returned.
+              if(handoff)throw Error('Listener still stopped. Inspect patch #'+bad.seq+' ('+bad.state+').');
+              db.complete(id,'failed',{reason:'Compilation not dispatched. Inspect patch #'+bad.seq+' ('+bad.state+').'});
               return false;
             }
-            if(row.state==='succeeded')written=true;
+            if(rows.some(row=>row.state==='succeeded'))written=true;
+            if(stop)break;
           }
         }finally{db.closeInvitations(id);}
         if(written){
@@ -2194,6 +2236,23 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           db.complete(id,'failed',{code:1,reason:repeat,errors:repeat});
           return;
         }
+        // A real recompile advances the counters and discards an otherwise
+        // valid match. Only an earlier success on these exact sealed inputs
+        // warrants the extra pre-compile read. A miss follows normal dispatch.
+        if(priorCase(db,id,candidate,version)&&admissionTrace?.entry===job.version&&
+           runtime.manualRequested?.(job.mask)!==false){
+          const counters=await testCounters();
+          const assemblies=runtime.assemblies(job.mask);
+          const editors=await runtime.inspectEditors(job.mask,undefined,{before});
+          const issue=obstacle(spec,editors,before);
+          if(issue){
+            db.complete(id,'stale',{reason:'Editor changed before case reuse. No dispatch. '+issue});
+            return;
+          }
+          const entry=entryContext(editors,loadedRevision(counters),{version,assemblies},admissionMetadata);
+          const proof=caseProof(candidate,{...entry,entrySha256:admissionTrace.entry},version,counters);
+          if(proof&&!outdated()&&candidate.current()&&matchCase(db,id,token,proof))return;
+        }
         // No timer or rendezvous. Only consecutive ordinary callers that
         // registered before dispatch may consume this exact pass.
         const batch=ordinary||spec.test&&!isolated&&build===job.mask&&build===idleMask&&!spec.playerBuild?
@@ -2218,6 +2277,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           if(spec.test||spec.playerBuild||spec.settingsWrite){
             const states=runtime.manualRequested?.(job.mask)!==false?await testCounters(confirmed):null;
             if(states)loaded=loadedRevision(states);
+            if(candidate)caseCounters=states;
             if(spec.settingsWrite)settingsDomain=states?.[0]?.domains;
             if(spec.playerBuild)playerStart={editors:atEntry,states};
             if(reusing){
@@ -2375,10 +2435,19 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             // wait for the script. Never pass on the test's own output.
             if(batch&&shared.compileVersion)db.shareCompile(id,token,batch,shared.compileVersion,
               {code:0,output:redact(compilation.output)});
-            db.armTest(id,token,plan,{...entry,binding,crashWatch:true,deviceWatch:true,casePlan:spec.casePlan,retry,entrySha256:baseline.entry});
+            const context={...entry,binding,crashWatch:true,deviceWatch:true,casePlan:spec.casePlan,retry,entrySha256:baseline.entry};
+            if(candidate&&!outdated()&&candidate.current()){
+              casePass=caseProof(candidate,context,version,caseCounters);
+              if(casePass)casePass.followers=db.caseFollowers(job,casePass);
+            }
+            db.armTest(id,token,plan,context);
           }
           if(spec.kind!=='open')db.pinNativeEditors(id,token,atEntry,spec.settingsWrite);
           if(spec.playerBuild)budget.guard.player={kind:spec.kind,test:!!spec.test,playerOutputs:spec.playerOutputs};
+          if(spec.kind==='script'&&spec.test&&!candidate){
+            resultTask=actions.script?.afterEditor?.(spec);
+            if(resultTask)budget.resultChannel=resultTask.channel;
+          }
           const waits=scriptWaitMonitor(spec),scriptStart=Date.now();
           if(spec.kind==='open')budget.onScriptError=openingMonitor(db,id,job.mask);
           else if(waits)budget.onScriptError=waits.write;
@@ -2396,8 +2465,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             db.recordTest(id,outcome.code);
             const first=outcome.code&&outcome.code!==75&&waits?.finish();
             if(first){
-              const stage=waitReportStage(db,id,roots[first.wait.side],spec.args,first,scriptStart,scriptEnd);
-              outcome.firstScriptWait={...first.wait,stage,source:stage?'stderr+report':'stderr'};
+              outcome.firstScriptWait={...first.wait,source:'stderr'};
+              waitDetail={first,scriptStart,scriptEnd};
             }
             const row=db.read(id);
             if(row.requested==='releasing')throw Error('Test script exited during Editor release.');
@@ -2508,7 +2577,25 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const versions=edited??failedTestInputs??(spec.exportProduct?{[actions[spec.kind].scope]:version}:undefined);
           const failedCompile=versions&&outcome.code===1?{versions,editors:restored.filter(s=>
             s.stable&&before.some(e=>e.side===s.side&&e.pid===s.pid))}:undefined;
-          db.complete(id,outcome.code===0?'succeeded':'failed',{...outcome,compiled:edited,failedCompile,sharedPass});
+          const proven=casePass&&outcome.code===0&&validSummary(casePass,outcome.output)&&!outdated()&&casePass.current(true)&&
+            finalCounters?.length===1&&finalCounters[0].domains===caseCounters[0].domains;
+          const processing=!!resultTask&&!!budget.resultPacket;
+          const completed=db.complete(id,outcome.code===0?'succeeded':'failed',{...outcome,compiled:edited,failedCompile,sharedPass,
+            casePass:proven?casePass:undefined,processing});
+          if(processing&&completed){
+            monitor?.stop();
+            monitor=undefined;
+            await processResults(db,id,resultTask,budget.resultPacket,messages);
+          }
+          // This optional file read only names the phase. The verdict and
+          // original stderr evidence are durable and both leases are free.
+          if(waitDetail&&db.read(id).state==='failed'){
+            const {first,scriptStart,scriptEnd}=waitDetail;
+            const stage=waitReportStage(db,id,roots[first.wait.side],spec.args,first,scriptStart,scriptEnd);
+            if(stage)db.sql(`UPDATE test_entries SET context=json_set(context,
+              '$.firstScriptWait.stage',?,'$.firstScriptWait.source','stderr+report')
+              WHERE id=? AND json_extract(context,'$.firstScriptWait.source')='stderr'`).run(stage,id);
+          }
         }
       }
     }catch(error){
@@ -2517,6 +2604,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       await checks?.stop();
       let row=db.read(id);
       if(terminal(row.state)||row.state==='review')return;
+      if(row.state==='processing'){
+        finishResults(db,id,process.pid,messages(error));
+        return;
+      }
       // A dependency can disappear halfway through a read-only check.
       // Recheck the imported graph before publishing that obsolete failure.
       const update=!replacing&&!row.started&&row.requested!=='entry-review'&&row.requested!=='input-review'&&notStarted.includes(row.state)&&outdated();
@@ -2551,12 +2642,15 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
 
   async function enqueue(db,kind,args,finishWith,preparingFor=process.env.UNITY_QUEUE_PREPARING_TEST?
-      process.env.UNITY_QUEUE_PREPARATION_ID:undefined,previous,refreshFor){
+      process.env.UNITY_QUEUE_PREPARATION_ID:undefined,previous,refreshFor,freshOutput=false){
     if(process.env.UNITY_QUEUE_TICKET)throw Error('Nested tickets would deadlock. Use the owned script directly.');
-    const ifNoWriters=kind==='--if-no-writers';
-    if(ifNoWriters)[kind,...args]=args;
+    const strict=kind==='--if-no-writers',acceptWriters=kind==='--allow-pending-writers';
+    if(strict||acceptWriters)[kind,...args]=args;
     let spec=dispatchSpec(kind,args);
     const bindsInputs=spec.file&&!spec.test&&spec.kind!=='open';
+    const fixedAction=bindsInputs&&spec.kind==='automation'&&!spec.prepare&&!preparingFor&&!spec.exportProduct;
+    if(acceptWriters&&!fixedAction)throw Error('--allow-pending-writers requires standalone automation.');
+    const ifNoWriters=strict||!!fixedAction&&!acceptWriters;
     if(ifNoWriters&&(!bindsInputs||spec.exportProduct||spec.prepare||previous||preparingFor||finishWith))
       throw Error('--if-no-writers requires a standalone action bound to current disk inputs. No submission.');
     if(previous||!preparingFor&&['edit','migration','patch'].includes(kind)){
@@ -2599,12 +2693,27 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       db.heldFinish(finishWith,spec.mask);
     }
     if(Buffer.byteLength(JSON.stringify({kind,args}))>16384)throw Error('Use a project test script for large requests.');
-    const payload=JSON.stringify({kind,args,contract:contract(spec),...(previous?{exchange:true}:{})});
+    const originalContract=contract(spec);
     // The worker re-parses the requested policy. The guarded manifest may
     // adopt only the role guaranteed to compile, even if Play later ends.
     if(spec.autoListener)spec={...spec,build:db.autoBuild(finishWith)};
+    const workProfile=submissionWork(spec,actions[spec.kind]);
+    if(ifNoWriters)db.sourceWriters(spec.mask,true);
+    // Before hashing inputs or reserving a ticket. Recheck storage at the
+    // point of use, and atomically recheck writers when reserving the row.
+    const space=storageCheck(workProfile,checkStorage);
+    if(space?.ready===false){
+      const error=Error(space.reason+' No submission.'+(finishWith?' Finish not sent. Original edit still held.':''));
+      if(space.code)error.code=space.code;
+      throw error;
+    }
+    if(inspectHost&&spec.test&&spec.build&&!finishWith)await checkListeners(db,spec,roles,services.inspectEditors,preflightListeners);
     if(spec.test&&spec.file)warnToolPlans(db,spec.file);
     const input=spec.test?entryRevision(spec):undefined;
+    const screened=space?.ready&&spec.test&&input&&actions[spec.kind]?.checksStorageAtUse?.(spec)===true?
+      {profile:workProfile.profile??null,entry:input}:undefined;
+    const payload=JSON.stringify({kind,args,contract:originalContract,screened,
+      ...(spec.test&&spec.build?{preflight:true,freshOutput}:{}),...(previous?{exchange:true}:{})});
     const token=randomBytes(32).toString('hex');
     // Give the caller a stable ticket even when an offline build is needed.
     const trackPreparation=!!(spec.test&&prepareTest);
@@ -2644,7 +2753,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
     }
     const follower=kind==='verify'&&spec.test&&!spec.afterPatch?
-      db.create({...spec,token,version:input,followFinish:true,guard,finishWith,expectedFinish,trackPreparation}):undefined;
+      db.create({...spec,token,version:input,followFinish:true,guard,finishWith,expectedFinish,trackPreparation,preflight:true}):undefined;
     if(follower){
       const missing=missingSourceMetadata(guard);
       if(missing)console.error('Editor queue',follower,missing.warning,missing.count,JSON.stringify(missing.examples));
@@ -2660,8 +2769,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(patches.length)console.error('Independent test. Your pending patch tickets '+patches.map(p=>'#'+p.seq).join(', ')+
         ' may fail without stopping this test. To require one, use submit verify <scope> --after-patch <patch id> <test>.');
     }
-    if(bindsInputs){
-      const writers=db.sourceWriters(spec.mask,ifNoWriters);
+    if(bindsInputs&&!ifNoWriters){
+      const writers=db.sourceWriters(spec.mask);
       if(writers.length)console.error('Pending source writers '+writers.map(w=>'#'+w.seq+' '+w.kind).join(', ')+
         '. Disk inputs can change before dispatch. Inspect plan inputs '+scopeName(spec.mask)+'.');
     }
@@ -2687,7 +2796,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return db.create({...spec,token,version,patchFiles:patch?.files,exchange:{previous,next}});
       });
     }
-    const id=follower??db.create({...spec,token,version,trackPreparation,preparingFor,refreshFor,ifNoWriters,
+    const id=follower??db.create({...spec,token,version,trackPreparation,preparingFor,refreshFor,ifNoWriters,observer:workProfile.observer,
       sectionPlan,patchFiles:patch?.files});
     if(refreshFor&&!id)return;
     await launchWorker(db,id,token,payload,bytes,finishWith);
@@ -3080,13 +3189,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       // absent database, compiler payloads or reminder on a second stream.
       const read=db=>{
         const rows=db.list(true),projection=db.admissionView();
-        const opening=rows.some(r=>r.kind==='open'&&r.state==='running');
         const notices=new Map(),now=Date.now(),alerts=admissionAlerts(db,now);
-        let reviewing=0;
-        for(const row of rows)if(row.state==='review'){
-          notices.set(row.id,reviewSummary(db,row,roles,now));
-          reviewing|=row.mask;
-        }
+        for(const row of rows)if(row.state==='review')notices.set(row.id,reviewSummary(db,row,roles,now));
         const progress=rows.some(row=>row.state==='running')?testProgressSnapshot(db):new Map();
         const physical=progress.size?testPhysicalReading():undefined;
         return rows.map(row=>{
@@ -3096,9 +3200,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const compilation=compilerActivity(seq,steps);
           const preparation=row.requested==='preparing'?preparationView(db,row,actions,masks):undefined;
           const admissionCheck=projection.latest.get(id);
-          const retrying=opening||admissionCheck||playSource(row.reason)||(reviewing&mask);
-          const blocking=retrying&&['waiting','queued'].includes(state)&&!row.requested?projection.blocker(row):undefined;
-          return {id,seq,kind,state,editors:scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,
+          const storageWait=state==='waiting'&&/^(Checking storage outside|Waiting for log reserve)/.test(row.reason);
+          const blocking=!storageWait&&['waiting','queued'].includes(state)&&!row.requested?projection.blocker(row):undefined;
+          return {id,seq,kind,state,editors:state==='processing'?'none':scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,
+            resultProcessing:state==='processing'?resultProgress(db,id,scopeName):undefined,
             pendingSections:row.pendingSections,admissionCheck,blockedBySeq:blocking?.seq,
             review:notices.get(id),blockingReview:notices.get(blocking?.id),admission:alerts.get(id),
             gpuDeviceLoss:test?runningDeviceLoss(db,row,roles):undefined,
@@ -3108,7 +3213,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             nativeProgress:nativeProgress(db,row,progress.get(id)),
             testProgress:progress.get(id),testPhysicalMemory:test?physical:undefined,compilation,
             openProgress:openProgress(row)??openProgress(blocking),
-            reason:compilerWait(compilation)||preparationLabel(preparation)||
+            reason:compilerWait(compilation)||preparationLabel(preparation)||(storageWait||state==='processing')&&row.reason||
               (blocking?blockerReason(blocking):openProgress(row)||
                 state==='waiting'&&admissionCheck?.closedBy&&admissionCheck.reason===row.reason?row.reason:undefined),
             workerObservation:test||compilation?workerObservation(row,steps,test?physical?.freeMiB:compilation.freePhysicalMiB,alive):undefined,
@@ -3140,7 +3245,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'latest pins the last intervening listener writer at submission, including a paired exclusive update. With no intervening writer the original listener stays exact.\n'+
         'accept-listener <own queued verification id> <migration seq|latest> (same choice in place before admission, no change to order or protected files)\n'+
         'plan inputs <scope> (read-only current source writers, no Editor or disk revision check)\n'+
-        'run|submit --if-no-writers automation <tool> <JSON> [seconds] [receipt] (skip submission while source writers are pending)\n'+
+        'plan automation <tool> <JSON> [seconds] [receipt] (pending writers and registered storage estimate)\n'+
+        'run|submit [--allow-pending-writers] automation <tool> <JSON> [seconds] [receipt] (default declines pending source writers)\n'+
+        'verify <scope> [--wait-for-edit] [--fresh] ... (wait for an idle listener to exit or force a new test)\n'+
         'plan [verify <scope>] <test action> [args...] (offline, includes registered scripts, no ticket)\n'+
         'files retained [scope] [--tag <task>] (review releaseGroups) | files release-clean <scope> --tag <task> <digest> --verified (only your confirmed clean set)\n'+
         'publish status | scan|begin [scope] [--module <path>] [--paths <role-to-paths JSON | ->] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
@@ -3248,15 +3355,31 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         print({kind:'patch',editors:scopeName(spec.mask),independent:spec.independent,afterSection:spec.afterSection,requiresEditMode:true,patchListeners:listeners??[]});
         return 0;
       }
+      if(spec.kind==='automation'){
+        const read=db=>db.sourceWriters(spec.mask);
+        const writers=(store?read(store):Queue.snapshot(read)).map(({seq,kind,mask})=>({seq,kind,editors:scopeName(mask)}));
+        const storage=storageCheck(submissionWork(spec,actions[spec.kind]),checkStorage);
+        print({kind:spec.kind,editors:scopeName(spec.mask),writers,storage,
+          conflicts:[...(writers.length?['version']:[]),...(storage?.ready===false?['storage']:[])]});
+        return 0;
+      }
       if(!spec.test)throw Error('Use plan [verify <scope>] script <Tools file> [args...] or a registered test.');
       const query=db=>playRisks(db,roles,masks,spec.playMask,null,null,Date.now(),spec.allowHost?spec.mask:0);
       const prior=db=>retryScope(db,spec,binding);
       const retry=spec.retryCases?(store?prior(store):Queue.snapshot(prior)):undefined;
       if(spec.retryCases&&!retry?.keys)throw Error('Missing original case ticket.');
-      const inspect=db=>({risk:spec.playMask&&query(db),link:spec.latest?db.previewVerification(spec):undefined});
-      const {risk,link}=store?inspect(store):spec.playMask||spec.latest?Queue.snapshot(inspect):{};
+      const inspect=db=>{
+        const latest=spec.latest??spec.afterFinish??(spec.build&&!spec.afterPatch&&db.verificationParent(spec.mask)?.id);
+        const link=latest?db.previewVerification({...spec,latest}):undefined;
+        return {risk:spec.playMask&&query(db),link,listeners:inspectHost?listenerHints(db,spec,roles,preflightListeners):[]};
+      };
+      const {risk,link,listeners=[]}=store?inspect(store):Queue.snapshot(inspect);
       const followLatest=spec.latest?followSummary(verificationInfo(link),{plan:spec}):undefined;
-      print({kind:spec.kind,editors:scopeName(spec.mask),followLatest,play:scopeName(spec.playMask),playRisks:risk?.length?risk:undefined,
+      const storage=storageCheck(submissionWork(spec,actions[spec.kind]),checkStorage);
+      const conflicts=finishConflicts(spec,spec.latest?link:link&&{...link,allowed:0},roles);
+      if(storage?.ready===false)conflicts.push({kind:'storage',reason:storage.reason});
+      const preflight={storage,conflicts,listenerHints:listeners,waitForEdit:!!spec.waitForEdit};
+      print({kind:spec.kind,editors:scopeName(spec.mask),preflight,followLatest,play:scopeName(spec.playMask),playRisks:risk?.length?risk:undefined,
         caseRetry:retry,afterPatch:spec.afterPatch,acceptListener:spec.acceptListener,unlessRepeat:spec.unlessRepeat,
         compile:spec.autoListener?'auto':scopeName(spec.build)??'idle selected Editors',
         ...(spec.autoListener?{requiresPairedFinish:true}:{}),
@@ -3657,6 +3780,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const worker=spec.recovery?undefined:workerContext(entry,entryArgs,id,token,payload);
         // A Play declaration can be a permission as well as a notice.
         // Compare the saved role even across a live project adapter reload.
+        if(worker){
+          worker.preflight=payload.preflight===true;
+          worker.screened=payload.screened;
+          worker.freshOutput=payload.freshOutput===true;
+        }
         if(worker)worker.policyChanged=payload.contract!==contract(spec)||!!(spec.test&&prepareTest?.playProduct&&
           db.sql('SELECT mask FROM test_play_requests WHERE id=?').get(id)?.mask!==spec.playMask);
         if(spec.kind==='patch')spec.bytes=worker?.bytes?Buffer.from(worker.bytes):await readPatch(process.stdin);
@@ -3739,7 +3867,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         case 'run':
         case 'submit':{
           if(['edit','write','migration'].includes(id))throw Error('Use begin to acquire an edit batch.');
-          const ticket=await enqueue(db,id,args);
+          // A foreground caller needs the original script's output files.
+          const ticket=await enqueue(db,id,args,undefined,undefined,undefined,undefined,action==='run');
           if(action==='run')return await wait(db,ticket,waitSeconds,{raw:true});
           const summary=info(db,db.read(ticket));
           warnRisks(summary.playRisks);
@@ -3810,7 +3939,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             const verify=args.slice(2);
             // Use the ordinary verify payload in the worker. The parent is
             // supplied once and manifest data never travels in arguments.
-            const policy=verify[1]==='--unless-repeat'?3:1;
+            let policy=1;
+            if(verify[policy]==='--wait-for-edit')policy++;
+            if(verify[policy]==='--fresh')policy++;
+            if(verify[policy]==='--unless-repeat')policy+=2;
             if(verify[policy]==='--follow-latest')verify.splice(policy+1,0,id);
             beforeFinish(db,db.mine(id));
             const ticket=await enqueue(db,'verify',verify,id);
