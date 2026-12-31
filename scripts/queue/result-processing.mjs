@@ -27,7 +27,7 @@ export function finishResults(db,id,pid,error){
       errors=CASE WHEN ? THEN substr(coalesce(errors,'') || char(10) || ?,-32768) ELSE errors END WHERE id=?`)
       .run(job.mask,failed?'failed':job.verdict,failed?job.code||1:job.code,end,
         [note,job.reason].filter(Boolean).join(' ').slice(0,1200),+failed,error??'',id);
-    db.trimHistory();
+    db.trimHistory(id);
     return true;
   });
 }

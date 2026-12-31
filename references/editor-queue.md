@@ -1000,7 +1000,7 @@ Windows 读取 [GPU 性能计数器](https://learn.microsoft.com/en-us/windows/w
 
 同端按对话轮转。每次实际归还 Editor 后，把该对话在此端未开始的请求放到当时其他对话之后。同一对话同端保留提交顺序。单次探测、未开始就取消、准备子步骤和同批编译的跟随票不另计一轮。顺位和归还在同一笔事务内更新。执行中的测试、编译和编辑继续到安全归还，轮转不限定单张票的耗时。
 
-只选当前能执行的请求。某端忙时，需要两端的票不预留空闲端，两个独立单端请求可同时获准。新读者不能越过已排队的写入。后来的写入不能越过精确验证和已排队的编译。已封闭的写入窗口、准备子步骤继承的顺位、隔离请求和缺少轮转信息的旧票保留原顺序。进程唤醒顺序不决定执行权，`list` 和 `status` 显示实际阻挡票。
+只选当前能执行的请求。某端忙时，需要两端的票不预留空闲端，两个独立单端请求可同时获准。新读者不能越过已排队的写入。唯一例外是[独立原子测试](#按需派发原子测试)已轮到，但另一个对话的独占编辑或迁移申请仍排在它自己的普通测试后面。只有申请和旧测试在同一次归还中排到后面、原子项按到号输入执行且顺位更早、没有补丁、其他写入或版本约束挡路时，才让原子项先取得这次机会。原对话内部顺序和写入顺序保持不变。后来的写入不能越过精确验证和已排队的编译。已封闭的写入窗口、准备子步骤继承的顺位、隔离请求和缺少轮转信息的旧票保留原顺序。进程唤醒顺序不决定执行权，`list` 和 `status` 显示实际阻挡票。
 
 本机队列用 [SQLite 回滚日志的移除](https://www.sqlite.org/atomiccommit.html#deleting_the_rollback_journal)提示其他进程重新读取状态。等待方先订阅再核对，只在确实轮到自己、收到补丁邀请或目标状态变化时提前重试。领取仍要经过原事务。[文件通知](https://nodejs.org/docs/latest-v24.x/api/fs.html#caveats)可能缺失，保留原有定时复查。排队时通常每 500 毫秒核对直接阻塞者，入队和状态检查仍能回收其他失联票。持续占用、进程暂停、磁盘阻塞或官方 CLI 停滞时没有墙钟保证。
 
@@ -1010,7 +1010,16 @@ Windows 读取 [GPU 性能计数器](https://learn.microsoft.com/en-us/windows/w
 
 提交前可用 `plan inputs <范围>` 只读查看所有尚未结束的源码写票。它与后继验收使用同一份写票分类，按排队顺序列出编号、类型和重叠端，不启动 Editor、不计算项目摘要。独立自动化默认拒绝同端待写入。`plan automation <命令> <JSON> [秒] [回执]` 同时看写票和已登记的空间预算。`--if-no-writers` 仍可显式要求这项检查。扫描前和插入票据的事务内各核对一次。有重叠的编辑、迁移、补丁或普通写票时直接退出，不占队位、不派工。等待已知写入结束后重新确认输入再提交。其他端的独立写入和前面的纯测试不触发拦截。此检查不锁定后续版本，也不涵盖外部改写。确定接受失效风险时用 `submit --allow-pending-writers automation …`（`run` 同样适用），到号仍须精确匹配。
 
-每端常规容量 16 张活动票，双端各计一张。若一端全是双端票，仍可接纳该端一张独立请求。若同一对话占满常规和准备额度，另一对话有一个加入轮转的位置。扩容本身不授予执行权。每组保留最近 64 条终态，仍有依赖的记录另行保留。单票参数 16 KiB，最多关联 32 个运行目录。结果和错误各留最多 65,536 和 32,768 字符，长编译结果保留每端判定、统计和诊断样本。每次扫描选中项目的 Assets、Packages、ProjectSettings，每次不超过 524,288 个目录项、128,000,000 个路径字符、深度 64，入口脚本限制 2 MiB。每次测试版本检查使用 1 MiB 缓冲区分块读取普通源码与 Library/ScriptAssemblies 下最多 8192 个 DLL，两类各限 1 GiB。版本检查不遍历其他 Library 数据、Logs 或 Git 历史。离线自测用 `node --test scripts/editor-queue.test.mjs scripts/queue-throughput.test.mjs scripts/file-sections.test.mjs scripts/publication.test.mjs scripts/unity-cli-client.test.mjs scripts/worker-inputs.test.mjs scripts/shared-files.test.mjs scripts/compiler-errors.test.mjs scripts/review-handoff.test.mjs scripts/idle-memory.test.mjs`。
+每端常规容量 16 张活动票，双端各计一张。若一端全是双端票，仍可接纳该端一张独立请求。若同一对话占满常规和准备额度，另一对话有一个加入轮转的位置。扩容本身不授予执行权。每组保留最近 64 条终态，仍有依赖的记录另行保留。单票参数 16 KiB，最多关联 32 个运行目录。结果和错误各留最多 65,536 和 32,768 字符，长编译结果保留每端判定、统计和诊断样本。每次扫描选中项目的 Assets、Packages、ProjectSettings，每次不超过 524,288 个目录项、128,000,000 个路径字符、深度 64，入口脚本限制 2 MiB。每次测试版本检查使用 1 MiB 缓冲区分块读取普通源码与 Library/ScriptAssemblies 下最多 8192 个 DLL，两类各限 1 GiB。版本检查不遍历其他 Library 数据、Logs 或 Git 历史。离线自测用 `node --test scripts/editor-queue.test.mjs scripts/queue-throughput.test.mjs scripts/selection.test.mjs scripts/file-sections.test.mjs scripts/publication.test.mjs scripts/unity-cli-client.test.mjs scripts/worker-inputs.test.mjs scripts/shared-files.test.mjs scripts/compiler-errors.test.mjs scripts/review-handoff.test.mjs scripts/idle-memory.test.mjs`。
+
+## 按需派发原子测试
+
+项目选择器用 `planSelection` 按已登记脚本拆成单项，提交组合时封存每项执行约定和入口摘要。队列只存摘要、位置、资源需求和运行编号。组合不占 Editor。按 Editor 范围、Play 需求和空间类型分别补票，同一对话同类请求已有一张普通候补时暂缓新增。执行、票外准备和结果处理可与后续申请重叠。容量不足不丢单，归还或让出后唤醒。发票时重新核对容量和原始收尾依赖，单票沿用常规预检、轮转、编译、验证和恢复。
+
+- 用 `selections` 读本人尚在派发或仍有活动票的组合。本人票的 `list` 和 `status` 标出 `selection.id`、从零开始的 `position`。各项可能跨对话穿插，不能按连续票号推断归属。
+- 组合位置与票号一起提交。控制进程中断后只恢复未发位置，已发票仍由原工作进程负责。取消待发项不干预已发票。活动组合和未发项的已分配目录受 `check-cleanup` 保护。
+- 结算时保留逐项摘要，最近 64 张票以外也能核对执行、恢复、结果处理和复用来源。组合发票结束满 30 天且没有活动票后，后续登记可回收该组摘要。项目仍需按运行编号和用例核对原始结果。仅结果处理失败不构成重测理由。
+- `waitSelection` 监听指定位置的队列变化，到齐、需复核、调度进程中断或超时即返回。读取摘要和产物不占 Editor。不同端分别比较实测版本，不能把跨版本的通过项相加作为同版整批验收。
 
 ## 复用单项检查
 

@@ -42,13 +42,13 @@ export function returnTurn(db,row,mask=row.mask){
 
 // Project both winners from one ordered snapshot. Only ready heads
 // participate. A losing pair cannot reserve its unused peer, even through
-// another pair. A later reader cannot jump a pending write. A new writer
+// another pair. A later reader cannot jump a ready writer. A new writer
 // may pass an unpinned test (latest at admission), never a pinned reader.
 export function turnBlocker(ready,current){
   let occupied=0;
   for(let lane=0;lane<2;lane++){
-    let first=0,fixed=0,compile=0,fence=0,winner;
-    const owners=new Map();
+    let first=0,fixed=0,compile=0,fence=0,hard=0,winner;
+    const owners=new Map(),tests=new Map(),delayed=[];
     for(const item of ready){
       const {job,need}=item;
       if(job.mask&occupied)continue;
@@ -58,11 +58,29 @@ export function turnBlocker(ready,current){
       const write=job.policy==='writer';
       // Keep the compiler's pre-refresh patch window and exact readers'
       // reload boundary. Readers on the same inputs can still rotate.
-      const blocked=own|fence|(barrier?first:write?fixed|compile:job.policy==='compile'?fixed:0);
+      // Only a version-unbound selection can take its already earned
+      // turn at an *unavailable* edit offer. Equal slots are assigned in
+      // one return transaction. The offer still follows its own tests.
+      const rotate=job.atomic&&job.policy==='latest'&&!barrier&&!(need&(hard|fixed|compile))&&
+        delayed.every(w=>!(need&w.need)||w.owner!==job.owner&&job.slot<w.slot);
+      const blocked=own|(rotate?0:fence)|(barrier?first:write?fixed|compile:job.policy==='compile'?fixed:0);
       if(!(blocked&need)&&(!winner||job.slot<winner.job.slot))winner=item;
       owners.set(job.owner,own|need);
       first|=need;
-      if(barrier||write)fence|=need;
+      if(!barrier&&job.policy==='latest'&&job.kind==='script'){
+        const prior=tests.get(job.slot);
+        tests.set(job.slot,{owner:job.owner,mask:need|(prior?.owner===job.owner?prior.mask:0)});
+      }
+      if(barrier||write){
+        const earlier=tests.get(job.slot);
+        // At most two disjoint offers. A patch, an executable writer, a
+        // second fence, a seal or pinned input always keeps its boundary.
+        if(!barrier&&['edit','migration'].includes(job.kind)&&!(need&(fence|fixed|compile))&&
+           earlier?.owner===job.owner&&(need&earlier.mask))
+          delayed.push({need,owner:job.owner,slot:job.slot});
+        else hard|=need;
+        fence|=need;
+      }
       if(job.policy==='fixed')fixed|=need;
       if(job.policy==='compile')compile|=need;
     }

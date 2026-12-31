@@ -14,6 +14,7 @@ import {compilerSites,recordNotice} from './compile-notices.mjs';
 import {recordCompilerErrors} from './compiler-errors.mjs';
 import {matchingWaiters,publishCase} from './case-reuse.mjs';
 import {beginResults,finishResults} from './result-processing.mjs';
+import {selectionSchema,TestSelections} from './atomic-tests.mjs';
 import {finishConflicts} from './submission.mjs';
 import {turnPolicy,registerTurn,startedTurn,returnTurn,turnBlocker} from './fair-turns.mjs';
 import {startHold,returnHold,holdLimit,offerWindow,automaticWindow,trackReviewWait,endReviewWait,advanceAdmissions} from './hold-progress.mjs';
@@ -144,6 +145,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasQueueTurns=exists('queue_turns');
       this.hasTestReuse=exists('test_reuse');
       this.hasResultProcessing=exists('result_processing');
+      this.hasSelections=exists('test_selections');
+      this.selections=new TestSelections(this,owner,Queue.projectBinding,Object.keys(roots),alive);
       this.hasFailedInputs=exists('compiler_failed_inputs');
       this.hasCompileRequests=exists('compile_requests');
       if(readOnly)return;
@@ -158,6 +161,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           requested TEXT,version TEXT,output TEXT,errors TEXT
         );
         CREATE INDEX IF NOT EXISTS active_jobs ON jobs(seq) WHERE finished IS NULL;
+        ${selectionSchema}
         CREATE TABLE IF NOT EXISTS queue_turns(
           id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,policy TEXT NOT NULL,slot INTEGER NOT NULL
         );
@@ -1085,6 +1089,25 @@ export function createStore(directory,allMask,roots={},presentJobs){
         return mask!==role||lane.some(j=>j.mask===role);
       });
     }
+    selectionRoom(lane){
+      return this.selections.available(lane)&&
+        !this.#atCapacity(this.#activeJobs(),lane.mask,undefined,lane.play,owner);
+    }
+    pauseSelection(control,lane,pause,ms=3000){
+      return this.#pauseUntil(()=>!this.selections.active(control)||this.selectionRoom(lane),pause,ms);
+    }
+    async waitSelection(id,seal,positions,seconds,pause){
+      if(!Number.isSafeInteger(seconds)||seconds<0||seconds>86400)throw Error('Expected 0..86400 seconds.');
+      const probe=this.selections.waitProbe(id,seal,positions);
+      const deadline=Date.now()+seconds*1000;
+      for(;;){
+        const reason=probe(seconds>0);
+        if(reason)return reason;
+        const remaining=deadline-Date.now();
+        if(remaining<=0)return 'timeout';
+        await this.#pauseUntil(probe,pause,Math.min(3000,remaining));
+      }
+    }
     #sourceWriters(active,overlap,exclude){
       return active.filter(p=>p.id!==exclude&&(p.mask&overlap)&&['edit','migration','patch','write'].includes(p.kind))
         .map(({seq,kind,mask})=>({seq,kind,mask:mask&overlap}));
@@ -1429,9 +1452,14 @@ export function createStore(directory,allMask,roots={},presentJobs){
              this.sql(`SELECT 1 FROM preparation_refreshes r JOIN jobs j USING(id)
                WHERE r.side=? AND j.finished IS NULL`).get(side)||!this.#needsRefresh(origin,side,began))return;
         }
+        const parent=earlierTest?undefined:edits[0];
+        if(request.selection){
+          if(who!==owner||exchange||finishWith||preparingFor||afterPatch||!runs.has(args[0])||runs.size!==1)
+            throw Error('Invalid test selection binding.');
+          this.selections.bind(request.selection,id,request,parent,full);
+        }
         if(full)
           throw Error('Queue is full. Inspect status before submitting again.');
-        const parent=earlierTest?undefined:edits[0];
         if(parent){
           if(!followFinish||edits.length!==1||test!==true||!build||!this.finalizing(parent))
             throw Error('Finish your existing edit batch before starting another job.'+
@@ -1689,6 +1717,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       const row=this.sql(`SELECT j.id FROM jobs j JOIN job_runs r ON j.id=r.id
         WHERE j.finished IS NULL AND r.run=? LIMIT 1`).get(run.toLowerCase());
       if(row)throw Error('Run is still referenced by Editor ticket '+row.id);
+      this.selections?.protect(run.toLowerCase());
     }
     reloadInfo(id){
       const row=this.sql('SELECT generation,source,at,nonce IS NOT NULL AS pending FROM worker_reloads WHERE id=?').get(id);
@@ -1766,6 +1795,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
           WHERE jt.id=j.id AND g.expires>unixepoch('subsec')*1000) AS saving`:''}
         ${this.hasTurns?',origin.seq AS inheritedSeq':''}
         ${this.hasQueueTurns?',rr.slot,rr.policy':''}
+        ${this.hasSelections?',EXISTS(SELECT 1 FROM selection_items si WHERE si.ticket=j.id) AS atomic':''}
         ${this.hasChecks?',a.mask AS blockedMask,a.retryAt':''}
         ${this.hasPatchLinks?',d.parent AS required':''}${this.hasListenerChoices?',l.migration AS selected':''}
         FROM jobs j LEFT JOIN refresh_windows w ON w.id=j.id
@@ -2842,10 +2872,11 @@ export function createStore(directory,allMask,roots={},presentJobs){
           AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=verification_links.id AND j.state='queued')`)
           .run(JSON.stringify(versions),parent);
       }else{
-        this.sql(`UPDATE jobs SET state='stale',code=1,finished=?,
+        const stale=this.sql(`UPDATE jobs SET state='stale',code=1,finished=?,
           reason='Cannot verify finish #'||(SELECT seq FROM jobs WHERE id=?)||' ('||?||'). No test dispatched.'
-          WHERE state='queued' AND id IS NOT ? AND id IN (SELECT id FROM verification_links WHERE parent=? AND versions IS NULL)`)
-          .run(Date.now(),parent,state,keep,parent);
+          WHERE state='queued' AND id IS NOT ? AND id IN (SELECT id FROM verification_links WHERE parent=? AND versions IS NULL) RETURNING id`)
+          .all(Date.now(),parent,state,keep,parent);
+        for(const {id} of stale)this.selections.capture(id);
       }
     }
     resumeMigration(id,token,{code,output,reason}){
@@ -2892,7 +2923,8 @@ export function createStore(directory,allMask,roots={},presentJobs){
       if(!this.complete(id,'cancelled',{reason:'Cancelled before execution.',code:130},['queued','waiting','checking','ready']))
         throw Error('Cancellation is only safe before dispatch. A running job retains ownership through cleanup.');
     }
-    trimHistory(){
+    trimHistory(completed){
+      if(completed)this.selections.capture(completed);
       // Retain a single bounded receipt while a dependent is still visible.
       this.sql(`DELETE FROM jobs WHERE seq IN (SELECT seq FROM jobs WHERE finished IS NOT NULL
         ORDER BY finished DESC,seq DESC LIMIT -1 OFFSET ?) AND id NOT IN (SELECT parent FROM patch_dependencies)
@@ -3244,7 +3276,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
         if(processing)beginResults(this,current,state,end);
         else if(casePass&&state==='succeeded'&&code===0&&current.kind==='script')
           publishCase(this,current,casePass,end,this.caseFollowers(current,casePass));
-        this.trimHistory();
+        this.trimHistory(id);
         return true;
       };
       // A source-only exchange cancels and grants in one transaction.

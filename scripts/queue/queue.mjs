@@ -975,6 +975,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     }
     const exclusiveListener=row.kind==='migration'&&db.exclusiveListener(row.id)||undefined;
     return {id:row.id,seq:row.seq,owner:row.owner,mine:row.owner===owner,kind:row.kind,
+      ...(row.owner===owner&&row.kind==='script'&&db.selections?.related(row.id)),
       editors:row.state==='processing'?'none':scopeName(row.mask),state:row.state,code:row.code,followLatest,
       resultProcessing:row.kind==='script'?resultProgress(db,row.id,scopeName):undefined,
       // A filtered poll must see requests from both checkouts even when
@@ -1813,7 +1814,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             const build=spec.build??spec.mask;
             const requests=before.filter(s=>began&&s.playing===false&&(masks[s.side]&build));
             await Promise.all(requests.map(({side})=>enqueue(db,'compile',[side,'--isolated'],
-              undefined,undefined,undefined,{parent:id,side,began})));
+              {refreshFor:{parent:id,side,began}})));
           }
           await prepareOutside(db,id,{...spec,mask},link||plan.phase==='rechecking'?blockedInputs.issues:undefined);
         }catch(error){
@@ -2367,7 +2368,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             return;
           }
           const prerequisitesChanged=spec.test&&prepareTest&&await preparation.check(spec,true);
+          const selectionPair=spec.test&&job.mask===3&&!perRoot&&db.selections?.related(id);
           if(returnPlan)perRoot=returnPlan.parts;
+          else if(selectionPair)perRoot=new Map(roles.map(side=>[roots[side],{withEntry:true}]));
           const shared=spec.test?{sourceNames:new Map(),trace:inputTrace(),perRoot,compileStamp:!!batch}:
             spec.settingsWrite||build&&admissionTrace?{trace:inputTrace()}:undefined;
           // Verify the script used in the full stamp, even if a separate
@@ -2461,6 +2464,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
                 prior.location+' ('+prior.count+' observed). Test not started. Check the fix or resubmit for a deliberate retry.'});
               return;
             }
+            // Compare a paired atom to single-side results using the exact
+            // role stamps from this scan. Never equate the joint digest to
+            // either project's inputs or perform another inventory here.
+            if(selectionPair&&roles.every(side=>perRoot.get(roots[side])?.version))
+              entry.selectionInputs=Object.fromEntries(roles.map(side=>[side,perRoot.get(roots[side]).version]));
             entry.startupNotices=recentStartups(db,Object.keys(entry.initialEditors),masks,entry);
             baseline=shared.trace;
             if(baseline.entry)budget.guard.expectedEntry=baseline.entry;
@@ -2663,7 +2671,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
 
   async function prepareOutside(db,id,spec,allowed){
     await preparation.before(spec,describe,async(name,argv)=>{
-      const ticket=await enqueue(db,name,argv,undefined,id);
+      const ticket=await enqueue(db,name,argv,{preparingFor:id});
       const deadline=Date.now()+waitSeconds*1000;
       for(;;){
         const row=db.mine(ticket);
@@ -2677,8 +2685,33 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       report:(...args)=>preparationProgress(db,id,...args)});
   }
 
-  async function enqueue(db,kind,args,finishWith,preparingFor=process.env.UNITY_QUEUE_PREPARING_TEST?
-      process.env.UNITY_QUEUE_PREPARATION_ID:undefined,previous,refreshFor,freshOutput=false){
+  // A project planner may split a suite into previously registered script
+  // calls. Only the private run directory is supplied later. Seal the actual
+  // policy and entry now, then repeat the normal verify admission per call.
+  function atomicPolicy(spec,input,profile=''){
+    if(spec.kind!=='script'||!spec.file||!spec.build||!spec.test||spec.casePlan?.keys?.length!==1||
+       !/^run-[a-f0-9]{32}$/.test(spec.args?.[0])||spec.args.at(-1)!==spec.casePlan.keys[0]||
+       spec.release||spec.watch||spec.afterFinish||spec.afterPatch||spec.latest||spec.retryCases||spec.unlessRepeat)
+      throw Error('Expected a registered single-case verification with an independent run.');
+    const {mask,playMask:play=0}=spec;
+    const policy=digest(JSON.stringify([input,profile,play,contract({...spec,args:spec.args.slice(1)})]));
+    return {mask,play,profile,policy};
+  }
+  function planSelection(requests){
+    if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST||preparation.inside())
+      throw Error('A nested test selection cannot control Editors.');
+    const inputs=new Map();
+    return requests.map(args=>{
+      const spec=dispatchSpec('verify',args);
+      if(!inputs.has(spec.file))inputs.set(spec.file,entryRevision(spec));
+      return atomicPolicy(spec,inputs.get(spec.file),submissionWork(spec,actions[spec.kind]).profile);
+    });
+  }
+  function submitSelectionItem(db,control,position,args){
+    return enqueue(db,'verify',args,{selection:{control,position}});
+  }
+  async function enqueue(db,kind,args,{finishWith,preparingFor=process.env.UNITY_QUEUE_PREPARING_TEST?
+      process.env.UNITY_QUEUE_PREPARATION_ID:undefined,previous,refreshFor,freshOutput=false,selection}={}){
     if(process.env.UNITY_QUEUE_TICKET)throw Error('Nested tickets would deadlock. Use the owned script directly.');
     const strict=kind==='--if-no-writers',acceptWriters=kind==='--allow-pending-writers';
     if(strict||acceptWriters)[kind,...args]=args;
@@ -2746,6 +2779,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
     if(inspectHost&&spec.test&&spec.build&&!finishWith)await checkListeners(db,spec,roles,services.inspectEditors,preflightListeners);
     if(spec.test&&spec.file)warnToolPlans(db,spec.file);
     const input=spec.test?entryRevision(spec):undefined;
+    if(selection)selection={...selection,...atomicPolicy(spec,input,workProfile.profile)};
     const screened=space?.ready&&spec.test&&input&&actions[spec.kind]?.checksStorageAtUse?.(spec)===true?
       {profile:workProfile.profile??null,entry:input}:undefined;
     const payload=JSON.stringify({kind,args,contract:originalContract,screened,
@@ -2789,7 +2823,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       }
     }
     const follower=kind==='verify'&&spec.test&&!spec.afterPatch?
-      db.create({...spec,token,version:input,followFinish:true,guard,finishWith,expectedFinish,trackPreparation,preflight:true}):undefined;
+      db.create({...spec,token,version:input,followFinish:true,guard,finishWith,expectedFinish,trackPreparation,preflight:true,selection}):undefined;
     if(follower){
       const missing=missingSourceMetadata(guard);
       if(missing)console.error('Editor queue',follower,missing.warning,missing.count,JSON.stringify(missing.examples));
@@ -2832,7 +2866,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return db.create({...spec,token,version,patchFiles:patch?.files,exchange:{previous,next}});
       });
     }
-    const id=follower??db.create({...spec,token,version,trackPreparation,preparingFor,refreshFor,ifNoWriters,observer:workProfile.observer,
+    const id=follower??db.create({...spec,token,version,trackPreparation,preparingFor,refreshFor,ifNoWriters,selection,observer:workProfile.observer,
       sectionPlan,patchFiles:patch?.files});
     if(refreshFor&&!id)return;
     await launchWorker(db,id,token,payload,bytes,finishWith);
@@ -3219,6 +3253,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
 
   const fileViews={snapshot:read=>Queue.snapshot(read,db=>inspectFileOwners(db,owner,'snapshot'))};
   async function main([action,id,...args],store){
+    if(action==='selections'){
+      if(id!==undefined)throw Error('Use selections for your active test selections.');
+      const read=db=>db.selections?.overview()??[];
+      print(store?read(store):Queue.snapshot(read));
+      return 0;
+    }
     if(action==='list'){
       if(id!==undefined)throw Error('Use list for active tickets or status <id> for one ticket.');
       // A read-only poll can outlast any worker. No reap, creation of an
@@ -3239,6 +3279,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           const storageWait=state==='waiting'&&/^(Checking storage outside|Waiting for log reserve)/.test(row.reason);
           const blocking=!storageWait&&['waiting','queued'].includes(state)&&!row.requested?projection.blocker(row):undefined;
           return {id,seq,kind,state,editors:state==='processing'?'none':scopeName(mask),mine:who===owner,sectionRequests,fileOverlaps,
+            ...(who===owner&&kind==='script'&&db.selections?.related(id)),
             resultProcessing:state==='processing'?resultProgress(db,id,scopeName):undefined,
             pendingSections:row.pendingSections,admissionCheck,blockedBySeq:blocking?.seq,
             review:notices.get(id),blockingReview:notices.get(blocking?.id),admission:alerts.get(id),
@@ -3263,6 +3304,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       console.log('Scopes: '+Object.keys(masks).join(', ')+' (default '+defaultScope+')\n'+
         'run|submit compile [scope] [--isolated] | probe [scope] | [verify <scope>] script <Tools file> [args...] '+Object.keys(actions).filter(k=>k!=='script').join(' ')+'\n'+
         'During your final compile or listener restoration, queue distinct tests separately. Each keeps its own position and checks.\n'+
+        'selections (your active atomic test selections, including deferred and paused requests)\n'+
         'inspect-inputs <own ticket> (read-only pre-dispatch protection and section comparison)\n'+
         'review-inputs <own ticket> <observed digest> --verified (protected changes or listener replacement, inspect inputReview first)\n'+
         'review-entry <own ticket> <queued SHA256> <observed SHA256> --verified (inspect status first, keep position, then wait)\n'+
@@ -3872,7 +3914,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         if(!id||process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST||preparation.inside())
           throw Error('Use replace <own pending write id> outside an Editor job.');
         const request=queuedWrite(args);
-        const ticket=await enqueue(db,request.kind,request.args,undefined,undefined,id);
+        const ticket=await enqueue(db,request.kind,request.args,{previous:id});
         const summary=info(db,db.read(ticket));
         printTicket(db,{...summary,replaced:id,position:'tail',next:[summary.state==='ready'?'take':'wait',ticket]});
         return 0;
@@ -3904,7 +3946,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         case 'submit':{
           if(['edit','write','migration'].includes(id))throw Error('Use begin to acquire an edit batch.');
           // A foreground caller needs the original script's output files.
-          const ticket=await enqueue(db,id,args,undefined,undefined,undefined,undefined,action==='run');
+          const ticket=await enqueue(db,id,args,{freshOutput:action==='run'});
           if(action==='run')return await wait(db,ticket,waitSeconds,{raw:true});
           const summary=info(db,db.read(ticket));
           warnRisks(summary.playRisks);
@@ -3981,7 +4023,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             if(verify[policy]==='--unless-repeat')policy+=2;
             if(verify[policy]==='--follow-latest')verify.splice(policy+1,0,id);
             beforeFinish(db,db.mine(id));
-            const ticket=await enqueue(db,'verify',verify,id);
+            const ticket=await enqueue(db,'verify',verify,{finishWith:id});
             const summary=info(db,db.mine(ticket));
             warnRisks(summary.playRisks);
             printTicket(db,summary);
@@ -4124,5 +4166,6 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
   return {Queue,nativeJob,nativePending,releaseRequested,releaseEditor,testBoundary,checkStartup,reportCase,initialEditors,startupNotices,
     automationRequest:argv=>automationRequest(roots,argv),
+    planSelection,submitSelectionItem,
     services,preparationCompilerIssue,queueEntry,work,beginWrite,run,main,owner,info,dispatchSpec};
 }
