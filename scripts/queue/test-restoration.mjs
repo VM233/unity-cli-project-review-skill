@@ -24,7 +24,7 @@ export function splitRestoration(spec,editors,counters,masks,roots,stamp){
     parts.set(roots[e.side],part);
     return part;
   });
-  if(parts.size===2)return {parts,edit:roles[0],keep:roles[1]};
+  if(parts.size===2)return {parts,edit:roles[0],keep:roles[1],probes:new Map()};
 }
 
 function permitted(db,id,token,plan){
@@ -53,10 +53,27 @@ export async function returnTestEdit(db,id,token,plan,state,waiting,services){
   if(!plan||state.playing!==false||!waiting())return false;
   if(state.side===plan.keep.side&&!plan.keep.playing)plan={...plan,edit:plan.keep,keep:plan.edit};
   if(state.side!==plan.edit.side||plan.edit.playing)return false;
-  const {edit,keep}=plan;
+  const {edit}=plan;
   const matches=e=>valid(e)&&e.side===edit.side&&e.playing===false&&e.pid===edit.pid&&e.scene===edit.scene;
   if(!matches(state))throw Error(edit.side+' original saved Edit state lost at script exit.');
   if(!permitted(db,id,token,plan))return false;
+  // If both original reads have already returned healthy, do not make
+  // each side wait for a second discovery of the other. Publish the
+  // second read to the normal overlapping-pair check immediately.
+  // Independent work may still need this side while its peer is in I/O.
+  const active=plan.probes;
+  if(active.size&&!db.sql("SELECT 1 FROM jobs WHERE mask=? AND state IN ('queued','waiting') LIMIT 1").get(edit.mask)){
+    for(const probe of active.values())probe.joint=true;
+    return false;
+  }
+  const probe={joint:false};
+  active.set(edit.side,probe);
+  try{return await verifyReturn(db,id,token,plan,()=>!probe.joint&&waiting(),services,matches);}
+  finally{active.delete(edit.side);}
+}
+
+async function verifyReturn(db,id,token,plan,waiting,services,matches){
+  const {edit,keep}=plan;
   // No transaction spans a CLI call. Only inspect the returning project.
   let counters,again;
   try{counters=await services.counters(edit.mask);}catch{return false;}

@@ -21409,6 +21409,56 @@ test('submission listener check honours current evidence on the exact requested 
   assert.deepEqual(calls,['waiting','compatible','unregistered','already busy'].includes(mode)?[]:[2]);
 });
 
+for(const mode of ['healthy pair','peer counter held']){
+  test('independent Editor return overlaps simultaneous healthy observations: '+mode,async t=>{
+    const {api,db,create,runtime,projects}=fixture(t,true,{inspectHost:async()=>true});
+    const id=create('script'),sides=['left','right'];
+    let exit=false,held=false;
+    const gate=Promise.withResolvers(),arrived=Promise.withResolvers();
+    const reads=[0,0];
+    const editors=sides.map((side,i)=>({...ready,side,pid:71+i,scene:'Assets/Main.unity',dirty:false,
+      playing:false,idleHost:false}));
+    runtime.assemblies=(mask,parts)=>{
+      if(parts)for(const [root,part] of parts)part.assemblies=(root===projects.right?'c':'b').repeat(64);
+      return (mask===3?'d':mask===2?'c':'b').repeat(64);
+    };
+    runtime.revision=(spec,shared)=>{
+      if(shared)shared.metadata='a'.repeat(64);
+      if(shared?.perRoot)for(const [root,part] of shared.perRoot)part.version=stamp(root===projects.right?'f':'e');
+      return stamp(spec.mask===3?'a':spec.mask===2?'f':'e');
+    };
+    runtime.execute=async()=>{exit=true;return {code:0};};
+    runtime.refreshState=async mask=>{
+      if(exit&&mask===1&&mode==='peer counter held'){
+        held=true;arrived.resolve();await gate.promise;
+      }
+      return sides.flatMap((side,i)=>mask&(1<<i)?[{...state,side}]:[]);
+    };
+    runtime.inspectEditors=async mask=>{
+      if(!exit||mask===3)return editors;
+      reads[mask-1]++;
+      return [editors[mask-1]];
+    };
+    const result=api.work(db,id,token,{kind:'script',mask:3,test:true,build:0},runtime);
+    if(mode==='peer counter held'){
+      const next=db.create({kind:'compile',who:'other',token,mask:2,version:null});
+      try{
+        await Promise.race([arrived.promise,result]);
+        for(let i=0;i<4;i++)await flush();
+        assert.ok(held);
+        assert.equal(db.read(id).mask,1);
+        assert.ok(db.register(next,token)&&db.claim(next,token));
+        assert.deepEqual(reads,[1,2]);
+      }finally{gate.resolve();await result;}
+    }else{
+      await result;
+      assert.deepEqual(reads,[1,1]);
+      assert.equal(db.testReport(id).releasedEditor,undefined);
+    }
+    assert.equal(db.read(id).state,'succeeded',db.read(id).reason);
+  });
+}
+
 for(const mode of ['listener','failed script','both Edit','right first','changed pid','new scene','dirty','dirty at exit','new inputs',
   'new DLL','imported','automatic refresh','native pending','held child','host timeout']){
   test('independent Editor return after script exit: '+mode,async t=>{
