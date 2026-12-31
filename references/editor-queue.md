@@ -699,6 +699,7 @@ node Tools/Verification/EditorQueue.mjs finish $id compile
 - `submit script Tools/Check.mjs <参数>` 或 .ps1，`run` 同步等待。`verify <角色>` 只指定编译端，票占用脚本所需端与编译端的并集。测试从刷新、编译、重载、进场到退出恢复归同一票。先封住新写入，等已有批次交回，使用当时全项目的输入。`loaded` 记录已启用手动刷新的 Editor 导入及编译计数和程序集摘要，不能凭此直写。
 - 在 `createEditorQueue` 的 `actions.script.caseScopes` 中，用相对于 Tools 的规范路径（以 `/` 分隔）登记脚本。函数接收不含文件名的只读参数数组，只有核实入口、原生调用与清理都只用一端后，才为精确匹配的参数返回该角色。其他参数返回 `undefined`，沿用脚本默认范围。未登记的双端项目脚本默认占两端。直接调用脚本、入队和嵌套验票共用相同判定。共享 JS 客户端在派发测试命令前拒绝访问票外的项目。
 - 用 `plan [verify <角色>] script Tools/Check.mjs <参数>` 或 `plan verify <角色> <已登记测试> <参数>` 离线查看 `editors`、`compile` 和 `listenerCandidates`。它不创建票或查询 Editor。省略 `verify` 时由执行时的空闲状态决定实际编译端。候选只表示编译范围允许复用，实际角色还须由项目实时确认，可以复用时保留原监听。明确指定编译的角色必须回到 Edit Mode，队列不会自动缩小编译范围或停掉外部 Play。
+- 独立双端测试需要自行启动监听时，用 `verify <必编角色> [--fresh] --include-idle-peer script Tools/Check.mjs <参数>`。脚本须允许复用空闲监听。计划中 `compileIfEditing` 标出另一端。每次准入都按实况选择，该端在稳定且已保存的 Edit 时加入同一轮编译，已确认在空闲监听时保留原监听。这样可防止另一端在退出 Play 时才导入待编译源码，导致整张票的判定失效。
 
 ### 同一张票提前归还一端
 

@@ -1476,7 +1476,12 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         const rule=actions[spec.kind]?.exportProduct;
         return !!rule&&spec.exportProduct===rule.name&&rule.matches(Object.freeze([...spec.args]))===true;
       };
+      // A paired test may start a listener itself. An Edit peer must then
+      // see the same pending sources before Play, not import them on exit.
+      // Keep the declared minimum for preflight and every fresh admission.
+      const minimum=spec.includeIdlePeer?spec:undefined;
       for(;;){
+        if(minimum)spec=minimum;
         while(!spec.recovery){
           if(db.read(id).state!=='checking'&&!await acquire())return;
           const update=outdated();
@@ -1657,6 +1662,13 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           // A pending peer alone cannot turn a listener into a normal retry.
           const transient=before.some(s=>s.pending)&&!playSource(reason);
           if((transient||check.mask)&&!db.retryAdmission(id,token))return;
+        }
+        if(minimum){
+          const peer=before.find(s=>masks[s.side]===(minimum.mask&~minimum.build));
+          if(!peer||!Number.isSafeInteger(peer.pid)||peer.pid<=0||peer.dirty!==false||
+             !(peer.playing===false||peer.playing===true&&peer.idleHost===true))
+            throw Error('Missing a saved Edit peer or a verified idle listener. No test dispatched.');
+          if(!peer.playing)spec={...minimum,build:minimum.mask};
         }
         const beforeChecks=outdated();
         if(beforeChecks)return await reload(beforeChecks);
@@ -3349,7 +3361,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         'plan inputs <scope> (read-only current source writers, no Editor or disk revision check)\n'+
         'plan automation <tool> <JSON> [seconds] [receipt] (pending writers and registered storage estimate)\n'+
         'run|submit [--allow-pending-writers] automation <tool> <JSON> [seconds] [receipt] (default declines pending source writers)\n'+
-        'verify <scope> [--wait-for-edit] [--fresh] ... (wait for an idle listener to exit or force a new test)\n'+
+        'verify <scope> [--wait-for-edit] [--fresh] [--include-idle-peer] ... (include the paired Edit peer, preserve an idle listener)\n'+
         'plan [verify <scope>] <test action> [args...] (offline, includes registered scripts, no ticket)\n'+
         'files retained [scope] [--tag <task>] (review releaseGroups) | files release-clean <scope> --tag <task> <digest> --verified (only your confirmed clean set)\n'+
         'publish status | scan|begin [scope] [--module <path>] [--paths <role-to-paths JSON | ->] | check <id> | verify <id> <review> | release <id> | recover <id> <owner> --verified [--accept-index <handoff>]\n'+
@@ -3484,6 +3496,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       print({kind:spec.kind,editors:scopeName(spec.mask),preflight,followLatest,play:scopeName(spec.playMask),playRisks:risk?.length?risk:undefined,
         caseRetry:retry,afterPatch:spec.afterPatch,acceptListener:spec.acceptListener,unlessRepeat:spec.unlessRepeat,
         compile:spec.autoListener?'auto':scopeName(spec.build)??'idle selected Editors',
+        ...(spec.includeIdlePeer?{compileIfEditing:scopeName(spec.mask&~spec.build)}:{}),
         ...(spec.autoListener?{requiresPairedFinish:true}:{}),
         listenerCandidates:roles.filter(role=>inspectHost&&spec.allowHost&&(masks[role]&spec.mask&~(spec.autoListener?0:spec.build??0))),
         releasable:spec.release,watch:spec.watch});

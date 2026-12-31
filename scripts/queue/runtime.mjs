@@ -118,11 +118,16 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         acceptListener=value==='latest'?value:Number(value);
         tail.splice(0,2);
       }
+      const includeIdlePeer=tail[0]==='--include-idle-peer';
+      if(includeIdlePeer)tail.shift();
       const [operation,...args]=tail;
       const autoListener=scope==='auto'&&!Object.hasOwn(masks,scope);
       if((!autoListener&&!Object.hasOwn(masks,scope))||!(operation==='script'||Object.hasOwn(actions,operation)&&actions[operation].verify))
         throw Error('Use verify <scope> script <Tools file> [args...], or a registered test action.');
       const task=describe(operation,args);
+      if(includeIdlePeer&&(!Object.hasOwn(roots,scope)||operation!=='script'||!inspectHost||!task.test||
+         task.mask!==3||!task.allowHost||task.release||latest||afterFinish||afterPatch||retryCases||unlessRepeat))
+        throw Error('--include-idle-peer needs one required role and an independent paired script supporting idle listeners.');
       // An exact retry needs the original scope all the way through.
       if(retryCases&&task.releaseOnDemand){
         delete task.release;
@@ -151,6 +156,7 @@ export function createRuntime({roots,masks,names,primary,actions,defaultScope,in
         throw Error('A product export requires one fixed Edit Mode role, a dependency check and compilation of that role.');
       return {...task,...(product?{exportProduct:product.name}:{}),build:autoListener?3:masks[scope],mask:task.mask|masks[scope],...(latest?{latest}:{}),
         ...(acceptListener?{acceptListener}:{}),...(autoListener?{autoListener:true}:{}),...(unlessRepeat?{unlessRepeat}:{}),...(retryCases?{retryCases}:{}),
+        ...(includeIdlePeer?{includeIdlePeer:true}:{}),
         ...(waitForEdit?{waitForEdit:true}:{}),...(fresh?{fresh:true}:{}),...(allowPending?{allowPending:true}:{}),
         ...(afterPatch?{afterPatch}:{}),...(afterFinish?{afterFinish}:{}),...(queueExact?{queueExact}:{}),...(requireAll?{requireAll}:{})};
     }

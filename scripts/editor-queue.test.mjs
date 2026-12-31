@@ -2787,6 +2787,72 @@ test('a follow-up waiting for one Editor never reserves the idle sibling early',
   assert.equal(db.read(solo).state,'checking');
 });
 
+for(const mode of ['old single build','pending peer sources','listener','retired listener','real drift','peer failed','dirty listener','missing peer'])
+test('paired compile at admission: '+mode,async t=>{
+  const {api,db,runtime,create}=fixture(t,true,{inspectHost:async()=>true});
+  const listener=mode==='listener'||mode==='dirty listener';
+  const right={...ready,side:'right',pid:5,dirty:mode==='dirty listener',scene:'Assets/Host.unity',
+    playing:listener,idleHost:listener};
+  const id=create('script'),calls=[];
+  let entered=false,peerCompiled=false,checks=0;
+  runtime.inspectEditors=async()=>{
+    const left={...ready,side:'left',dirty:false};
+    if(mode==='missing peer')return [left];
+    if(mode==='retired listener'&&!checks++)return [{...left,stable:false},{...right,playing:true,idleHost:true}];
+    return [left,{...right}];
+  };
+  runtime.pause=async()=>{
+    if(mode!=='dirty listener')return assert.equal(mode,'retired listener');
+    const held=db.read(id);
+    assert.equal(held.state,'waiting');
+    assert.match(held.reason,/unsaved scene/);
+    db.cancel(id);
+  };
+  runtime.compile=async mask=>{
+    calls.push(mask);
+    assert.equal(!!(mask&2)&&listener,false);
+    peerCompiled=!!(mask&2);
+    return {code:mode==='peer failed'&&peerCompiled?1:0,output:'compile'};
+  };
+  runtime.execute=async()=>{entered=true;return {code:0,output:'ok'};};
+  // A pending peer change imported only by Play exit invalidates a
+  // successful operation. Importing first must not mask later drift.
+  runtime.refreshState=async mask=>[{...state,side:'left'},{...state,side:'right',
+    compilations:state.compilations+Number(peerCompiled||entered&&!listener)+Number(entered&&mode==='real drift')
+  }].filter((_,i)=>mask&(1<<i));
+  await api.work(db,id,token,{kind:'script',mask:3,test:true,build:1,allowHost:true,
+    includeIdlePeer:mode!=='old single build'},runtime);
+  const row=db.read(id),invalid=['missing peer','dirty listener'].includes(mode);
+  assert.deepEqual(calls,invalid?[]:listener||mode==='old single build'?[1]:[3],row.reason);
+  assert.equal(entered,!invalid&&mode!=='peer failed',row.reason);
+  if(mode==='dirty listener')assert.equal(row.state,'cancelled',row.reason);
+  else if(invalid)assert.match(row.reason,/saved Edit peer|verified idle listener/);
+  else assert.equal(row.state,mode==='peer failed'?'failed':
+    ['old single build','real drift'].includes(mode)?'stale':'succeeded',row.reason);
+});
+
+test('only paired scripts supporting an idle listener may include the Edit peer',async t=>{
+  const {api,root}=fixture(t,true,{inspectHost:async()=>true,actions:{script:{
+    allowHost:args=>!args.includes('strict'),
+    caseScopes:{'Measure.mjs':args=>({scope:args[0]==='solo'?'left':'both'})}
+  }}});
+  const file=path.join(root,'Tools/Measure.mjs'),real=fs.realpathSync,plans=[];
+  t.mock.method(fs,'realpathSync',(name,...args)=>name===file?file:real(name,...args));
+  t.mock.method(console,'log',text=>plans.push(JSON.parse(text)));
+  const arg=['--include-idle-peer','script',file];
+  for(const [required,peer] of [['left','right'],['right','left']]){
+    const task=api.dispatchSpec('verify',[required,'--fresh',...arg]);
+    assert.ok(task.fresh&&task.includeIdlePeer);
+    await api.main(['plan','verify',required,...arg]);
+    assert.equal(plans.at(-1).compile,required);
+    assert.equal(plans.at(-1).compileIfEditing,peer);
+    assert.deepEqual(plans.at(-1).listenerCandidates,[peer]);
+  }
+  for(const argv of [['both',...arg],['auto',...arg],['left',...arg,'solo'],['left',...arg,'strict'],
+    ['left','--after','11111111-2222-3333-4444-555555555555',...arg]])
+    assert.throws(()=>api.dispatchSpec('verify',argv),/include-idle-peer/);
+});
+
 test('registered test plans and idle listener advice keep the explicit build mask',async t=>{
   const {api,root}=fixture(t,true,{inspectHost:async()=>true,actions:{
     measure:{test:true,verify:true,allowHost:()=>true,file:'Measure.mjs'}
