@@ -3,6 +3,7 @@
 // A controller only owns unissued positions. It never holds an Editor.
 import {resultProgress} from './result-processing.mjs';
 import {reusedCase} from './case-reuse.mjs';
+import {playSchema,SelectionPlay,unclaimed,maxPlayCases} from './selection-play.mjs';
 
 export const selectionSchema=`
   CREATE TABLE IF NOT EXISTS test_selections(
@@ -17,7 +18,8 @@ export const selectionSchema=`
     PRIMARY KEY(selection,position)
   );
   CREATE INDEX IF NOT EXISTS pending_selection ON selection_items(selection,mask,play,profile,position)
-    WHERE ticket IS NULL AND issue IS NULL;`;
+    WHERE ticket IS NULL AND issue IS NULL;
+  ${playSchema}`;
 
 const runId=/^run-[a-f0-9]{32}$/;
 const sha=/^[a-f0-9]{64}$/;
@@ -33,9 +35,13 @@ function receipt(db,row,scope){
   const {id,seq,state,code,requested,finished,reason,version}=row;
   const report=db.sql('SELECT script_code FROM test_reports WHERE id=?').get(id);
   const entry=db.sql(`SELECT json_extract(context,'$.restoration.confirmed') AS restored,
-    json_array_length(context,'$.casePlan.keys') AS planned,json_extract(context,'$.selectionInputs') AS inputs
+    json_array_length(context,'$.casePlan.keys') AS planned,json_extract(context,'$.selectionInputs') AS inputs,
+    json_extract(context,'$.sessionCases') AS members,json_extract(context,'$.sessionVerified') AS verified,
+    json_extract(context,'$.sessionOutputFailed') AS failedOutputs
     FROM test_entries WHERE id=?`).get(id);
-  const cases=entry?.planned===1?db.sql('SELECT name,passed FROM test_cases WHERE id=? LIMIT 2').all(id):[];
+  const session=entry?.members&&JSON.parse(entry.members);
+  const cases=entry?.planned===1||session?db.sql('SELECT name,passed FROM test_cases WHERE id=? ORDER BY rowid LIMIT ?')
+    .all(id,maxPlayCases+1):[];
   const ref=!entry&&state==='succeeded'?reusedCase(db,id):undefined;
   const source=ref&&db.sql('SELECT version FROM jobs WHERE seq=?').get(ref.sourceSeq);
   const stamp=ref?source?.version:entry?version:undefined;
@@ -43,6 +49,8 @@ function receipt(db,row,scope){
     testStage:!report?'not-armed':report.script_code==null?'armed':'script-exited',
     scriptExitCode:report?.script_code,restoration:entry?{confirmed:entry.restored===1}:undefined,
     caseResults:cases.length?cases.map(c=>({key:c.name,passed:c.passed===1})):undefined,
+    ...(session?{session:{members:session,verified:entry.verified===1,
+      failedOutputs:entry.failedOutputs?JSON.parse(entry.failedOutputs):undefined}}:{}),
     reusedTest:ref,resultProcessing:resultProgress(db,id,scope),
     version:stamp,versions:entry?.inputs?JSON.parse(entry.inputs):
       stamp&&[1,2].includes(row.mask)?{[scope(row.mask)]:stamp}:undefined};
@@ -53,6 +61,8 @@ export class TestSelections {
     this.db=db;
     this.owner=owner;
     this.binding=binding;
+    this.play=new SelectionPlay(this);
+    this.slots=db.hasSelectionPlay?'selection_slots':'selection_items';
     this.alive=alive;
     this.scope=mask=>mask===3?'both':roles[Math.log2(mask)];
   }
@@ -86,6 +96,7 @@ export class TestSelections {
       db.sql(`INSERT INTO selection_items(selection,position,mask,play,profile,policy,after_id)
         SELECT ?,key,value->>0,value->>1,value->>2,value->>3,json_extract(?, '$.' || (value->>0))
         FROM json_each(?)`).run(id,JSON.stringify(parents),plan);
+      this.play.register(id,items);
       return {id,generation:1};
     });
   }
@@ -125,34 +136,37 @@ export class TestSelections {
       // verification of a finish here, even when its worker has not started.
       const stopped=this.db.sql('UPDATE test_selections SET closed=?,cancelled=1 WHERE id=? AND closed IS NULL')
         .run(now,id).changes;
-      return stopped?this.db.sql('SELECT count(*) AS n FROM selection_items WHERE selection=? AND '+pending).get(id).n:0;
+      return stopped?this.db.sql('SELECT count(*) AS n FROM selection_slots WHERE selection=? AND '+pending).get(id).n:0;
     });
   }
-  #settle(id){
-    this.db.sql(`UPDATE test_selections SET closed=? WHERE id=? AND closed IS NULL AND NOT EXISTS(
-      SELECT 1 FROM selection_items WHERE selection=? AND ${pending})`).run(Date.now(),id,id);
+  settle(id){
+    // Admissions normally consume the head. Check for remaining work
+    // from the far end, without revisiting the settled prefix each time.
+    this.db.sql(`UPDATE test_selections SET closed=? WHERE id=? AND closed IS NULL AND (
+      SELECT position FROM selection_slots WHERE selection=? AND ${pending}
+      ORDER BY position DESC LIMIT 1) IS NULL`).run(Date.now(),id,id);
   }
   lanes(control){
     if(!this.active(control))return [];
-    return this.db.sql(`SELECT mask,play,profile FROM selection_items WHERE selection=? AND ${pending}
+    return this.db.sql(`SELECT mask,play,profile FROM selection_slots WHERE selection=? AND ${pending}
       GROUP BY mask,play,profile ORDER BY min(position)`).all(control.id);
   }
-  next(control,{mask,play,profile}){
+  next(control,{mask,play,profile},after=-1){
     if(!this.active(control))return [];
-    return this.db.sql(`SELECT position,run,after_id AS parent FROM selection_items
-      WHERE selection=? AND mask=? AND play=? AND profile=? AND ${pending} ORDER BY position LIMIT 8`)
-      .all(control.id,mask,play,profile);
+    return this.db.sql(`SELECT position,run,after_id AS parent FROM selection_slots
+      WHERE selection=? AND mask=? AND play=? AND profile=? AND position>? AND ${pending} ORDER BY position LIMIT 8`)
+      .all(control.id,mask,play,profile,after);
   }
-  ahead({mask,play,profile}){
+  ahead({mask,play,profile},selection){
     // A running test can already have one successor. A paired waiter never
     // consumes the client-only slot, and offline preparation returns its turn.
     return this.db.sql(`SELECT j.seq FROM jobs j JOIN selection_items i ON i.ticket=j.id
       WHERE j.finished IS NULL AND j.owner=? AND i.mask=? AND i.play=? AND i.profile=?
       AND j.state IN ('queued','waiting') AND j.requested IS NULL ORDER BY j.seq LIMIT 1`)
-      .get(this.owner,mask,play,profile)?.seq;
+      .get(this.owner,mask,play,profile)?.seq??this.play.reserving({mask,play,profile},selection);
   }
-  available(lane){
-    return !this.ahead(lane);
+  available(lane,selection){
+    return !this.ahead(lane,selection);
   }
   allocate(control,positions,runs){
     if(!Array.isArray(runs)||!positions.length||positions.length>8||positions.length!==runs.length||
@@ -162,7 +176,7 @@ export class TestSelections {
       // IDs for cleanup. A retired generation can never claim a ticket.
       if(this.#get(control.id).generation!==control.generation)throw Error('Controller superseded.');
       const insert=this.db.sql(`UPDATE selection_items SET run=? WHERE selection=? AND position=?
-        AND run IS NULL AND ${pending}`);
+        AND run IS NULL AND ${unclaimed}`);
       for(const [i,pos] of positions.entries()){
         if(!insert.run(runs[i],control.id,pos).changes)throw Error('Run already allocated.');
       }
@@ -172,9 +186,9 @@ export class TestSelections {
     this.db.transaction(()=>{
       if(!this.active(control))return;
       // An exception after insertion cannot overwrite a lost acknowledgement.
-      this.db.sql(`UPDATE selection_items SET issue=? WHERE selection=? AND position=? AND ${pending}`)
+      this.db.sql(`UPDATE selection_items SET issue=? WHERE selection=? AND position=? AND ${unclaimed}`)
         .run(summary(error),control.id,position);
-      this.#settle(control.id);
+      this.settle(control.id);
     });
   }
   // Called only inside the same transaction as jobs and job_runs.
@@ -184,19 +198,19 @@ export class TestSelections {
     if(!this.active(control)||kind!=='script'||!test||!build||casePlan?.keys?.length!==1)
       throw Error('Inactive selection or invalid atomic job.');
     const inserted=this.db.sql(`UPDATE selection_items SET ticket=? WHERE selection=? AND position=? AND mask=?
-      AND play=? AND profile=? AND policy=? AND run=? AND after_id IS ? AND ${pending}`)
+      AND play=? AND profile=? AND policy=? AND run=? AND after_id IS ? AND ${unclaimed}`)
       .run(ticket,control.id,position,mask,playMask,profile,policy,args[0],parent?.id??null);
     if(!inserted.changes)throw Error('Changed selection input, original finish or already issued test.');
     // Only an unchanged, unissued position can retry for capacity. The
     // containing transaction rolls this binding back on either error.
     if(full||!this.available({mask,play:playMask,profile}))throw busy();
-    this.#settle(control.id);
+    this.settle(control.id);
   }
   protect(run){
     if(!this.db.hasSelections)return;
     if(this.db.sql(`SELECT 1 FROM test_selections s WHERE s.id=? AND (s.closed IS NULL OR EXISTS(
       SELECT 1 FROM selection_items i JOIN jobs j ON j.id=i.ticket WHERE i.selection=s.id AND j.finished IS NULL))
-      UNION ALL SELECT 1 FROM selection_items i JOIN test_selections s ON s.id=i.selection
+      UNION ALL SELECT 1 FROM ${this.slots} i JOIN test_selections s ON s.id=i.selection
       WHERE i.run=? AND i.ticket IS NULL AND i.issue IS NULL AND s.closed IS NULL LIMIT 1`).get(run,run))
       throw Error('Run belongs to an active test selection.');
   }
@@ -204,8 +218,10 @@ export class TestSelections {
     if(!this.db.sql('SELECT 1 FROM selection_items WHERE ticket=? AND receipt IS NULL').get(id))return;
     const row=this.db.read(id);
     if(row.finished==null)return;
-    this.db.sql('UPDATE selection_items SET receipt=? WHERE ticket=?')
-      .run(JSON.stringify(receipt(this.db,row,this.scope)),id);
+    const proof=JSON.stringify(receipt(this.db,row,this.scope));
+    this.db.sql('UPDATE selection_items SET receipt=? WHERE ticket=?').run(proof,id);
+    this.db.sql(`UPDATE selection_items SET receipt=? WHERE (selection,position) IN
+      (SELECT selection,position FROM selection_play WHERE host=?)`).run(proof,id);
   }
   related(ticket){
     if(!this.db.hasSelections)return;
@@ -222,7 +238,7 @@ export class TestSelections {
         SELECT i.selection FROM jobs j JOIN selection_items i ON i.ticket=j.id WHERE j.finished IS NULL))
       ORDER BY since`).all(this.owner,this.binding);
     const counts=this.db.sql(`SELECT count(*) AS total,count(i.ticket) AS issued,count(i.issue) AS rejected,
-      count(j.id) AS active FROM selection_items i LEFT JOIN jobs j ON j.id=i.ticket AND j.finished IS NULL
+      count(DISTINCT j.id) AS active FROM ${this.slots} i LEFT JOIN jobs j ON j.id=i.ticket AND j.finished IS NULL
       WHERE i.selection=?`);
     return groups.map(group=>{
       const {total,issued,rejected,active}=counts.get(group.id);
@@ -239,9 +255,9 @@ export class TestSelections {
     const activity=this.db.sql(`SELECT count(*) AS total,count(j.id) AS active,
       count(*) FILTER (WHERE i.ticket IS NULL AND i.issue IS NULL) AS deferred,
       count(*) FILTER (WHERE j.state='review' OR j.requested IN ('entry-review','input-review')) AS review
-      FROM selection_items i LEFT JOIN jobs j ON j.id=i.ticket AND j.finished IS NULL
+      FROM ${this.slots} i LEFT JOIN jobs j ON j.id=i.ticket AND j.finished IS NULL
       WHERE i.selection=? AND i.position IN (SELECT value FROM json_each(?))`);
-    const issued=this.db.sql(`SELECT j.id FROM selection_items i JOIN jobs j ON j.id=i.ticket
+    const issued=this.db.sql(`SELECT DISTINCT j.id FROM ${this.slots} i JOIN jobs j ON j.id=i.ticket
       WHERE i.selection=? AND i.position IN (SELECT value FROM json_each(?)) AND j.finished IS NULL`);
     const probe=(sweep=false)=>{
       const group=this.#get(id,seal);
@@ -267,7 +283,7 @@ export class TestSelections {
   inspect(id,seal,positions){
     const group=this.#get(id,seal);
     const state=group.cancelled?'cancelled':group.closed?'issued':this.#lost(group)?'paused':'deferred';
-    const rows=this.db.sql(`SELECT position,run,ticket,issue,receipt,mask,play,profile FROM selection_items
+    const rows=this.db.sql(`SELECT position,run,ticket,issue,receipt,mask,play,profile FROM ${this.slots}
       WHERE selection=? AND position IN (SELECT value FROM json_each(?)) ORDER BY position`)
       .all(id,JSON.stringify(positions));
     const lanes=new Map();
@@ -282,7 +298,7 @@ export class TestSelections {
       if(status==='deferred'){
         const lane={mask,play,profile},key=JSON.stringify(lane);
         if(!lanes.has(key)){
-          const seq=this.ahead(lane);
+          const seq=this.ahead(lane,id);
           lanes.set(key,seq?{queued:seq}:!this.db.selectionRoom(lane)?{capacity:true}:null);
         }
         waitingFor=lanes.get(key)??(run?{admission:true}:{allocation:true});

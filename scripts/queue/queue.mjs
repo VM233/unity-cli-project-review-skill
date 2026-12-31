@@ -11,6 +11,7 @@ import {createStore,owner,terminal,digest,alive,listenerWriter} from './store.mj
 import {createRuntime} from './runtime.mjs';
 import {registerCase,caseProof,priorCase,matchCase,reusedCase,validSummary} from './case-reuse.mjs';
 import {resultProgress,processResults,finishResults} from './result-processing.mjs';
+import {sessionSummary} from './selection-play.mjs';
 import {finishConflicts,checkListeners,listenerHints,idleConflict,submissionWork,storageCheck} from './submission.mjs';
 import {bindTestListener} from '../unity-cli-client.mjs';
 import {borrowedListener} from './borrowed-listener.mjs';
@@ -2560,16 +2561,23 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       const burstIssue=recordBurst(job.mask);
       if(burstIssue)outcome={...outcome,code:outcome.code||1,reason:burstMessage(burstIssue)+' '+(outcome.reason??'')};
       const scriptFailed=spec.test&&outcome.code&&db.testReport(id).scriptExitCode;
+      let sessionVerified=false;
       if(spec.test){
         const incidents=exceptions(db,id);
         const first=incidents?.find(r=>r.fatal)??incidents?.[0];
+        const session=spec.casePlan&&db.testEntry(id);
         const cases=spec.casePlan&&caseResults(db,id);
         const failed=cases?.filter(r=>!r.passed);
         const incomplete=retry&&(cases?.length!==retry.keys.length||cases.some(c=>!retry.keys.includes(c.key)));
         const device=db.testEntry(id)?.gpuDeviceLoss;
         const problems=[device&&deviceMessage(device),first&&exceptionMessage(first),failed?.length&&failedCasesReason(failed.length),
           incomplete&&'Reported cases differ from the requested retry. Check caseResults.',
-          ...caseProblems(spec.casePlan,cases,outcome,scriptFailed)];
+          ...caseProblems(session?.sessionCases?session.casePlan:spec.casePlan,cases,outcome,scriptFailed)];
+        if(session?.sessionCases){
+          const summary=sessionSummary(session.sessionCases,cases,outcome);
+          if(!summary)problems.push('Play session results differ from the admitted operations.');
+          sessionVerified=summary&&!outcome.reason&&problems.filter(Boolean).length===(failed?.length?1:0);
+        }
         if(problems.some(Boolean))outcome={...outcome,code:outcome.code||1,
           reason:[...problems,outcome.reason].filter(Boolean).join(' ')};
       }
@@ -2625,7 +2633,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             finalCounters?.length===1&&finalCounters[0].domains===caseCounters[0].domains;
           const processing=!!resultTask&&!!budget.resultPacket;
           const completed=db.complete(id,outcome.code===0?'succeeded':'failed',{...outcome,compiled:edited,failedCompile,sharedPass,
-            casePass:proven?casePass:undefined,processing});
+            casePass:proven?casePass:undefined,processing,sessionVerified});
           if(processing&&completed){
             monitor?.stop();
             monitor=undefined;
@@ -2694,8 +2702,10 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
        spec.release||spec.watch||spec.afterFinish||spec.afterPatch||spec.latest||spec.retryCases||spec.unlessRepeat)
       throw Error('Expected a registered single-case verification with an independent run.');
     const {mask,playMask:play=0}=spec;
-    const policy=digest(JSON.stringify([input,profile,play,contract({...spec,args:spec.args.slice(1)})]));
-    return {mask,play,profile,policy};
+    const session=play&&!spec.fresh&&!spec.waitForEdit?actions.script?.playSession?.(spec):undefined;
+    const policy=digest(JSON.stringify([input,profile,play,contract({...spec,args:spec.args.slice(1)}),
+      ...(session?[session]:[])]));
+    return {mask,play,profile,policy,...(session?{session}:{})};
   }
   function planSelection(requests){
     if(process.env.UNITY_QUEUE_TICKET||process.env.UNITY_QUEUE_PREPARING_TEST||preparation.inside())
@@ -2706,6 +2716,20 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
       if(!inputs.has(spec.file))inputs.set(spec.file,entryRevision(spec));
       return atomicPolicy(spec,inputs.get(spec.file),submissionWork(spec,actions[spec.kind]).profile);
     });
+  }
+  // No file reads or registry callbacks inside the take transaction.
+  // A preview confers no rights. A lost race leaves the candidate queued
+  // for normal issue, including when a different conversation arrived.
+  function nextPlayCase(db,offer,args){
+    const {UNITY_QUEUE_TICKET:id,UNITY_QUEUE_PROOF:token}=process.env;
+    if(!offer)return db.selections.play.peek(id,token);
+    const spec=dispatchSpec('verify',args);
+    const seal=atomicPolicy(spec,entryRevision(spec),submissionWork(spec,actions[spec.kind]).profile);
+    checkBoundary();
+    return db.selections.play.take(id,token,offer,spec,seal);
+  }
+  function finishPlayCases(db){
+    db.selections.play.release(process.env.UNITY_QUEUE_TICKET,process.env.UNITY_QUEUE_PROOF);
   }
   function submitSelectionItem(db,control,position,args){
     return enqueue(db,'verify',args,{selection:{control,position}});
@@ -4166,6 +4190,6 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
   }
   return {Queue,nativeJob,nativePending,releaseRequested,releaseEditor,testBoundary,checkStartup,reportCase,initialEditors,startupNotices,
     automationRequest:argv=>automationRequest(roots,argv),
-    planSelection,submitSelectionItem,
+    planSelection,submitSelectionItem,nextPlayCase,finishPlayCases,
     services,preparationCompilerIssue,queueEntry,work,beginWrite,run,main,owner,info,dispatchSpec};
 }

@@ -15,7 +15,7 @@ export function beginResults(db,row,state,end){
 
 // Never use the normal Editor recovery path or rotate the owner twice.
 // A publisher failure cannot turn a failed test into a pass.
-export function finishResults(db,id,pid,error){
+export function finishResults(db,id,pid,error,failedOutputs){
   return db.transaction(()=>{
     const job=db.sql(`SELECT r.mask,r.verdict,r.code,r.reason FROM result_processing r JOIN jobs j USING(id)
       WHERE r.id=? AND r.finished IS NULL AND j.state='processing' AND j.mask=0 AND j.pid=?`).get(id,pid);
@@ -27,6 +27,8 @@ export function finishResults(db,id,pid,error){
       errors=CASE WHEN ? THEN substr(coalesce(errors,'') || char(10) || ?,-32768) ELSE errors END WHERE id=?`)
       .run(job.mask,failed?'failed':job.verdict,failed?job.code||1:job.code,end,
         [note,job.reason].filter(Boolean).join(' ').slice(0,1200),+failed,error??'',id);
+    if(failed&&failedOutputs?.length)db.sql(`UPDATE test_entries SET context=json_set(context,'$.sessionOutputFailed',json(?))
+      WHERE id=?`).run(JSON.stringify(failedOutputs),id);
     db.trimHistory(id);
     return true;
   });
@@ -41,14 +43,21 @@ export function resultProgress(db,id,scopeName){
 }
 
 export async function processResults(db,id,task,packet,describe){
-  let failure;
+  let failure,failedOutputs;
   try{
     if(!task||packet.invalid)throw Error('Invalid or duplicate result handoff.');
-    await task.run(packet.data,pid=>{
+    const members=db.testEntry(id)?.sessionCases;
+    const result=await task.run(packet.data,pid=>{
       if(!Number.isSafeInteger(pid)||pid<=0||!db.sql(`UPDATE jobs SET child=?
         WHERE id=? AND state='processing' AND pid=? AND mask=0 AND child IS NULL`).run(pid,id,process.pid).changes)
         throw Error('Invalid result process.');
-    });
+    },members);
+    if(members&&result?.failed?.length){
+      const keys=new Set(members.map(item=>item.key));
+      if(!Array.isArray(result.failed)||!result.failed.every(k=>keys.delete(k)))throw Error('Unknown failed result.');
+      failedOutputs=result.failed;
+      failure='Local output failed for '+failedOutputs.join(', ')+'.';
+    }
   }catch(error){failure=describe(error);}
-  return finishResults(db,id,process.pid,failure);
+  return finishResults(db,id,process.pid,failure,failedOutputs);
 }

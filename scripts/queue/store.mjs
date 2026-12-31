@@ -146,6 +146,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       this.hasTestReuse=exists('test_reuse');
       this.hasResultProcessing=exists('result_processing');
       this.hasSelections=exists('test_selections');
+      this.hasSelectionPlay=exists('selection_play');
       this.selections=new TestSelections(this,owner,Queue.projectBinding,Object.keys(roots),alive);
       this.hasFailedInputs=exists('compiler_failed_inputs');
       this.hasCompileRequests=exists('compile_requests');
@@ -1089,12 +1090,22 @@ export function createStore(directory,allMask,roots={},presentJobs){
         return mask!==role||lane.some(j=>j.mask===role);
       });
     }
-    selectionRoom(lane){
-      return this.selections.available(lane)&&
+    // Project only the actual release. A paired waiter behind a busy
+    // peer cannot displace independent work on the current side.
+    playDemand(ticket){
+      const all=this.#activeBlockers(),head=all.find(j=>j.id===ticket);
+      if(!head)return true;
+      const peers=all.filter(j=>j.id!==ticket);
+      return peers.some(j=>j.mask&head.mask&&!j.saving&&
+        (j.state==='queued'||j.state==='waiting'&&(j.sealed||!j.requested&&j.retryAt<=Date.now()))&&
+        !this.#pendingBlocker(j,peers));
+    }
+    selectionRoom(lane,control){
+      return this.selections.available(lane,control?.id)&&
         !this.#atCapacity(this.#activeJobs(),lane.mask,undefined,lane.play,owner);
     }
     pauseSelection(control,lane,pause,ms=3000){
-      return this.#pauseUntil(()=>!this.selections.active(control)||this.selectionRoom(lane),pause,ms);
+      return this.#pauseUntil(()=>!this.selections.active(control)||this.selectionRoom(lane,control),pause,ms);
     }
     async waitSelection(id,seal,positions,seconds,pause){
       if(!Number.isSafeInteger(seconds)||seconds<0||seconds>86400)throw Error('Expected 0..86400 seconds.');
@@ -3200,7 +3211,7 @@ export function createStore(directory,allMask,roots={},presentJobs){
       }
       return {stage:row.stage,issues};
     }
-    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,failedCompile,sharedPass,casePass,processing,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,firstScriptWait,testPhysicalMemory,testEnvironment,reviewOwner,reviewCheck}={},from=['running','finishing']){
+    complete(id,state,{reason='',code=1,output='',errors='',pending=false,compiled,failedCompile,sharedPass,casePass,processing,sessionVerified,listenerBuild,published,publication,protectedReport,prerequisites,entryChange,inputChanges,firstScriptWait,testPhysicalMemory,testEnvironment,reviewOwner,reviewCheck}={},from=['running','finishing']){
       if(!terminal(state)&&state!=='review')throw Error('Invalid outcome.');
       const commit=()=>{
         const current=this.read(id);
@@ -3273,6 +3284,9 @@ export function createStore(directory,allMask,roots={},presentJobs){
             WHERE h.id=? AND h.side=? AND h.stage='restored'`).run(Queue.projectBinding,compiled[side],assemblies,id,side);
         }
         if(current.kind==='migration'||current.kind==='edit')this.settleVerification(id,state,code===0&&compiled);
+        if(sessionVerified&&current.state==='running'&&current.kind==='script'&&end&&current.pid===process.pid)
+          this.sql(`UPDATE test_entries SET context=json_set(context,'$.sessionVerified',1)
+            WHERE id=? AND json_extract(context,'$.restoration.confirmed')=1`).run(id);
         if(processing)beginResults(this,current,state,end);
         else if(casePass&&state==='succeeded'&&code===0&&current.kind==='script')
           publishCase(this,current,casePass,end,this.caseFollowers(current,casePass));
