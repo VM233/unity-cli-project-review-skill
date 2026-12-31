@@ -216,7 +216,7 @@ export async function waitForNextProbe(start,interval,deadline,sleep,now){
 // wait for these read-only calls. A confirmed new domain or a successful
 // up_to_date response can start both final reads at once.
 // The final observation intervals must still overlap.
-export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatus,verified,closingListener}){
+export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatus,verified,closingListener,retire}){
   const waiting=new Map(sides.map(side=>[side,undefined]));
   const active=new Set(),ready=new Map(),blocked=new Map();
   let failure,stopping=false,deadline,order=0;
@@ -272,7 +272,7 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
       const began=++order;
       function refreshPeers(afterTimeout=false){
         for(const [peer,observation] of ready){
-          if(observation.end>began)continue;
+          if(observation.sealed||observation.end>began)continue;
           ready.delete(peer);
           start(peer,observation.recheck?.(side,afterTimeout));
         }
@@ -319,8 +319,18 @@ export function editorChecks({sides,read,issue,interval,now,sleep,note,openStatu
         // An unanswered read must not wake a verified peer every interval.
         // If recovery leaves no overlapping observation, publish the end
         // first. The peer's fresh read will then recheck this side as well.
-        if(!missing)refreshPeers();
-        ready.set(side,{state,snapshot,end:++order,recheck:observer.recheck});
+        // A fully checked, returned project belongs to the next ticket.
+        // No peer retry may inspect it again or invalidate its frozen proof.
+        // The optional release proof is not part of this observation.
+        // If the peer began a newer read during it and we could not
+        // release, keep the normal overlapping-pair requirement.
+        const alone=()=>!ready.size&&!stopping&&!failure;
+        const attempt=retire&&state.playing===false&&alone();
+        if(!missing)refreshPeers(); // start any joint recheck before closing this read
+        const end=++order;
+        const sealed=attempt&&await retire(state,alone);
+        if(attempt&&!sealed&&[...ready.values()].some(peer=>!peer.sealed&&peer.began>end))continue;
+        ready.set(side,{state,snapshot,began,end,recheck:observer.recheck,sealed});
         verified?.(state);
         if(missing)refreshPeers();
         if(blocked.delete(side))note([...blocked.values()].join(', '));

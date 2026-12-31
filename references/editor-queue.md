@@ -702,7 +702,7 @@ node Tools/Verification/EditorQueue.mjs finish $id compile
 
 ### 同一张票提前归还一端
 
-已登记的 Node 脚本可让 `caseScopes` 的精确参数匹配返回 `{scope:'both',release:'server',watch:{client:'[ForcedWait]'}}`。角色与诊断标记由项目选择。`release` 仅表示允许申请，省略则全程按初始范围。单端案例直接声明自己的 `scope`。显式编译范围仍计入初始占用。用 `plan` 查看 `editors`、`releasable` 和 `watch`。
+已登记的 Node 脚本可让 `caseScopes` 的精确参数匹配返回 `{scope:'both',release:'server',watch:{client:'[ForcedWait]'}}`。角色与诊断标记由项目选择。`release` 仅表示允许脚本主动申请，省略时脚本执行期间保持初始范围。单端案例直接声明自己的 `scope`。显式编译范围仍计入初始占用。用 `plan` 查看 `editors`、`releasable` 和 `watch`。
 
 需要额外退出并重进 Play 才能归还时，可同时登记 `releaseOnDemand:true`。原脚本在安全的用例边界用 `editorQueue.releaseRequested('server')` 检查是否有能单独使用该端的排队请求。原有监听恢复后仍在 Play 时，等待 Edit 的编译不会触发归还。查询只反映当时的需求，仍须按下列步骤归还。精确重试不启用按需归还。
 
@@ -711,6 +711,12 @@ node Tools/Verification/EditorQueue.mjs finish $id compile
 1. 只允许原票的直接脚本在最后一次使用该端后调用。收齐所有子进程、调用和原生任务，退出本票启动的 Play，恢复原场景及监听状态。原先就在监听的实例必须仍在监听，且确认无世界、无会话。禁止为归还而停止其他对话的监听。
 2. 从项目队列适配器导入 `releaseEditor`，在进入单端尾段前调用 `await releaseEditor('server')`。切换期间不要派工。两端须已启用手动刷新且处于原实例、原场景、已保存、稳定状态。队列复核双端输入、程序集及导入和编译计数。拒绝时仍持有两端，按原范围清理，不能假定已释放。
 3. 成功后仅保留返回值 `editors` 指明的端，`released` 指明已归还的端。后续查询、异常处理和 finally 均不得再访问已归还端。尾段继续校验首场之前的原始版本。另一端之后的改动不使已封存的结果失效。票状态保留 `releasedEditor` 和 `releasedAt`，本票不能重新取得已归还端。
+
+### 脚本退出后的分端复核
+
+双端 `script`、`census` 测试未登记脚本内归还时，队列在原脚本确定退出后独立复核两端。一端已回到原 PID、原场景且已保存的稳定 Edit，另一端仍在恢复时，原执行者复查手动刷新、导入与编译计数、输入、程序集、原生调用及清理状态。证明齐全后封存该端证据并归还其轮次，`releasedEditor` 和 `releasedAt` 记录归还，恢复明细标记 `released`。此后该端可单独接票，双端请求仍需等另一端。
+
+不会自动归还仍在 Play 的监听，也不能借超时、脚本报错或缺失证明解除占用。其余端沿用入场时的版本和身份，恢复超时只保留尚未归还的范围供原持票人复核。归还不改变原脚本的失败结果，也不授权其他对话代办复核。
 
 ### 测试交接与跨票启动异常
 

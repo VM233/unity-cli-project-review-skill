@@ -211,7 +211,7 @@ export function restorationProgress(db,id,sides,now){
       snapshot.finishedAt=at;
       snapshot.elapsedMs=Math.max(0,at-startedAt);
       snapshot.confirmed=confirmed;
-      for(const row of editors)change(row,confirmed?'confirmed':'unconfirmed',at);
+      for(const row of editors)if(row.step!=='released')change(row,confirmed?'confirmed':'unconfirmed',at);
       save();
     }
   };

@@ -2416,10 +2416,10 @@ test('finish auto verifies the actual restored listener and never recompiles a p
       return (drift?'c':'b').repeat(64);
     }
     if(mask===3&&parts?.size){
-      if(!right.playing){
-        assert.deepEqual([...parts.keys()].sort(),[projects.left,projects.right].sort());
-        parts.get(projects.left).assemblies='a'.repeat(64);
-      }else assert.deepEqual([...parts.keys()],[projects.right]);
+      // Capture both proofs from the SAME paired read, including the
+      // compiled caller. Reusing a listener never compiles that listener.
+      assert.deepEqual([...parts.keys()].sort(),[projects.left,projects.right].sort());
+      parts.get(projects.left).assemblies='a'.repeat(64);
       if(mode==='during paired read'||mode==='lost listener DLL')drift=true;
       if(mode==='lost listener DLL')throw Error('Incomplete paired read');
       parts.get(projects.right).assemblies=(drift?'c':'b').repeat(64);
@@ -21408,3 +21408,81 @@ test('submission listener check honours current evidence on the exact requested 
   else await ask();
   assert.deepEqual(calls,['waiting','compatible','unregistered','already busy'].includes(mode)?[]:[2]);
 });
+
+for(const mode of ['listener','failed script','both Edit','right first','changed pid','new scene','dirty','dirty at exit','new inputs',
+  'new DLL','imported','automatic refresh','native pending','held child','host timeout']){
+  test('independent Editor return after script exit: '+mode,async t=>{
+    const {api,db,create,runtime,projects}=fixture(t,true,{inspectHost:async()=>true});
+    const id=create('script'),sides=['left','right'];
+    const slow=mode==='right first'?1:2,fast=slow^3,side=sides[fast-1];
+    const host=!['both Edit','right first'].includes(mode);
+    const blocked=!['listener','failed script','both Edit','right first','host timeout'].includes(mode);
+    let exit=false,release,call,reads=0,stalled=true;
+    const parked=new Promise(resolve=>release=resolve),arrived=new Promise(resolve=>call=resolve);
+    const editors=sides.map((name,i)=>({...ready,side:name,pid:71+i,scene:'Assets/Main.unity',dirty:false,
+      playing:host&&i===1,idleHost:host&&i===1}));
+    runtime.assemblies=(mask,parts)=>{
+      if(parts)for(const [root,part] of parts)part.assemblies=(root===projects.right?'c':'b').repeat(64);
+      return (mask===3?'d':mask===2?'c':exit&&mode==='new DLL'?'e':'b').repeat(64);
+    };
+    runtime.revision=(spec,shared)=>{
+      if(shared)shared.metadata='a'.repeat(64);
+      if(shared?.perRoot)for(const [root,part] of shared.perRoot)part.version=stamp(root===projects.right?'f':'e');
+      return stamp(spec.mask===3?'a':spec.mask===2?'f':exit&&mode==='new inputs'?'a':'e');
+    };
+    runtime.refreshState=async mask=>sides.flatMap((name,i)=>mask&(1<<i)?[{...state,side:name,
+      ...(exit&&mask===fast&&mode==='imported'?{imports:4}:{}),
+      ...(exit&&mask===fast&&mode==='automatic refresh'?{manual:false}:{})}]:[]);
+    runtime.execute=async()=>{
+      exit=true;
+      return {code:mode==='failed script'?1:0,output:'observed',errors:''};
+    };
+    runtime.inspectEditors=async mask=>{
+      if(!exit)return editors;
+      if(mask===slow){
+        call();
+        await parked;
+        if(mode==='host timeout')throw Error('listener did not return');
+        return [editors[slow-1]];
+      }
+      if(mask!==fast)return editors;
+      reads++;
+      if(reads===1&&mode==='native pending')db.sql("UPDATE native_editors SET cleanup='pending' WHERE id=? AND side=?").run(id,side);
+      if(reads===1&&mode==='held child')db.sql('UPDATE jobs SET child=? WHERE id=?').run(process.pid,id);
+      const changed=mode==='changed pid'?{pid:104}:mode==='new scene'?{scene:'Assets/Other.unity'}:
+        mode==='dirty'?{dirty:true}:{};
+      return [{...editors[fast-1],...(reads===2?changed:mode==='dirty at exit'?{dirty:true}:{})}];
+    };
+    const result=api.work(db,id,token,{kind:'script',mask:3,test:true,build:0,allowHost:host},runtime);
+    const local=db.create({kind:'compile',who:'local',token,mask:fast,version:null});
+    const paired=db.create({kind:'compile',who:'paired',token,mask:3,version:null});
+    try{
+      await Promise.race([arrived,result]);
+      for(let i=0;i<4;i++)await flush();
+      const row=db.read(id);
+      assert.equal(row.state,'running',row.reason);
+      assert.equal(row.mask,blocked?3:slow,JSON.stringify({reads,window:db.window(id),report:db.testReport(id)}));
+      assert.equal(db.testReport(id).releasedEditor,blocked?undefined:side);
+      assert.ok(db.register(local,token));
+      assert.equal(!!db.claim(local,token),!blocked);
+      assert.ok(db.register(paired,token));
+      assert.equal(!!db.claim(paired,token),false);
+      assert.ok(stalled);
+    }finally{
+      stalled=false;
+      release();
+      await result;
+    }
+    if(['changed pid','new scene','dirty','dirty at exit'].includes(mode))assert.equal(db.read(id).state,'review');
+    if(['new inputs','new DLL','imported','automatic refresh'].includes(mode))assert.equal(db.read(id).state,'stale');
+    if(!blocked){
+      const progress=db.testEntry(id).restoration;
+      assert.equal(progress.editors.find(r=>r.side===side).step,'released');
+      assert.equal(progress.confirmed,mode!=='host timeout');
+      assert.equal(reads,2,'no status read may follow release');
+      const done=db.read(id);
+      assert.equal(done.state,mode==='host timeout'?'review':mode==='failed script'?'failed':'succeeded',done.reason);
+      assert.equal(done.mask,slow);
+    }
+  });
+}

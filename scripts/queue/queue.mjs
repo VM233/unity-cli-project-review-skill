@@ -46,6 +46,7 @@ import {confirmedStartups,entryContext,failureMessage,initialEditors,recentStart
   testDiagnostics,warnStartups} from './test-context.mjs';
 import {compilerActivity,compilerActivityLabel,compilerWait,liveCompilerReason,compilationMilestone,playerAdmission,testPhysicalReading,workerObservation,workerLabel} from './compile-budget.mjs';
 import {clockMs,compilerDurations,editorChecks,statusTimeoutMs,waitForNextProbe} from './compiler-timing.mjs';
+import {splitRestoration,returnTestEdit} from './test-restoration.mjs';
 import {testPreparation,preparationView,preparationProgress,preparationLabel,preparationFailure,publicationIssue,preparationMilestone,preparationTiming} from './test-preparation.mjs';
 import {nativeProgress,nativeTiming,nativeView,requestNativeCancel} from './native-operation.mjs';
 import {nativeFailure} from './native-review.mjs';
@@ -1976,6 +1977,11 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             tracking?.step(editor.side,issue?'retry':'waiting',issue,editor.closingProof);
             return issue;
           },
+          retire:tracking&&returnPlan?async(editor,waiting)=>{
+            if(!await retireEdit(editor,waiting))return false;
+            tracking.step(editor.side,'released');
+            return true;
+          }:undefined,
           closingListener:tracking?editor=>editor.hostActivity==='closing'&&editor.stable&&editor.playing&&
             editor.paused===false&&editor.dirty===false&&before.some(old=>old.side===editor.side&&old.idleHost&&
               old.pid===editor.pid&&old.scene&&old.scene===editor.scene):undefined,
@@ -1995,7 +2001,32 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
         return priors.get(side);
       }
       const budget={onCompiled,editors:before,priorNotice,now};
-      let logs=[],plan,sharedPass,resultTask;
+      let logs=[],plan,sharedPass,resultTask,returnPlan;
+      // This is the last observation of the returning side. Dispatch and
+      // any explicit script-side release have already ended.
+      async function retireEdit(state,waiting){
+        if(!returnPlan)return false;
+        const keep=await returnTestEdit(db,id,token,returnPlan,state,waiting,{
+          counters:mask=>runtime.refreshState(mask,before),stamp:loadedRevision,
+          stale:()=>{outcome.stale=true;return false;},
+          inspect:mask=>runtime.inspectEditors(mask,undefined,{before,restoring:true,restorationTicket:id}),
+          unchanged:part=>runtime.revision({...spec,mask:part.mask})===part.version&&
+            runtime.assemblies(part.mask)===part.assemblies&&!checkProtected(part.mask,protection,'release').conflict,
+          finish:part=>{
+            recordBurst(part.mask);
+            return logs.filter(log=>log.side===part.side).map(log=>finishEvidence(roots[log.side],log));
+          }
+        });
+        if(!keep)return false;
+        returnPlan=undefined;
+        job.mask=keep.mask;
+        spec={...spec,mask:keep.mask};
+        version=keep.version;
+        loaded=keep.loaded;
+        budget.guard={version,assemblies:keep.assemblies};
+        logs=logs.filter(log=>log.side===keep.side);
+        return true;
+      }
       function requireKnownCompile(result){
         if(result.uncertain){
           outcome={...result,output:redact(result.output)};
@@ -2289,6 +2320,9 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
                 return;
               }
             }
+            if(loaded){
+              returnPlan=splitRestoration(spec,atEntry,states,masks,roots,loadedRevision);
+            }
             if(spec.release&&loaded){
               // Bind the suffix BEFORE the first scene. A later release may
               // only narrow to this baseline, never accept new client bytes.
@@ -2302,8 +2336,8 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             }
             // Bind a reused listener to the exact DLL bytes in the paired
             // guard. A separate, preceding read could miss a replacement.
-            let proofs=reusing&&!perRoot?.has(roots[reusing.side])?
-              new Map(perRoot).set(roots[reusing.side],{}):perRoot;
+            let proofs=returnPlan?.parts??(reusing&&!perRoot?.has(roots[reusing.side])?
+              new Map(perRoot).set(roots[reusing.side],{}):perRoot);
             // Hash the same DLL bytes, without a second inventory. A later
             // check of a surviving host must not read the lost project.
             const watchPeers=inspectHost&&spec.test&&job.mask===3&&loaded&&!reusing&&['script','census'].includes(spec.kind)&&
@@ -2333,6 +2367,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
             return;
           }
           const prerequisitesChanged=spec.test&&prepareTest&&await preparation.check(spec,true);
+          if(returnPlan)perRoot=returnPlan.parts;
           const shared=spec.test?{sourceNames:new Map(),trace:inputTrace(),perRoot,compileStamp:!!batch}:
             spec.settingsWrite||build&&admissionTrace?{trace:inputTrace()}:undefined;
           // Verify the script used in the full stamp, even if a separate
@@ -2362,6 +2397,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           }
           // A loaded version is evidence only. Unity can still run RefreshV2
           // on Play exit, so it never authorizes a new disk writer.
+          if(returnPlan)Object.assign(returnPlan,{kind:spec.kind,binding,version,loaded,assemblies:budget.guard.assemblies});
           if(loaded)db.publish(id,token,loaded+'@'+budget.guard.assemblies);
           if(spec.test){
             // A preceding ticket may have loaded broken Burst direct calls.
@@ -2503,7 +2539,7 @@ export function createEditorQueue({projects,entry,entryArgs=[],directory,actions
           else db.listenerOrigin(s);
         }
       }
-      if(logs.length||spec.test&&plan?.log){
+      if(logs.length||spec.test&&(plan?.log||db.testReport(id).evidence?.length)){
         const report=db.testReport(id);
         const evidence=[...report.evidence,...logs.map(log=>finishEvidence(roots[log.side],log))];
         db.recordTest(id,report.scriptExitCode,evidence);
